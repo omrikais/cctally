@@ -6694,7 +6694,14 @@ def test_dashboard_soak_tree_rss_sums_concurrent_descendants(monkeypatch):
 
     def ps(argv, **_kwargs):
         # The root's own ps runs after the table read, when it has grown.
-        out = "  9999  1.5 0 0\n" if "rss=,%cpu=,inblk=,oublk=" in argv else "x\ny\n"
+        # The thread count is `ps -M` (two rows: one thread) on macOS and
+        # `ps -o nlwp=` elsewhere, so the stub answers both platforms' read.
+        if "rss=,%cpu=,inblk=,oublk=" in argv:
+            out = "  9999  1.5 0 0\n"
+        elif "nlwp=" in argv:
+            out = "1\n"
+        else:
+            out = "x\ny\n"
         return types.SimpleNamespace(stdout=out, returncode=0)
 
     monkeypatch.setattr(soak.subprocess, "run", ps)
@@ -6841,6 +6848,8 @@ def test_dashboard_soak_cpu_sample_carries_its_pid_and_ps_bracket(
         if "rss=,%cpu=,inblk=,oublk=" in cmd:
             seen["during"] = next(clock)
             return subprocess.CompletedProcess(cmd, 0, "2048 87.5 3 4\n", "")
+        if "nlwp=" in cmd:  # the thread count off macOS (`ps -M` on it)
+            return subprocess.CompletedProcess(cmd, 0, "2\n", "")
         return subprocess.CompletedProcess(cmd, 0, "USER\nT1\nT2\n", "")
 
     monkeypatch.setattr(soak.subprocess, "run", run)

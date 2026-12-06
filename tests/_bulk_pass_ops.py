@@ -54,10 +54,22 @@ def _rows(args) -> int:
     return changes
 
 
+def _publish(path: str, text: str) -> None:
+    """Make `path` appear with all of `text` at once.
+
+    The tests poll for the file's existence and then read it, so a plain
+    `write_text`, which creates the file before it writes, can be read empty
+    (`int('')`, or "expected 2, got 0") on a loaded host.
+    """
+    tmp = f"{path}.tmp"
+    pathlib.Path(tmp).write_text(text)
+    os.replace(tmp, path)
+
+
 def _ready(args) -> None:
     ready = args.get("ready")
     if ready:
-        pathlib.Path(ready).write_text(str(os.getpid()))
+        _publish(ready, str(os.getpid()))
 
 
 def _wait(predicate, what: str, timeout: float = 30.0) -> None:
@@ -146,7 +158,7 @@ def operation(request, fence):
     if mode == "grandchild":
         helper = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(120)"])
-        pathlib.Path(args["pids"]).write_text(f"{os.getpid()} {helper.pid}")
+        _publish(args["pids"], f"{os.getpid()} {helper.pid}")
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             time.sleep(0.1)  # never a checkpoint: only the watchdog ends it

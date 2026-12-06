@@ -1046,6 +1046,13 @@ def _host_noise_ms(seconds):
     return noise
 
 
+# The 5 ms budget is an absolute CPU time calibrated on, and measured by, the
+# macOS runners that run the private suite. The public matrix's hosted 2-vCPU
+# Linux runners took 6.4-11.5 ms for the same units at v1.125.0 (Actions run
+# 47611935828 on omrikais/cctally, 2026-12-06): a slower CPU, not a missing
+# handoff check, so the bound is not asserted there.
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="the CPU budget is calibrated on the macOS runners")
 @pytest.mark.parametrize("titles", ["claude", "codex"])
 def test_request_and_publisher_units_stay_within_the_handoff_budget(
         monkeypatch, titles):
