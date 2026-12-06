@@ -525,3 +525,452 @@ def test_a_crash_frame_does_not_clear_the_activity(mods, monkeypatch):
     assert hub.frames
     assert hub.frames[-1].last_sync_error
     assert hub.frames[-1].sync_activity["requested_id"] == 1
+
+
+# ── #789/#863 T4: the covered dashboard (spec §5.8, §5.9) ──────────────────
+
+import os  # noqa: E402
+import pathlib  # noqa: E402
+import sys  # noqa: E402
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+for _extra in (REPO_ROOT / "bin", REPO_ROOT / "tests"):
+    if str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
+
+import _lib_discovery_producer as dp  # noqa: E402
+import _lib_fsevents as fse  # noqa: E402
+import _lib_ingest_frontier as frontier  # noqa: E402
+from _fake_fsevents import FakeFSEvents  # noqa: E402
+
+
+class _CoveredWorld:
+    """Tmp stores whose HOME lies on a fake event-source volume, a holder
+    producer that has established every covered root, and a full Codex
+    accounting sync (Codex's canonical discovery, #789 fix12)."""
+
+    def __init__(self, base: pathlib.Path, monkeypatch):
+        self.ns = load_script()
+        redirect_paths(self.ns, monkeypatch, base)
+        self.day = base / "codex" / "sessions" / "2026" / "07" / "20"
+        self.day.mkdir(parents=True)
+        (base / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("CODEX_HOME", str(base / "codex"))
+        monkeypatch.delenv("CCTALLY_DISCOVERY_MECHANISM", raising=False)
+        self.fake = FakeFSEvents()
+        fse.set_backend(self.fake)
+        self.fake.add_device(1, "VOL-A", base, history=True,
+                             boot_volume=True)
+        self.cache = sys.modules["_cctally_cache"]
+        self.tui = sys.modules["_cctally_tui"]
+        self.work = sys.modules["_lib_work_counters"]
+        self.app = sys.modules["_cctally_core"].APP_DIR
+        self.conn = self.ns["open_cache_db"]()
+        self.producer = dp.Producer(
+            self.app, root_specs=self.cache.discovery_root_specs,
+            role=dp.ROLE_HOLDER, clock=lambda: self.fake.now)
+        assert self.producer.acquire()
+        self.producer.upkeep()
+        self.cache.discovery_sync(self.conn, "codex", "accounting",
+                                  role="explicit")
+
+    def owner(self):
+        owner = self.tui._TuiCodexReadScopeOwner()
+        owner.codex_covered = True
+        return owner
+
+    def scope_scans(self) -> int:
+        return self.work.snapshot().get(
+            self.work.SCOPE_ENUMERATIONS, {}).get("codex", 0)
+
+    def close(self):
+        self.producer.release()
+        self.conn.close()
+        fse.set_backend(None)
+
+
+@pytest.fixture
+def covered(tmp_path, monkeypatch):
+    world = _CoveredWorld(pathlib.Path(os.path.realpath(tmp_path)),
+                          monkeypatch)
+    yield world
+    world.close()
+
+
+def test_the_codex_read_scope_memo_never_stands(covered):
+    """Detects (#789 fix12 Q2'): a long-lived owner reusing a memoized Codex
+    read scope, or doctor-census listing. Its validity rested on Codex
+    coverage (every rollout change a recorded event), which FSEvents cannot
+    give a rollout Codex holds open, so a memo could keep serving a scope
+    that no longer matches the rollouts on disk. Even an owner that claims a
+    covered Codex plan recomputes on every call."""
+    owner = covered.owner()
+    cache = covered.cache
+    with cache.codex_census_owner(owner):
+        for _ in range(2):
+            covered.work.reset()
+            cache.codex_read_scope_memo(owner, covered.conn)
+            assert covered.scope_scans() > 0
+            covered.work.reset()
+            cache.codex_census_containers(covered.conn)
+            assert covered.scope_scans() > 0
+    assert cache._codex_read_scope_memo_key(covered.conn) is None
+
+
+def _census_rollouts(covered):
+    """One plain and one compressed rollout, written after the baseline sync
+    (so the census sees a compressed rollout it has never ingested)."""
+    from _codex_zstd_fixtures import (  # noqa: PLC0415
+        compress_in_place, token_records, write_rollout)
+    write_rollout(covered.day / "rollout-2026-07-20T10-00-00-p.jsonl",
+                  token_records(2, session_id="p"))
+    zst = covered.day / "rollout-2026-07-20T11-00-00-z.jsonl"
+    write_rollout(zst, token_records(2, session_id="z"))
+    compress_in_place(zst)
+
+
+def _work_moves(covered, before):
+    """The counters that moved since ``before``: every directory and scope
+    enumeration, and the Codex source stats."""
+    after = covered.work.snapshot()
+    moved = {}
+    for name in (covered.work.DIR_ENUMERATIONS,
+                 covered.work.SCOPE_ENUMERATIONS,
+                 covered.work.SOURCE_STATS):
+        then, now = before.get(name, {}), after.get(name, {})
+        delta = {key: now[key] - then.get(key, 0) for key in now
+                 if now[key] != then.get(key, 0)
+                 and (name != covered.work.SOURCE_STATS or key == "codex")}
+        if delta:
+            moved[name] = delta
+    return moved
+
+
+@pytest.mark.parametrize("reader", [
+    "doctor_census", "direct_parse", "contract_readiness"])
+def test_a_one_shot_read_side_listing_is_counted_as_scope(covered, reader):
+    """Detects (#789 fix round 1, spec §5.8/§5.11): a read-side Codex listing
+    outside a covered owner (the doctor census, the direct-parse fallback's
+    discovery, the transcript contract's readiness census) that counts as a
+    walk, so a covered report would read ``dir_enumerations`` in Task C; and a
+    one-shot doctor census that stops listing or reports differently (a
+    one-shot must see the tree as it is)."""
+    _census_rollouts(covered)
+    cache = covered.cache
+    now = dt.datetime(2026, 7, 21, 12, 0, tzinfo=dt.timezone.utc)
+    read = {
+        "doctor_census": lambda: covered.ns["doctor_gather_state"](
+            now_utc=now).codex_compressed_census,
+        "direct_parse": lambda: [
+            item.kind for item in cache._discover_codex_session_files(
+                dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc))],
+        "contract_readiness": lambda: (
+            cache._codex_retained_contract_replay_ready(covered.conn)),
+    }[reader]
+    for _ in range(2):
+        before = covered.work.snapshot()
+        value = read()
+        moved = _work_moves(covered, before)
+        assert covered.work.DIR_ENUMERATIONS not in moved
+        assert moved[covered.work.SCOPE_ENUMERATIONS].get("codex", 0) > 0
+        if reader == "doctor_census":
+            assert value == dict(compressedOnly=1, retainedComplete=0,
+                                 retainedIncomplete=0, neverIngested=1,
+                                 unverified=0)
+
+
+def _assistant_line(msg_id, req_id):
+    import json
+    return json.dumps({
+        "type": "assistant", "timestamp": "2026-07-20T10:00:00Z",
+        "requestId": req_id, "sessionId": "s-1", "uuid": f"u-{msg_id}",
+        "message": {"id": msg_id, "model": "claude-opus-4-7", "usage": {
+            "input_tokens": 1, "output_tokens": 10,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0}}}) + "\n"
+
+
+def _covered_tick_harness(covered, monkeypatch, role):
+    """The dashboard's REAL locked accounting body over the covered world,
+    its snapshot build stubbed, recording every plan it makes."""
+    dash = importlib.import_module("_cctally_dashboard")
+    monkeypatch.setitem(covered.ns, "_tui_build_snapshot",
+                        lambda **kw: dash._empty_dashboard_snapshot())
+    plans = []
+    real_plan = covered.cache.discovery_plan
+
+    def recording(owner, provider, consumer, conn, **kw):
+        plan = real_plan(owner, provider, consumer, conn, **kw)
+        plans.append((provider, kw.get("role"), plan.mode,
+                      bool(plan.discovery and plan.discovery.covered)))
+        return plan
+
+    monkeypatch.setattr(covered.cache, "discovery_plan", recording)
+    ref = dash._SnapshotRef(dash._empty_dashboard_snapshot())
+    locked = covered.ns["_make_run_sync_now_locked"](
+        ref=ref, hub=_RecordingHub(), pinned_now=None,
+        display_tz_pref_override=None, discovery_role=role)
+    return locked, plans
+
+
+@pytest.mark.parametrize("role", ["holder", "observer"])
+def test_a_covered_dashboard_tick_plans_covered_and_acknowledges(
+        covered, monkeypatch, role):
+    """Detects (spec §5.8, F1 dashboard leg): a holder or observer dashboard
+    that keeps today's planner for Claude under coverage (a hookless append
+    waits for the 120 s expiry walk), one that plans covered but never
+    acknowledges (every tick re-plans from the same ack), or one that takes
+    Codex through the discovery adapter (#789 fix12)."""
+    project = covered.app.parent.parent.parent / ".claude" / "projects" / "-p"
+    project.mkdir(parents=True)
+    src = project / "a.jsonl"
+    src.write_text(_assistant_line("m1", "r1"))
+    locked, plans = _covered_tick_harness(
+        covered, monkeypatch, (lambda: role) if role == "observer" else role)
+    locked(skip_sync=False)
+    assert frontier.read_durable_ack(covered.conn, "claude") is not None
+    with src.open("a") as fh:
+        fh.write(_assistant_line("m2", "r2"))
+    covered.fake.emit(str(src), {"modified", "is_file"})
+    covered.producer.pump()
+    plans.clear()
+    locked(skip_sync=False)
+    assert ("claude", role, "targeted", True) in plans
+    # #789 fix12: Codex plans through the owner's own frontier, never the
+    # discovery adapter.
+    assert not any(entry[0] == "codex" for entry in plans)
+    plans.clear()
+    locked(skip_sync=False)
+    assert ("claude", role, "caught_up", True) in plans
+    rows = {r[0] for r in covered.conn.execute(
+        "SELECT msg_id FROM session_entries")}
+    assert rows == {"m1", "m2"}
+
+
+def test_an_unavailable_mechanism_keeps_todays_dashboard_planner(
+        covered, monkeypatch):
+    """Detects (F9, ruling 11): a dashboard whose fallback stops being
+    today's planner byte for byte when the mechanism is unavailable (no
+    covered plan, no acknowledgement, no derived reconcile)."""
+    monkeypatch.setenv("CCTALLY_DISCOVERY_MECHANISM", "unavailable")
+    quota = sys.modules["_cctally_quota"]
+    reconciles = []
+    monkeypatch.setattr(quota, "reconcile_codex_quota_projection",
+                        lambda **kw: reconciles.append(kw))
+    locked, plans = _covered_tick_harness(covered, monkeypatch, "holder")
+    locked(skip_sync=False)
+    locked(skip_sync=False)
+    assert plans == []
+    assert frontier.read_durable_ack(covered.conn, "claude") is None
+    assert reconciles == []
+
+
+def test_a_covered_conversation_pass_plans_covered_and_acknowledges(
+        covered, monkeypatch):
+    """Detects (spec §5.8, F3 dashboard leg): a conversation pass that keeps
+    today's planner under coverage, or never acknowledges its
+    `conversations.db` position (it would restart unseeded)."""
+    dash = importlib.import_module("_cctally_dashboard")
+    project = covered.app.parent.parent.parent / ".claude" / "projects" / "-p"
+    project.mkdir(parents=True)
+    src = project / "a.jsonl"
+    src.write_text(_assistant_line("m1", "r1"))
+    plans = []
+    real_plan = covered.cache.discovery_plan
+
+    def recording(owner, provider, consumer, conn, **kw):
+        plan = real_plan(owner, provider, consumer, conn, **kw)
+        plans.append((consumer, provider, plan.mode,
+                      bool(plan.discovery and plan.discovery.covered)))
+        return plan
+
+    monkeypatch.setattr(covered.cache, "discovery_plan", recording)
+    monkeypatch.setattr(dash, "discovery_plan", recording, raising=False)
+    assert dash._conversation_sync_pass() == "ok"
+    conv = covered.ns["open_conversations_db"]()
+    try:
+        assert frontier.read_durable_ack(conv, "claude") is not None
+    finally:
+        conv.close()
+    with src.open("a") as fh:
+        fh.write(_assistant_line("m2", "r2"))
+    covered.fake.emit(str(src), {"modified", "is_file"})
+    covered.producer.pump()
+    plans.clear()
+    assert dash._conversation_sync_pass() == "ok"
+    assert ("transcripts", "claude", "targeted", True) in plans
+
+
+def _claude_source(covered, name):
+    """A Claude source in the covered root (a Codex rollout wakes nothing
+    since #789 fix12: Codex roots get no stream)."""
+    project = covered.app.parent.parent.parent / ".claude" / "projects" / "-w"
+    project.mkdir(parents=True, exist_ok=True)
+    source = project / name
+    source.write_text(_assistant_line("w-" + name, "rw-" + name))
+    return source
+
+
+def _dashboard_producer(dash, covered, attempts=None):
+    def factory():
+        if attempts is not None:
+            attempts.append(covered.fake.now)
+        return dp.Producer(covered.app,
+                           root_specs=covered.cache.discovery_root_specs,
+                           role=dp.ROLE_HOLDER, clock=lambda: covered.fake.now)
+    return dash._DiscoveryProducer(producer_factory=factory,
+                                   clock=lambda: covered.fake.now)
+
+
+def test_the_dashboard_producer_holds_the_lease_and_wakes_both_loops(
+        covered, monkeypatch):
+    """Detects (§5.8, §5.9): a dashboard that starts no producer (hookless
+    usage is then discovered only by the fallback), or a record that wakes
+    neither consumer loop."""
+    dash = importlib.import_module("_cctally_dashboard")
+    covered.producer.release()
+    producer = _dashboard_producer(dash, covered)
+    monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER", producer)
+    try:
+        producer.step()
+        assert producer.role == "holder"
+        assert dash._discovery_current_role() == "holder"
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+        source = _claude_source(covered, "a.jsonl")
+        covered.fake.emit(str(source), {"created", "is_file"})
+        producer.step()
+        assert dash._OWNER_ATTENTION_EVENT.is_set()
+        assert dash._CONVERSATION_WAKE_EVENT.is_set()
+    finally:
+        producer.close()
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+
+
+def test_a_second_dashboard_observes_and_retries_the_lease_every_5s(
+        covered, monkeypatch):
+    """Detects (§5.8): a second dashboard that never takes over a released
+    lease, one that retries it on every tick, or an observer that a record
+    does not wake."""
+    dash = importlib.import_module("_cctally_dashboard")
+    attempts = []
+    producer = _dashboard_producer(dash, covered, attempts)
+    monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER", producer)
+    try:
+        producer.step()
+        assert producer.role == "observer"
+        assert dash._discovery_current_role() == "observer"
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+        source = _claude_source(covered, "b.jsonl")
+        covered.fake.emit(str(source), {"created", "is_file"})
+        covered.fake.now += 1.0
+        producer.step()
+        assert dash._OWNER_ATTENTION_EVENT.is_set()
+        assert dash._CONVERSATION_WAKE_EVENT.is_set()
+        assert len(attempts) == 1
+        covered.producer.release()
+        covered.fake.now += 4.0
+        producer.step()
+        assert len(attempts) == 2 and producer.role == "holder"
+    finally:
+        producer.close()
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+
+
+def test_an_observer_wakes_on_the_registry_journal_not_on_its_own_stores(
+        covered, monkeypatch):
+    """Detects (CR4, spec §5.4): an observer dashboard watching its whole
+    data directory, so its own cache.db / conversations.db commits, WAL
+    writes and logs wake both consumer loops (each plan's own commit
+    causing the next plan), while a holder's journal append must wake
+    it."""
+    dash = importlib.import_module("_cctally_dashboard")
+    producer = _dashboard_producer(dash, covered)
+    monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER", producer)
+    try:
+        producer.step()
+        assert producer.role == "observer"
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+        for name in ("cache.db", "cache.db-wal", "conversations.db",
+                     "conversations.db-wal", "cache.db.lock"):
+            target = covered.app / name
+            covered.fake.emit(str(target), {"modified", "is_file"})
+        covered.fake.emit(str(covered.app / "logs" / "dashboard.log"),
+                          {"created", "modified", "is_file"})
+        covered.fake.now += 1.0
+        producer.step()
+        assert not dash._OWNER_ATTENTION_EVENT.is_set()
+        assert not dash._CONVERSATION_WAKE_EVENT.is_set()
+        rollout = covered.day / "rollout-2026-07-20T10-00-00-c.jsonl"
+        frontier.write_registry(covered.app, records=[
+            frontier.change_record("codex", str(rollout), 1, ["modified"])])
+        covered.fake.emit(str(frontier.activity_marker_path(covered.app)),
+                          {"modified", "is_file"})
+        covered.fake.now += 1.0
+        producer.step()
+        assert dash._OWNER_ATTENTION_EVENT.is_set()
+        assert dash._CONVERSATION_WAKE_EVENT.is_set()
+    finally:
+        producer.close()
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+
+
+@pytest.mark.parametrize("name", [
+    "rollout-2026-07-20T10-00-00-c.jsonl.zst", "notes.txt"])
+def test_an_observer_file_wake_needs_a_claude_source(
+        covered, monkeypatch, name):
+    """Detects (#789 fix13 P2): an observer whose root stream wakes both
+    consumer loops on any ordinary file under a Claude root (a Codex
+    ``.jsonl.zst`` beneath overlapping roots, or any non-source file), which
+    the holder's Claude source predicate maps to nothing. Each such wake is
+    a plan and a sync the observer did not need."""
+    dash = importlib.import_module("_cctally_dashboard")
+    producer = _dashboard_producer(dash, covered)
+    monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER", producer)
+    try:
+        producer.step()
+        assert producer.role == "observer"
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+        other = _claude_source(covered, "a.jsonl").parent / name
+        other.write_bytes(b"x\n")
+        covered.fake.emit(str(other), {"created", "modified", "is_file"})
+        covered.fake.now += 1.0
+        producer.step()
+        assert not dash._OWNER_ATTENTION_EVENT.is_set()
+        assert not dash._CONVERSATION_WAKE_EVENT.is_set()
+        source = _claude_source(covered, "b.jsonl")
+        covered.fake.emit(str(source), {"modified", "is_file"})
+        covered.fake.now += 1.0
+        producer.step()
+        assert dash._OWNER_ATTENTION_EVENT.is_set()
+        assert dash._CONVERSATION_WAKE_EVENT.is_set()
+    finally:
+        producer.close()
+        dash._OWNER_ATTENTION_EVENT.clear()
+        dash._CONVERSATION_WAKE_EVENT.clear()
+
+
+def test_no_sync_starts_no_producer_and_an_unavailable_mechanism_holds_nothing(
+        covered, monkeypatch):
+    """Detects (§5.8, §5.12): a `--no-sync` dashboard arming streams, or a
+    forced-off mechanism taking the lease."""
+    dash = importlib.import_module("_cctally_dashboard")
+    assert dash._make_discovery_producer_thread(
+        stop=threading.Event(), no_sync=True) is None
+    thread = dash._make_discovery_producer_thread(
+        stop=threading.Event(), no_sync=False)
+    assert isinstance(thread, threading.Thread) and not thread.is_alive()
+    covered.producer.release()
+    monkeypatch.setenv("CCTALLY_DISCOVERY_MECHANISM", "unavailable")
+    producer = _dashboard_producer(dash, covered)
+    try:
+        producer.step()
+        assert producer.role == "none"
+    finally:
+        producer.close()

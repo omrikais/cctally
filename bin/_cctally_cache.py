@@ -101,6 +101,7 @@ import argparse
 import bisect
 import collections
 import contextlib
+import itertools
 import contextvars
 import datetime as dt
 import errno
@@ -117,6 +118,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace as _dc_replace
@@ -154,6 +156,12 @@ import _lib_codex_publication_barrier as _barrier
 # #1000 §5.2: the strict in-process clone for the transcript probe. A public
 # stdlib-only leaf, so it is circular-safe for the same reason.
 import _lib_clone_copy
+# #862 Task B: owner threads pace between ingest legs.
+import _lib_cpu_pacer
+# #789/#863 Task B T1: the shared source predicate and the primitive work
+# counters (spec 5.3, 5.11).
+import _lib_source_predicate as _source_predicate
+import _lib_work_counters as _work_counters
 # #1094: the conversation FTS write guard (stdlib-only; imports only
 # _cctally_core at module top).
 import _lib_conversation_fts_integrity as _fts_integrity
@@ -622,16 +630,129 @@ def _iter_sync_entries(
                 yield offset, cost, mrow, ai
 
 
-def _iter_claude_jsonl_files():
+def _iter_claude_jsonl_files(report=None):
     """Yield every Claude transcript ``*.jsonl`` under each data dir's
     ``projects/`` tree. Shared by ``sync_cache`` and the conversation backfill
-    so both ingest paths enumerate the IDENTICAL file set."""
+    so both ingest paths enumerate the IDENTICAL file set. ``report`` (a
+    `_lib_source_predicate.WalkReport`) collects every tree's incompleteness
+    (#789 spec 5.3)."""
     for claude_dir in _get_claude_data_dirs():
-        for jp in sorted(
-            (claude_dir / "projects").glob("**/*.jsonl"), key=lambda path: str(path)
-        ):
-            if jp.is_file():
-                yield jp
+        for path in _scan_jsonl_tree(str(claude_dir / "projects"),
+                                     report=report):
+            yield pathlib.Path(path)
+
+
+#: #862 Task B: directories scanned between two CPU-pacer checkpoints.
+_DISCOVERY_PACE_DIRECTORIES = 64
+#: #862 Task B: entries of ONE directory read between two checkpoints, so a
+#: large flat directory (a Codex archive) is paced inside its enumeration
+#: (~1 ms of scanning; the checkpoint's fast path is one clock read).
+_DISCOVERY_PACE_ENTRIES = 512
+
+
+@contextlib.contextmanager
+def _paced_discovery(conn):
+    """#862 Task B: let a discovery walk's automatic checkpoints pause a
+    paced dashboard owner thread. Only with no transaction open on ``conn``
+    (D4: never pause inside a writer transaction); the walk's writer flock is
+    covered by its own pause bound."""
+    if not _lib_cpu_pacer.outside_transaction(conn):
+        yield
+        return
+    with _lib_cpu_pacer.safe_region():
+        yield
+
+
+#: #862 Task B: a locked conversation walk checkpoints every this many files
+#: or conversations (its fast path is a clock read; a pause is bounded by the
+#: owner's region around the locked sync).
+_LOCKED_WALK_PACE_EVERY = 64
+
+
+def _locked_walk_checkpoint(conn, index: int) -> None:
+    """A `_lib_cpu_pacer.locked_checkpoint` every ``_LOCKED_WALK_PACE_EVERY``
+    steps of a locked conversation walk (#862 Task B)."""
+    if index % _LOCKED_WALK_PACE_EVERY == 0:
+        _lib_cpu_pacer.locked_checkpoint(conn)
+
+
+def _paced_claude_discovery(conn) -> "list[pathlib.Path]":
+    with _paced_discovery(conn):
+        return list(_iter_claude_jsonl_files())
+
+
+def _paced_codex_discovery(conn, skipped) -> "list[CodexDiscoveredFile]":
+    with _paced_discovery(conn):
+        return _discover_codex_files_with_roots(skipped=skipped)
+
+
+#: #789 spec 5.3/5.5 (ruling 4): the walk report a discovery adapter
+#: collects for one provider's full walk, per thread.
+_WALK_REPORT_SINK = threading.local()
+
+
+def _active_walk_report(provider: str):
+    """The adapter's collecting report for ``provider``, else a fresh one."""
+    sink = getattr(_WALK_REPORT_SINK, "reports", None) or {}
+    report = sink.get(provider)
+    return report if report is not None else _source_predicate.WalkReport()
+
+
+@contextlib.contextmanager
+def collect_walk_report(provider: str):
+    """Collect every walk report of ``provider`` raised in this thread while
+    the block runs (a full walk's unreadable and alias findings)."""
+    reports = getattr(_WALK_REPORT_SINK, "reports", None)
+    if reports is None:
+        reports = _WALK_REPORT_SINK.reports = {}
+    previous = reports.get(provider)
+    report = _source_predicate.WalkReport()
+    reports[provider] = report
+    try:
+        yield report
+    finally:
+        if previous is None:
+            reports.pop(provider, None)
+        else:
+            reports[provider] = previous
+
+
+def _scan_jsonl_tree(top: str, report=None) -> "list[str]":
+    """The files ``pathlib.Path(top).glob("**/*.jsonl")`` names that
+    ``is_file()`` accepts, sorted by path string.
+
+    #862 Task B: the same set from one ``os.scandir`` walk, whose entries carry
+    their type, instead of the glob's matcher plus a ``stat`` per match; the
+    full-size Claude tree's discovery took ~236 ms, about half of it saved.
+    The glob's rules are kept: a match may be hidden and any name ending in
+    ``.jsonl`` (``*`` matches the empty prefix, case-sensitive as on POSIX);
+    ``**`` never descends a symlinked directory, though ``top`` itself is
+    followed; a match is kept only when it, symlinks followed, is a regular
+    file; an unreadable directory is skipped. Every
+    ``_DISCOVERY_PACE_DIRECTORIES`` directories the walk is an automatic
+    CPU-pacer checkpoint: it pauses only an enrolled dashboard owner thread
+    whose caller declared the walk safe (`_paced_discovery`: no SQLite
+    transaction open), adding at most ``LOCKED_PAUSE_BUDGET_SECONDS`` to the
+    writer flock it holds.
+
+    #789 Task B T1: the walk is `_lib_source_predicate.iter_sources` under the
+    ``claude_projects`` role, so the producer and this walk share one source
+    predicate. It keeps the rules above (a symlinked ``.jsonl`` that resolves
+    to a regular file is still admitted) and now reports, into ``report``, an
+    unreadable directory, a symlinked source and a descended directory on
+    another device; a directory whose listing fails partway is skipped whole.
+    """
+    spec = _source_predicate.RootSpec(
+        "claude", _source_predicate.ROLE_CLAUDE_PROJECTS, os.fspath(top))
+    if report is None:
+        report = _active_walk_report("claude")
+    with _lib_cpu_pacer.bounded(_lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+        found = list(_source_predicate.iter_sources(
+            spec, report, include_aliases=True,
+            pace=_lib_cpu_pacer.auto_pace,
+            pace_directories=_DISCOVERY_PACE_DIRECTORIES))
+    found.sort()
+    return found
 
 _cctally_db_sib = _load_lib("_cctally_db")
 # Unified store opener (spec §6.1/§6.2). Owns the per-store PRAGMA policy and
@@ -925,7 +1046,10 @@ def _clear_claude_walk_verdicts(conn: sqlite3.Connection) -> None:
     )
 
 
-def _withdraw_cache_meta_marker(conn: sqlite3.Connection, key: str) -> None:
+def _withdraw_cache_meta_marker(
+    conn: sqlite3.Connection, key: str,
+    also: "Callable[[sqlite3.Connection], Any] | None" = None,
+) -> None:
     """Remove a walk-completion marker, writing only when it is present.
 
     #901 §5.3c (W8). A completion marker certifies the most recent exhaustive
@@ -937,14 +1061,27 @@ def _withdraw_cache_meta_marker(conn: sqlite3.Connection, key: str) -> None:
     uncommitted partial work is rolled back first, as a crash would. Best
     effort: a store too damaged to take the delete has larger problems, and
     the original exception must keep propagating.
+
+    #862 §5.1: withdrawing a Claude verdict is a verdict deletion by a
+    054-or-later writer, so it carries the transaction-local writer marker
+    (only an older writer's deletion trips the conservative fence). ``also``
+    runs in the withdrawal's own transaction, only when the marker was
+    present: the Codex completion withdrawal reverts its readiness there.
     """
+    verdict = key in _cctally_db_sib.ACCOUNTING_CLAUDE_VERDICT_KEYS
     try:
         if conn.in_transaction:
             conn.rollback()
         if conn.execute(
             "SELECT 1 FROM cache_meta WHERE key=?", (key,)
         ).fetchone() is not None:
+            if verdict:
+                _cctally_db_sib.accounting_writer_begin(conn)
             conn.execute("DELETE FROM cache_meta WHERE key=?", (key,))
+            if also is not None:
+                also(conn)
+            if verdict:
+                _cctally_db_sib.accounting_writer_end(conn)
             conn.commit()
     except sqlite3.DatabaseError:
         try:
@@ -2367,6 +2504,135 @@ def _codex_provider_roots() -> list[CodexProviderRoot]:
             for root, location in zip(roots, released)]
 
 
+def _codex_walk_role(root: "CodexProviderRoot") -> str:
+    """The source-predicate role of a provider root's walk root (#789 spec
+    5.3): a native home walks ``<home>/sessions`` (``codex_sessions``); a
+    directly walked directory is its own provider root (``codex_direct``).
+    Both roles share the walk's rule; the role keeps them apart as roots."""
+    if root.archive_root is not None:
+        return _source_predicate.ROLE_CODEX_SESSIONS
+    try:
+        same = (pathlib.Path(os.path.realpath(root.walk_root))
+                == pathlib.Path(root.provider_root))
+    except (OSError, ValueError):
+        same = False
+    return (_source_predicate.ROLE_CODEX_DIRECT if same
+            else _source_predicate.ROLE_CODEX_SESSIONS)
+
+
+def _claude_projects_candidates() -> "list[pathlib.Path]":
+    """Every Claude data dir whose ``projects/`` the walk enumerates or would
+    enumerate once it exists (#789 spec 5.3: the root set includes a location
+    that does not exist yet).
+
+    ``_get_claude_data_dirs()`` returns only dirs whose ``projects/`` exists;
+    this adds the other candidates of its own rule: every ``CLAUDE_CONFIG_DIR``
+    entry, and the two default dirs when no entry qualifies (or none is
+    set). Resolved dirs come first, in the resolver's order. This mirrors the
+    resolver in ``bin/cctally`` and must follow it."""
+    resolved = list(_get_claude_data_dirs())
+    env_val = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    env_dirs = ([pathlib.Path(p.strip()) for p in env_val.split(",")
+                 if p.strip()] if env_val else [])
+    defaults = [pathlib.Path.home() / ".config" / "claude",
+                pathlib.Path.home() / ".claude"]
+
+    def qualifies(d: pathlib.Path) -> bool:
+        try:
+            return d.is_dir() and (d / "projects").is_dir()
+        except OSError:
+            return False
+
+    others = list(env_dirs)
+    if not any(qualifies(d) for d in env_dirs):
+        others.extend(defaults)
+    out: "list[pathlib.Path]" = []
+    for d in resolved + others:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def discovery_root_specs() -> "list[_source_predicate.RootSpec]":
+    """The producer's root set (#789 spec 5.3): every location the canonical
+    walks enumerate, as realpaths with their roles, including locations that
+    do not exist yet. Claude: each candidate data dir's ``projects/``. Codex:
+    each provider root's walk root (``codex_sessions`` or ``codex_direct``)
+    and its flat archive (``codex_archive``), from ``_codex_provider_roots()``.
+    A configured home that does not exist yet is no provider root there, but
+    the walk resolves it the moment it appears, so every location it could
+    resolve to is included here: ``<home>/sessions`` (``codex_sessions``),
+    ``<home>/archived_sessions`` (``codex_archive``) and the home itself
+    (``codex_direct``, what an empty home is walked as). Each is watched
+    through its nearest existing ancestor, and the home's creation
+    re-resolves the set. Every read path's root set is unchanged. One path
+    may appear under several roles; exact duplicates collapse, first
+    occurrence kept."""
+    specs: "list[_source_predicate.RootSpec]" = []
+
+    def add(provider: str, role: str, path) -> None:
+        spec = _source_predicate.RootSpec(
+            provider, role, os.path.realpath(os.fspath(path)))
+        if spec not in specs:
+            specs.append(spec)
+
+    for claude_dir in _claude_projects_candidates():
+        add("claude", _source_predicate.ROLE_CLAUDE_PROJECTS,
+            claude_dir / "projects")
+    for root in _codex_provider_roots():
+        add("codex", _codex_walk_role(root), root.walk_root)
+        if root.archive_root is not None:
+            add("codex", _source_predicate.ROLE_CODEX_ARCHIVE,
+                root.archive_root)
+    for configured in _cctally()._codex_home_roots():
+        home = pathlib.Path(os.path.realpath(os.fspath(configured)))
+        try:
+            if os.path.lexists(home):
+                continue
+        except (OSError, ValueError):
+            continue
+        add("codex", _source_predicate.ROLE_CODEX_SESSIONS,
+            home / _rc.SESSIONS_DIR)
+        add("codex", _source_predicate.ROLE_CODEX_ARCHIVE,
+            home / _rc.ARCHIVE_DIR)
+        add("codex", _source_predicate.ROLE_CODEX_DIRECT, home)
+    return specs
+
+
+def _count_source_stats(provider: str, n: int = 1) -> None:
+    """#789 spec 5.11: one ``source_stats`` unit per source stat, fstat or
+    container selection of the four syncs and their discovery."""
+    _work_counters.bump(_work_counters.SOURCE_STATS, provider, n)
+
+
+def _counted_cursor_rows(table: str, rows):
+    """#789 spec 5.11: yield ``rows`` (a cursor or list of cursor-table rows)
+    unchanged, adding how many were read to ``cursor_rows[table]`` once the
+    iteration ends."""
+    read = 0
+    try:
+        for row in rows:
+            read += 1
+            yield row
+    finally:
+        if read:
+            _work_counters.bump(_work_counters.CURSOR_ROWS, table, read)
+
+
+def _codex_container_moved(selected, fingerprint) -> bool:
+    """Whether the selected container's fingerprint no longer matches
+    ``fingerprint`` (the compressed reads' post-read recheck), counted as one
+    source stat."""
+    _count_source_stats("codex")
+    return _rc.fingerprint_of(selected.path, selected.kind) != fingerprint
+
+
+def _source_is_file(provider: str, path) -> bool:
+    """``pathlib.Path(path).is_file()``, counted as one source stat."""
+    _count_source_stats(provider)
+    return pathlib.Path(path).is_file()
+
+
 def _codex_locations(
         roots: "list[CodexProviderRoot]") -> "tuple[_rc.CodexLocations, ...]":
     """The leaf's location view of resolved provider roots (#970)."""
@@ -2396,6 +2662,7 @@ def _select_codex_container(
     selection goes through here: a bypass would miss archived rollouts and
     reintroduce their omission or deletion (pinned by an AST test).
     """
+    _count_source_stats("codex")  # #789 spec 5.11: one per selection
     selected = _rc.select_container(logical)
     if selected is not None:
         return selected
@@ -2404,6 +2671,7 @@ def _select_codex_container(
     archive_dir = _codex_archive_dir(logical, roots)
     if archive_dir is None:
         return None
+    _count_source_stats("codex")
     return _rc.select_container(logical, archive_dir=archive_dir)
 
 
@@ -2412,8 +2680,39 @@ def _probe_codex_containers(
 ) -> "tuple[str, _rc.SelectedContainer | None]":
     """The strict tri-state twin of ``_select_codex_container`` (#970 5.2):
     ``present``/``absent``/``unknown`` over every candidate location."""
+    _count_source_stats("codex")  # #789 spec 5.11: one per probe
     return _rc.probe_containers(
         logical, archive_dir=_codex_archive_dir(logical, roots))
+
+
+def _canonical_codex_container(path: pathlib.Path,
+                               memo: "dict | None") -> pathlib.Path:
+    """``_canonical_codex_path(path)``, resolving each directory once per pass.
+
+    #862 I8h: a full resolution lstat's every component of every rollout
+    (42,075 calls for 3,422 rollouts at full size). A name that is not itself
+    a symlink resolves to its resolved directory plus that name, exactly as a
+    full resolution would, so with a pass ``memo`` only the directory is
+    resolved, once, and the rollout costs one ``lstat``. A symlinked rollout,
+    a ``.``/``..`` name or an ``lstat`` failure other than absence takes the
+    full resolution. The memo assumes, as the root memo beside it already
+    does, that the directories do not change within one pass."""
+    name = path.name
+    if memo is None or name in ("", ".", ".."):
+        return _canonical_codex_path(path)
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            return _canonical_codex_path(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return _canonical_codex_path(path)
+    parent = path.parent
+    key = ("codex-container-dir", parent)
+    canonical = memo.get(key)
+    if canonical is None:
+        canonical = memo[key] = _canonical_codex_path(parent)
+    return canonical / name
 
 
 def _codex_identity_path(selected: "_rc.SelectedContainer",
@@ -2429,7 +2728,7 @@ def _codex_identity_path(selected: "_rc.SelectedContainer",
     targeted qualification, stored-path reconstruction and the journal's
     attribution oracle, so an archive move never changes an identity.
     """
-    container = _canonical_codex_path(pathlib.Path(selected.path))
+    container = _canonical_codex_container(pathlib.Path(selected.path), memo)
     if root is not None and root.archive_root is not None:
         # ``memo`` lets one discovery pass canonicalize each root once.
         canonical = memo.get(root) if memo is not None else None
@@ -2568,37 +2867,89 @@ def _codex_container_is_contained(path: pathlib.Path, root: pathlib.Path) -> boo
         return False
 
 
-_CODEX_ARCHIVE_PATTERNS = ("*.jsonl", "*.jsonl.zst")
+_CODEX_CONTAINER_SUFFIXES = (_rc.PLAIN_SUFFIX, _rc.ZSTD_SUFFIX)
 ARCHIVE_UNMAPPED_SKIP_KEY = "archive-unmapped"
 
 
+def _codex_tree_containers(top: pathlib.Path, *, recursive: bool,
+                           report=None) -> "list[pathlib.Path]":
+    """Every path ``top.glob("**/*.jsonl")`` and ``top.glob("**/*.jsonl.zst")``
+    name together (``recursive``), or ``top.glob("*.jsonl")`` and
+    ``top.glob("*.jsonl.zst")`` (flat), from ONE ``os.scandir`` pass over each
+    directory instead of one per pattern (#862 Task B, Codex Q1: the 120 s
+    certificate walk enumerated every dated directory twice, and both globs
+    and the sort ran before its first CPU-pacer checkpoint).
+
+    The globs' rules are kept exactly: a name matches when it ends in
+    ``.jsonl`` or ``.jsonl.zst`` (``*`` matches the empty prefix and hidden
+    names, case-sensitive as on POSIX), whatever the entry's type (the
+    globs never test it; the container selection that follows does), so the
+    archive's unmapped-name count is unchanged; ``**`` never descends a
+    symlinked directory, though ``top`` itself is followed; an unreadable or
+    missing directory is skipped, as is one whose listing fails partway
+    (the globs list a directory whole and drop it on any ``OSError``:
+    nothing it listed, and nothing under it). Order is unspecified, as the
+    globs': every caller sorts.
+
+    Long enumerations are paced like the rollout loop after them: an
+    automatic checkpoint every ``_DISCOVERY_PACE_DIRECTORIES`` directories and
+    every ``_DISCOVERY_PACE_ENTRIES`` entries inside one directory (a large
+    flat archive), each paced only under ``_paced_discovery`` and within the
+    caller's ``bounded`` allowance for the writer flock it holds.
+
+    #789 Task B T1: the walk is `_lib_source_predicate.iter_candidates` (the
+    ``codex_sessions`` role when ``recursive``, else ``codex_archive``), with
+    the rules above unchanged, so the producer shares its walk and source
+    predicate; ``report`` collects an unreadable directory, a symlinked source
+    and a descended directory on another device."""
+    spec = _source_predicate.RootSpec(
+        "codex",
+        (_source_predicate.ROLE_CODEX_SESSIONS if recursive
+         else _source_predicate.ROLE_CODEX_ARCHIVE),
+        os.fspath(top))
+    if report is None:
+        report = _active_walk_report("codex")
+    return [pathlib.Path(path) for path in _source_predicate.iter_candidates(
+        spec, report, pace=_lib_cpu_pacer.auto_pace,
+        pace_directories=_DISCOVERY_PACE_DIRECTORIES,
+        pace_entries=_DISCOVERY_PACE_ENTRIES)]
+
+
 def _codex_root_logicals(root: CodexProviderRoot, *,
-                         skipped: "dict | None" = None) -> "set[pathlib.Path]":
-    """Every logical path of one root: the recursive walk-root glob plus the
-    root's FLAT archive glob, each archive name mapped to its dated logical
-    path (#970 spec 5.3). An unmappable archive name never mints an identity;
-    it is counted under ``archive-unmapped`` in ``skipped`` when given."""
+                         skipped: "dict | None" = None,
+                         report=None) -> "set[pathlib.Path]":
+    """Every logical path of one root: the recursive walk-root enumeration
+    plus the root's FLAT archive enumeration, each archive name mapped to its
+    dated logical path (#970 spec 5.3). An unmappable archive name never
+    mints an identity; it is counted under ``archive-unmapped`` in
+    ``skipped`` when given. Each directory is read once for both container
+    spellings (``_codex_tree_containers``). ``report`` collects the walk's
+    incompleteness (#789 spec 5.3); it is passed on only when given, so a
+    caller's own listing function keeps its two-argument form."""
+    walk_kwargs = {} if report is None else {"report": report}
     logicals = {
         _rc.logical_path(candidate)
-        for pattern in ("**/*.jsonl", "**/*.jsonl.zst")
-        for candidate in root.walk_root.glob(pattern)
+        for candidate in _codex_tree_containers(root.walk_root, recursive=True,
+                                                **walk_kwargs)
     }
     if root.archive_root is not None:
         locations = (_rc.CodexLocations(root.walk_root, root.archive_root),)
-        for pattern in _CODEX_ARCHIVE_PATTERNS:
-            for candidate in root.archive_root.glob(pattern):
-                logical = _rc.dated_logical_for_archive(candidate, locations)
-                if logical is None:
-                    if skipped is not None:
-                        skipped[ARCHIVE_UNMAPPED_SKIP_KEY] = (
-                            skipped.get(ARCHIVE_UNMAPPED_SKIP_KEY, 0) + 1)
-                    continue
-                logicals.add(logical)
+        for candidate in _codex_tree_containers(root.archive_root,
+                                                recursive=False,
+                                                **walk_kwargs):
+            logical = _rc.dated_logical_for_archive(candidate, locations)
+            if logical is None:
+                if skipped is not None:
+                    skipped[ARCHIVE_UNMAPPED_SKIP_KEY] = (
+                        skipped.get(ARCHIVE_UNMAPPED_SKIP_KEY, 0) + 1)
+                continue
+            logicals.add(logical)
     return logicals
 
 
 def _discover_codex_files_with_roots(
-        *, skipped: "dict | None" = None) -> list[CodexDiscoveredFile]:
+        *, skipped: "dict | None" = None,
+        report=None) -> list[CodexDiscoveredFile]:
     """Discover each LOGICAL rollout once with the first matching root facts.
 
     #968 spec 5.2: both container spellings are globbed and grouped by logical
@@ -2613,33 +2964,49 @@ def _discover_codex_files_with_roots(
     identity follows ``_codex_identity_path``, so an archived rollout is one
     descriptor under its dated identity whatever mix of locations exists.
     Unmappable archive names are counted in ``skipped`` (``archive-unmapped``).
+
+    #789 Task B T1: ``report`` (a `_lib_source_predicate.WalkReport`) collects
+    every root's unreadable directory, symlinked source and child mount.
     """
     discovered: list[CodexDiscoveredFile] = []
     seen: set[pathlib.Path] = set()
     roots = _codex_provider_roots()
     memo: dict = {}
-    for root in roots:
-        logicals = _codex_root_logicals(root, skipped=skipped)
-        for logical in sorted(logicals, key=lambda path: str(path)):
-            selected = _select_codex_container(logical, [root])
-            if selected is None:
-                continue
-            physical_path = _codex_identity_path(selected, root, memo=memo)
-            if physical_path in seen:
-                continue
-            seen.add(physical_path)
-            discovered.append(CodexDiscoveredFile(
-                source_path=logical,
-                physical_path=physical_path,
-                provider_root=root.provider_root,
-                walk_root=root.walk_root,
-                source_root_key=root.source_root_key,
-                container_kind=selected.kind,
-                container_path=selected.path,
-                container_fingerprint=selected.fingerprint,
-                container_location=selected.location,
-            ))
+    with _lib_cpu_pacer.bounded(_lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+        for root in roots:
+            _discover_codex_root(root, discovered, seen, memo, skipped,
+                                 report)
     return discovered
+
+
+def _discover_codex_root(root, discovered, seen, memo, skipped,
+                         report=None) -> None:
+    """One root's share of `_discover_codex_files_with_roots`. #862 Task B:
+    an automatic CPU-pacer checkpoint every `_DISCOVERY_PACE_DIRECTORIES`
+    logical rollouts, active only under `_paced_discovery`."""
+    logicals = _codex_root_logicals(root, skipped=skipped, report=report)
+    for index, logical in enumerate(
+            sorted(logicals, key=lambda path: str(path)), 1):
+        if index % _DISCOVERY_PACE_DIRECTORIES == 0:
+            _lib_cpu_pacer.auto_pace()
+        selected = _select_codex_container(logical, [root])
+        if selected is None:
+            continue
+        physical_path = _codex_identity_path(selected, root, memo=memo)
+        if physical_path in seen:
+            continue
+        seen.add(physical_path)
+        discovered.append(CodexDiscoveredFile(
+            source_path=logical,
+            physical_path=physical_path,
+            provider_root=root.provider_root,
+            walk_root=root.walk_root,
+            source_root_key=root.source_root_key,
+            container_kind=selected.kind,
+            container_path=selected.path,
+            container_fingerprint=selected.fingerprint,
+            container_location=selected.location,
+        ))
 
 
 CODEX_ORPHAN_PRUNE_REFUSED_KEY = "codex_orphan_prune_refused"
@@ -3225,8 +3592,15 @@ def resolve_codex_read_scope(
     retained: "CodexReadScopeEvidence | None",
     now_monotonic: float,
     discover: "Callable[[], list[CodexDiscoveredFile]] | None" = None,
+    memo_owner=None,
 ) -> "tuple[_CodexPruneScope | None, CodexReadScopeEvidence | None]":
     """The scope an owner tick reads under, and the evidence to retain.
+
+    #789 spec 5.8: with ``memo_owner`` (a dashboard holder's or observer's
+    read-scope owner), the canonical discovery of step 5 and its recognition
+    come from `codex_read_scope_memo`, which recomputes them exactly when a
+    fresh computation could differ; the witness and the no-lag verdict are
+    still read on this connection every time.
 
     #1108 spec §3.2 steps 1-5, in order: live ``K``; the candidate set ``C``
     (empty means no scope, with no discovery and no recognition probe); this
@@ -3291,8 +3665,17 @@ def resolve_codex_read_scope(
                 retained = _dc_replace(retained, lag_free=lag_free)
             return retained.read_scope, retained
     witness = codex_retired_cursor_witness(cache_conn, configured)
-    files = (discover or _discover_codex_files_with_roots)()
-    scope = _codex_prune_scope(files)
+    if memo_owner is not None and discover is None:
+        # #789 spec 5.8: a covered dashboard owner's memoized discovery and
+        # recognition; the verdict below is still evaluated on every call.
+        files = codex_read_scope_memo(memo_owner, cache_conn)
+        scope = _codex_read_scope_memo_scope(memo_owner, files)
+    else:
+        # #789 spec 5.8/5.11: read-side scope discovery, counted apart from
+        # walks.
+        with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+            files = (discover or _discover_codex_files_with_roots)()
+        scope = _codex_prune_scope(files)
     discovered = tuple(
         (str(item.source_path), item.source_root_key) for item in files)
     evidence = CodexReadScopeEvidence(
@@ -3303,6 +3686,130 @@ def resolve_codex_read_scope(
         ) == _CODEX_GATE_WITHHOLD,
         discovered=discovered, retired_witness=witness)
     return evidence.read_scope, evidence
+
+
+#: A memo whose recognition has not been computed yet (a computed one may be
+#: ``None``).
+_MEMO_SCOPE_UNSET = object()
+
+
+class _CodexReadScopeMemo(NamedTuple):
+    """A memoized Codex read-scope discovery (#789 spec 5.8): its validity
+    key, the discovered files and, once computed, their recognition."""
+
+    key: tuple
+    files: "list[CodexDiscoveredFile]"
+    scope: "_CodexPruneScope | None | object"
+
+
+def _codex_read_scope_memo_key(cache_conn) -> "tuple | None":
+    """What a memoized Codex read scope is valid under: always ``None``, so
+    no memo stands (#789 fix12). Its validity rested on Codex coverage (every
+    rollout change a recorded event), which FSEvents cannot give a rollout
+    Codex holds open and appends to; Codex discovery is the fallback
+    planner's, and every call discovers afresh, as before #789."""
+    return None
+
+
+def codex_read_scope_memo(owner, cache_conn=None) -> "list[CodexDiscoveredFile]":
+    """The Codex read scope's discovered files for a long-lived owner
+    (#789 spec 5.8): the memoized discovery while it is valid, otherwise a
+    fresh canonical discovery (counted as ``scope_enumerations``), memoized
+    when a key can be established.
+
+    Valid only while the owner's latest Codex accounting plan was covered
+    (``owner.codex_covered``) and `_codex_read_scope_memo_key` is unchanged.
+    Under coverage every write, rename, removal or ``mtime`` change of a
+    rollout is a recorded event that moves the key, so a memo that sees none
+    equals a fresh computation. Only discovery and recognition are memoized,
+    never a withholding decision."""
+    own_conn = None
+    if cache_conn is None:
+        own_conn = cache_conn = open_cache_db()
+    try:
+        key = (_codex_read_scope_memo_key(cache_conn)
+               if getattr(owner, "codex_covered", False) else None)
+    finally:
+        if own_conn is not None:
+            own_conn.close()
+    memo = getattr(owner, "codex_scope_memo", None)
+    if key is not None and memo is not None and memo.key == key:
+        return memo.files
+    with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+        files = _discover_codex_files_with_roots()
+    owner.codex_scope_memo = (None if key is None
+                              else _CodexReadScopeMemo(key, files, _MEMO_SCOPE_UNSET))
+    return files
+
+
+def _codex_read_scope_memo_scope(owner, files) -> "_CodexPruneScope | None":
+    """The recognition of ``files``: the memo's when ``files`` is the
+    memoized discovery, computed (and memoized) otherwise."""
+    memo = getattr(owner, "codex_scope_memo", None)
+    if (memo is not None and memo.files is files
+            and memo.scope is not _MEMO_SCOPE_UNSET):
+        return memo.scope
+    scope = _codex_prune_scope(files)
+    if memo is not None and memo.files is files:
+        owner.codex_scope_memo = memo._replace(scope=scope)
+    return scope
+
+
+class _CodexCensusMemo(NamedTuple):
+    """A memoized doctor-census container listing (#789 fix round 1): the
+    read-scope memo's validity key and the selected containers it held."""
+
+    key: tuple
+    containers: "tuple[_rc.SelectedContainer, ...]"
+
+
+#: The long-lived owner a doctor census in this context lists through
+#: (#789 fix round 1): ``(owner, writable)``, or ``None`` for a one-shot.
+_CODEX_CENSUS_OWNER: "contextvars.ContextVar" = contextvars.ContextVar(
+    "cctally_codex_census_owner", default=None)
+
+
+@contextlib.contextmanager
+def codex_census_owner(owner, *, writable: bool = True):
+    """Let a doctor census in this context use ``owner``'s memoized container
+    listing (`codex_census_containers`). ``writable=False`` reads the memo
+    without storing one: a thread that does not hold the owner's lock (the
+    dashboard's update-check republish) never writes owner state."""
+    token = _CODEX_CENSUS_OWNER.set(
+        None if owner is None else (owner, writable))
+    try:
+        yield
+    finally:
+        _CODEX_CENSUS_OWNER.reset(token)
+
+
+def codex_census_containers(cache_conn=None) -> "list[_rc.SelectedContainer]":
+    """The doctor census's listing, ``_iter_codex_logical_containers`` over
+    ``_codex_home_locations()`` (#968, #970 spec 5.9), counted as
+    ``scope_enumerations`` (#789 spec 5.11).
+
+    Inside `codex_census_owner` (a long-lived dashboard owner), the listing
+    is memoized on the owner only while `_codex_read_scope_memo_key` holds a
+    key, which it never does since #789 fix12: every call lists afresh.
+    Without an owner (a one-shot) or a ``cache_conn``, it lists once per
+    call, as before."""
+    held = _CODEX_CENSUS_OWNER.get()
+    owner, writable = held if held is not None else (None, False)
+    key = None
+    if (owner is not None and cache_conn is not None
+            and getattr(owner, "codex_covered", False)):
+        key = _codex_read_scope_memo_key(cache_conn)
+    memo = getattr(owner, "codex_census_memo", None)
+    if key is not None and memo is not None and memo.key == key:
+        return list(memo.containers)
+    with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+        containers = list(_iter_codex_logical_containers(
+            _codex_home_locations()))
+    if owner is not None and writable:
+        owner.codex_census_memo = (
+            None if key is None
+            else _CodexCensusMemo(key, tuple(containers)))
+    return containers
 
 
 def codex_read_scope_lags(
@@ -3348,7 +3855,10 @@ def codex_cli_read_scope(
     scope = getattr(sync_stats, "whole_walk_scope", None)
     if scope is not None and scope.configured_root_keys == configured:
         return scope
-    return _codex_prune_scope(_discover_codex_files_with_roots())
+    # #789 spec 5.8/5.11: read-side scope discovery, counted apart from walks.
+    with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+        files = _discover_codex_files_with_roots()
+    return _codex_prune_scope(files)
 
 
 def _partition_codex_prune_candidates(
@@ -3468,16 +3978,27 @@ def _qualify_codex_targets(only_paths: "set[str]") -> list[CodexDiscoveredFile]:
         dated = _rc.dated_logical_for_archive(pathlib.Path(str(raw)), locations)
         return str(dated) if dated is not None else text
 
+    # #789 Task B T1: each walk root under its source-predicate role.
+    walk_specs = [
+        _source_predicate.RootSpec("codex", _codex_walk_role(root),
+                                   os.fspath(root.walk_root))
+        for root in roots]
     for p in sorted({_normalize(p) for p in only_paths}):
         candidate = pathlib.Path(p)
-        for root in roots:
+        for root, walk_spec in zip(roots, walk_specs):
             try:
                 inside = candidate.is_relative_to(root.walk_root)
             except (ValueError, TypeError):
                 inside = False
             if not inside:
                 continue
-            if candidate.suffix != ".jsonl":
+            # #789 Task B T1: the shared source predicate decides, under the
+            # walk root's role, exactly as the walk does. The suffix test
+            # stays as before: it also refuses a bare ``.jsonl`` name, which
+            # the walk lists (a pre-existing divergence, kept).
+            if not (_source_predicate.source_qualifies(
+                    walk_spec, str(candidate))
+                    and candidate.suffix == ".jsonl"):
                 break
             selected = _select_codex_container(candidate, [root])
             if selected is None:
@@ -3532,10 +4053,10 @@ def _load_codex_session_files_rows(
     for i in range(0, len(paths), 400):
         chunk = paths[i:i + 400]
         placeholders = ",".join("?" for _ in chunk)
-        for row in conn.execute(
+        for row in _counted_cursor_rows("codex_session_files", conn.execute(
             f"SELECT {cols} FROM codex_session_files WHERE path IN ({placeholders})",
             chunk,
-        ):
+        )):
             out[row[0]] = tuple(row[1:])
     return out
 
@@ -3604,6 +4125,10 @@ class _CodexContainerDecision(NamedTuple):
     reason: "str | None"
     decoded_length: "int | None"
     complete_line_end: "int | None"
+    #: #1157 spec §3.2: a skip whose full-stream validation failed to decode
+    #: these bytes (``decode-error`` proper, never a read error or a stat
+    #: that moved), so the same fingerprint fails again on every pass.
+    bytes_failed: bool = False
 
 
 _CONTAINER_SKIP_REASONS = {
@@ -3616,6 +4141,18 @@ _CONTAINER_SKIP_REASONS = {
 
 def _container_skip_reason(category: str) -> str:
     return _CONTAINER_SKIP_REASONS.get(category, "decode-error")
+
+
+def _codex_rejection_holds(state, pending_fingerprint, fp) -> bool:
+    """Whether a walk skips this container as ``verification-unverified``
+    for good: its verification rejected exactly the current fingerprint (or
+    one it cannot read). Only a changed container rejoins the verifier, so
+    no pass ever reads it; the bulk estimate counts it as no work (#1157
+    spec §3.2)."""
+    if state != "unverified":
+        return False
+    rejected = _rc.ContainerFingerprint.from_json(pending_fingerprint)
+    return rejected is None or rejected == fp
 
 
 def _codex_container_decision(
@@ -3654,7 +4191,7 @@ def _codex_container_decision(
         if not validation.ok:
             return _CodexContainerDecision(
                 "skip", None, _container_skip_reason(validation.error),
-                None, None)
+                None, None, validation.error == "decode-error")
         return _CodexContainerDecision(
             "read", validation.decoded_length, None,
             validation.decoded_length, validation.complete_line_end)
@@ -3662,8 +4199,8 @@ def _codex_container_decision(
         # A terminal verdict belongs to the REJECTED candidate, not the old
         # accepted plain prefix. A genuinely new selected fingerprint rejoins
         # the existing verifier; an unchanged rejection stays quiet.
-        rejected = _rc.ContainerFingerprint.from_json(accepted.pending_fingerprint)
-        if rejected is not None and rejected != fp:
+        if not _codex_rejection_holds(accepted.state,
+                                      accepted.pending_fingerprint, fp):
             return _CodexContainerDecision(
                 "pending", None, "container-transition", None, None)
     if accepted.state != "accepted" and not executor_path:
@@ -3677,7 +4214,7 @@ def _codex_container_decision(
         if not validation.ok:
             return _CodexContainerDecision(
                 "skip", None, _container_skip_reason(validation.error),
-                None, None)
+                None, None, validation.error == "decode-error")
         return _CodexContainerDecision(
             "read", validation.decoded_length, None,
             validation.decoded_length, validation.complete_line_end)
@@ -6093,6 +6630,14 @@ def _delete_codex_file_derived_rows(
     _invalidate_codex_journal_coverage_certificate(conn)
 
 
+#: The mutation sequences the Codex path log keeps behind its head. A prune
+#: (even a batched one that stops mid-sequence) never touches a sequence
+#: newer than ``head - CODEX_CHANGE_LOG_RETAIN_SEQUENCES``, which is what a
+#: path-log reader relies on to know its memo's next sequence is complete
+#: (#862 F4).
+CODEX_CHANGE_LOG_RETAIN_SEQUENCES = 50_000
+
+
 def _codex_change_log_prune_cutoff(
     conn: sqlite3.Connection, retain_sequences: int,
 ) -> "int | None":
@@ -6115,7 +6660,8 @@ def _codex_change_log_prune_cutoff(
 
 
 def _codex_change_log_prune_due(
-    conn: sqlite3.Connection, *, retain_sequences: int = 50_000,
+    conn: sqlite3.Connection, *,
+    retain_sequences: int = CODEX_CHANGE_LOG_RETAIN_SEQUENCES,
 ) -> bool:
     """#980 D5: the gate ``_prune_codex_accounting_change_log`` applies."""
     try:
@@ -6127,7 +6673,7 @@ def _codex_change_log_prune_due(
 def _prune_codex_accounting_change_log(
     conn: sqlite3.Connection,
     *,
-    retain_sequences: int = 50_000,
+    retain_sequences: int = CODEX_CHANGE_LOG_RETAIN_SEQUENCES,
     max_rows: "int | None" = None,
 ) -> int:
     """Bound #582's ledger while preserving cold-fallback gap detection.
@@ -6219,6 +6765,12 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type='table' "
         "AND name='codex_accounting_change_log'"
     ).fetchone() is not None
+    # #862 §5.1: an owner bulk operation. The suppression row silences the
+    # 054 feed, scope and count triggers for every row deleted below; the
+    # readiness trigger on `codex_accounting_bulk_clear` (which carries no
+    # suppression condition) performs the rebuild transition and writes the
+    # one `full` row. Removed at the end, before the caller's commit.
+    _cctally_db_sib.accounting_writer_begin(conn, suppress=True)
     if _has_accounting_ledger:
         conn.execute(
             "INSERT OR REPLACE INTO cache_meta(key, value) VALUES "
@@ -6265,7 +6817,14 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
     conn.execute("DELETE FROM codex_conversation_threads")
     conn.execute("DELETE FROM codex_conversation_events")
     conn.execute("DELETE FROM codex_session_files")
+    # #789 spec 5.5: the wipe invalidates every Codex accounting ack.
+    _ingest_frontier.rotate_population(conn, "codex")
     conn.execute("DELETE FROM codex_source_roots")
+    # #862 P2-1: the suppressed deletes above fired no alias-count trigger,
+    # and every thread and file group is now empty, so the counts are too.
+    # Left behind, the refill would count each alias on top of its old size.
+    if _cctally_db_sib._table_exists(conn, "codex_alias_count"):
+        conn.execute("DELETE FROM codex_alias_count")
     # #927 B6: all four inventory families are empty now, so the inventory is
     # exactly empty and complete. Clear it and record `ready` in the wipe
     # transaction; the re-ingest repopulates it through the triggers. A
@@ -6294,6 +6853,7 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
     # coverage binds journal-to-cache, projection binds cache-to-stats — and
     # neither may satisfy the other's gate, so both are deleted here.
     _invalidate_codex_journal_coverage_certificate(conn)
+    _cctally_db_sib.accounting_writer_end(conn)
     return state_changed
 
 
@@ -7049,6 +7609,8 @@ def _reconcile_codex_rollup_attribution(
     finally:
         cursor.close()
     attributions: dict = {}
+    # #789 spec 5.11: the rollups the detector compares, counted apart.
+    _work_counters.bump(_work_counters.ROLLUP_CHECKS, "codex", len(stored))
     drifted = _admit_codex_rollup_reconcile(conn, stored, stats, attributions)
     drifted.sort()
     written = 0
@@ -7172,7 +7734,10 @@ def _admit_codex_rollup_reconcile(
     derivation."""
     uncovered = _codex_rollup_reconcile_uncovered(conn, keys)
     drifted = []
-    for conversation_key, *values in stored:
+    for index, (conversation_key, *values) in enumerate(stored):
+        # #862 Task B: detection has no transaction open; a repair batch's
+        # re-admission (inside BEGIN) never pauses here.
+        _locked_walk_checkpoint(conn, index)
         if conversation_key in uncovered:
             continue
         try:
@@ -8215,7 +8780,11 @@ class _CodexPruneDiscoveryCache:
         roots = _codex_provider_roots()
         key = tuple(r.source_root_key for r in roots)
         if key != self._key:
-            self._files = _discover_codex_files_with_roots()
+            # #789 spec 5.11: a read-side scope discovery (the prune
+            # witness's recheck), counted apart from ingest walks.
+            with _work_counters.counting_as(
+                    _work_counters.SCOPE_ENUMERATIONS):
+                self._files = _discover_codex_files_with_roots()
             self._key = key
         return roots, _codex_prune_scope(self._files)
 
@@ -8289,7 +8858,7 @@ def _run_codex_executor_unit(
         removed = 0
         if _codex_change_log_prune_due(conn):
             removed = _prune_codex_accounting_change_log(
-                conn, retain_sequences=50_000,
+                conn, retain_sequences=CODEX_CHANGE_LOG_RETAIN_SEQUENCES,
                 max_rows=_CODEX_CHANGE_LOG_PRUNE_UNIT)
         done = not _codex_change_log_prune_due(conn)
         if done:
@@ -9081,6 +9650,8 @@ def _run_codex_prune_drain_phase(
                 _delete_codex_file_derived_rows(
                     conn, path, source_root_key=stored_root,
                     match_source_root=True)
+                # #789 spec 5.5: a cursor row deleted outside a file commit.
+                _ingest_frontier.rotate_population(conn, "codex")
                 _recompute_codex_rollups(conn, keys)
                 _bump_codex_physical_mutation_seq(conn)
                 conn.execute(
@@ -9116,12 +9687,34 @@ def run_codex_prune_drain(*, wait_for_requests: bool = True,
     worker = _worker_lock(CODEX_PRUNE_DRAIN_LOCK_NAME)
     if worker is None:
         return PruneDrainResult("busy", 0, 0, 0, -1)
+    # #862 FIX5 item 1: never beside a running verify pass. Announced by the
+    # worker lock (and a spawned drain's attempt record) before it looks, so
+    # a verify arriving now yields to it; one already in its pass is waited
+    # out. The wait holds only this drain's own locks, which a verify only
+    # probes. A wait that ends is `busy`: the durable debt asks again.
+    import _cctally_quota
+    if not _cctally_quota.wait_for_codex_quota_verify_pass():
+        _release_worker_lock(worker)
+        return PruneDrainResult("busy", 0, 0, 0, -1)
     state = _CodexPruneRunState()
     try:
+        # #862 §1 F2.4(d), FIX14 item 1: a settlement an earlier drain
+        # declined for a transient reason is owed, so this drain runs it
+        # even when it deleted nothing itself. A settling drain marks the
+        # settlement owed BEFORE it deletes anything, so one that dies after
+        # committing deletions and before settling them still leaves the
+        # record for the next caught-up tick; the settlement's own outcome
+        # then writes or clears it, and a drain that deleted nothing and owed
+        # nothing clears it again.
+        was_owed = codex_quota_settlement_owed()
+        if settle_projection:
+            _write_codex_quota_settlement_owed("pending prune")
         _run_codex_prune_drain_phase(
             state, adm, wait_for_requests=wait_for_requests,
             max_identities=max_identities)
-        settling = settle_projection and state.deleted > 0
+        settling = settle_projection and (state.deleted > 0 or was_owed)
+        if settle_projection and not settling:
+            _clear_codex_quota_settlement_owed()
         remaining, work_remaining, ledger_retained = _codex_prune_drain_exit(
             adm, inspect=not settling)
         report = None
@@ -9129,6 +9722,7 @@ def run_codex_prune_drain(*, wait_for_requests: bool = True,
             # #1034 §5.2: settle this run's committed deletions while the
             # worker single-flight lock is still held and nothing else is.
             report = _settle_codex_quota_after_prune()
+            _record_codex_quota_settlement(report)
             # §5.4 (J3): durable work the settlement attempt left — debt its
             # own sync or reconcile recorded, or work the first phase could
             # not reach — is consumed here by ONE continuation phase, never
@@ -9138,9 +9732,17 @@ def run_codex_prune_drain(*, wait_for_requests: bool = True,
             # no continuation, never discarding the committed work's report.
             work_remaining, ledger_retained = _codex_prune_drain_recheck()
             if work_remaining:
+                # Identities the continuation deletes come after the
+                # settlement, so they owe one (FIX14 verification); a
+                # continuation that deletes none keeps the settlement's own
+                # record.
+                deleted_before = state.deleted
+                _write_codex_quota_settlement_owed("pending continuation")
                 _run_codex_prune_drain_phase(
                     state, adm, wait_for_requests=wait_for_requests,
                     max_identities=max_identities)
+                if state.deleted == deleted_before:
+                    _record_codex_quota_settlement(report)
                 remaining, work_remaining, ledger_retained = (
                     _codex_prune_drain_exit(adm, inspect=True))
         # R-a: `outcome` keeps its prune-row meaning, after the continuation.
@@ -9367,6 +9969,7 @@ def run_codex_conversation_prune_drain(
                     conn.execute(
                         "DELETE FROM codex_conversation_source_files WHERE path=?",
                         (path,))
+                    _ingest_frontier.rotate_population(conn, "codex")
                     if affected:
                         _recompute_codex_rollups(conn, affected)
                         query.materialize_codex_find_projection(
@@ -9439,6 +10042,83 @@ def _codex_prune_root_cleanup(conn, adm) -> bool:
         adm.finish(admission, _release_cache_store_locks)
 
 
+# ── #862 §1 F2.4(d): no maintenance child during a dashboard's first build ──
+#
+# At full size the dashboard's first build peaks at 1.25-1.32 GB, and the
+# prune drain it requested 34 s in (and the verify that drain spawned) put
+# the process tree at 2.24 GB against R6's 1.5 GiB. A dashboard therefore
+# defers every Codex maintenance spawn until its first full build attempt
+# has EXITED, whatever its outcome (`_cctally_dashboard.
+# _StartupMaintenanceRelease`). Revision 5: a deferred requester returns
+# ``deferred`` and does nothing else: it spawns nothing, stamps no attempt
+# or throttle marker and keeps no request, so there is no queue, record or
+# acknowledgement to lose or to race. Nothing is lost, because every
+# requester is re-derived from durable state after the release: the cache's
+# prune, replay and inventory debt by the next walk that meets it, and the
+# quota change ledger's unsettled entries by the next reconcile that hands
+# them to the verify. A dashboard tick or conversation pass whose frontier
+# holds a debt-only store skips that walk, so its frontier call site
+# (``_cctally_tui``, ``_cctally_dashboard``) re-derives the walk's requests
+# itself through `request_codex_prune_drain_in_order`: the inventory
+# bootstrap alone while the inventory is pending, then the prune drain, so
+# the drain's settlement does not find the inventory pending. A settlement a
+# drain declined for a transient reason is owed (`codex_quota_settlement_owed`):
+# the next caught-up accounting tick requests a drain the same way, which
+# runs the settlement with no prune debt left (FIX14 item 1). The one release on time is the safety cap, evaluated
+# when a request is made, so no timer is needed. Process-local state: hooks
+# and the CLI never defer.
+
+#: The deferral's start and its clock, or None when spawns are not deferred.
+_CODEX_MAINTENANCE_DEFERRAL: "tuple[float, Callable[[], float]] | None" = None
+#: A deferral older than this is over at the next request, so a first build
+#: that never exits cannot starve the drains it may be waiting for.
+CODEX_MAINTENANCE_DEFERRAL_CAP_SECONDS = 3600.0
+
+
+def defer_codex_maintenance_spawns(*, monotonic=time.monotonic) -> None:
+    """Make every Codex maintenance requester in this process return
+    ``deferred`` until `release_codex_maintenance_spawns`, or until
+    ``CODEX_MAINTENANCE_DEFERRAL_CAP_SECONDS`` on ``monotonic`` passed."""
+    global _CODEX_MAINTENANCE_DEFERRAL
+    _CODEX_MAINTENANCE_DEFERRAL = (monotonic(), monotonic)
+
+
+def release_codex_maintenance_spawns() -> None:
+    """End `defer_codex_maintenance_spawns` (idempotent)."""
+    global _CODEX_MAINTENANCE_DEFERRAL
+    _CODEX_MAINTENANCE_DEFERRAL = None
+
+
+def _codex_maintenance_spawn_deferred() -> bool:
+    """Whether a Codex maintenance request made now is dropped (deferred):
+    spawns are deferred and the safety cap has not passed."""
+    deferral = _CODEX_MAINTENANCE_DEFERRAL
+    if deferral is None:
+        return False
+    started, monotonic = deferral
+    return monotonic() - started < CODEX_MAINTENANCE_DEFERRAL_CAP_SECONDS
+
+
+def _bulk_capture(role: str, payload: "dict | None" = None) -> bool:
+    """#1157 §3.3: inside a `_bulk-pass` child, record this launch for the
+    parent to replay instead of spawning (before any marker or throttle
+    stamp). True when it was captured; the caller then answers as for a
+    deferred request."""
+    import _lib_bulk_pass
+    if not _lib_bulk_pass.capture_active():
+        return False
+    _lib_bulk_pass.capture_launch(role, payload or {})
+    return True
+
+
+def _launch_slot(role: str, key: str):
+    """#1157 §3.5: the dashboard's admission slot for one high-memory child
+    (``None`` while another is live or queued ahead: the request is then
+    deferred, unstamped, and its durable debt asks again)."""
+    import _lib_child_admission
+    return _lib_child_admission.launch_slot(role, coalesce_key=key)
+
+
 # ── #939 D5: detached Codex worker attempt records ─────────────────────────
 
 def _spawn_codex_worker(command: str) -> bool:
@@ -9489,10 +10169,44 @@ def _codex_worker_attempt(command: str):
             _worker_lifecycle.end_attempt(app_dir, command, attempt, lock)
 
 
+def _run_codex_drain_handing_off_its_verify(command: str, body, args) -> int:
+    """Run a drain worker's ``body`` so that a verify it asks for spawns no
+    second process (#862 §1 F2.4(e), every drain that hands off: the prune
+    drain, whose settlement hands the ledger's work to the verify, and the
+    replay drain, whose finalization asks for it when it clears the model
+    flag).
+
+    The drain finishes its own work and, while it still owns its attempt
+    record, finalizes its W9-armed stores (`_lib_wal_checkpoint.finalize`,
+    the final PASSIVE attempt the atexit finalizer would have made: `execv`
+    discards that finalizer and the armed-store registry, so a drain that
+    serviced owed ingest would otherwise leave its frames to whoever opens
+    the store next). It then ends its attempt record and releases its locks,
+    so its own verify does not read it as a live drain, and replaces its
+    process image with the verify
+    (`_cctally_quota.exec_codex_quota_verify_handoff`): the verify keeps
+    the drain's PID and parent, so the pair runs one after the other and a
+    sampler following the parent's descendants follows it. A verify the
+    verify's throttle says is not due is not run: the drain exits, leaving
+    the ledger's debt for the next request."""
+    import _cctally_quota
+    with _cctally_quota.codex_quota_verify_handoff() as handoff:
+        with _codex_worker_attempt(command):
+            status = body(args)
+            if handoff.owed:
+                _wal_checkpoint.finalize()
+    if handoff.owed:
+        _cctally_quota.exec_codex_quota_verify_handoff()
+    return status
+
+
 def cmd_codex_prune_drain_internal(args) -> int:
-    """Hidden ``_codex-prune-drain`` handler (#968 spec 5.7). Always returns 0."""
-    with _codex_worker_attempt(CODEX_PRUNE_DRAIN_COMMAND):
-        return _cmd_codex_prune_drain_body(args)
+    """Hidden ``_codex-prune-drain`` handler (#968 spec 5.7). Always returns
+    0. A verify it asks for is its hand-off (#862 §1 F2.4(e),
+    `_run_codex_drain_handing_off_its_verify`)."""
+    return _run_codex_drain_handing_off_its_verify(
+        CODEX_PRUNE_DRAIN_COMMAND,
+        lambda drain_args: _cmd_codex_prune_drain_body(drain_args), args)
 
 
 def cmd_codex_inventory_bootstrap_internal(args) -> int:
@@ -9503,9 +10217,11 @@ def cmd_codex_inventory_bootstrap_internal(args) -> int:
 
 def cmd_codex_replay_drain_internal(args) -> int:
     """Hidden ``_codex-replay-drain`` handler (public #5): see
-    `_cmd_codex_replay_drain_body`."""
-    with _codex_worker_attempt(CODEX_REPLAY_DRAIN_COMMAND):
-        return _cmd_codex_replay_drain_body(args)
+    `_cmd_codex_replay_drain_body`. A verify it asks for is its hand-off
+    (#862 §1 F2.4(e), `_run_codex_drain_handing_off_its_verify`)."""
+    return _run_codex_drain_handing_off_its_verify(
+        CODEX_REPLAY_DRAIN_COMMAND,
+        lambda drain_args: _cmd_codex_replay_drain_body(drain_args), args)
 
 
 
@@ -9696,6 +10412,12 @@ def request_codex_inventory_bootstrap() -> bool:
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("LAUNCH", entry="request_codex_inventory_bootstrap")
+    if _codex_maintenance_spawn_deferred():
+        # #862 §1 F2.4(d): dropped, unstamped; the inventory state asks
+        # again at the next walk after the release.
+        return False
+    if _bulk_capture("inventory-bootstrap"):
+        return False
     marker = _cctally_core.APP_DIR / CODEX_INVENTORY_BOOTSTRAP_MARKER_NAME
     try:
         age = time.time() - marker.stat().st_mtime
@@ -9704,13 +10426,17 @@ def request_codex_inventory_bootstrap() -> bool:
     if (age is not None
             and 0 <= age < CODEX_INVENTORY_BOOTSTRAP_SPAWN_THROTTLE_SECONDS):
         return False
-    try:
-        _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-    except OSError:
-        return False
-    if _spawn_codex_worker(CODEX_INVENTORY_BOOTSTRAP_COMMAND):
-        return True
+    with _launch_slot("inventory-bootstrap",
+                      CODEX_INVENTORY_BOOTSTRAP_COMMAND) as slot:
+        if slot is None:
+            return False
+        try:
+            _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except OSError:
+            return False
+        if _spawn_codex_worker(CODEX_INVENTORY_BOOTSTRAP_COMMAND):
+            return True
     try:
         marker.unlink()
     except OSError:
@@ -10047,13 +10773,108 @@ class CodexContainerAcceptance(NamedTuple):
     content_anchor_offset: "int | None"
 
 
+#: #789 spec 5.6: each Codex plain-rollout anchor covers at most this many
+#: bytes of the committed prefix.
+CODEX_ANCHOR_BYTES = 4096
+
+
+def codex_plain_anchors(path: str, offset: int) -> "tuple[str | None, str | None]":
+    """``(head_sha256, tail_sha256)`` of a plain rollout's committed prefix
+    ``[0, offset)``: the first ``min(4096, offset)`` bytes and the 4,096
+    bytes before ``offset`` (the whole prefix when shorter). The tail value
+    is ``"<offset>:<hex>"``, so it names the offset both anchors cover (the
+    way Claude's ``prefix_offset`` does): a writer that later moves the
+    cursor without refreshing them (an older binary) leaves anchors that
+    still verify over their own range. ``(None, None)`` when the file cannot
+    be read that far."""
+    offset = int(offset)
+    head_len = min(CODEX_ANCHOR_BYTES, offset)
+    tail_start = max(0, offset - CODEX_ANCHOR_BYTES)
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(head_len)
+            fh.seek(tail_start)
+            tail = fh.read(offset - tail_start)
+    except OSError:
+        return None, None
+    if len(head) != head_len or len(tail) != offset - tail_start:
+        return None, None
+    return (hashlib.sha256(head).hexdigest(),
+            f"{offset}:{hashlib.sha256(tail).hexdigest()}")
+
+
+def _codex_anchor_offset(tail_value: str, fallback: int) -> int:
+    head, sep, _ = str(tail_value).partition(":")
+    if sep and head.isdigit():
+        return int(head)
+    return int(fallback)
+
+
+def _codex_ctime(path, st) -> "int | None":
+    """The ctime of the container ``st`` describes (the walks' container stat
+    carries none): a fresh ``stat`` of ``path`` when it is still the same
+    file and size, else None (no evidence is recorded for it)."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    if (now.st_ino, now.st_dev, now.st_size, now.st_mtime_ns) != (
+            st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns):
+        return None
+    return int(now.st_ctime_ns)
+
+
+def _codex_source_evidence(conn, table: str, only=None) -> dict:
+    """``path -> (source_ctime_ns, head_sha256, tail_sha256)`` for the rows
+    of ``table`` carrying evidence (#789 spec 5.6); {} without the columns."""
+    select = f"SELECT path, source_ctime_ns, head_sha256, tail_sha256 FROM {table}"
+    try:
+        if only is None:
+            rows = conn.execute(select).fetchall()
+        else:
+            wanted = sorted(set(only))
+            rows = []
+            for start in range(0, len(wanted), 400):
+                chunk = wanted[start:start + 400]
+                rows.extend(conn.execute(
+                    select + " WHERE path IN ("
+                    + ",".join("?" for _ in chunk) + ")", chunk))
+    except sqlite3.OperationalError:
+        return {}
+    return {row[0]: tuple(row[1:]) for row in rows if row[1] is not None}
+
+
+def codex_plain_incarnation(read_path: str, ev, *, size: int, mtime_ns: int,
+                            ctime_ns: int, inode: int, prev_size: int,
+                            prev_mtime_ns, prev_inode, prev_offset: int) -> str:
+    """#789 spec 5.6, Codex plain rollouts: ``"same"`` when the four-field
+    shortcut holds or no evidence exists (today's rule decides), ``"same"``
+    when both anchors match, ``"replaced"`` when an anchor differs. The inode
+    verdict itself stays with `source_identity_replaced` at the caller."""
+    if ev is None or ev[1] is None or ev[2] is None:
+        return "same"
+    if (size == prev_size and mtime_ns == prev_mtime_ns
+            and ctime_ns is not None and ctime_ns == ev[0]
+            and inode == prev_inode):
+        return "same"
+    if size < prev_offset:
+        return "same"       # a shrink: today's path decides
+    covered = _codex_anchor_offset(ev[2], prev_offset)
+    if covered > size:
+        return "replaced"   # bytes the anchors covered no longer exist
+    head, tail = codex_plain_anchors(read_path, covered)
+    if head is None or (head, tail) != (ev[1], ev[2]):
+        return "replaced"
+    return "same"
+
+
 _CODEX_CURSOR_UPSERT_SQL = """INSERT INTO codex_session_files
            (path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at,
             last_session_id, last_model, last_total_tokens, source_root_key,
             last_native_thread_id, last_root_thread_id, last_parent_thread_id,
             last_conversation_key, last_turn_id, account_key, ingest_complete,
-            device_id, inode)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            device_id, inode, source_ctime_ns, head_sha256, tail_sha256)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)
            ON CONFLICT(path) DO UPDATE SET
             size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
             last_byte_offset=excluded.last_byte_offset,
@@ -10069,7 +10890,9 @@ _CODEX_CURSOR_UPSERT_SQL = """INSERT INTO codex_session_files
             last_turn_id=excluded.last_turn_id,
             account_key=excluded.account_key,
             ingest_complete=excluded.ingest_complete,
-            device_id=excluded.device_id, inode=excluded.inode"""
+            device_id=excluded.device_id, inode=excluded.inode,
+            source_ctime_ns=excluded.source_ctime_ns,
+            head_sha256=excluded.head_sha256, tail_sha256=excluded.tail_sha256"""
 
 _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL = """INSERT INTO codex_session_files
    (path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at,
@@ -10079,9 +10902,10 @@ _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL = """INSERT INTO codex_session_files
     device_id, inode, container_kind, container_path, container_size_bytes,
     decoded_size_bytes, content_anchor_version, content_anchor,
     content_anchor_offset, container_state, container_state_reason,
-    pending_container_fingerprint, container_resume_strikes)
+    pending_container_fingerprint, container_resume_strikes,
+    source_ctime_ns, head_sha256, tail_sha256)
    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-           'accepted',NULL,NULL,0)
+           'accepted',NULL,NULL,0,?,?,?)
    ON CONFLICT(path) DO UPDATE SET
     size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
     last_byte_offset=excluded.last_byte_offset,
@@ -10106,7 +10930,9 @@ _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL = """INSERT INTO codex_session_files
     content_anchor=excluded.content_anchor,
     content_anchor_offset=excluded.content_anchor_offset,
     container_state='accepted', container_state_reason=NULL,
-    pending_container_fingerprint=NULL, container_resume_strikes=0"""
+    pending_container_fingerprint=NULL, container_resume_strikes=0,
+    source_ctime_ns=excluded.source_ctime_ns,
+    head_sha256=excluded.head_sha256, tail_sha256=excluded.tail_sha256"""
 
 
 def _write_codex_file_batch(
@@ -10144,8 +10970,14 @@ def _write_codex_file_batch(
     barrier: "CodexBarrierRead | None" = None,
     commit: bool = True,
     thread_guard: "frozenset[str]" = frozenset(),
+    source_ctime_ns: "int | None" = None,
 ) -> int:
     """Write one fully-buffered Codex file atomically and return entry changes.
+
+    ``source_ctime_ns`` (#789 spec 5.6) is the pre-read stat's ctime: a walk
+    passes it, and the cursor then records it with the plain rollout's head
+    and tail anchors over the committed prefix (a compressed container
+    records the ctime only).
 
     ``thread_guard`` (#982 spec 4.3) is the fenced heal population, passed by
     a sync without the heal executor's share: a thread row whose current
@@ -10248,6 +11080,13 @@ def _write_codex_file_batch(
                 kept.append(row)
         thread_rows = kept
     if thread_rows:
+        # #789 spec 5.7: a covered conversation owner re-runs its rollup
+        # attribution at once on this revision, not only at its cadence.
+        conn.execute(
+            "INSERT INTO cache_meta(key, value) VALUES(?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value = CAST(cache_meta.value AS INTEGER) + 1",
+            (CODEX_THREAD_METADATA_REVISION_KEY,))
         conn.executemany(
             """INSERT INTO codex_conversation_threads
                (conversation_key, source_root_key, native_thread_id,
@@ -10292,9 +11131,16 @@ def _write_codex_file_batch(
     if container is None:
         # Callers outside the walks (historical migrations, tests) keep the
         # exact pre-#968 statement: container columns keep their stored value
-        # or, on insert, the plain/accepted defaults.
+        # or, on insert, the plain/accepted defaults. #789: they clear the
+        # incarnation evidence, so the next read decides by today's rule.
         conn.execute(_CODEX_CURSOR_UPSERT_SQL, cursor_values)
     else:
+        # #789 spec 5.6: a walk records the evidence for the bytes it
+        # commits in the same statement; with no ctime it records none.
+        head = tail = None
+        if source_ctime_ns is not None and container.kind == _rc.PLAIN:
+            head, tail = codex_plain_anchors(
+                str(container.path or path_str), final_offset)
         conn.execute(
             _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL,
             cursor_values + (
@@ -10304,6 +11150,8 @@ def _write_codex_file_batch(
                 None if container.content_anchor is None else _rc.ANCHOR_VERSION,
                 container.content_anchor,
                 container.content_anchor_offset,
+                None if source_ctime_ns is None else int(source_ctime_ns),
+                head, tail,
             ),
         )
     # #980 D3: the finalization work this batch creates is durable debt in
@@ -10395,7 +11243,11 @@ def _discover_codex_session_files(range_start: dt.datetime) -> list:
         return []
     start_ts = range_start.timestamp()
     result = []
-    for selected in _iter_codex_logical_containers(roots):
+    # #789 fix round 1 (spec 5.8/5.11): the direct-parse fallback's listing is
+    # a read-side enumeration, counted apart from walks.
+    with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+        selected_all = list(_iter_codex_logical_containers(roots))
+    for selected in selected_all:
         if (selected.kind == _rc.PLAIN
                 and selected.fingerprint.mtime_ns / 1e9 < start_ts):
             continue
@@ -10428,6 +11280,10 @@ class IngestStats:
     # and are otherwise unaffected.
     files_failed: int = 0
     deferred_reason: "str | None" = None
+    # #1157 spec §3.2: the classifier reason this sync took its rebuild or
+    # replay branch for (None when it took neither); the same read-only
+    # classifier the bulk predicate consults.
+    rebuild_reason: "str | None" = None
     # #341: a torn ``~/.claude.json`` read (mid-rewrite) DEFERS the whole Claude
     # tail-ingest this sync (identity resolved once per sync); the deferred sync
     # advances no per-file cursor so the next sync re-reads + re-stamps rather
@@ -10466,6 +11322,14 @@ class IngestStats:
     # residual writeIo's admission hold compares between passes. Not
     # serialized by the transcript rebuild worker (`_CONVERSATION_RESIDUAL_FIELDS`).
     failed_paths: set = field(default_factory=set)
+    # #789/#863 spec 5.5: each path whose read ended before the complete-record
+    # boundary of the bytes present when it began (a failed, replaced,
+    # deferred or unreached read). A path that reached its boundary, or a
+    # removed one, is not in it.
+    outstanding_paths: frozenset = frozenset()
+    # #789/#863 spec 5.5 (D13): a complete full walk's tracked paths it did
+    # not find on disk, which the accounting ack records as candidates.
+    orphan_paths: frozenset = frozenset()
 
     @property
     def targeted_clean(self) -> bool:
@@ -10535,16 +11399,6 @@ def _progress_stderr(stats: IngestStats, *, force: bool = False) -> None:
         f"[cache-sync] {stats.files_processed}/{stats.files_total} files, "
         f"{stats.rows_changed} rows changed"
     )
-
-
-def _session_files_identity_missing(conn: sqlite3.Connection,
-                                    source_path: str) -> bool:
-    """Whether ``_ensure_session_files_row`` would write for this path."""
-    existing = conn.execute(
-        "SELECT session_id, project_path FROM session_files WHERE path = ?",
-        (source_path,),
-    ).fetchone()
-    return existing is None or existing[0] is None or existing[1] is None
 
 
 #: #1042 spec 6.2: each file of a Claude accounting batch writes inside this
@@ -10805,7 +11659,8 @@ def _wait_behind_drain_unit(lock_fh, wait_seconds: float, owner: dict) -> str:
     return "acquired"
 
 
-def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
+def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
+                                  candidates=None):
     """Safely prune the FULL derived Claude cache surface for orphaned
     (removed-from-disk) source paths. See the design spec
     docs/superpowers/specs/2026-07-04-cache-orphan-prune-design.md §2.
@@ -10835,6 +11690,14 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
     the next full sync_cache re-establishes it on a clean walk. Acquires both
     provider flocks itself; contention returns a `contended` result without
     mutating.
+
+    #789 spec 5.7: ``candidates`` (`orphan_heal_scope`, a covered
+    dashboard's `discovery_orphan_candidates`) replaces the estate census
+    with named rows: each candidate's own `session_files` row, gate A's
+    session-id lookup and gate C's per-returned-path lookup, with the same
+    answers the census gives. Every candidate decided here, pruned or left
+    as a residual, is retired from `discovery_orphan_candidates`, in either
+    mode. The census's cursor rows are counted (``cursor_rows``).
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("MAINTENANCE", entry="_prune_orphaned_cache_entries")
@@ -10855,19 +11718,62 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
             return result
         conv = open_conversations_db(attach_cache=False)
 
-        tracked = conn.execute(
-            "SELECT path, size_bytes, session_id FROM session_files").fetchall()
-        on_disk = {p for (p, _sz, _sid) in tracked if os.path.isfile(p)}
-        surviving_sids = {sid for (p, _sz, sid) in tracked
-                          if p in on_disk and sid is not None}
-        orphan_cands = [(p, sid) for (p, sz, sid) in tracked
-                        if sz and p not in on_disk]
+        if candidates is None:
+            tracked = conn.execute(
+                "SELECT path, size_bytes, session_id FROM session_files"
+            ).fetchall()
+            _work_counters.bump(_work_counters.CURSOR_ROWS, "session_files",
+                                len(tracked))
+            on_disk = {p for (p, _sz, _sid) in tracked if os.path.isfile(p)}
+            surviving_sids = {sid for (p, _sz, sid) in tracked
+                              if p in on_disk and sid is not None}
+            orphan_cands = [(p, sid) for (p, sz, sid) in tracked
+                            if sz and p not in on_disk]
+
+            def _sid_survives(sid, _path):
+                return sid in surviving_sids
+
+            def _survivor(source_path, _path):
+                return source_path in on_disk
+        else:
+            orphan_cands = []
+            for path in dict.fromkeys(candidates):
+                row = conn.execute(
+                    "SELECT size_bytes, session_id FROM session_files "
+                    "WHERE path=?", (path,)).fetchone()
+                _work_counters.bump(_work_counters.CURSOR_ROWS,
+                                    "session_files", 0 if row is None else 1)
+                if row is not None and row[0] and not os.path.isfile(path):
+                    orphan_cands.append((path, row[1]))
+            decided_now = set(candidates) - {p for p, _sid in orphan_cands}
+            if decided_now:
+                # Not an orphan (recreated, never tracked, or never read):
+                # decided without a gate.
+                _retire_orphan_candidates(conn, sorted(decided_now))
+
+            def _sid_survives(sid, path):
+                siblings = conn.execute(
+                    "SELECT path FROM session_files "
+                    "WHERE session_id=? AND path<>?", (sid, path)).fetchall()
+                _work_counters.bump(_work_counters.CURSOR_ROWS,
+                                    "session_files", len(siblings))
+                return any(os.path.isfile(p) for (p,) in siblings)
+
+            def _survivor(source_path, path):
+                if source_path == path or not os.path.isfile(source_path):
+                    return False
+                row = conn.execute(
+                    "SELECT 1 FROM session_files WHERE path=?",
+                    (source_path,)).fetchone()
+                _work_counters.bump(_work_counters.CURSOR_ROWS,
+                                    "session_files", 0 if row is None else 1)
+                return row is not None
         if not orphan_cands:
             return result
 
         safe_paths = []
         for path, sid in orphan_cands:
-            if sid is None or sid in surviving_sids:          # Gate A
+            if sid is None or _sid_survives(sid, path):          # Gate A
                 result.residual_paths.append(path)
                 continue
             keys = conn.execute(
@@ -10886,7 +11792,7 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
                 shared = conv.execute(                         # Gate C
                     "SELECT source_path FROM conversation_messages "
                     "WHERE msg_id=? AND req_id=?", (mid, rid)).fetchall()
-                if any(sp in on_disk for (sp,) in shared):
+                if any(_survivor(sp, path) for (sp,) in shared):
                     ok = False
                     break
             if not ok:
@@ -10894,6 +11800,9 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
                 continue
             safe_paths.append(path)
 
+        if result.residual_paths:
+            # #789 spec 5.7: a refused candidate is decided too.
+            _retire_orphan_candidates(conn, result.residual_paths)
         if not safe_paths:
             return result
 
@@ -10968,6 +11877,8 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
                 f"DELETE FROM conversation_messages WHERE source_path IN ({ph})", safe_paths)
             conv.execute(
                 f"DELETE FROM conversation_ai_titles WHERE source_path IN ({ph})", safe_paths)
+            # #789 spec 5.5: the pruned paths' transcript rows are gone.
+            _ingest_frontier.rotate_population(conv, "claude")
             conv.commit()
         except BaseException:
             conv.rollback()
@@ -10979,6 +11890,13 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
                 conn, f"source_path IN ({ph})", tuple(safe_paths))
             result.pruned_files = conn.execute(
                 f"DELETE FROM session_files WHERE path IN ({ph})", safe_paths).rowcount
+            # #789 spec 5.5: the pruned paths' cursors are gone, and their
+            # candidates are decided.
+            _ingest_frontier.rotate_population(conn, "claude")
+            if _cctally_db_sib._table_exists(conn, "discovery_orphan_candidates"):
+                conn.execute(
+                    f"DELETE FROM discovery_orphan_candidates "
+                    f"WHERE path IN ({ph})", safe_paths)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -11002,6 +11920,30 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
         except OSError:
             pass
         lock_fh.close()
+
+
+def _retire_orphan_candidates(conn, paths) -> None:
+    """Retire decided `discovery_orphan_candidates` (#789 spec 5.7), in
+    their own committed transaction; a store without the table, or one that
+    cannot be written now, keeps them for the next heal."""
+    paths = list(paths)
+    if not paths:
+        return
+    try:
+        if not _cctally_db_sib._table_exists(
+                conn, "discovery_orphan_candidates"):
+            return
+        for start in range(0, len(paths), 500):
+            chunk = paths[start:start + 500]
+            conn.execute(
+                "DELETE FROM discovery_orphan_candidates WHERE path IN "
+                f"({','.join('?' * len(chunk))})", chunk)
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
 
 
 def _bump_mutation_seq(conn: sqlite3.Connection) -> int:
@@ -11180,38 +12122,73 @@ def _prune_rederive_affected_sessions(
             pass
 
 
+#: #1157 spec §3.2/§3.4: a bulk conversation child captures the forced
+#: retention visit its sync runs (at its usual position, after the replay's
+#: commit) so the parent can publish the visit's outcome, its operation records
+#: and its committed charge ledger exactly as it publishes an in-process
+#: visit's. Thread-local; None outside `capture_forced_retention`.
+_FORCED_RETENTION_SINK = threading.local()
+
+
+@contextlib.contextmanager
+def capture_forced_retention():
+    """Collect the forced retention visit run on this thread while the block
+    runs: ``{"ran", "outcome", "record", "operations"}``."""
+    sink = {"ran": False, "outcome": None, "record": None, "operations": []}
+    previous = getattr(_FORCED_RETENTION_SINK, "sink", None)
+    _FORCED_RETENTION_SINK.sink = sink
+    try:
+        yield sink
+    finally:
+        _FORCED_RETENTION_SINK.sink = previous
+
+
 def _force_retention_prune_after_replay(
     conn: "sqlite3.Connection | None" = None,
-) -> None:
+):
     """#313 P3 (F9): run an UNTHROTTLED transcript retention prune after a
     from-zero replay (a ``--rebuild`` or a truncation/requalification re-ingest,
     both of which replay from offset 0 and restore >retention-day rows the
     throttled prune already trimmed). Best-effort — a prune failure must never
     break a sync. The caller invokes this only after the sync released its
-    provider flock, so the orchestrator can re-acquire it. No-op when retention
-    is disabled (``conversation.retention_days`` 0)."""
+    provider flock, so the orchestrator can re-acquire it. With retention
+    disabled (``conversation.retention_days`` 0) the visit deletes nothing but
+    still settles the forced-retention debt (#1157 spec §3.8 rule 6).
+
+    Returns the visit's outcome (`PruneStats` or None; None too on a
+    failure), whose ``debt_settled`` says whether it deleted the debt."""
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("MAINTENANCE", entry="_force_retention_prune_after_replay")
+    outcome = None
     try:
         import _lib_conversation_retention as retention
         from _cctally_config import resolve_prune_retention_days
         retention_days = resolve_prune_retention_days(_cctally().load_config())
-        if retention_days <= 0:
-            return
         owned = conn is None
         conv_conn = open_conversations_db(attach_cache=False) if owned else conn
+        sink = getattr(_FORCED_RETENTION_SINK, "sink", None)
+        record_phase = None
+        if sink is not None:
+            def record_phase(kind, payload=None):
+                sink["operations"].append((kind, dict(payload or {})))
         try:
-            retention._maybe_prune_conversation_retention(
+            outcome = retention._maybe_prune_conversation_retention(
                 conv_conn,
                 now_utc=dt.datetime.now(dt.timezone.utc),
                 retention_days=retention_days,
                 force=True,
+                record_phase=record_phase,
             )
+            if sink is not None:
+                sink["ran"] = True
+                sink["outcome"] = outcome
+                sink["record"] = retention.read_reclaim_pending(conv_conn)
         finally:
             if owned:
                 conv_conn.close()
     except Exception:
         pass
+    return outcome
 
 
 # --------------------------------------------------------------------------
@@ -11463,6 +12440,132 @@ def _attribute_claude_rows(conn, run: _ClaudeAttributionRun, path_str: str,
     return out
 
 
+#: #862 §5.1: wall-clock allowance of one writer sync's pruning step; each
+#: transaction inside it is bounded by ``TxBudget`` (512 events).
+_ACCOUNTING_PRUNE_SECONDS = 0.25
+
+
+def _prune_accounting_feed(conn: sqlite3.Connection, provider: str) -> int:
+    """#862 §5.1: prune the provider's change feed in bounded transactions.
+
+    A no-op on a disarmed store or inside an open transaction. Best-effort:
+    a failure never fails the sync, and a lock error is silent (the next
+    sync or owner tick prunes). Touches no ingest counter. Returns the
+    events deleted."""
+    import _cctally_read_model_owner as _rm
+    deleted = 0
+    deadline = time.monotonic() + _ACCOUNTING_PRUNE_SECONDS
+    budget = _rm.TxBudget()
+    try:
+        while time.monotonic() < deadline:
+            count = _rm.prune_feed(conn, provider, budget=budget)
+            deleted += count
+            if count < budget.max_rows:
+                break
+    except sqlite3.Error as exc:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        text = str(exc).lower()
+        if "locked" not in text and "busy" not in text:
+            eprint(f"[cache] accounting feed prune skipped: {exc}")
+    return deleted
+
+
+def _session_file_rows(conn, columns: str, only=None):
+    """``session_files`` rows (``columns`` first is ``path``): every row, or,
+    for an ``only`` iterable of path strings, exactly those paths' rows by
+    primary-key seek (#862 I8i: a targeted pass consults no other row)."""
+    select = f"SELECT {columns} FROM session_files"
+    if only is None:
+        return list(_counted_cursor_rows(
+            "session_files", conn.execute(select).fetchall()))
+    wanted = sorted(set(only))
+    rows: list = []
+    for start in range(0, len(wanted), 400):
+        chunk = wanted[start:start + 400]
+        rows.extend(conn.execute(
+            select + " WHERE path IN (" + ",".join("?" for _ in chunk) + ")",
+            chunk))
+    return list(_counted_cursor_rows("session_files", rows))
+
+
+def _claude_source_evidence(conn, only=None) -> dict:
+    """``path -> (source_dev, source_ino, source_ctime_ns, prefix_sha256,
+    prefix_offset)`` for every cursor carrying evidence (#789 spec 5.6); an
+    older store without the columns, or a row with NULL evidence, has
+    none."""
+    try:
+        rows = _session_file_rows(
+            conn, "path, source_dev, source_ino, source_ctime_ns, "
+            "prefix_sha256, prefix_offset", only)
+    except sqlite3.OperationalError:
+        return {}
+    return {row[0]: tuple(row[1:]) for row in rows
+            if row[2] is not None and row[3] is not None}
+
+
+def _claude_evidence_matches(ev, st, size: int, prev) -> bool:
+    """The unchanged-file shortcut's four fields: size, mtime, ctime and
+    inode all equal the committed evidence."""
+    return (size == prev[0] and st.st_mtime_ns == prev[1]
+            and st.st_ctime_ns == ev[2] and st.st_ino == ev[1])
+
+
+def _claude_prefix_hash(path: str, upto: int, base=None):
+    """SHA-256 of ``path``'s bytes ``[0, upto)``, continuing ``base`` (a
+    ``(hash object, offset)`` pair) when given; ``None`` when unreadable or
+    shorter than ``upto``."""
+    digest, start = (base[0].copy(), base[1]) if base else (
+        hashlib.sha256(), 0)
+    if start > upto:
+        digest, start = hashlib.sha256(), 0
+    try:
+        with open(path, "rb") as fh:
+            _count_source_stats("claude")
+            fh.seek(start)
+            remaining = upto - start
+            while remaining > 0:
+                chunk = fh.read(min(remaining, 1 << 20))
+                if not chunk:
+                    return None
+                digest.update(chunk)
+                remaining -= len(chunk)
+    except OSError:
+        return None
+    return digest
+
+
+def _resolve_claude_incarnation(path: str, ev, st, size: int,
+                                committed_offset: int):
+    """#789 spec 5.6, Claude accounting: whether the bytes at ``path`` are a
+    new incarnation. The inode decides (the device only corroborates); a
+    stored digest is checked over exactly ``[0, prefix_offset)``, so an
+    older binary that advanced the cursor past it read an append. Returns
+    ``(new_incarnation, verified)`` where ``verified`` is the matching
+    ``(hash object, prefix_offset)`` the post-read digest continues."""
+    if _ingest_frontier.source_identity_replaced(ev[0], ev[1], st.st_dev,
+                                                 st.st_ino):
+        return True, None
+    sha, offset = ev[3], ev[4]
+    if sha is None or offset is None or int(offset) > size:
+        return False, None
+    digest = _claude_prefix_hash(path, int(offset))
+    if digest is None or digest.hexdigest() != sha:
+        return True, None
+    return False, (digest, int(offset))
+
+
+def _claude_prefix_digest(path: str, final_offset: int, verified) -> \
+        "str | None":
+    """The prefix digest a committed cursor records: ``[0, final_offset)``,
+    continued from the verified prefix when there is one."""
+    digest = _claude_prefix_hash(path, int(final_offset), verified)
+    return None if digest is None else digest.hexdigest()
+
+
 def sync_cache(
     conn: sqlite3.Connection,
     *,
@@ -11581,6 +12684,19 @@ def sync_cache(
         except sqlite3.OperationalError:
             applied_at_start = False
 
+        # #862 §5.1: the Claude rebuild token this walk STARTED under, read
+        # under the flock before any wipe. Only a non-targeted walk that
+        # started under the current token may complete that rebuild, so a
+        # mid-walk escalation (which mints a new token) never completes it;
+        # the rebuild wipe, which precedes the whole walk, hands its own new
+        # token over (P3-8).
+        claude_start_token: "str | None" = None
+        if not targeted:
+            _readiness = _cctally_db_sib.accounting_provider_readiness(
+                conn, "claude")
+            if _readiness is not None and _readiness[0] == "rebuilding":
+                claude_start_token = _readiness[1]
+
         # Tracks whether every file in this walk was either ingested cleanly
         # or confirmed-current. Any per-file error-skip (stat/read failure or
         # a DB error that rolls back + continues) flips it False so the marker
@@ -11616,12 +12732,15 @@ def sync_cache(
                     # return; the orphan-prune path owns its stale rows on the next
                     # full sync. Pinned by tests/test_cache_accepted_behaviors.py
                     # (#279 S3 F4).
-                    paths = [pathlib.Path(p) for p in only_paths if pathlib.Path(p).is_file()]
+                    paths = [pathlib.Path(p) for p in only_paths
+                             if _source_is_file("claude", p)]
                 else:
-                    paths = list(_iter_claude_jsonl_files())
+                    with _paced_discovery(conn):
+                        paths = list(_iter_claude_jsonl_files())
                 stats.files_total = len(paths)
                 _p_disc.set_count(len(paths))
         frozen: "dict[str, Any]" = {}
+        _count_source_stats("claude", len(paths))
         for jp in paths:
             try:
                 frozen[str(jp)] = jp.stat()
@@ -11669,8 +12788,9 @@ def sync_cache(
 
         if attribution:
             prior_sizes = {
-                row[0]: row[1] for row in conn.execute(
-                    "SELECT path, size_bytes FROM session_files")}
+                row[0]: row[1] for row in _session_file_rows(
+                    conn, "path, size_bytes",
+                    frozen if targeted else None)}
             changed = rebuild or any(
                 not isinstance(st, OSError)
                 and prior_sizes.get(p) != st.st_size
@@ -11699,9 +12819,27 @@ def sync_cache(
             # leaving the user with empty state. Done before the existing
             # SELECT so the subsequent delta-detection logic sees an
             # empty baseline.
+            # #862 §5.1: the wipe is an owner bulk operation. The writer
+            # marker keeps the verdict deletion below from tripping the
+            # conservative fence, the suppression row silences the per-row
+            # feed, scope and count triggers, and the explicit rebuild
+            # transition (rebuilding, fresh token and epoch, one `full` row,
+            # counts unseeded) commits with the rows it describes. Both rows
+            # are removed right after the verdict deletion, before any commit.
+            _cctally_db_sib.accounting_writer_begin(conn, suppress=True)
+            _wipe_token = _cctally_db_sib.accounting_rebuild_transition(
+                conn, "claude")
+            if not targeted and _wipe_token is not None:
+                # #862 P3-8: this wipe precedes the whole walk, which then
+                # re-ingests every file from an empty baseline, so its own
+                # clean complete walk completes the rebuild it started (the
+                # escalation below, which can happen mid-walk, does not).
+                claude_start_token = _wipe_token
             # #1072 §4.1: the wipe rotates the accounting generation.
             _delete_claude_session_entries(conn)
             conn.execute("DELETE FROM session_files")
+            # #789 spec 5.5: the wipe invalidates every Claude accounting ack.
+            _ingest_frontier.rotate_population(conn, "claude")
             # Plan 1: conversation_messages shares the cost path's lifecycle.
             # A rebuild re-derives the whole cache from on-disk JSONL, so the
             # message index is wiped here (inside the held lock) and the
@@ -11723,6 +12861,8 @@ def sync_cache(
             # re-establishes it only after this rebuild's clean walk. #916:
             # the residual token goes in the same statement.
             _clear_claude_walk_verdicts(conn)
+            # #862: before the split swap below, which may commit.
+            _cctally_db_sib.accounting_writer_end(conn)
             # Issue #139: a rebuild walks every file from offset 0, so the
             # per-file fused walk below repopulates the whole message
             # index — that satisfies any deferred existing-install backfill.
@@ -12016,12 +13156,33 @@ def sync_cache(
         # loop below that is not committed before it — the walk opens each
         # batch with an explicit BEGIN IMMEDIATE (#1042), which an implicit
         # transaction left open would refuse.
-        existing = {
-            row[0]: (row[1], row[2], row[3])
-            for row in conn.execute(
-                "SELECT path, size_bytes, mtime_ns, last_byte_offset FROM session_files"
-            )
-        }
+        #
+        # #862 I8i: a targeted pass reads only its own paths' rows. It
+        # consults `existing` only through `existing.get(str(jp))` for `jp` in
+        # `paths` (its orphan scan is skipped below, and its truncation
+        # escalation declines), and `path` is the BINARY TEXT primary key, so
+        # the keyed read yields exactly the entries the full load gave those
+        # paths. A full walk keeps the full load: its orphan scan needs every
+        # tracked row.
+        #
+        # #862 I8z: the same read says which rows already carry both identity
+        # columns, so a file's `_plan_claude_file` needs no statement of its
+        # own to decide its identity backfill (one indexed SELECT per file,
+        # ~100 ms of CPU under the writer flock at 12.6k files). Only this
+        # walk writes `session_files` while it holds the flock, each file
+        # only its own row, and the truncation reset below keeps both
+        # columns, so the set stays what the per-file read would have seen.
+        _file_rows = _session_file_rows(
+            conn, "path, size_bytes, mtime_ns, last_byte_offset, "
+            "session_id IS NOT NULL AND project_path IS NOT NULL",
+            frozen if targeted else None)
+        existing = {row[0]: (row[1], row[2], row[3]) for row in _file_rows}
+        identity_complete = {row[0] for row in _file_rows if row[4]}
+        del _file_rows
+        # #789 spec 5.6 (D7): the committed evidence of each cursor, keyed
+        # like ``existing``; a row without it (NULL) is read as today.
+        source_evidence = _claude_source_evidence(
+            conn, frozen if targeted else None)
 
         # Orphaned-tracked-file detection (cctally-dev#93 review). A path
         # tracked in session_files (with data already ingested) but no
@@ -12119,14 +13280,20 @@ def sync_cache(
                 if conn.execute(
                     "SELECT 1 FROM cache_meta WHERE key='claude_ingest_walk_complete'"
                 ).fetchone() is not None:
+                    # #862 §5.1: a 054-or-later writer's verdict deletion
+                    # carries the transaction-local writer marker, so only an
+                    # older writer's deletion trips the conservative fence.
+                    _cctally_db_sib.accounting_writer_begin(conn)
                     conn.execute(
                         "DELETE FROM cache_meta WHERE key='claude_ingest_walk_complete'"
                     )
+                    _cctally_db_sib.accounting_writer_end(conn)
                     conn.commit()
                 # Orphaned rows -> the cache doesn't mirror disk (D5a): the
                 # end-of-loop block withholds the marker (#916: and writes the
                 # residual token when the on-disk walk was clean).
                 residual_orphans = tuple(sorted(orphaned_tracked_paths))
+                stats.orphan_paths = frozenset(residual_orphans)
             else:
                 # No orphans this walk: clear the throttle memory so a LATER,
                 # distinct orphan episode (even one recreated at the same paths)
@@ -12189,6 +13356,11 @@ def sync_cache(
                     conn.rollback()
                     return _defer_claude_sync(
                         conn, stats, CLAUDE_ATTRIBUTION_DEFERRAL)
+            # #862 §5.1: the escalation is an owner bulk operation, gated
+            # like the rebuild wipe above (marker, suppression, explicit
+            # rebuild transition); both rows go before this block's commit.
+            _cctally_db_sib.accounting_writer_begin(conn, suppress=True)
+            _cctally_db_sib.accounting_rebuild_transition(conn, "claude")
             # #1072 §4.1: the escalation wipe rotates the accounting generation.
             _delete_claude_session_entries(conn)
             # Plan 1: truncation escalates to a full re-ingest of EVERY file,
@@ -12225,6 +13397,9 @@ def sync_cache(
             conn.execute(
                 "UPDATE session_files SET size_bytes = 0, last_byte_offset = 0"
             )
+            # #789 spec 5.5: every cursor moved back to zero.
+            _ingest_frontier.rotate_population(conn, "claude")
+            _cctally_db_sib.accounting_writer_end(conn)
             # Browse-rail rollup: truncation escalates to a full offset-0
             # re-ingest of conversation_messages, so wipe the rollup here (in the
             # same destructive txn, alongside clear_conversation_messages) and
@@ -12288,6 +13463,11 @@ def sync_cache(
         batch = {"files": 0, "bytes": 0, "report": False}
         # Per released ingest file: (rows_changed, truncated, sessions).
         batch_pending: list = []
+        # #789 spec 5.5: paths whose read has not reached its boundary yet;
+        # a path leaves when its batch commits.
+        outstanding_reads: set = set()
+        visited_paths: set = set()
+        walk_stopped = [False]
         # Per released file: the journal ops its decisions came from, plus
         # every op a restore re-applied inside the open batch (6.3).
         batch_ops: list = []
@@ -12371,7 +13551,8 @@ def sync_cache(
                 eprint(f"[cache] batch commit failed: {exc}")
                 return _batch_lost()
             _wal_checkpoint.after_commit(conn)
-            for rows_changed, was_truncated, sessions in batch_pending:
+            for rows_changed, was_truncated, sessions, done in batch_pending:
+                outstanding_reads.discard(done)
                 stats.files_processed += 1
                 stats.rows_changed += rows_changed
                 if was_truncated:
@@ -12401,6 +13582,7 @@ def sync_cache(
             decides anything."""
             nonlocal walk_clean
             walk_clean = False
+            walk_stopped[0] = True
 
         def _rollback_file(frame: dict) -> bool:
             """Undo the current file. True when only the file was undone (its
@@ -12433,6 +13615,7 @@ def sync_cache(
             failed before any write)."""
             nonlocal walk_clean
             path_str = str(jp)
+            visited_paths.add(path_str)
             st = frozen.get(path_str)
             stat_ok = not (st is None or isinstance(st, OSError))
             prev = existing.get(path_str)
@@ -12457,7 +13640,30 @@ def sync_cache(
                     else:
                         truncated = True
                         start_offset = 0
+            new_incarnation = False
+            verified = None
+            if (stat_ok and prev is not None and not truncated
+                    and prev[0] >= 0):
+                # #789 spec 5.6: the four-field shortcut, then the resolver
+                # (it decides only the incarnation; the branch above already
+                # chose the append offset and the truncation).
+                ev = source_evidence.get(path_str)
+                if ev is not None and not _claude_evidence_matches(
+                        ev, st, size, prev):
+                    new_incarnation, verified = _resolve_claude_incarnation(
+                        path_str, ev, st, size, prev[2])
+                    if new_incarnation:
+                        start_offset = 0
+                        unchanged = False
+                    elif unchanged:
+                        # A metadata-only change: refresh the evidence
+                        # through an empty read at the committed offset.
+                        unchanged = False
+                        start_offset = prev[2]
             ingest = stat_ok and not unchanged
+            if ingest or not (stat_ok or isinstance(st, FileNotFoundError)
+                              or st is None):
+                outstanding_reads.add(path_str)
             # Backfill session_id/project_path for A2 `session` subcommand.
             # Idempotent upsert that preserves delta-resume columns, run for
             # unchanged files too. The downstream INSERT for session_files
@@ -12465,7 +13671,7 @@ def sync_cache(
             # backfill is not clobbered by delta-resume writes. #1042: a file
             # that needs neither the backfill nor ingest writes nothing and
             # opens no transaction.
-            needs_identity = _session_files_identity_missing(conn, path_str)
+            needs_identity = path_str not in identity_complete
             if not stat_ok and not needs_identity:
                 exc = st if st is not None else FileNotFoundError(path_str)
                 eprint(f"[cache] stat failed for {jp}: {exc}")
@@ -12483,14 +13689,19 @@ def sync_cache(
             restart = bool(ingest and attribution and attr_run is None)
             return (path_str, st, stat_ok, prev, start_offset, truncated,
                     unchanged, size, mtime_ns, needs_identity, file_bytes,
-                    restart)
+                    restart, new_incarnation, verified)
 
         def _write_claude_file(jp, frame: dict, plan: tuple) -> None:
             """The second phase of one file: its writes, in its savepoint of
             the open batch."""
             nonlocal walk_clean
             (path_str, st, stat_ok, prev, start_offset, truncated, unchanged,
-             size, mtime_ns, needs_identity, file_bytes, _restart) = plan
+             size, mtime_ns, needs_identity, file_bytes, _restart,
+             new_incarnation, verified) = plan
+            # #789 spec 5.6: a new incarnation's re-read skips an unkeyed
+            # record that starts below the old committed offset (it could be
+            # a shifted copy of a stored one).
+            skip_unkeyed_below = prev[2] if new_incarnation else 0
             if attr_run is not None:
                 attr_run.file_ops = []
             frame["changes"] = conn.total_changes
@@ -12536,6 +13747,7 @@ def sync_cache(
                         # #944 spec 5.5 step 5: the descriptor must be the
                         # frozen file, and the walk stops at the frozen size.
                         raw_fh = _fh_stack.enter_context(open(jp, "rb"))
+                        _count_source_stats("claude")
                         fst = os.fstat(raw_fh.fileno())
                         if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                             replaced = True
@@ -12564,6 +13776,9 @@ def sync_cache(
                     # invariant is now structural (a single stop point) rather
                     # than a prose-enforced ``>= final_offset`` runtime break.
                     for offset, cost, mrow, ai, raw_span, raw_ts in _walk:
+                        if (cost is not None and offset < skip_unkeyed_below
+                                and _keyed_ids(cost[1], cost[2]) is None):
+                            cost = None
                         if cost is not None:
                             entry, msg_id, req_id = cost
                             usage = entry.usage
@@ -12680,7 +13895,6 @@ def sync_cache(
                     stamped_rows = [
                         r + (sync_seq, r[2], file_account_key)
                         for r in rows]
-                before = conn.total_changes
                 # ccusage-parity ON CONFLICT DO UPDATE: higher-token total
                 # wins on conflict; speed-set breaks ties. The partial
                 # UNIQUE index `idx_entries_dedup` restricts the conflict
@@ -12718,7 +13932,7 @@ def sync_cache(
                 # whose transcript reappears). Read from THIS file's own
                 # ``prev`` row: the ``prev_size`` local is unbound for a
                 # new file and stale for a file after a ``-1`` one.
-                use_rewalk = rewalk_armed or (
+                use_rewalk = rewalk_armed or new_incarnation or (
                     prev is not None and prev[0] < 0)
                 if attribution_binds is not None:
                     _sql = (SESSION_ENTRY_UPSERT_SQL_REWALK_LINKED
@@ -12727,8 +13941,13 @@ def sync_cache(
                 else:
                     _sql = (SESSION_ENTRY_UPSERT_SQL_REWALK
                             if use_rewalk else SESSION_ENTRY_UPSERT_SQL)
-                conn.executemany(_sql, stamped_rows)
-                rows_changed = conn.total_changes - before
+                # #862 §5.10: the statements' own row counts (summed over
+                # the executemany), not a `total_changes` window, which also
+                # counts the 054 trigger programs' writes once the feed is
+                # armed. Identical to the old window on an unarmed store: no
+                # other trigger exists on `session_entries`.
+                rows_changed = max(0, int(
+                    conn.executemany(_sql, stamped_rows).rowcount))
             # Conversation message ingest (Plan 1). Lands in the SAME
             # per-file write transaction as session_entries so the cost
             # rows and message rows for a file commit atomically.
@@ -12762,27 +13981,38 @@ def sync_cache(
             # only (spec §2 — entry rows are authoritative for attribution; no
             # aggregation reads file rows). Stamp the active account resolved
             # once per sync; None (stably-absent) writes NULL.
+            # #789 spec 5.6: the evidence for the bytes this read now covers,
+            # with the prefix digest bound to the offset it ends at.
+            prefix_sha = _claude_prefix_digest(path_str, final_offset,
+                                               verified)
             conn.execute(
                 """INSERT INTO session_files
                    (path, size_bytes, mtime_ns, last_byte_offset,
-                    last_ingested_at, account_key)
-                   VALUES (?,?,?,?,?,?)
+                    last_ingested_at, account_key, source_dev, source_ino,
+                    source_ctime_ns, prefix_sha256, prefix_offset)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(path) DO UPDATE SET
                        size_bytes       = excluded.size_bytes,
                        mtime_ns         = excluded.mtime_ns,
                        last_byte_offset = excluded.last_byte_offset,
                        last_ingested_at = excluded.last_ingested_at,
-                       account_key      = excluded.account_key""",
+                       account_key      = excluded.account_key,
+                       source_dev       = excluded.source_dev,
+                       source_ino       = excluded.source_ino,
+                       source_ctime_ns  = excluded.source_ctime_ns,
+                       prefix_sha256    = excluded.prefix_sha256,
+                       prefix_offset    = excluded.prefix_offset""",
                 (
                     path_str, size, mtime_ns, final_offset,
                     dt.datetime.now(dt.timezone.utc).isoformat(),
-                    file_account_key,
+                    file_account_key, st.st_dev, st.st_ino, st.st_ctime_ns,
+                    prefix_sha, None if prefix_sha is None else final_offset,
                 ),
             )
             _release_file(frame, file_bytes)
             batch_pending.append((
                 rows_changed, truncated,
-                {cr[0] for cr in conv_rows if cr[0] is not None}))
+                {cr[0] for cr in conv_rows if cr[0] is not None}, path_str))
             batch_ops.append(list(attr_run.file_ops)
                              if attr_run is not None else [])
 
@@ -12857,7 +14087,7 @@ def sync_cache(
                 break
             if status == "failed" or plan is None:
                 continue
-            *_, file_bytes, restart = plan
+            *_, file_bytes, restart, _new_inc, _verified = plan
             # Before the file joins (spec 6.1): the defensive restart and the
             # admission commit run here, outside the per-file guard, and each
             # commit is followed by its progress report before the next batch
@@ -13004,6 +14234,17 @@ def sync_cache(
         # are mutually exclusive: the marker branch deletes the token, and the
         # orphan leg already deleted the marker before a token is written.
         if walk_clean and applied_at_start and not targeted and not residual_orphans:
+            # #862 §5.1: when this transaction deletes the residual verdict it
+            # carries the writer marker (inserted only then, so a no-op tick
+            # still writes nothing); and a walk that started under the
+            # current rebuild token completes that rebuild here whether or not
+            # the verdict write below changes a row (an escalation walk may
+            # already have written it).
+            if conn.execute(
+                "SELECT 1 FROM cache_meta WHERE key=?",
+                (_ingest_frontier.CLAUDE_WALK_ORPHAN_RESIDUAL_KEY,),
+            ).fetchone() is not None:
+                _cctally_db_sib.accounting_writer_begin(conn)
             conn.execute(
                 "INSERT INTO cache_meta(key, value) "
                 "VALUES('claude_ingest_walk_complete', ?) "
@@ -13024,6 +14265,9 @@ def sync_cache(
                 "DELETE FROM cache_meta WHERE key=?",
                 (_ingest_frontier.CLAUDE_WALK_ORPHAN_RESIDUAL_KEY,),
             )
+            _cctally_db_sib.accounting_complete_rebuild(
+                conn, "claude", claude_start_token)
+            _cctally_db_sib.accounting_writer_end(conn)
             conn.commit()
             stats.full_walk_complete = True
             walk_marker_owed = False
@@ -13058,9 +14302,15 @@ def sync_cache(
                     and held.get("orphans") == token["orphans"]
                     and held.get("fingerprint") == token["fingerprint"]):
                 token["at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                _cctally_db_sib.accounting_writer_begin(conn)
                 _set_cache_meta(
                     conn, _ingest_frontier.CLAUDE_WALK_ORPHAN_RESIDUAL_KEY,
                     json.dumps(token))
+                _cctally_db_sib.accounting_writer_end(conn)
+            # #862 §5.1: residual-only is a completion branch too, so an
+            # identical residual token (nothing written) still completes.
+            _cctally_db_sib.accounting_complete_rebuild(
+                conn, "claude", claude_start_token)
             conn.commit()
             stats.full_walk_residual_only = True
             stats.orphan_residual_count = len(residual_orphans)
@@ -13076,6 +14326,10 @@ def sync_cache(
             skip_reasons=stats.skip_reasons,
             rebuild=rebuild,
         )
+        # #862 §5.1: bounded feed pruning, so the feed stays bounded with no
+        # dashboard running. A request-scoped sync leaves it to the owner.
+        if _cctally_core.current_request_ingest("sync_cache") is None:
+            _prune_accounting_feed(conn, "claude")
         # At-rest hardening (Plan 2, spec §5). Runs here — at the end of the
         # write transaction, while the cache.db.lock flock is still held (so a
         # concurrent writer can't be mid-checkpoint) AND after at least one
@@ -13088,6 +14342,14 @@ def sync_cache(
         # stalling the lock under heavy-reader contention.
         _maybe_truncate_wal(conn, _cctally_core.CACHE_DB_PATH)
     finally:
+        # #789 spec 5.5: whatever the exit, the reads that did not finish.
+        try:
+            if walk_stopped[0]:
+                outstanding_reads.update(
+                    str(jp) for jp in paths if str(jp) not in visited_paths)
+            stats.outstanding_paths = frozenset(outstanding_reads)
+        except NameError:
+            pass       # an exit before the walk was set up
         # #1055 spec 4.5: nested so a cleanup failure still unlocks the
         # writer, and the Claude waiter is released only after that unlock.
         try:
@@ -15383,9 +16645,27 @@ def iter_entries(
     project: str | None = None,
     account_key: "str | None" = None,
 ) -> list[UsageEntry]:
-    """Return cached UsageEntry rows whose timestamp falls in [range_start,
-    range_end]. Optional `project` filters by the project slug (directory
-    name under `<claude>/projects/`). Drop-in replacement for the old
+    """The materialized form of ``_iter_usage_entries``: every in-range
+    cached ``UsageEntry``, in fold order (#1157 §3.1 keeps this list contract
+    for every list caller)."""
+    return list(_iter_usage_entries(
+        conn, range_start, range_end, project=project,
+        account_key=account_key))
+
+
+def _iter_usage_entries(
+    conn: sqlite3.Connection,
+    range_start: dt.datetime,
+    range_end: dt.datetime,
+    *,
+    project: str | None = None,
+    account_key: "str | None" = None,
+) -> Iterator[UsageEntry]:
+    """Yield cached UsageEntry rows whose timestamp falls in [range_start,
+    range_end], in ``(timestamp_utc, id)`` order, one cursor row at a time
+    (#1157 §3.1: a year-scale fold never materializes the window).
+    Optional `project` filters by the project slug (directory name under
+    `<claude>/projects/`). Drop-in replacement for the old
     `_discover_session_files` + `_parse_usage_entries` loop; dedup is
     enforced at write time by the UNIQUE(msg_id, req_id) index.
 
@@ -15433,26 +16713,28 @@ def iter_entries(
     # byte-identical to the full-pass fold.
     sql += " ORDER BY timestamp_utc ASC, id ASC"
 
-    entries: list[UsageEntry] = []
-    for row in conn.execute(sql, params):
-        # #195: one construction point for every cost-feeding usage dict.
-        # `cache_1h_tokens` is a REQUIRED keyword — see claude_usage_dict.
-        usage: dict[str, Any] = claude_usage_dict(
-            input_tokens=row[2],
-            output_tokens=row[3],
-            cache_creation_tokens=row[4],
-            cache_read_tokens=row[5],
-            cache_1h_tokens=row[9],
-            speed=row[6],
-        )
-        entries.append(UsageEntry(
-            timestamp=dt.datetime.fromisoformat(row[0]),
-            model=row[1],
-            usage=usage,
-            cost_usd=row[7],
-            source_path=row[8],
-        ))
-    return entries
+    cursor = conn.execute(sql, params)
+    try:
+        for row in cursor:
+            # #195: one construction point for every cost-feeding usage dict.
+            # `cache_1h_tokens` is a REQUIRED keyword — see claude_usage_dict.
+            usage: dict[str, Any] = claude_usage_dict(
+                input_tokens=row[2],
+                output_tokens=row[3],
+                cache_creation_tokens=row[4],
+                cache_read_tokens=row[5],
+                cache_1h_tokens=row[9],
+                speed=row[6],
+            )
+            yield UsageEntry(
+                timestamp=dt.datetime.fromisoformat(row[0]),
+                model=row[1],
+                usage=usage,
+                cost_usd=row[7],
+                source_path=row[8],
+            )
+    finally:
+        cursor.close()
 
 
 def iter_entries_with_id(
@@ -15552,13 +16834,24 @@ class CodexHistoryUnavailable(RuntimeError):
         super().__init__(CODEX_DIRECT_FALLBACK_UNAVAILABLE_MESSAGE)
 
 
-def _codex_compressed_rebuild_refusal(files) -> "str | None":
+def _codex_compressed_rebuild_refusal(
+        files, *, validate: bool = True,
+        known_decode_errors: "frozenset | set" = frozenset(),
+        decode_errors: "list | None" = None) -> "str | None":
     """Shared rebuild preflight: may a destructive Codex clear proceed?
 
     Every compressed container a rebuild would have to re-read must be
     decodable and pass full-stream integrity validation; otherwise the clear
     would destroy history it cannot restore (I5). Runs before either store is
     cleared, for every entry point that consumes a rebuild or replay marker.
+
+    #1157 spec §3.2: the bulk predicate asks the same question without
+    decoding (``validate=False``). It then trusts every container except one
+    whose exact fingerprint is in ``known_decode_errors``: a decode error is a
+    property of those bytes, so validation would fail on it again. A sync
+    passes ``decode_errors`` to collect the fingerprint of a container whose
+    stream failed to decode (never a read error or a stat that moved, which
+    say nothing about the bytes).
     """
     compressed = [f for f in files if f.container_kind == _rc.ZSTD]
     if not compressed:
@@ -15571,14 +16864,79 @@ def _codex_compressed_rebuild_refusal(files) -> "str | None":
             return "decode-error"
         if selected.kind != _rc.ZSTD:
             continue
+        if selected.fingerprint in known_decode_errors:
+            return "decode-error"
+        if not validate:
+            continue
         try:
             result = _rc.validate_full_stream(selected)
         except _rc.ContainerReadInterrupted:
             return "decode-error"
         if not result.ok:
-            return ("decoder-unavailable" if result.error == "decoder-unavailable"
-                    else "decode-error")
+            if result.error == "decoder-unavailable":
+                return "decoder-unavailable"
+            if result.error == "decode-error" and decode_errors is not None:
+                decode_errors.append(selected.fingerprint)
+            return "decode-error"
     return None
+
+
+@dataclass
+class _CodexRebuildPreflight:
+    """The #485 positive-root-evidence preflight of a destructive Codex clear,
+    computed once by the sync and by the bulk predicate (#1157 spec §3.2)."""
+
+    files: list
+    scope: "_CodexPruneScope"
+    refused_sources: list
+    refused_root_keys: set
+    #: #983 spec 5.2: identities of discovered files owning a pre-#294 S1
+    #: row (no ``source_root_key``), which join the accounting D1 snapshot.
+    owner_identities: set
+
+
+def _codex_rebuild_preflight(conn: sqlite3.Connection,
+                             table: str) -> _CodexRebuildPreflight:
+    """Discover, then partition every retained identity of ``table``
+    (``codex_session_files`` or ``codex_conversation_source_files``) under
+    the non-destructive witnessed refusal. Read-only: the caller records a
+    refusal. A refused identity or root means the clear may not run."""
+    files = _discover_codex_files_with_roots()
+    scope = _codex_prune_scope(files)
+    owner_identities: set = set()
+    if table == "codex_session_files":
+        sources, _root_keys = _collect_retained_codex_paths_and_roots(conn)
+        roots = _codex_provider_roots()
+        # #983 spec 5.2: a pre-#294 S1 row carries no source_root_key, and the
+        # partition would never check the configured root that holds it, so
+        # resolve each one to its owning root before the partition reads it.
+        if any(root_key is None for _path, root_key in sources):
+            by_identity = {str(item.physical_path): item for item in files}
+            resolved: list[tuple[str, str | None]] = []
+            for path, root_key in sources:
+                if root_key is None:
+                    root_key, owner_file = _codex_legacy_null_root_owner(
+                        path, by_identity, roots)
+                    if owner_file is not None:
+                        owner_identities.add(codex_file_identity(owner_file))
+                resolved.append((path, root_key))
+            sources = resolved
+        root_keys = {root_key for _path, root_key in sources
+                     if root_key is not None}
+    else:
+        sources = [(path, root_key) for path, root_key in conn.execute(
+            "SELECT path,source_root_key FROM codex_conversation_source_files")]
+        roots = _codex_provider_roots()
+        root_keys = set()
+    _safe, refused_sources, _safe_roots, refused_root_keys = (
+        _partition_codex_prune_candidates(
+            scope, sources, root_keys,
+            # #970 spec 5.6 (A5): a positively present container is never
+            # refused because its dated directory is missing.
+            refusal=lambda p, k: _codex_witnessed_refusal(
+                scope, p, k, roots=roots, conn=conn, table=table)))
+    return _CodexRebuildPreflight(files, scope, refused_sources,
+                                  refused_root_keys, owner_identities)
 
 
 _CONTAINER_SKIP_KEYS = ("decoder-unavailable", "decode-error",
@@ -15832,6 +17190,17 @@ class _JoinedClaudeEntry:
         return self.usage_extra.get("speed")
 
 
+def _consume_aware(fn):
+    """Mark a real owner facade that accepts ``consume`` (#1157 §3.1); a
+    namespace override (a test double, a spy) keeps the list contract
+    (``consume_owner_read``). A decorator, not a module-level attribute
+    store: the detector-access call graph reads ``f.attr = ...`` at module
+    level as a rebinding of ``f`` and stops following its body."""
+    fn._accepts_consume = True
+    return fn
+
+
+@_consume_aware
 def get_claude_session_entries(
     range_start: dt.datetime,
     range_end: dt.datetime,
@@ -15839,6 +17208,7 @@ def get_claude_session_entries(
     project: str | None = None,
     skip_sync: bool = False,
     account_key: "str | None" = None,
+    consume: "Callable[[Iterable[_JoinedClaudeEntry]], Any] | None" = None,
 ) -> list[_JoinedClaudeEntry]:
     """Fetch in-range Claude entries joined to per-file metadata.
 
@@ -15857,6 +17227,12 @@ def get_claude_session_entries(
     When `skip_sync=True`, bypass the JSONL ingest and serve whatever is
     already cached (mirrors `get_entries`' opt-out). The cache-open fallback
     still fires if the cache DB is unusable.
+
+    ``consume`` (#1157 §3.1, internal): fold the in-range entries through
+    this reducer and return its value instead of the list. The reducer runs
+    over the row stream inside the read's query session (see
+    ``_fold_entry_stream``); every direct-JSONL fallback passes its list
+    through it once. The owner phase above the read is unchanged.
     """
     try:
         conn = open_cache_db()
@@ -15866,14 +17242,16 @@ def get_claude_session_entries(
         _guard_account_attribution(account_key, "cache open failed")
         eprint(f"[cache] unavailable ({_cctally_core.store_refusal_text(exc)}); "
                "falling back to direct JSONL parse")
-        return _direct_parse_claude_session_entries(
+        return _reduce_entry_list(consume, _direct_parse_claude_session_entries(
             range_start, range_end, project=project
-        )
+        ))
 
     if not skip_sync:
         stats, conn = _run_cache_operation_with_recovery(
             conn,
-            lambda active_conn: sync_cache(active_conn),
+            lambda active_conn: discovery_sync(
+                active_conn, "claude", "accounting", role="one_shot",
+                sync_fn=lambda conn, **kw: sync_cache(conn, **kw)).stats,
             origin="claude.session_entries.sync",
         )
         if stats.lock_contended:
@@ -15888,18 +17266,59 @@ def get_claude_session_entries(
                 "[cache] concurrent ingest in progress; "
                 "falling back to direct JSONL parse for correctness"
             )
-            return _direct_parse_claude_session_entries(
-                range_start, range_end, project=project
-            )
+            return _reduce_entry_list(
+                consume, _direct_parse_claude_session_entries(
+                    range_start, range_end, project=project))
 
     conn.close()
+    if consume is None:
+        def read(q):
+            return _read_claude_session_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key)
+    else:
+        def read(q):
+            return _fold_entry_stream(_iter_claude_session_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key), consume)
     return _facade_session_read(
-        lambda q: _read_claude_session_entries(
-            q, range_start, range_end, project=project,
-            account_key=account_key),
+        read,
         account_key=account_key,
-        fallback=lambda: _direct_parse_claude_session_entries(
-            range_start, range_end, project=project))
+        fallback=lambda: _reduce_entry_list(
+            consume, _direct_parse_claude_session_entries(
+                range_start, range_end, project=project)))
+
+
+
+def _fold_entry_stream(entries, consume):
+    """Run ``consume`` over a row stream and close the stream on every exit
+    (#1157 §3.1): success, an early return that leaves rows unread, and a
+    reducer raise. Closing the generator closes its cursor before the query
+    session tears its connection down."""
+    try:
+        return consume(entries)
+    finally:
+        entries.close()
+
+
+def _reduce_entry_list(consume, entries):
+    """A fallback's already-materialized, deduplicated, ordered list: the
+    list itself without a consumer, else the consumer's value over it, run
+    exactly once (#1157 §3.1)."""
+    return entries if consume is None else consume(entries)
+
+
+def consume_owner_read(read, consume, *args, **kwargs):
+    """Fold an owner facade's entry read through ``consume`` (#1157 §3.1).
+
+    The shared shims call this where they select an owner read. A real
+    facade (marked ``_accepts_consume``) folds its row stream inside its
+    query session; anything else bound under the facade's name (a test
+    double, a spy wrapping the facade) keeps its list contract, and that
+    list goes through ``consume`` once."""
+    if getattr(read, "_accepts_consume", False):
+        return read(*args, consume=consume, **kwargs)
+    return consume(read(*args, **kwargs))
 
 
 #: Readiness reasons today's full cache opener resolved inline (spec 5.11);
@@ -15930,10 +17349,17 @@ def _facade_session_read(read, *, account_key, fallback):
     import _cctally_store_access as _access
     policy = ("command" if _cctally_core.current_authority() is not None
               else "interactive")
+    reading = False
     try:
         with _access.QueryService.session("cache", policy=policy) as q:
+            # #1157 §3.1: past this point a refusal can only come from the
+            # read itself (a consumer's fold), never from the store; it
+            # propagates rather than running the consumer a second time.
+            reading = True
             return read(q.conn)
     except _cctally_core.StoreUnavailable as exc:
+        if reading:
+            raise
         if (exc.reason in _FACADE_OWNER_READ_REASONS
                 and _cctally_core.has_capability("STARTUP")):
             try:
@@ -15959,7 +17385,8 @@ _QUERY_READER_FALLBACK_REASONS = frozenset({
 
 def query_entries(kind: str, range_start, range_end, *,
                   project: "str | None" = None,
-                  account_key: "str | None" = None):
+                  account_key: "str | None" = None,
+                  consume: "Callable[[Iterable[Any]], Any] | None" = None):
     """A pure query caller's entry read (#787 / #861 spec 5.11): a dashboard
     request route, a share override, a detail route. ``kind`` is
     ``"entries"`` (``get_entries``' rows) or ``"claude_session_entries"``.
@@ -15971,12 +17398,26 @@ def query_entries(kind: str, range_start, range_end, *,
     fails closed, anything else is the direct-JSONL parse with today's
     notice. A reason today's full opener resolved inline (absent, behind,
     ahead, a pending recovery or bridge) is the owner's: the session has
-    told it, and the refusal is raised for the caller's degraded path."""
+    told it, and the refusal is raised for the caller's degraded path.
+
+    ``consume`` (#1157 §3.1): the call returns ``consume(rows)``, the
+    reducer running over the ordered row stream **inside** the query
+    session, so a year-scale fold never materializes its window and the WAL
+    read snapshot ends when the reducer returns. The stream and the session
+    close on success, early return and raise. A reducer exception propagates
+    unchanged; only a ``StoreUnavailable`` from the store selects the
+    direct-JSONL fallback, whose list goes through the same reducer once.
+    Without ``consume`` the list contract is unchanged."""
     import _cctally_store_access as _access
     if kind == "entries":
         def read(q):
             return iter_entries(q, range_start, range_end, project=project,
                                 account_key=account_key)
+
+        def stream(q):
+            return _iter_usage_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key)
 
         def fallback():
             return _collect_entries_direct(range_start, range_end,
@@ -15987,16 +17428,29 @@ def query_entries(kind: str, range_start, range_end, *,
                 q, range_start, range_end, project=project,
                 account_key=account_key)
 
+        def stream(q):
+            return _iter_claude_session_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key)
+
         def fallback():
             return _direct_parse_claude_session_entries(
                 range_start, range_end, project=project)
     else:
         raise ValueError(f"unknown entry read {kind!r}")
+    reading = False
     try:
         with _access.QueryService.session("cache",
                                           policy="interactive") as q:
-            return read(q.conn)
+            # Past this point a refusal comes from the reducer, not the
+            # store: it propagates, and the fallback never runs it again.
+            reading = True
+            if consume is None:
+                return read(q.conn)
+            return _fold_entry_stream(stream(q.conn), consume)
     except _cctally_core.StoreUnavailable as exc:
+        if reading:
+            raise
         if exc.reason not in _QUERY_READER_FALLBACK_REASONS:
             _cctally_core.notify_owner("cache", _cctally_core.Readiness(
                 "cache", False, exc.reason, frozenset()))
@@ -16004,7 +17458,7 @@ def query_entries(kind: str, range_start, range_end, *,
         _guard_account_attribution(account_key, "cache open failed")
         eprint(f"[cache] unavailable ({_cctally_core.store_refusal_text(exc)}); "
                "falling back to direct JSONL parse")
-        return fallback()
+        return _reduce_entry_list(consume, fallback())
 
 
 def _read_claude_session_entries(
@@ -16017,7 +17471,26 @@ def _read_claude_session_entries(
 ) -> list[_JoinedClaudeEntry]:
     """The joined Claude entry read shared by ``get_claude_session_entries``
     and ``QueryService.claude_session_entries`` (#787 spec 5.11): pure SQL
-    over ``conn``, which the caller owns and closes."""
+    over ``conn``, which the caller owns and closes. The materialized form of
+    ``_iter_claude_session_entries`` (#1157 §3.1)."""
+    return list(_iter_claude_session_entries(
+        conn, range_start, range_end, project=project,
+        account_key=account_key))
+
+
+def _iter_claude_session_entries(
+    conn: sqlite3.Connection,
+    range_start: dt.datetime,
+    range_end: dt.datetime,
+    *,
+    project: str | None = None,
+    account_key: "str | None" = None,
+) -> Iterator[_JoinedClaudeEntry]:
+    """Yield the joined Claude entry read one cursor row at a time, in
+    ``(timestamp_utc, id)`` order (#1157 §3.1). The year-scale sessions read
+    folds this stream instead of materializing ``fetchall()`` plus one
+    ``_JoinedClaudeEntry`` per row, whose freed arenas stay resident on
+    macOS. The cursor closes when the stream is exhausted or closed."""
     start_iso = range_start.astimezone(dt.timezone.utc).isoformat()
     end_iso = range_end.astimezone(dt.timezone.utc).isoformat()
 
@@ -16062,30 +17535,32 @@ def _read_claude_session_entries(
     # which plan SQLite picks for either window.
     sql += " ORDER BY se.timestamp_utc ASC, se.id ASC"
 
-    rows = conn.execute(sql, params).fetchall()
-
-    return [
-        _JoinedClaudeEntry(
-            timestamp=dt.datetime.fromisoformat(row[0]),
-            model=row[1],
-            input_tokens=row[2],
-            output_tokens=row[3],
-            cache_creation_tokens=row[4],
-            cache_read_tokens=row[5],
-            source_path=row[6],
-            session_id=row[7],
-            project_path=row[8],
-            cost_usd=row[9],
-            # speed materialized into its own column (#181); reconstruct the
-            # {"speed": …} shape _usage_entry_from_joined already merges, with
-            # zero JSON parsing. `is not None` so an empty-string speed surfaces.
-            usage_extra=({"speed": row[10]} if row[10] is not None else None),
-            # #195: NULL == split unknown; carried through so the pricing
-            # kernel can price the 1h portion at 2x base input.
-            cache_1h_tokens=row[11],
-        )
-        for row in rows
-    ]
+    cursor = conn.execute(sql, params)
+    try:
+        for row in cursor:
+            yield _JoinedClaudeEntry(
+                timestamp=dt.datetime.fromisoformat(row[0]),
+                model=row[1],
+                input_tokens=row[2],
+                output_tokens=row[3],
+                cache_creation_tokens=row[4],
+                cache_read_tokens=row[5],
+                source_path=row[6],
+                session_id=row[7],
+                project_path=row[8],
+                cost_usd=row[9],
+                # speed materialized into its own column (#181); reconstruct
+                # the {"speed": …} shape _usage_entry_from_joined already
+                # merges, with zero JSON parsing. `is not None` so an
+                # empty-string speed surfaces.
+                usage_extra=({"speed": row[10]} if row[10] is not None
+                             else None),
+                # #195: NULL == split unknown; carried through so the pricing
+                # kernel can price the 1h portion at 2x base input.
+                cache_1h_tokens=row[11],
+            )
+    finally:
+        cursor.close()
 
 
 def _direct_parse_claude_session_entries(
@@ -16275,6 +17750,16 @@ class CodexIngestStats:
     # normalization, DB exception).
     files_failed: int = 0
     deferred_reason: "str | None" = None
+    # #1157 spec §3.2: the classifier reason this sync took its rebuild or
+    # replay branch for (None when it took neither); the same read-only
+    # classifier the bulk predicate consults.
+    rebuild_reason: "str | None" = None
+    # #1157 spec §3.2: the exact `ContainerFingerprint` of each compressed
+    # container this sync skipped because its bytes failed to decode (the
+    # walk's skip, or the rebuild preflight's refusal). In memory only: the
+    # dashboard's bulk predicate memoizes them, so an unchanged corrupt
+    # container stops funding a child on every pass.
+    decode_error_containers: list = field(default_factory=list)
     # #341: files whose root auth.json read was torn (mid-rewrite) this cycle.
     # Deferred WITHOUT advancing their cursor so the next sync re-reads and
     # re-stamps rather than guessing an account (spec §1 stable-read protocol).
@@ -16347,6 +17832,22 @@ class CodexIngestStats:
     # The same discovery as ``(logical path, root key)`` pairs, for the
     # no-lag gate (spec §3.2 step 2a); set exactly with ``whole_walk_scope``.
     whole_walk_discovered: "tuple[tuple[str, str], ...] | None" = None
+    # #1157 spec §3.8 rules 3 and 8: a sliced pass's stop and its
+    # committed-work witness. ``slice_stopped`` is set only when the pass
+    # stopped at a slice limit with work left (``slice_stop_cause`` names the
+    # limit: "bytes" or "rss"); a stopped pass also sets ``budget_exhausted``
+    # so no certification predicate reads it as complete. The witness counts
+    # come from committed transactions only.
+    slice_eligible: bool = False
+    slice_stopped: bool = False
+    slice_stop_cause: "str | None" = None
+    slice_decoded_bytes: int = 0
+    slice_peak_rss_bytes: int = 0
+    committed_batches: int = 0
+    committed_units: int = 0
+    committed_cursor_rows: int = 0
+    slice_fence_cleared: bool = False
+    retention_debt_settled: bool = False
     # #1108 V1: ``(K, retired cursor paths)`` read immediately before that
     # discovery began (``codex_retired_cursor_witness``). Without it the
     # resolver never uses the whole-walk scope.
@@ -16509,6 +18010,27 @@ def _load_codex_resume_cursor(conn: sqlite3.Connection) -> "tuple | None":
         return None
 
 
+def _order_codex_targets(files: "list[CodexDiscoveredFile]",
+                         active_transcript_path) -> "list[CodexDiscoveredFile]":
+    """#789 spec 5.8: a budgeted covered (targeted) leg reads the active
+    transcript first, validated against the QUALIFIED target set (never the
+    raw hook payload). Targets the budget does not reach stay outstanding,
+    which replaces the walk's resume cursor for covered runs."""
+    if not active_transcript_path or not files:
+        return files
+    try:
+        candidate = _canonical_codex_path(
+            pathlib.Path(str(active_transcript_path)))
+    except (OSError, ValueError, TypeError):
+        return files
+    for index, item in enumerate(files):
+        if item.physical_path == candidate:
+            if not index:
+                return files
+            return [item] + files[:index] + files[index + 1:]
+    return files
+
+
 def _order_codex_walk(
     files: "list[CodexDiscoveredFile]",
     *,
@@ -16649,6 +18171,12 @@ def _defer_codex_replay_drain(*, short: bool = False) -> str:
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("LAUNCH", entry="_defer_codex_replay_drain")
+    if _codex_maintenance_spawn_deferred():
+        # #862 §1 F2.4(d): dropped, unstamped; the replay debt (its marker,
+        # heal record or pending containers) asks again after the release.
+        return "deferred"
+    if _bulk_capture("replay-drain", {"short": bool(short)}):
+        return "deferred"
     marker = _cctally_core.APP_DIR / CODEX_REPLAY_DRAIN_MARKER_NAME
     try:
         age = time.time() - marker.stat().st_mtime
@@ -16670,13 +18198,16 @@ def _defer_codex_replay_drain(*, short: bool = False) -> str:
         # callers re-run it inline. The marker is not stamped, so the first
         # request after the pass is not throttled by this one.
         return "throttled"
-    try:
-        _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-    except OSError:
-        return "failed"
-    return ("spawned" if _spawn_codex_worker(CODEX_REPLAY_DRAIN_COMMAND)
-            else "failed")
+    with _launch_slot("replay-drain", CODEX_REPLAY_DRAIN_COMMAND) as slot:
+        if slot is None:
+            return "deferred"
+        try:
+            _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except OSError:
+            return "failed"
+        return ("spawned" if _spawn_codex_worker(CODEX_REPLAY_DRAIN_COMMAND)
+                else "failed")
 
 
 def _codex_heal_walk_running() -> bool:
@@ -17092,6 +18623,7 @@ def _sync_codex_cache_locked(
     _heal_transition: bool = False,
     _replay_stage: "str | None" = None,
     _heal_generation: "str | None" = None,
+    snapshot_pin: "_CodexSnapshotPin | None" = None,
 ) -> CodexIngestStats:
     """Read-through delta ingest of ~/.codex/sessions/**/*.jsonl.
 
@@ -17244,6 +18776,9 @@ def _sync_codex_cache_locked(
     # True while the one finalization transaction is open: an exception then
     # keeps its completed steps, as their per-step commits used to.
     finalizing = False
+    # #862 §5.1: the Codex rebuild token this walk's completion insert set
+    # `ready` under, so a withdrawal of that insert reverts it.
+    codex_ready_token: "str | None" = None
     # #981 A2: the hook's read policy pins its snapshot at the exit, after the
     # last commit and before the flocks are released; the scope is the one
     # this call discovered. Hook-only on purpose: the off-hook policy (#1076)
@@ -17326,10 +18861,9 @@ def _sync_codex_cache_locked(
         # directly would leave the next ordinary sync with an empty snapshot,
         # sending every re-read rollout to the live-auth branch and
         # re-attributing historical spend to whoever is authenticated now.
-        replay_pending = conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key=?",
-            (CODEX_REPLAY_FROM_ZERO_KEY,),
-        ).fetchone() is not None
+        # #1157 spec §3.2: read through the classifier's own helper, so the
+        # bulk predicate and this branch read the identical markers.
+        replay_pending, heal_record = _codex_accounting_rebuild_markers(conn)
         if _replay_stage not in (None, "start"):
             raise ValueError(
                 "sync_codex_cache: _replay_stage must be None or 'start'")
@@ -17347,7 +18881,6 @@ def _sync_codex_cache_locked(
         # happened (its start unit committed). Every writer then refills
         # with the persisted D1 set instead of clearing again; only the
         # executor's units refill out of the single walk's order.
-        heal_record = load_codex_heal_record(conn)
         replay_record = (heal_record if heal_record is not None
                          and heal_record.get("mode") == "replay" else None)
         replay_active = replay_pending or replay_record is not None
@@ -17380,17 +18913,10 @@ def _sync_codex_cache_locked(
         # replay, refilled with and retired like any other.
         replay_reclear = _codex_replay_reclear_due(replay_record,
                                                    replay_pending)
-        replay_payload: "CodexHealPayload | None" = None
-        if replay_record is not None and not replay_record.get("malformed") \
-                and deadline is None and not (targeted and _walk_share is None):
-            replay_payload = (
-                _walk_share.heal_payload(conn, replay_record)
-                if _walk_share is not None
-                else load_codex_heal_payload(conn, replay_record))
-        replay_malformed = replay_record is not None and (
-            bool(replay_record.get("malformed"))
-            or (deadline is None and not (targeted and _walk_share is None)
-                and replay_payload is None))
+        replay_payload, replay_malformed = _codex_replay_payload(
+            conn, replay_record,
+            parse=deadline is None and not (targeted and _walk_share is None),
+            walk_share=_walk_share)
         refill_record = (replay_record if replay_record is not None
                          and not replay_reclear and not replay_malformed
                          else None)
@@ -17454,8 +18980,10 @@ def _sync_codex_cache_locked(
         # caller rebuild still clears (it is its own single walk) and keeps
         # the persisted set in its snapshot (a malformed record declined
         # above, whatever the caller asked).
-        rebuild = rebuild or (replay_pending and (replay_record is None
-                                                  or replay_reclear))
+        stats.rebuild_reason = _codex_accounting_reason(
+            rebuild, replay_pending, heal_record)
+        rebuild = _codex_accounting_clears(rebuild, replay_pending,
+                                           replay_record)
         replay_refill = refill_record is not None and not rebuild
         if _walk_share is not None and deadline is not None:
             raise ValueError(
@@ -17562,49 +19090,14 @@ def _sync_codex_cache_locked(
             # command itself destroy the only retained copy. Discover before
             # the clear and require the same positive root evidence as ordinary
             # pruning whenever real absolute Codex rows already exist.
-            preflight_files = _discover_codex_files_with_roots()
-            preflight_scope = _codex_prune_scope(preflight_files)
+            # #1157 spec §3.2: the bulk predicate runs this same preflight.
+            preflight = _codex_rebuild_preflight(conn, "codex_session_files")
+            preflight_files = preflight.files
+            preflight_scope = preflight.scope
             rebuild_prune_scope = preflight_scope
-            preflight_sources, _preflight_root_keys = (
-                _collect_retained_codex_paths_and_roots(conn)
-            )
-            preflight_roots = _codex_provider_roots()
-            # #983 spec 5.2: a pre-#294 S1 row carries no source_root_key. The
-            # snapshot above skipped its cursor, and the partition would never
-            # check the configured root that holds it, so resolve each one to
-            # its owning root before either guard reads it. A discovered file
-            # joins the D1 snapshot here, before the clear and the walk.
-            if any(root_key is None for _path, root_key in preflight_sources):
-                discovered_by_identity = {
-                    str(item.physical_path): item for item in preflight_files}
-                resolved_sources: list[tuple[str, str | None]] = []
-                for _path, root_key in preflight_sources:
-                    if root_key is None:
-                        root_key, owner_file = _codex_legacy_null_root_owner(
-                            _path, discovered_by_identity, preflight_roots)
-                        if owner_file is not None:
-                            rebuild_known_identities.add(
-                                codex_file_identity(owner_file))
-                    resolved_sources.append((_path, root_key))
-                preflight_sources = resolved_sources
-            preflight_source_root_keys = {
-                root_key
-                for _path, root_key in preflight_sources
-                if root_key is not None
-            }
-            (
-                _safe_sources,
-                refused_sources,
-                _safe_roots,
-                refused_root_keys,
-            ) = _partition_codex_prune_candidates(
-                preflight_scope, preflight_sources, preflight_source_root_keys,
-                # #970 spec 5.6 (A5): a positively present container is never
-                # refused because its dated directory is missing.
-                refusal=lambda p, k: _codex_witnessed_refusal(
-                    preflight_scope, p, k, roots=preflight_roots, conn=conn,
-                    table="codex_session_files"),
-            )
+            rebuild_known_identities |= preflight.owner_identities
+            refused_sources = preflight.refused_sources
+            refused_root_keys = preflight.refused_root_keys
             if refused_sources or refused_root_keys:
                 _codex_prune_refusal_record(
                     conn,
@@ -17620,7 +19113,8 @@ def _sync_codex_cache_locked(
                     path for path, _root in refused_sources
                 })
                 return stats
-            refusal = _codex_compressed_rebuild_refusal(preflight_files)
+            refusal = _codex_compressed_rebuild_refusal(
+                preflight_files, decode_errors=stats.decode_error_containers)
             if refusal is not None:
                 stats.rebuild_refused = refusal
                 stats.files_total = len(preflight_files)
@@ -17869,8 +19363,9 @@ def _sync_codex_cache_locked(
                     except sqlite3.Error:
                         whole_walk_witness = None
                     whole_walk_observed_at = time.monotonic()
-                    files = _discover_codex_files_with_roots(
-                        skipped=discovery_skips)
+                    with _paced_discovery(conn):
+                        files = _discover_codex_files_with_roots(
+                            skipped=discovery_skips)
                     stats.archive_unmapped = discovery_skips.get(
                         ARCHIVE_UNMAPPED_SKIP_KEY, 0)
                 stats.files_total = len(files)
@@ -18002,14 +19497,14 @@ def _sync_codex_cache_locked(
         else:
             existing = {
                 row[0]: tuple(row[1:])
-                for row in conn.execute(
+                for row in _counted_cursor_rows("codex_session_files", conn.execute(
                     "SELECT path, size_bytes, mtime_ns, last_byte_offset, "
                     "last_session_id, last_model, last_total_tokens, source_root_key, "
                     "last_native_thread_id, last_root_thread_id, last_parent_thread_id, "
                     "last_conversation_key, last_turn_id, ingest_complete, "
                     "device_id, inode," + _CODEX_CONTAINER_SELECT + ",container_resume_strikes "
                     "FROM codex_session_files"
-                )
+                ))
             }
 
         # §5.1 whole-call read-only shrink/requalification preflight. Because
@@ -18051,6 +19546,8 @@ def _sync_codex_cache_locked(
         # the targeted live-tail path are byte-identical to before.
         walk = files
         active_physical: "pathlib.Path | None" = None
+        if deadline is not None and targeted:
+            walk = _order_codex_targets(files, active_transcript_path)
         if deadline is not None and not targeted:
             if active_transcript_path:
                 # Validate against the DISCOVERED set rather than trusting the
@@ -18415,6 +19912,10 @@ def _sync_codex_cache_locked(
         # the loop stays flat, mirroring sync_cache's walk seam.
         _p_walk = _perf.phase("walk")
         _p_walk.__enter__()
+        evidence_refresh: "list[tuple[int, int, str]]" = []   # #789 5.6
+        codex_evidence = _codex_source_evidence(
+            conn, "codex_session_files",
+            [str(item.source_path) for item in files] if targeted else None)
         pending_marks: list[tuple[str, str, str]] = []
         location_marks: "list[tuple[str, _rc.SelectedContainer, _AcceptedContainer]]" = []
         strike_marks: list[tuple[str, int]] = []
@@ -18519,6 +20020,8 @@ def _sync_codex_cache_locked(
                 continue
             if container_decision.action == "skip":
                 reason = container_decision.reason
+                if container_decision.bytes_failed:
+                    stats.decode_error_containers.append(_fp)
                 hold = _codex_walk_hold(selected, reason)
                 if prev is not None or hold in _barrier.SUSPENSION_HOLDS:
                     barrier_holds.append((path_str, discovered.source_root_key,
@@ -18582,6 +20085,21 @@ def _sync_codex_cache_locked(
                 # both fall through to the size comparison below.
                 replaced = _ingest_frontier.source_identity_replaced(
                     prev_device, prev_inode, st.st_dev, st.st_ino)
+                # #789 spec 5.6: on a plain rollout whose evidence differs,
+                # an anchor mismatch is a replacement too; equal anchors leave
+                # every pending obligation to the branches below.
+                anchor_verdict = "same"
+                if (not replaced and selected.kind == _rc.PLAIN
+                        and prev_offset is not None):
+                    anchor_verdict = codex_plain_incarnation(
+                        str(selected.path), codex_evidence.get(path_str),
+                        size=size, mtime_ns=st.st_mtime_ns,
+                        ctime_ns=(_codex_ctime(selected.path, st)
+                                  if size == prev_size else None),
+                        inode=st.st_ino,
+                        prev_size=prev_size, prev_mtime_ns=prev[1],
+                        prev_inode=prev_inode, prev_offset=int(prev_offset))
+                    replaced = anchor_verdict == "replaced"
                 # public #5 spec §4. `ingest_complete` is 1 for every row a
                 # pre-budget binary wrote and for every file read to its stored
                 # target, so this branch is unreachable until a budgeted stop
@@ -18664,6 +20182,14 @@ def _sync_codex_cache_locked(
                     and size == prev_size
                 ):
                     stats.files_skipped_unchanged += 1
+                    ev = codex_evidence.get(path_str)
+                    cur_ctime = (None if ev is None
+                                 else _codex_ctime(selected.path, st))
+                    if cur_ctime is not None and (
+                            ev[0] != cur_ctime or prev[1] != st.st_mtime_ns):
+                        # A metadata-only change: refresh the evidence.
+                        evidence_refresh.append(
+                            (st.st_mtime_ns, cur_ctime, path_str))
                     if heal_census is not None:
                         heal_unchanged.add(path_str)
                     continue
@@ -19165,7 +20691,7 @@ def _sync_codex_cache_locked(
                         yielded_count += 1
                     final_offset = fh.tell()
                     if (selected.kind == _rc.ZSTD
-                            and _rc.fingerprint_of(selected.path, selected.kind) != _fp):
+                            and _codex_container_moved(selected, _fp)):
                         raise _rc.ContainerError("unstable-stat")
                     # A prefix seek can finish its final chunk after the
                     # deadline without raising. Count that ordinary budget
@@ -19435,6 +20961,7 @@ def _sync_codex_cache_locked(
                         container=container_acceptance,
                         barrier=barrier_read,
                         thread_guard=heal_population,
+                        source_ctime_ns=_codex_ctime(selected.path, st),
                     ),
                     merges=anchor_resolver.take_pending_merges(),
                     reset_counted=bool(truncated or requalified),
@@ -19510,6 +21037,7 @@ def _sync_codex_cache_locked(
                         container=container_acceptance,
                         barrier=barrier_read,
                         thread_guard=heal_population,
+                        source_ctime_ns=_codex_ctime(selected.path, st),
                     )
                 except sqlite3.DatabaseError as exc:
                     conn.rollback()
@@ -19574,6 +21102,12 @@ def _sync_codex_cache_locked(
             for path, adopted, snap in location_marks:
                 _adopt_codex_container_location(
                     conn, "codex_session_files", path, adopted, snap)
+            if not w11:
+                conn.commit()
+        if evidence_refresh:
+            conn.executemany(
+                "UPDATE codex_session_files SET mtime_ns=?, source_ctime_ns=? "
+                "WHERE path=?", evidence_refresh)
             if not w11:
                 conn.commit()
         if strike_marks:
@@ -20074,11 +21608,23 @@ def _sync_codex_cache_locked(
         if not targeted:
             with _codex_finalization_stage(conn):
                 if stats.full_walk_complete:
+                    # #862 §5.1: the completion trigger sets Codex `ready`
+                    # when this insert is real; remember the token when it is
+                    # THIS walk's insert that did so, so a withdrawal of the
+                    # key on a later exception reverts the readiness too.
+                    _codex_before = _cctally_db_sib.accounting_provider_readiness(
+                        conn, "codex")
                     conn.execute(
                         "INSERT OR IGNORE INTO cache_meta(key,value) "
                         "VALUES(?, '1')",
                         (_ingest_frontier.CODEX_FULL_WALK_COMPLETE_KEY,),
                     )
+                    if _codex_before is not None and _codex_before[0] == "rebuilding":
+                        _codex_after = (
+                            _cctally_db_sib.accounting_provider_readiness(
+                                conn, "codex"))
+                        if _codex_after is not None and _codex_after[0] == "ready":
+                            codex_ready_token = _codex_after[1]
                 else:
                     conn.execute(
                         "DELETE FROM cache_meta WHERE key=?",
@@ -20180,8 +21726,14 @@ def _sync_codex_cache_locked(
             except sqlite3.DatabaseError:
                 pass
         if walk_marker_owed:
+            # #862 §5.1: when this walk's own insert set Codex `ready` and the
+            # finalization just committed it, the withdrawal reverts Codex to
+            # `rebuilding` under the same token in its own transaction.
             _withdraw_cache_meta_marker(
-                conn, _ingest_frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+                conn, _ingest_frontier.CODEX_FULL_WALK_COMPLETE_KEY,
+                also=(None if codex_ready_token is None else (
+                    lambda c: _cctally_db_sib.accounting_revert_readiness(
+                        c, "codex", codex_ready_token))))
         try:
             if held_writer_flocks:
                 # #901 §5.3c (W9): the end of a cache sync is a boundary.
@@ -20201,8 +21753,19 @@ def _sync_codex_cache_locked(
                         # anything else proved nothing and propagates.
                         read_policy.invalidate("cache_unavailable")
                         raise
+                if snapshot_pin is not None and not raised:
+                    # `codex weekly --current-window`: a PASSIVE pin beside
+                    # the hook's, at the same instant (every write committed,
+                    # both writer flocks held). It installs no read policy,
+                    # so the post-unlock reconcile below keeps the off-hook
+                    # defer-only behaviour of any ordinary sync (#1076 D2).
+                    snapshot_pin.pin(
+                        db_path=_cctally_core.CACHE_DB_PATH, stats=stats,
+                        scope=rebuild_prune_scope or ordinary_prune_scope)
             if read_policy is not None and raised:
                 read_policy.invalidate("cache_unavailable")
+            if snapshot_pin is not None and raised:
+                snapshot_pin.discard()
             if share_bound and not raised:
                 # #982 spec 4.2: after this unit's last commit, before its
                 # locks are released: the next unit reuses the memo only if
@@ -20243,8 +21806,14 @@ def _sync_codex_cache_locked(
 
 
 def sync_codex_cache(conn: sqlite3.Connection, *, maintenance: str = "defer",
+                     snapshot_pin: "_CodexSnapshotPin | None" = None,
                      **kwargs) -> CodexIngestStats:
     """Codex accounting ingest; see ``_sync_codex_cache_locked``.
+
+    ``snapshot_pin`` (``codex weekly --current-window``) receives a read
+    snapshot of exactly the generation this call committed, pinned under the
+    writer flocks; it is discarded when the locked sync raises. It installs no
+    Codex read policy, so the sync and its reconcile behave as without it.
 
     #968 spec 5.7/5.5: maintenance the walk planned (prune debt, container
     verification, deferred resets) is requested AFTER every lock is released.
@@ -20260,8 +21829,12 @@ def sync_codex_cache(conn: sqlite3.Connection, *, maintenance: str = "defer",
     _refuse_codex_sync_under_off_hook_policy()
     if kwargs.get("budget_seconds") is None:
         _ensure_quota_index_before_producer_locks()
-    stats = _sync_codex_cache_locked(conn, **kwargs)
+    stats = _sync_codex_cache_locked(conn, snapshot_pin=snapshot_pin, **kwargs)
     request = _cctally_core.current_request_ingest("sync_codex_cache")
+    if request is None and not stats.lock_contended:
+        # #862 §5.1: bounded feed pruning without a dashboard (its own
+        # transactions; pruning needs no writer flock).
+        _prune_accounting_feed(conn, "codex")
     if maintenance == "defer":
         for command in stats.drain_requested:
             _request_codex_drain_worker(command)
@@ -20311,6 +21884,13 @@ def _request_codex_drain_worker(command: str) -> str:
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("LAUNCH", entry="_request_codex_drain_worker")
     if command == CODEX_PRUNE_DRAIN_COMMAND:
+        # #862 §1 F2.4(d): dropped, unstamped, while a dashboard's first
+        # build runs; the prune debt asks again after the release (the other
+        # two commands defer in their own requesters).
+        if _codex_maintenance_spawn_deferred():
+            return "deferred"
+        if _bulk_capture("prune-drain"):
+            return "deferred"
         marker_name = CODEX_PRUNE_DRAIN_MARKER_NAME
         throttle = CODEX_PRUNE_DRAIN_SPAWN_THROTTLE_SECONDS
     elif command == CODEX_INVENTORY_BOOTSTRAP_COMMAND:
@@ -20326,12 +21906,110 @@ def _request_codex_drain_worker(command: str) -> str:
         age = None
     if age is not None and 0 <= age < throttle:
         return "throttled"
+    with _launch_slot("prune-drain", command) as slot:
+        if slot is None:
+            return "deferred"
+        try:
+            _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except OSError:
+            return "failed"
+        return "spawned" if _spawn_codex_worker(command) else "failed"
+
+
+def request_codex_prune_drain_in_order(
+        conn: "sqlite3.Connection | None" = None) -> str:
+    """Request the prune drain in an order that lets its settlement run
+    (#862 §1 F2.4(d), FIX14 item 1; M-FULL3 finding (a), M-FULL5 finding B).
+
+    A drain started while the retained-identity inventory is pending
+    reaches its settlement before the bootstrap is ready and declines it
+    (``inventory_pending``), so every requester that is not the walk asks
+    through here: while the inventory is pending it requests the inventory
+    bootstrap and no drain; once the inventory is ready it requests the
+    drain. A readiness read that fails requests the drain. ``conn`` is a
+    cache connection when the caller holds one; otherwise a read-only
+    snapshot of cache.db is opened for the read. The walk (``sync_codex_cache``
+    requesting both together) is unchanged. Returns the request's outcome."""
+    if _bulk_capture("prune-drain", {"inOrder": True}):
+        # #1157 §3.3: the parent re-runs this ordering against its own state.
+        return "deferred"
+    try:
+        if conn is None:
+            probe = _hook_snapshot_connect(_cctally_core.CACHE_DB_PATH)
+            try:
+                ready = codex_identity_inventory_ready(probe)
+            finally:
+                probe.close()
+        else:
+            ready = codex_identity_inventory_ready(conn)
+    except (sqlite3.Error, OSError):
+        ready = True
+    return _request_codex_drain_worker(
+        CODEX_PRUNE_DRAIN_COMMAND if ready
+        else CODEX_INVENTORY_BOOTSTRAP_COMMAND)
+
+
+#: #862 §1 F2.4(d), FIX14 item 1: present while the prune drain's quota
+#: settlement is owed. A settlement declined for a transient reason (the
+#: inventory, replay or epoch not ready, the cache or roots unreadable, the
+#: lifecycle locks busy, an error) writes it, and a settlement that ran or
+#: declined for a terminal reason (``no_roots``, ``hooks_disabled``)
+#: removes it. A file in ``APP_DIR``, like the spawn throttle markers: the
+#: drain writes it with no cache transaction open and the dashboard's tick
+#: reads it with one ``stat``.
+CODEX_QUOTA_SETTLEMENT_OWED_NAME = "codex-quota-settlement.owed"
+#: The settlement tokens that leave it owed (`_settlement_token`; the
+#: pre-core declines of `_settle_codex_quota_after_prune`). ``contended`` is
+#: the reconcile's own decline when its ingest lock was refused: nothing was
+#: applied, so the settlement is still owed. ``deferred_verify`` handed the
+#: over-limit range to the verify, which runs only when this drain ends
+#: (F2.4(e); about 100 s later at full size, M-FULL6), so the record stays
+#: until the verify's successful whole-history pass clears it
+#: (`_cmd_codex_quota_verify_pass`).
+_CODEX_SETTLEMENT_OWED_TOKENS = frozenset(
+    {"not_ready", "unavailable", "locks_busy", "error", "contended",
+     "deferred_verify"})
+
+
+def codex_quota_settlement_owed() -> bool:
+    """Whether a prune drain's quota settlement is owed (FIX14 item 1)."""
+    try:
+        return (_cctally_core.APP_DIR
+                / CODEX_QUOTA_SETTLEMENT_OWED_NAME).exists()
+    except OSError:
+        return False
+
+
+def _record_codex_quota_settlement(report: "SettlementReport") -> None:
+    """Write or clear the owed record after a settlement attempt. Best
+    effort: a record that cannot be written costs the re-derivation, never
+    the drain's committed work."""
+    if report.token in _CODEX_SETTLEMENT_OWED_TOKENS:
+        _write_codex_quota_settlement_owed(
+            f"{report.token} {report.reason or ''}")
+    else:
+        _clear_codex_quota_settlement_owed()
+
+
+def _write_codex_quota_settlement_owed(note: str) -> None:
+    """Write the owed record atomically (best effort, as above)."""
+    marker = _cctally_core.APP_DIR / CODEX_QUOTA_SETTLEMENT_OWED_NAME
     try:
         _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-    except OSError:
-        return "failed"
-    return "spawned" if _spawn_codex_worker(command) else "failed"
+        tmp = marker.with_name(f".{marker.name}.{os.getpid()}")
+        tmp.write_text(f"{note}\n")
+        os.replace(tmp, marker)
+    except OSError as exc:
+        eprint(f"[codex-cache] settlement owed record not updated: {exc}")
+
+
+def _clear_codex_quota_settlement_owed() -> None:
+    try:
+        (_cctally_core.APP_DIR / CODEX_QUOTA_SETTLEMENT_OWED_NAME).unlink(
+            missing_ok=True)
+    except OSError as exc:
+        eprint(f"[codex-cache] settlement owed record not updated: {exc}")
 
 
 _CODEX_ACCOUNT_WEEK = dt.timedelta(
@@ -23150,7 +24828,11 @@ def iter_codex_entries(
     rules are unchanged.
     """
     if root_scope is None and current_roots_only:
-        root_scope = _codex_prune_scope(_discover_codex_files_with_roots())
+        # #789 spec 5.8/5.11: read-side scope discovery, counted apart from
+        # ingest walks (``scope_enumerations``).
+        with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+            files = _discover_codex_files_with_roots()
+        root_scope = _codex_prune_scope(files)
     start_iso = range_start.astimezone(dt.timezone.utc).isoformat()
     end_iso = range_end.astimezone(dt.timezone.utc).isoformat()
     root_column = (
@@ -23445,6 +25127,57 @@ def _active_hook_codex_read_policy() -> "_HookCodexReadPolicy | None":
     return policy if isinstance(policy, _HookCodexReadPolicy) else None
 
 
+class _CodexSnapshotPin:
+    """A passive read snapshot of one ordinary Codex sync's generation.
+
+    ``codex weekly --current-window`` passes one to ``sync_codex_cache``,
+    whose exit pins it exactly where it pins the hook policy's snapshot:
+    after the last commit, while both cache writer flocks are held, so no
+    other writer commits between the sync and the read mark. Unlike the hook
+    policy it is never installed in the Codex read-policy ``ContextVar``, so
+    it changes nothing the sync or its post-unlock reconcile does.
+    ``snapshot`` stays ``None`` when the sync was contended (no flocks, no
+    pin) or the snapshot could not open. The owner discards it on every exit
+    path, and before re-raising any failure, so a recovery never waits on a
+    handle the command itself still holds."""
+
+    def __init__(self) -> None:
+        self.snapshot: "sqlite3.Connection | None" = None
+        self.scope: "_CodexPruneScope | None" = None
+
+    def pin(self, *, db_path, stats: "CodexIngestStats",
+            scope: "_CodexPruneScope | None") -> None:
+        """Pin the snapshot (a re-run replaces an earlier pin); SQLite and
+        OS errors leave ``snapshot`` as ``None``."""
+        del stats  # the caller certifies with the sync's own stats
+        self.discard()
+        snapshot = None
+        try:
+            snapshot = _hook_snapshot_connect(db_path)
+            snapshot.execute("BEGIN")
+            # Establishes the WAL read mark while the flocks exclude writers.
+            snapshot.execute("SELECT key FROM cache_meta LIMIT 1").fetchall()
+        except (sqlite3.Error, OSError):
+            if snapshot is not None:
+                try:
+                    snapshot.close()
+                except sqlite3.Error:
+                    pass
+            return
+        self.snapshot = snapshot
+        self.scope = scope
+
+    def discard(self) -> None:
+        """Close any pinned snapshot."""
+        snapshot, self.snapshot = self.snapshot, None
+        self.scope = None
+        if snapshot is not None:
+            try:
+                snapshot.close()
+            except sqlite3.Error:
+                pass
+
+
 def _hook_snapshot_connect(db_path) -> sqlite3.Connection:
     """A ``mode=ro`` connection (no ``immutable``: committed WAL frames stay
     visible) in autocommit mode, so the caller's explicit ``BEGIN`` is the
@@ -23455,13 +25188,18 @@ def _hook_snapshot_connect(db_path) -> sqlite3.Connection:
 
 def _hook_codex_vendor_ineligibility(
     snapshot: sqlite3.Connection, stats: "CodexIngestStats",
-    scope: "_CodexPruneScope | None",
+    scope: "_CodexPruneScope | None", *, allow_prune_debt: bool = False,
 ) -> "str | None":
     """The first reason vendor-wide spend is not final on ``snapshot`` (A3).
 
     Vendor-wide spend needs a certified walk and nothing pending: adoption and
     attribution reconciliation move ``account_key`` but never a row's cost or
-    timestamp, so finalization debt does not make it partial."""
+    timestamp, so finalization debt does not make it partial.
+
+    ``allow_prune_debt`` (``codex weekly --current-window``) skips only the
+    prune-debt check: pending debt is relocation or deletion cleanup of rows
+    that are still retained, and a root-scoped read counts them as every
+    Codex report does until the drain runs. The hook keeps the default."""
     if stats.deferred_reason is not None:
         if stats.deferred_reason in ("replay_pending", "inventory_pending"):
             return stats.deferred_reason
@@ -23476,7 +25214,8 @@ def _hook_codex_vendor_ineligibility(
             or stats.barrier_keys_deferred
             or stats.rebuild_refused is not None):
         return "ingest_incomplete"
-    if snapshot.execute("SELECT 1 FROM codex_prune_debt LIMIT 1").fetchone():
+    if not allow_prune_debt and snapshot.execute(
+            "SELECT 1 FROM codex_prune_debt LIMIT 1").fetchone():
         return "prune_debt"
     if snapshot.execute(
             "SELECT 1 FROM cache_meta WHERE key=?",
@@ -23535,7 +25274,10 @@ def get_codex_entries(
             # restarts on a fresh family (reassigning `conn`, closed in finally).
             stats, conn = _run_cache_operation_with_recovery(
                 conn,
-                lambda active_conn: sync_codex_cache(active_conn),
+                lambda active_conn: discovery_sync(
+                    active_conn, "codex", "accounting", role="one_shot",
+                    sync_fn=lambda conn, **kw: sync_codex_cache(
+                        conn, **kw)).stats,
                 origin="codex.entries.sync",
             )
             if stats.lock_contended:
@@ -23632,6 +25374,7 @@ def _sum_codex_cost_for_range(
     return total
 
 
+@_consume_aware
 def get_entries(
     range_start: dt.datetime,
     range_end: dt.datetime,
@@ -23639,6 +25382,7 @@ def get_entries(
     project: str | None = None,
     skip_sync: bool = False,
     account_key: "str | None" = None,
+    consume: "Callable[[Iterable[UsageEntry]], Any] | None" = None,
 ) -> list[UsageEntry]:
     """Cache-first entry fetch with transparent fallback. Every JSONL-consuming
     command should use this instead of talking to open_cache_db directly.
@@ -23652,6 +25396,10 @@ def get_entries(
     direct-JSONL fallback: historical JSONL lines carry no identity, so an
     account-scoped read that has to fall back is an unattributable degrade — the
     ``--account`` CLI surface fails closed (exit 3) before it reaches here.
+
+    ``consume`` (#1157 §3.1, internal): as in ``get_claude_session_entries``,
+    fold the entries through this reducer inside the read's query session and
+    return its value; a fallback list goes through it once.
     """
     try:
         conn = open_cache_db()
@@ -23661,7 +25409,8 @@ def get_entries(
         _guard_account_attribution(account_key, "cache open failed")
         eprint(f"[cache] unavailable ({_cctally_core.store_refusal_text(exc)}); "
                "falling back to direct JSONL parse")
-        return _collect_entries_direct(range_start, range_end, project=project)
+        return _reduce_entry_list(consume, _collect_entries_direct(
+            range_start, range_end, project=project))
     # Close the cache connection on every return path (#341 P2-CQ2 hygiene): the
     # prior code opened it and returned `iter_entries(conn, …)` — a materialized
     # list — without ever closing, leaking a connection per call (ResourceWarning
@@ -23672,7 +25421,9 @@ def get_entries(
         if not skip_sync:
             stats, conn = _run_cache_operation_with_recovery(
                 conn,
-                lambda active_conn: sync_cache(active_conn),
+                lambda active_conn: discovery_sync(
+                    active_conn, "claude", "accounting", role="one_shot",
+                    sync_fn=lambda conn, **kw: sync_cache(conn, **kw)).stats,
                 origin="claude.entries.sync",
             )
             if stats.lock_contended:
@@ -23691,16 +25442,26 @@ def get_entries(
                     "[cache] concurrent ingest in progress; "
                     "falling back to direct JSONL parse for correctness"
                 )
-                return _collect_entries_direct(range_start, range_end, project=project)
+                return _reduce_entry_list(consume, _collect_entries_direct(
+                    range_start, range_end, project=project))
     finally:
         conn.close()
+    if consume is None:
+        def read(q):
+            return iter_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key)
+    else:
+        def read(q):
+            return _fold_entry_stream(_iter_usage_entries(
+                q, range_start, range_end, project=project,
+                account_key=account_key), consume)
     return _facade_session_read(
-        lambda q: iter_entries(
-            q, range_start, range_end, project=project,
-            account_key=account_key),
+        read,
         account_key=account_key,
-        fallback=lambda: _collect_entries_direct(
-            range_start, range_end, project=project))
+        fallback=lambda: _reduce_entry_list(consume, _collect_entries_direct(
+            range_start, range_end, project=project)))
+
 
 
 def _harden_cache_sidecars() -> None:
@@ -23715,7 +25476,10 @@ def _harden_cache_sidecars() -> None:
     base = str(_cctally_core.CACHE_DB_PATH)
     for path in (base, base + "-wal", base + "-shm"):
         try:
-            if os.path.exists(path):
+            # #862 I8h: only a mode that differs is re-applied (#901 W2 (a)'s
+            # rule): an unchanged chmod still rewrites the inode change time.
+            present, private = _path_mode_state(path, 0o600)
+            if present and not private:
                 os.chmod(path, 0o600)
         except OSError as exc:
             eprint(f"[cache] could not chmod {path} 0600 ({exc}); continuing")
@@ -23834,6 +25598,10 @@ def _cache_open_guarded() -> sqlite3.Connection:
                     raise sqlite3.DatabaseError(
                         f"cache.db maintenance is in progress ({reason})"
                     )
+                # #1157: a bulk child never reclaims or resumes.
+                _cctally_core.refuse_recovery(
+                    "cache", "a stale marker" if marker_cause
+                    else "a pending quarantine")
                 # Drop shared before taking exclusive so two stale-marker
                 # reclaimers cannot deadlock while upgrading. Recheck under
                 # exclusive: a live owner may have replaced the stale marker.
@@ -24070,6 +25838,10 @@ def _recover_corrupt_cache(
     _cctally_core.require_capability("MAINTENANCE", entry="_recover_corrupt_cache")
     if not _cctally_db_sib._is_sqlite_corruption_error(exc):
         return False
+    if _cctally_core.RECOVERY_DISABLED:
+        # #1157: a bulk child declines; the original corruption error
+        # reaches its parent, whose own plan recovers.
+        return False
     if not origin.strip():
         raise ValueError("cache recovery origin must be non-empty")
 
@@ -24255,6 +26027,10 @@ def _run_cache_plan_with_recovery(
         try:
             results: list[Any] = []
             for operation, origin in zip(operations, origins):
+                # #862 Task B: between two legs no writer flock is held (each
+                # leg takes its own), so an owner's CPU pacer may pause.
+                if _lib_cpu_pacer.outside_transaction(active):
+                    _lib_cpu_pacer.pace()
                 results.append(operation(active))
             return tuple(results), active
         except sqlite3.DatabaseError as exc:
@@ -24443,6 +26219,7 @@ def open_cache_db() -> sqlite3.Connection:
             ):
                 conn.execute("DELETE FROM codex_session_entries")
                 conn.execute("DELETE FROM codex_session_files")
+                _ingest_frontier.rotate_population(conn, "codex")
                 conn.commit()
                 eprint("[cache] migrated codex cache — re-ingesting")
             _cctally_db_sib._run_pending_cache_migrations_under_writer_lock(conn)
@@ -24771,6 +26548,8 @@ def _conversations_open_guarded(
                         "conversations.db maintenance is in progress "
                         f"({reason})"
                     )
+                # #1157: a bulk child never reclaims or resumes.
+                _cctally_core.refuse_recovery("conversations", reason)
                 # AD7: an exclusive-upgrade expiry, whether the captured
                 # cause was a marker or a pending quarantine only, reports
                 # that this attempt could not reclaim the recovery state.
@@ -24876,7 +26655,11 @@ def _harden_conversation_sidecars() -> None:
     base = str(_cctally_core.CONVERSATIONS_DB_PATH)
     for path in (base, base + "-wal", base + "-shm"):
         try:
-            if os.path.exists(path):
+            # #862 I8h: only a mode that differs is re-applied (#901 W2 (a)'s
+            # rule): an unchanged chmod still rewrites the inode change time,
+            # and the conversation pass opens this store every 5 s.
+            present, private = _path_mode_state(path, 0o600)
+            if present and not private:
                 os.chmod(path, 0o600)
         except OSError as exc:
             eprint(
@@ -24909,15 +26692,23 @@ def _open_conversations_db_unlocked(
     rebuild serves ``normalization_pending`` for Codex conversation reads until
     a mode allowed to do work runs.
     """
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    # #862 I8h: one stat decides, as in the cache opener (#901 W2 (a)), so a
+    # steady open neither re-creates the directory nor re-applies its mode.
+    app_dir_present, app_dir_private = _path_mode_state(
+        _cctally_core.APP_DIR, 0o700, directory=True,
+    )
+    if not app_dir_present:
+        _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
     chmod_error = None
-    try:
-        os.chmod(_cctally_core.APP_DIR, 0o700)
-    except OSError as exc:
-        chmod_error = exc
-        eprint(
-            f"[conversations] could not chmod data dir 0700 ({exc}); continuing"
-        )
+    if not app_dir_private:
+        try:
+            os.chmod(_cctally_core.APP_DIR, 0o700)
+        except OSError as exc:
+            chmod_error = exc
+            eprint(
+                f"[conversations] could not chmod data dir 0700 ({exc}); "
+                "continuing"
+            )
     # AD20: record (or retire) the access record when the mode did not take,
     # under `ensure_dirs()`'s rule for a chmod that raised (revision 20).
     _cctally_core._record_data_dir_access_after_chmod(chmod_error)
@@ -24959,6 +26750,26 @@ def _open_conversations_db_unlocked(
         raise
 
 
+def _cache_attach_needs_owner_open() -> bool:
+    """Whether the conversations opener's read-only cache attach needs the
+    owner ``open_cache_db()`` first: True unless an authority is established
+    and `full_open_branch_capability` classifies cache.db as the current
+    ``WRITE`` steady state (present, at head, no repair marker or pending
+    quarantine). In that state the owner open only re-validated a store the
+    refresh owner opens every tick (#862 Task B: about 13 ms of each
+    full-size caught-up conversation pass); the attach reads it read-only
+    either way."""
+    cache_path = pathlib.Path(_cctally_core.CACHE_DB_PATH)
+    branch = _cctally_core.full_open_branch_capability(
+        "cache", cache_path, head=len(_CACHE_MIGRATIONS),
+        recovery_paths=lambda: (
+            _cctally_db_sib._repair_marker_path(cache_path),
+            _cctally_db_sib._quarantine_pending_path(cache_path),
+        ),
+    )
+    return branch != "WRITE"
+
+
 def _prepare_conversations_connection(
     conn: sqlite3.Connection, path: pathlib.Path, *, attach_cache: bool,
     run_derivations: "bool | None",
@@ -24966,7 +26777,9 @@ def _prepare_conversations_connection(
     """The policy, schema, migration and attach steps of
     ``_open_conversations_db_unlocked`` on its freshly connected ``conn``."""
     try:
-        os.chmod(path, 0o600)
+        # #862 I8h: only a mode that differs is re-applied (#901 W2 (a)).
+        if not _path_mode_state(path, 0o600)[1]:
+            os.chmod(path, 0o600)
     except OSError as exc:
         eprint(
             f"[conversations] could not chmod conversations.db 0600 ({exc}); continuing"
@@ -25035,11 +26848,30 @@ def _prepare_conversations_connection(
     if attach_cache:
         # Ensure the compact schema exists before opening it read-only.  This
         # call has no dependency on conversations.db (pinned by the split RED
-        # test), so the direction remains one-way.
-        cache = open_cache_db()
-        cache.close()
+        # test), so the direction remains one-way. #862 Task B: only when
+        # the effect-free classification finds owner work for that open (an
+        # absent or non-current store, a recovery artifact, an unreadable
+        # header, or no established authority); a current store is attached
+        # as it is, as the open-then-close always left it.
+        owner_opened = _cache_attach_needs_owner_open()
+        if owner_opened:
+            cache = open_cache_db()
+            cache.close()
         cache_uri = _cctally_core.CACHE_DB_PATH.resolve().as_uri() + "?mode=ro"
         conn.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
+        # The classifier's immutable header probe reads no WAL, so a
+        # user_version another connection committed into the WAL (a newer
+        # binary's migration, a trim not yet checkpointed) still reads as
+        # the head. The attached schema reads the WAL: when it disagrees,
+        # the store is not the current WRITE state after all, and the owner
+        # open runs before the store is attached again (I8m).
+        if not owner_opened and int(conn.execute(
+                "PRAGMA cache_db.user_version").fetchone()[0]) != len(
+                    _CACHE_MIGRATIONS):
+            conn.execute("DETACH DATABASE cache_db")
+            cache = open_cache_db()
+            cache.close()
+            conn.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
         _install_codex_last_good_views(conn)
         if _conversation_derivations_enabled(run_derivations):
             _import_legacy_conversation_rows(conn)
@@ -26568,6 +28400,8 @@ def _recover_corrupt_conversations(
     """Confirm, preserve, and quarantine a corrupt transcript family once."""
     if not _cctally_db_sib._is_sqlite_corruption_error(exc):
         return False
+    if _cctally_core.RECOVERY_DISABLED:
+        return False  # #1157: a bulk child declines; its parent recovers
     if not origin.strip():
         raise ValueError("conversation recovery origin must be non-empty")
     selected = _normalize_conversation_providers(providers)
@@ -27041,8 +28875,12 @@ def _codex_retained_contract_replay_ready(conn: sqlite3.Connection) -> bool:
     Plain-only stores retain their existing retained-event upgrade behavior.
     """
     try:
-        compressed = [selected for selected in _iter_codex_logical_containers(
-            _codex_home_locations()) if selected.kind == _rc.ZSTD]
+        # #789 fix round 1 (spec 5.8/5.11): a read-side readiness census,
+        # counted apart from walks.
+        with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
+            compressed = [
+                selected for selected in _iter_codex_logical_containers(
+                    _codex_home_locations()) if selected.kind == _rc.ZSTD]
         if not compressed:
             return True
         status_row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
@@ -27240,15 +29078,10 @@ def _prepare_claude_conversation_maintenance(
         )
         conn.commit()
 
+    placeholders = ",".join("?" for _ in CLAUDE_FROM_ZERO_FLAGS)
     reingest = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key IN ("
-        "'conversation_reingest_pending',"
-        "'conversation_source_tool_use_reingest_pending',"
-        "'conversation_reingest_enrichment_pending',"
-        "'conversation_media_reingest_pending',"
-        "'conversation_queued_prompt_reingest_pending',"
-        "'conversation_reingest_nested_agent_pending',"
-        "'conversation_background_mcp_reingest_pending')"
+        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders})",
+        CLAUDE_FROM_ZERO_FLAGS,
     ).fetchone() is not None
     if reingest:
         # Arms the rollup backfill in its own completion commit.
@@ -27839,32 +29672,66 @@ CLAUDE_CONVERSATION_BATCH_BYTES = 32 * 1024 * 1024
 CONVERSATION_SYNC_CACHE_SIZE_KIB = 65536
 
 
-def _set_conversation_sync_cache(conn: sqlite3.Connection) -> "int | None":
+#: #1157 spec §3.6: a bulk conversation child's writer cache, on ``main``
+#: only (the read-only ``cache_db`` attachment keeps its own), with spill
+#: explicitly enabled. Selected only through the explicit ``budget`` argument
+#: the child threads to the sync body; every in-process pass keeps the 64 MiB
+#: setting above.
+BULK_CONVERSATION_CACHE_SIZE_KIB = 32768
+CONVERSATION_SYNC_BUDGETS = (None, "bulk-conversation")
+
+
+def _check_conversation_budget(budget: "str | None") -> None:
+    if budget not in CONVERSATION_SYNC_BUDGETS:
+        raise ValueError(f"unknown conversation sync budget {budget!r}")
+
+
+def _set_conversation_sync_cache(conn: sqlite3.Connection,
+                                 budget: "str | None" = None):
     """Raise the pass's writer cache; return the value to restore (#939 D2).
 
     None when the current value could not be read, so the restore does
     nothing. A failure to set leaves the connection as it was: the cache is an
-    optimization and must never fail a sync."""
+    optimization and must never fail a sync.
+
+    #1157 spec §3.6: ``budget="bulk-conversation"`` (a bulk child) takes
+    `BULK_CONVERSATION_CACHE_SIZE_KIB` with spill enabled instead, and returns
+    ``(cache_size, cache_spill)`` so the restore puts both back exactly."""
     try:
         (previous,) = conn.execute("PRAGMA main.cache_size").fetchone()
     except sqlite3.Error:
         return None
+    bulk = budget == "bulk-conversation"
+    size = (BULK_CONVERSATION_CACHE_SIZE_KIB if bulk
+            else CONVERSATION_SYNC_CACHE_SIZE_KIB)
     try:
-        conn.execute(
-            f"PRAGMA main.cache_size = -{int(CONVERSATION_SYNC_CACHE_SIZE_KIB)}")
+        conn.execute(f"PRAGMA main.cache_size = -{int(size)}")
     except sqlite3.Error:
         pass
-    return int(previous)
+    if not bulk:
+        return int(previous)
+    try:
+        (spill,) = conn.execute("PRAGMA cache_spill").fetchone()
+        conn.execute("PRAGMA cache_spill = ON")
+    except sqlite3.Error:
+        spill = None
+    return (int(previous), spill)
 
 
 def _restore_conversation_sync_cache(
-    conn: sqlite3.Connection, previous: "int | None",
+    conn: sqlite3.Connection, previous,
 ) -> None:
-    """Put back the cache size the pass found (#939 D2)."""
+    """Put back the cache size (and, after a bulk pass, the spill setting)
+    the pass found (#939 D2, #1157 spec §3.6)."""
     if previous is None:
         return
+    spill = None
+    if isinstance(previous, tuple):
+        previous, spill = previous
     try:
         conn.execute(f"PRAGMA main.cache_size = {int(previous)}")
+        if spill is not None:
+            conn.execute(f"PRAGMA cache_spill = {'ON' if spill else 'OFF'}")
     except sqlite3.Error:
         pass
 
@@ -28132,20 +29999,21 @@ def _write_claude_prepared_file(
         if refresh_live:
             conn.executemany(
                 _ai_title_upsert_sql(owner_only=True), prepared.ai_rows)
-    size, mtime_ns, final_offset, device_id, inode, incarnation_id, prefix = (
-        prepared.cursor)
+    (size, mtime_ns, final_offset, device_id, inode, incarnation_id, prefix,
+     ctime_ns) = prepared.cursor
     conn.execute(
         "INSERT INTO conversation_source_files "
         "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
         "device_id,inode,source_incarnation_id,"
-        "committed_prefix_sha256) "
-        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+        "committed_prefix_sha256,source_ctime_ns) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
         "size_bytes=excluded.size_bytes,mtime_ns=excluded.mtime_ns,"
         "last_byte_offset=excluded.last_byte_offset,"
         "last_ingested_at=excluded.last_ingested_at,"
         "device_id=excluded.device_id,inode=excluded.inode,"
         "source_incarnation_id=excluded.source_incarnation_id,"
-        "committed_prefix_sha256=excluded.committed_prefix_sha256",
+        "committed_prefix_sha256=excluded.committed_prefix_sha256,"
+        "source_ctime_ns=excluded.source_ctime_ns",
         (
             path_str,
             size,
@@ -28156,6 +30024,7 @@ def _write_claude_prepared_file(
             inode,
             incarnation_id,
             prefix,
+            ctime_ns,
         ),
     )
     return sessions
@@ -28292,6 +30161,22 @@ def _apply_claude_conversation_batch(
                             progress)
 
 
+def claude_source_unchanged(size: int, mtime_ns: int, ctime_ns: int,
+                            inode: int, prev_size, prev_mtime_ns,
+                            prev_ctime_ns, prev_inode) -> bool:
+    """The Claude conversation walk's unchanged test (#789 spec 5.6): with
+    ctime evidence on the cursor, size, mtime, ctime and inode all equal; a
+    cursor without that evidence keeps the size rule. Any other change goes
+    to `_resolve_source_incarnation`, which decides continuity from the
+    file's content, never from its identity, so a copied transcript tree
+    keeps its offsets. The bulk predicate's Claude estimate uses this same
+    test (#1157 spec §3.2)."""
+    if prev_ctime_ns is None:
+        return size == prev_size
+    return (size == prev_size and mtime_ns == prev_mtime_ns
+            and ctime_ns == prev_ctime_ns and inode == prev_inode)
+
+
 def sync_claude_conversations(
     conn: sqlite3.Connection,
     *,
@@ -28299,8 +30184,12 @@ def sync_claude_conversations(
     lock_timeout: "float | None" = None,
     only_paths: "set[str] | None" = None,
     progress: "Callable[[str, IngestStats], None] | None" = None,
+    budget: "str | None" = None,
 ) -> IngestStats:
     """Delta-sync Claude transcript/search rows into conversations.db (#320).
+
+    ``budget`` (#1157 spec §3.6) selects the writer cache: None keeps the
+    in-process pass setting; ``"bulk-conversation"`` is a bulk child's.
 
     The transcript cursor is committed in the same conversations.db
     transaction as its message/title rows.  No cache.db table is written, and
@@ -28322,6 +30211,7 @@ def sync_claude_conversations(
         raise ValueError(
             "sync_claude_conversations: only_paths is incompatible with rebuild"
         )
+    _check_conversation_budget(budget)
     stats = IngestStats()
     did_from_zero_replay = False
     _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -28336,7 +30226,7 @@ def sync_claude_conversations(
         # #901 §5.3c (W9): a sync writer owns its checkpoints.
         _wal_checkpoint.arm(conn)
         # #939 D2: the pass's writer cache, restored in the `finally` below.
-        previous_cache_size = _set_conversation_sync_cache(conn)
+        previous_cache_size = _set_conversation_sync_cache(conn, budget)
         # #1041 D1: the FTS indexes' merge policy, persisted in the store.
         _ensure_conversation_fts_merge_policy(conn)
 
@@ -28358,21 +30248,18 @@ def sync_claude_conversations(
         fresh_account = _ConversationFreshAccount(conn, active_account_key)
 
         targeted = only_paths is not None
-        pending_rebuild = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_rebuild_claude_pending'"
-        ).fetchone() is not None
+        # #1157 spec §3.2: the classifier's own read of the consumed markers.
+        pending_rebuild, from_zero_pending = (
+            _claude_conversation_rebuild_markers(conn))
         if pending_rebuild and targeted:
             stats.deferred_reason = "rebuild_pending"
             return stats
-        if targeted:
-            placeholders = ",".join("?" for _ in _TARGETED_DECLINE_FLAGS)
-            if conn.execute(
-                f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
-                _TARGETED_DECLINE_FLAGS,
-            ).fetchone() is not None:
-                stats.deferred_reason = "pending_global_flags"
-                return stats
+        if targeted and _claude_targeted_declined(conn):
+            stats.deferred_reason = "pending_global_flags"
+            return stats
+        if not targeted:
+            stats.rebuild_reason = _claude_conversation_reason(
+                rebuild, pending_rebuild, from_zero_pending)
         rebuild = rebuild or pending_rebuild
         if rebuild:
             # #705: authorize BEFORE anything destructive. This branch deletes
@@ -28393,9 +30280,12 @@ def sync_claude_conversations(
             # degrade-to-None shape this replaces made a failed read look like
             # a store with nothing to protect, which is exactly the state that
             # authorizes the clear.
-            fp_obs = _read_pricing_fingerprint_observation(conn)
+            # #1157 spec §3.2: the bulk predicate reads the same deferrals
+            # (`_claude_rebuild_deferral`), so a deferred rebuild never funds
+            # a bulk child.
+            deferral, fp_obs = _claude_rebuild_deferral(conn)
             stored_fp = fp_obs.raw
-            if not may_reset_rebuild_target(fp_obs, PRICING_SNAPSHOT_DATE):
+            if deferral == "pricing_write_refused":
                 _record_pricing_write_refusal(conn, stored_fp)
                 # COMMIT. _record_pricing_write_refusal leaves the transaction
                 # to its caller, and this caller returns immediately, so
@@ -28430,8 +30320,8 @@ def sync_claude_conversations(
             # prevent, performed deliberately. Refuse before anything
             # destructive; migration 009 completes the backfill on the next
             # open, and the rebuild succeeds after it.
-            if not _stamp_coverage_complete(conn):
-                stats.deferred_reason = "stamp_backfill_pending"
+            if deferral == "stamp_backfill_pending":
+                stats.deferred_reason = deferral
                 return stats
             # #752: check free space BEFORE the destructive step rather than
             # failing partway through. A rebuild that runs out of space after
@@ -28441,19 +30331,15 @@ def sync_claude_conversations(
             # entirely rather than comparing. That is the documented fail-open:
             # a preflight that could not measure must not be the thing that
             # stops a rebuild.
-            _free_bytes = _conversation_staging_free_bytes()
-            if (_free_bytes is not CONVERSATION_FREE_SPACE_UNKNOWN
-                    and _free_bytes
-                    < _conversation_rebuild_free_bytes_required(conn)):
-                stats.deferred_reason = "insufficient_free_space"
+            if deferral == "insufficient_free_space":
+                stats.deferred_reason = deferral
                 return stats
             # #780 / #901: refuse a new rebuild while the OBSERVED reclaim
             # backlog is at or over its hard ceiling. A rebuild adds a whole
             # staged generation of churn to a store already holding that much
             # free space. Reaching the ceiling never accelerates reclaim.
-            _retention_sib = _load_lib("_lib_conversation_retention")
-            if _retention_sib.observed_backlog_over_ceiling(conn):
-                stats.deferred_reason = "reclaim_backlog_over_ceiling"
+            if deferral == "reclaim_backlog_over_ceiling":
+                stats.deferred_reason = deferral
                 return stats
             # Commit the retry marker before the destructive clear. A killed
             # #395 worker therefore leaves a partial transcript store visibly
@@ -28504,6 +30390,8 @@ def sync_claude_conversations(
             title_table = "conversation_ai_titles_staging"
             rollup_table = "conversation_sessions_staging"
             clear_conversation_messages(conn)
+            # #789 spec 5.5: the messages behind every kept cursor are gone.
+            _ingest_frontier.rotate_population(conn, "claude")
             # Staging starts empty; a leftover generation from an interrupted
             # rebuild describes bytes this pass is about to replay.
             conn.execute("DELETE FROM conversation_ai_titles_staging")
@@ -28523,9 +30411,9 @@ def sync_claude_conversations(
 
         paths = (
             [pathlib.Path(path) for path in sorted(only_paths)
-             if pathlib.Path(path).is_file()]
+             if _source_is_file("claude", path)]
             if only_paths is not None
-            else list(_iter_claude_jsonl_files())
+            else _paced_claude_discovery(conn)
         )
         stats.files_total = len(paths)
         _report_conversation_progress(progress, "ingest", stats)
@@ -28533,19 +30421,39 @@ def sync_claude_conversations(
         #  device_id, inode, committed_prefix_sha256) — the first three are the
         # cursor this loop has always read; the last four are #777's identity,
         # consumed by `_resolve_source_incarnation` at the same indices.
-        existing = {
-            row[0]: tuple(row[1:])
-            for row in conn.execute(
-                "SELECT path,size_bytes,mtime_ns,last_byte_offset,"
-                "source_incarnation_id,device_id,inode,committed_prefix_sha256 "
-                "FROM conversation_source_files"
-            )
-        }
+        #
+        # A targeted ingest reads only its own paths' cursors (#862 I8i). The
+        # map is consulted only through `existing.get(str(jp))` for `jp` in
+        # `paths`, and `path` is the BINARY TEXT primary key, so a keyed read
+        # of exactly those strings yields the same entries the full load gave
+        # them. The full table is every retained Claude source: loading it was
+        # 48 of 55 ms per live-tail append at full size.
+        source_select = (
+            "SELECT path,size_bytes,mtime_ns,last_byte_offset,"
+            "source_incarnation_id,device_id,inode,committed_prefix_sha256,"
+            "source_ctime_ns FROM conversation_source_files")
+        if targeted:
+            wanted = sorted({str(jp) for jp in paths})
+            existing = {}
+            for start in range(0, len(wanted), 400):
+                chunk = wanted[start:start + 400]
+                existing.update(
+                    (row[0], tuple(row[1:])) for row in _counted_cursor_rows(
+                        "conversation_source_files", conn.execute(
+                            source_select + " WHERE path IN ("
+                            + ",".join("?" for _ in chunk) + ")", chunk)))
+        else:
+            existing = {
+                row[0]: tuple(row[1:])
+                for row in _counted_cursor_rows(
+                    "conversation_source_files", conn.execute(source_select))
+            }
         if targeted:
             for jp in paths:
                 prev = existing.get(str(jp))
                 if prev is None:
                     continue
+                _count_source_stats("claude")
                 try:
                     current_size = jp.stat().st_size
                 except OSError:
@@ -28577,8 +30485,12 @@ def sync_claude_conversations(
                 conn, batch, stats, touched_sessions, title_table, progress)
 
         try:
-            for jp in paths:
+            for index, jp in enumerate(paths):
+                # #862 Task B: between files no write transaction is open
+                # (prepare-then-apply), so this may pause a paced owner.
+                _locked_walk_checkpoint(conn, index)
                 path_str = str(jp)
+                _count_source_stats("claude")
                 try:
                     st = jp.stat()
                 except OSError:
@@ -28587,7 +30499,13 @@ def sync_claude_conversations(
                     continue
                 size, mtime_ns = st.st_size, st.st_mtime_ns
                 prev = existing.get(path_str)
-                if not rebuild and prev is not None and size == prev[0]:
+                if not rebuild and prev is not None and (
+                        claude_source_unchanged(
+                            size, mtime_ns, st.st_ctime_ns, st.st_ino,
+                            prev[0], prev[1], prev[7], prev[5])):
+                    # #789 spec 5.6: with evidence, the four-field shortcut;
+                    # any other change reaches the resolver below. A row
+                    # without evidence keeps today's size rule.
                     stats.files_skipped_unchanged += 1
                     _report_conversation_progress(progress, "ingest", stats)
                     continue
@@ -28622,6 +30540,7 @@ def sync_claude_conversations(
                     # replaced between the decision and the read, and the records
                     # would then be filed under the previous incarnation's identity.
                     with open(jp, "rb") as fh:
+                        _count_source_stats("claude")
                         st_before = os.fstat(fh.fileno())
                         incarnation = _resolve_source_incarnation(
                             conn, path_str, fh, st_before, prev,
@@ -28689,6 +30608,7 @@ def sync_claude_conversations(
                                     (ai.session_id, ai.ai_title, path_str, ai.byte_offset)
                                 )
                         final_offset = fh.tell()
+                        _count_source_stats("claude")
                         st_after = os.fstat(fh.fileno())
                         if _stat_pair_broken(st_before, st_after):
                             # The file's IDENTITY broke while we were reading it —
@@ -28742,6 +30662,7 @@ def sync_claude_conversations(
                         # writer finishes that line and the size moves again;
                         # identity does not depend on either number.
                         size, mtime_ns = st_before.st_size, st_before.st_mtime_ns
+                        ctime_ns = st_before.st_ctime_ns
                 except OSError as exc:
                     eprint(f"[conversations] could not read {jp}: {exc}")
                     _record_failed_files(stats, (path_str,))
@@ -28755,7 +30676,8 @@ def sync_claude_conversations(
                     ai_rows=ai_rows,
                     stamp_rows=stamp_rows,
                     cursor=(size, mtime_ns, final_offset, device_id, inode,
-                            incarnation.incarnation_id, committed_prefix),
+                            incarnation.incarnation_id, committed_prefix,
+                            ctime_ns),
                     bound=bound,
                 ))
             apply_batch()
@@ -28836,6 +30758,8 @@ def sync_claude_conversations(
                     f"WHERE path IN ({placeholders})",
                     chunk,
                 )
+                # #789 spec 5.5: cursor rows deleted outside a file commit.
+                _ingest_frontier.rotate_population(conn, "claude")
                 conn.execute(
                     f"DELETE FROM claude_conversation_account_stamps "
                     f"WHERE canonical_source_path IN ({placeholders})",
@@ -28978,6 +30902,10 @@ def sync_claude_conversations(
         did_from_zero_replay = (
             rebuild or stats.files_reset_truncated > 0 or maintenance_replayed)
     finally:
+        # #789 spec 5.5: a failed read of a source still present did not
+        # reach its boundary (a removed source is detect-and-retain, D13).
+        stats.outstanding_paths = frozenset(
+            p for p in stats.failed_paths if os.path.lexists(p))
         # #901 §5.3c (W9): the end of a conversation-sync pass is a boundary.
         _wal_checkpoint.at_boundary(conn)
         _restore_conversation_sync_cache(conn, previous_cache_size)
@@ -28988,6 +30916,14 @@ def sync_claude_conversations(
         lock_fh.close()
     if did_from_zero_replay:
         _report_conversation_progress(progress, "retention", stats)
+        if _cctally_core.dashboard_process():
+            # #1157 spec §3.8 rule 6 (complete-diff review F3 and its
+            # verification): a dashboard never runs the both-provider forced
+            # visit inline. The replay arms the debt at this shared tail,
+            # before the request-entry hand-over, so a request-entry replay
+            # makes retention due too; the conversation thread's ordinary
+            # budgeted visit, due while the debt is armed, services it.
+            _arm_forced_retention_debt_after_replay(conn)
         _request = (
             _cctally_core.current_request_ingest("sync_claude_conversations")
             or _cctally_core.current_request_ingest(
@@ -28996,10 +30932,26 @@ def sync_claude_conversations(
             # #787 spec 5.9 (X15): the prune after a from-zero replay is an
             # owner duty; a request entry hands it over as pending.
             _request.pending.add("retention_prune_pending")
-        else:
+        elif not _cctally_core.dashboard_process():
             _force_retention_prune_after_replay()
     _report_conversation_progress(progress, "complete", stats)
     return stats
+
+
+def _arm_forced_retention_debt_after_replay(conn: sqlite3.Connection) -> None:
+    """Arm the forced-retention debt with a new generation on ``conn`` (the
+    replaying sync's own connection, no transaction open, its provider flock
+    released). Best-effort, like the visit it replaces: a failure must never
+    break a sync."""
+    import _lib_conversation_retention as retention
+    try:
+        retention.arm_forced_retention_debt(conn)
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
 
 
 def _cache_side_replay_pending(conn: sqlite3.Connection) -> bool:
@@ -29045,12 +30997,398 @@ def _cache_side_history_heal_pending(conn: sqlite3.Connection) -> bool:
         return True                     # malformed fails closed, as the fence
     return not (isinstance(record, dict) and record.get("phase") != "units")
 
+# --------------------------------------------------------------------------
+# #1157 spec §3.2 test 1 — the rebuild/replay classifiers
+# --------------------------------------------------------------------------
+#
+# Each classifier is a pure read of the call's effective ``rebuild`` argument
+# and the markers its sync consumes. The sync reads the same markers through
+# the same helper and records the reason on ``stats.rebuild_reason`` when it
+# takes the branch, so the bulk predicate (`_lib_bulk_predicate`) and the sync
+# can never disagree about whether a pass rebuilds or replays.
+
+#: The resumable from-zero reingest flags `_prepare_claude_conversation_
+#: maintenance` consumes (each restarts every source file at byte zero).
+CLAUDE_FROM_ZERO_FLAGS = (
+    "conversation_reingest_pending",
+    "conversation_source_tool_use_reingest_pending",
+    "conversation_reingest_enrichment_pending",
+    "conversation_media_reingest_pending",
+    "conversation_queued_prompt_reingest_pending",
+    "conversation_reingest_nested_agent_pending",
+    "conversation_background_mcp_reingest_pending",
+)
+
+
+def _meta_present(conn: sqlite3.Connection, key: str,
+                  schema: str = "main") -> bool:
+    try:
+        return conn.execute(
+            f"SELECT 1 FROM {schema}.cache_meta WHERE key=?", (key,)
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _codex_accounting_rebuild_markers(conn: sqlite3.Connection):
+    """``(replay_pending, heal_record)`` exactly as the Codex accounting sync
+    reads them: the byte-zero replay marker and the parsed heal record."""
+    replay_pending = conn.execute(
+        "SELECT 1 FROM cache_meta WHERE key=?",
+        (CODEX_REPLAY_FROM_ZERO_KEY,),
+    ).fetchone() is not None
+    return replay_pending, load_codex_heal_record(conn)
+
+
+def _codex_accounting_reason(rebuild: bool, replay_pending: bool,
+                             heal_record) -> "str | None":
+    """The rebuild or replay an ordinary Codex accounting sync performs.
+
+    A history heal record is not one (#1157 spec §3.2, implementation
+    correction 2026-12-05): in every phase, malformed included, an ordinary
+    sync only holds the heal's population and requests the executor; the
+    corpus-scale walk is the executor's, and a caller's explicit rebuild is
+    ``rebuild_arg``."""
+    if rebuild:
+        return "rebuild_arg"
+    if replay_pending or (heal_record is not None
+                          and heal_record.get("mode") == "replay"):
+        return "replay_pending"
+    return None
+
+
+def _codex_replay_payload(conn: sqlite3.Connection, replay_record, *,
+                          parse: bool, walk_share=None):
+    """``(payload, malformed)`` for a replay heal record, as every Codex
+    accounting writer decides them (#982 spec 4.5a): the payload is parsed
+    only by a call that will use it (``parse``), once, or taken from the
+    executor's share; a record is malformed when it says so, or when a call
+    that parses finds its payload unreadable."""
+    payload = None
+    if (replay_record is not None and not replay_record.get("malformed")
+            and parse):
+        payload = (walk_share.heal_payload(conn, replay_record)
+                   if walk_share is not None
+                   else load_codex_heal_payload(conn, replay_record))
+    malformed = replay_record is not None and (
+        bool(replay_record.get("malformed")) or (parse and payload is None))
+    return payload, malformed
+
+
+def _codex_accounting_clears(rebuild: bool, replay_pending: bool,
+                             replay_record) -> bool:
+    """Whether a Codex accounting sync clears and re-walks: the caller's
+    rebuild, or an armed replay marker whose start unit has not committed
+    (no replay record) or whose record asks for a fresh clear."""
+    return rebuild or (replay_pending and (
+        replay_record is None
+        or _codex_replay_reclear_due(replay_record, replay_pending)))
+
+
+def codex_accounting_sync_refusal(
+        conn: sqlite3.Connection, *, rebuild: bool, targeted: bool,
+        known_decode_errors: "frozenset | set" = frozenset()) -> "str | None":
+    """Why an unbudgeted Codex accounting sync over ``conn`` (the dashboard's
+    call) would decline or refuse the work its markers ask for, or None
+    (#1157 spec §3.2). Read-only, through the sync's own helpers:
+
+    - ``replay_pending``: a replay is active and the call is targeted, or
+      its record is malformed (every writer declines);
+    - ``prune_refused``: the clear's preflight partition refuses a retained
+      identity or root;
+    - ``decoder-unavailable`` / ``decode-error``: the compressed preflight,
+      without decoding (`_codex_compressed_rebuild_refusal`).
+
+    Each keeps every marker, so a bulk child would refuse again on every
+    pass; the predicate keeps such a pass in-process, where it is cheap."""
+    try:
+        replay_pending, heal_record = _codex_accounting_rebuild_markers(conn)
+        replay_record = (heal_record if heal_record is not None
+                         and heal_record.get("mode") == "replay" else None)
+        replay_active = replay_pending or replay_record is not None
+        if replay_active and targeted:
+            return "replay_pending"
+        _payload, malformed = _codex_replay_payload(
+            conn, replay_record, parse=not targeted)
+    except sqlite3.Error:
+        return None
+    if replay_active and malformed:
+        return "replay_pending"
+    if targeted or not _codex_accounting_clears(rebuild, replay_pending,
+                                                replay_record):
+        return None
+    preflight = _codex_rebuild_preflight(conn, "codex_session_files")
+    if preflight.refused_sources or preflight.refused_root_keys:
+        return "prune_refused"
+    return _codex_compressed_rebuild_refusal(
+        preflight.files, validate=False,
+        known_decode_errors=known_decode_errors)
+
+
+def classify_codex_accounting_rebuild(conn: sqlite3.Connection, *,
+                                      rebuild: bool) -> "str | None":
+    """Why a Codex accounting sync over ``conn`` would rebuild or replay, or
+    None (#1157 spec §3.2). Read-only: the cache-side byte-zero replay (its
+    marker or a replay heal record) and the history heal record."""
+    try:
+        replay_pending, heal_record = _codex_accounting_rebuild_markers(conn)
+    except sqlite3.Error:
+        return None
+    return _codex_accounting_reason(rebuild, replay_pending, heal_record)
+
+
+def _codex_conversation_rebuild_markers(conn: sqlite3.Connection) -> dict:
+    """The markers the Codex conversation sync consumes, read as it reads
+    them (the pending rebuild, the contract rebuild, the byte-zero replay)
+    plus the cache-side fences that make it defer instead."""
+    pending_rebuild = _meta_present(conn, "conversation_rebuild_codex_pending")
+    contract_row = conn.execute(
+        "SELECT value FROM cache_meta "
+        "WHERE key='codex_conversation_contract_version'"
+    ).fetchone()
+    has_contract_state = conn.execute(
+        "SELECT 1 FROM codex_conversation_events LIMIT 1"
+    ).fetchone() is not None
+    contract_rebuild = (
+        has_contract_state
+        and (contract_row is None
+             or contract_row[0]
+             != _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION))
+    return {
+        "pending_rebuild": pending_rebuild,
+        "contract_rebuild": contract_rebuild,
+        "codex_replay_pending": _meta_present(
+            conn, CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY),
+        "cache_fenced": (_cache_side_replay_pending(conn)
+                         or _cache_side_history_heal_pending(conn)),
+    }
+
+
+def _codex_conversation_reason(rebuild: bool, markers: dict) -> "str | None":
+    """The sync's own rebuild branch: None while a cache-side fence makes it
+    defer, else the argument, then each consumed marker."""
+    if markers["cache_fenced"]:
+        return None
+    if rebuild:
+        return "rebuild_arg"
+    if markers["pending_rebuild"]:
+        return "replay_pending"
+    if markers["contract_rebuild"]:
+        return "contract_rebuild"
+    if markers["codex_replay_pending"]:
+        return "replay_from_zero"
+    return None
+
+
+def classify_codex_conversation_rebuild(conn: sqlite3.Connection, *,
+                                        rebuild: bool) -> "str | None":
+    """Why a Codex conversation pass over ``conn`` would rebuild or replay,
+    or None (#1157 spec §3.2): the sync's branch (pending rebuild, contract
+    rebuild, byte-zero replay), else a pending legacy import the full opener
+    performs. Read-only."""
+    try:
+        reason = _codex_conversation_reason(
+            rebuild, _codex_conversation_rebuild_markers(conn))
+    except sqlite3.Error:
+        reason = None
+    if reason is None and conversation_legacy_bridge_pending(conn):
+        return "legacy_import"
+    return reason
+
+
+def codex_conversation_owed(conn: sqlite3.Connection) -> "str | None":
+    """What a whole-scope Codex conversation pass owes the store regardless
+    of new bytes (#1157 spec §3.8 rule 5): ``"slice_fence"`` while the slice
+    fence is armed, else None. Armed forced-retention debt is not owed pass
+    work (rule 6, corrected): retention visits service it, and a pass for it
+    would launch an empty child on every tick while paced visits run.
+    Read-only; an unreadable table owes nothing (the planner's own answer
+    stands)."""
+    import _lib_conversation_retention as retention
+    try:
+        if _meta_present(conn, retention.SLICE_FENCE_KEY):
+            return "slice_fence"
+    except sqlite3.Error:
+        return None
+    return None
+
+
+def _claude_conversation_rebuild_markers(conn: sqlite3.Connection):
+    """``(pending_rebuild, from_zero_flags)`` as the Claude sync reads them."""
+    pending_rebuild = conn.execute(
+        "SELECT 1 FROM cache_meta "
+        "WHERE key='conversation_rebuild_claude_pending'"
+    ).fetchone() is not None
+    placeholders = ",".join("?" for _ in CLAUDE_FROM_ZERO_FLAGS)
+    from_zero = conn.execute(
+        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
+        CLAUDE_FROM_ZERO_FLAGS,
+    ).fetchone() is not None
+    return pending_rebuild, from_zero
+
+
+def _claude_conversation_reason(rebuild: bool, pending_rebuild: bool,
+                                from_zero: bool) -> "str | None":
+    if rebuild:
+        return "rebuild_arg"
+    if pending_rebuild:
+        return "claude_rebuild_pending"
+    if from_zero:
+        return "from_zero_flags"
+    return None
+
+
+def classify_claude_conversation_rebuild(conn: sqlite3.Connection, *,
+                                         rebuild: bool) -> "str | None":
+    """Why a Claude conversation pass over ``conn`` would rebuild or replay,
+    or None (#1157 spec §3.2): the argument, the pending rebuild marker, the
+    resumable from-zero flags, else a pending legacy import. Read-only."""
+    try:
+        reason = _claude_conversation_reason(
+            rebuild, *_claude_conversation_rebuild_markers(conn))
+    except sqlite3.Error:
+        reason = None
+    if reason is None and conversation_legacy_bridge_pending(conn):
+        return "legacy_import"
+    return reason
+
+
+def codex_conversation_sync_deferral(conn: sqlite3.Connection) -> "str | None":
+    """The fences at which a Codex conversation sync defers before any work
+    (#1157 spec §3.2; the sync calls this itself): a cache-side byte-zero
+    replay or history heal still pending (§4.2 ordering, #982 spec 4.3), or
+    the publication barrier's views unavailable (#968 spec 5.11, fail
+    closed). Each clears only through other work, so while one holds a
+    pass of any size does nothing and stays in-process."""
+    if _cache_side_replay_pending(conn):
+        return "cache_replay_pending"
+    if _cache_side_history_heal_pending(conn):
+        return "cache_heal_pending"
+    if not _ensure_codex_last_good_views(conn):
+        return "barrier_unavailable"
+    return None
+
+
+def codex_conversation_sync_refusal(
+        conn: sqlite3.Connection, *, rebuild: bool, targeted: bool,
+        known_decode_errors: "frozenset | set" = frozenset()) -> "str | None":
+    """Why a Codex conversation sync over ``conn`` would defer or refuse
+    instead of doing its pass's work, or None (#1157 spec §3.2): a fence
+    (`codex_conversation_sync_deferral`), a targeted call meeting a consumed
+    marker (``rebuild_pending``), or the rebuild preflight's
+    ``prune_refused`` / compressed refusal, read without decoding."""
+    fence = codex_conversation_sync_deferral(conn)
+    if fence is not None:
+        return fence
+    try:
+        markers = _codex_conversation_rebuild_markers(conn)
+    except sqlite3.Error:
+        return None
+    marked = (markers["pending_rebuild"] or markers["contract_rebuild"]
+              or markers["codex_replay_pending"])
+    if targeted:
+        return "rebuild_pending" if marked else None
+    if not (rebuild or marked):
+        return None
+    preflight = _codex_rebuild_preflight(conn,
+                                         "codex_conversation_source_files")
+    if preflight.refused_sources:
+        return "prune_refused"
+    return _codex_compressed_rebuild_refusal(
+        preflight.files, validate=False,
+        known_decode_errors=known_decode_errors)
+
+
+def _claude_targeted_declined(conn: sqlite3.Connection) -> bool:
+    """Whether a targeted Claude conversation sync declines
+    (``pending_global_flags``): a global maintenance flag is pending."""
+    placeholders = ",".join("?" for _ in _TARGETED_DECLINE_FLAGS)
+    return conn.execute(
+        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
+        _TARGETED_DECLINE_FLAGS,
+    ).fetchone() is not None
+
+
+def _claude_rebuild_deferral(conn: sqlite3.Connection):
+    """``(reason, pricing_observation)``: why a Claude conversation rebuild
+    defers before anything destructive, or None. Read-only; the sync records
+    a pricing refusal itself. In the sync's order: a pricing fingerprint
+    this process may not reset over (#705/#728), an unfinished stamp
+    backfill (#777), too little free space for the replay (#752; an
+    unmeasurable volume skips the check), the reclaim backlog at its ceiling
+    (#780/#901)."""
+    fp_obs = _read_pricing_fingerprint_observation(conn)
+    if not may_reset_rebuild_target(fp_obs, PRICING_SNAPSHOT_DATE):
+        return "pricing_write_refused", fp_obs
+    if not _stamp_coverage_complete(conn):
+        return "stamp_backfill_pending", fp_obs
+    free_bytes = _conversation_staging_free_bytes()
+    if (free_bytes is not CONVERSATION_FREE_SPACE_UNKNOWN
+            and free_bytes < _conversation_rebuild_free_bytes_required(conn)):
+        return "insufficient_free_space", fp_obs
+    if _load_lib("_lib_conversation_retention").observed_backlog_over_ceiling(
+            conn):
+        return "reclaim_backlog_over_ceiling", fp_obs
+    return None, fp_obs
+
+
+def claude_conversation_sync_refusal(
+        conn: sqlite3.Connection, *, rebuild: bool, targeted: bool,
+        known_decode_errors: "frozenset | set" = frozenset()) -> "str | None":
+    """Why a Claude conversation sync over ``conn`` would defer instead of
+    doing its pass's work, or None (#1157 spec §3.2): a targeted call
+    meeting the pending rebuild or a global flag, or a rebuild's deferral
+    (`_claude_rebuild_deferral`). ``known_decode_errors`` is unused (no
+    compressed transcripts); it keeps the three refusals one signature."""
+    del known_decode_errors
+    try:
+        pending_rebuild, _from_zero = _claude_conversation_rebuild_markers(
+            conn)
+        if targeted:
+            if pending_rebuild:
+                return "rebuild_pending"
+            return ("pending_global_flags" if _claude_targeted_declined(conn)
+                    else None)
+    except sqlite3.Error:
+        return None
+    if not (rebuild or pending_rebuild):
+        return None
+    return _claude_rebuild_deferral(conn)[0]
+
+
+def pending_conversation_derivations(conn: sqlite3.Connection) -> bool:
+    """Whether the full conversations opener still owes a derivation (#1157
+    spec §3.2): the legacy import, or the retained-event Codex contract replay
+    (`_ensure_codex_conversation_contract`'s own condition). Read-only; an
+    undecidable answer reports False."""
+    if conversation_legacy_bridge_pending(conn):
+        return True
+    try:
+        has_events = conn.execute(
+            "SELECT 1 FROM main.codex_conversation_events LIMIT 1"
+        ).fetchone() is not None
+        if not has_events:
+            return False
+        version = conn.execute(
+            "SELECT value FROM main.cache_meta "
+            "WHERE key='codex_conversation_contract_version'"
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return (_meta_present(conn, "conversation_rebuild_codex_pending")
+            or version is None
+            or version[0]
+            != _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION)
+
+
 
 def _clear_codex_conversation_store(conn: sqlite3.Connection) -> None:
     """Clear only the re-derivable Codex transcript families."""
     conn.execute("DELETE FROM codex_conversation_events")
     _codex_conversation_fts_full_clear(conn)
     conn.execute("DELETE FROM codex_conversation_source_files")
+    # #789 spec 5.5: the clear invalidates every Codex transcript ack.
+    _ingest_frontier.rotate_population(conn, "codex")
 
     conn.execute("DELETE FROM codex_conversation_publications")
     conn.execute("DELETE FROM codex_conversation_published_threads")
@@ -29067,6 +31405,47 @@ def _clear_codex_conversation_store(conn: sqlite3.Connection) -> None:
 # one-file control (spec G10 (a)).
 CODEX_CONVERSATION_BATCH_FILES = 4
 CODEX_CONVERSATION_BATCH_BYTES = 256 * 1024
+
+# #1157 spec §3.8 rule 3: the lifetime bound of one sliced Codex conversation
+# pass (a bulk child's). Either limit alone stops the slice at its next
+# check: the decoded work this pass charged (every decoded byte, including
+# deferred, discarded and compressed preflight bytes) or this process's own
+# peak RSS. Module constants so a test can inject them; a real child reads
+# the test overrides from its environment.
+CODEX_CONVERSATION_SLICE_BYTES = 512 * 1024 * 1024
+CODEX_CONVERSATION_SLICE_RSS = 512 * 1024 * 1024
+_CODEX_SLICE_BYTES_ENV = "CCTALLY_TEST_CODEX_SLICE_BYTES"
+_CODEX_SLICE_RSS_ENV = "CCTALLY_TEST_CODEX_SLICE_RSS"
+
+
+@dataclass(frozen=True)
+class CodexConversationSliceBudget:
+    """The two limits of one sliced pass (#1157 spec §3.8 rule 3)."""
+    bytes_limit: int
+    rss_limit: int
+
+
+def codex_conversation_slice_budget() -> CodexConversationSliceBudget:
+    """The budget a bulk child's Codex conversation pass runs under."""
+    def limit(env_name, default):
+        raw = os.environ.get(env_name)
+        try:
+            return int(raw) if raw not in (None, "") else int(default)
+        except ValueError:
+            return int(default)
+    return CodexConversationSliceBudget(
+        bytes_limit=limit(_CODEX_SLICE_BYTES_ENV,
+                          CODEX_CONVERSATION_SLICE_BYTES),
+        rss_limit=limit(_CODEX_SLICE_RSS_ENV, CODEX_CONVERSATION_SLICE_RSS))
+
+
+def _codex_slice_peak_rss() -> int:
+    """This process's own peak RSS in bytes (``ru_maxrss``, normalized as
+    the parent's lifecycle record normalizes it)."""
+    import resource
+    import _lib_bulk_pass
+    return _lib_bulk_pass.maxrss_bytes(
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 @dataclass
@@ -29688,6 +32067,7 @@ def _commit_codex_publication_unit(conn, batch, stats, progress) -> None:
         _recompute_codex_rollups(conn, keys, inputs_changed=batch.inputs_changed)
         import _lib_codex_conversation_query as query
         query.materialize_codex_find_projection(conn, keys, cascaded=batch.cascaded)
+        _arm_codex_conversation_obligations(conn, batch, stats)
         conn.commit()
         _wal_checkpoint.after_commit(conn)
     except _SupersededPublication:
@@ -29706,6 +32086,8 @@ def _commit_codex_publication_unit(conn, batch, stats, progress) -> None:
         stats.barrier_published_paths.update(
             str(discovered.source_path) for discovered in unit.files)
         stats.files_reset_truncated += batch.reset_truncated
+        stats.committed_units += 1
+        stats.committed_cursor_rows += batch.files
     _report_conversation_progress(progress, "ingest", stats)
 
 
@@ -29793,6 +32175,24 @@ def read_codex_startup_deferral_facts(conn, entries) -> dict:
     return out
 
 
+def _arm_codex_conversation_obligations(conn, batch, stats) -> None:
+    """Inside the transaction that commits ``batch`` (#1157 spec §3.8): a
+    sliced pass's first transcript commit arms the slice fence (rule 5,
+    write-if-absent), and a batch or unit holding a reset arms the
+    forced-retention debt for every caller with a new generation token
+    (rule 6, a replace: the reset's rows may lie behind a retention
+    enumeration already under way). Both commit or roll back with the
+    transcript rows that make them necessary."""
+    if not batch.files:
+        return
+    import _lib_conversation_retention as retention
+    if stats.slice_eligible:
+        conn.execute("INSERT OR IGNORE INTO cache_meta(key,value) VALUES(?,'1')",
+                     (retention.SLICE_FENCE_KEY,))
+    if batch.reset_truncated:
+        retention.arm_forced_retention_debt(conn)
+
+
 def _commit_codex_conversation_batch(
     conn: sqlite3.Connection,
     batch: _CodexConversationBatch,
@@ -29822,6 +32222,7 @@ def _commit_codex_conversation_batch(
         import _lib_codex_conversation_query as query
         query.materialize_codex_find_projection(
             conn, batch.affected_keys, cascaded=batch.cascaded)
+        _arm_codex_conversation_obligations(conn, batch, stats)
         conn.commit()
         _wal_checkpoint.after_commit(conn)
     except sqlite3.DatabaseError as exc:
@@ -29832,6 +32233,8 @@ def _commit_codex_conversation_batch(
     else:
         stats.files_processed += batch.files
         stats.files_reset_truncated += batch.reset_truncated
+        stats.committed_batches += 1
+        stats.committed_cursor_rows += batch.files
     _report_conversation_progress(progress, "ingest", stats)
 
 
@@ -29905,8 +32308,18 @@ def _sync_codex_conversations_locked(
     lock_timeout: "float | None" = None,
     only_paths: "set[str] | None" = None,
     progress: "Callable[[str, CodexIngestStats], None] | None" = None,
+    reconcile_rollups: bool = False,
+    budget: "str | None" = None,
+    slice_budget: "CodexConversationSliceBudget | None" = None,
 ) -> CodexIngestStats:
     """Delta-sync Codex events/search rows into conversations.db (#320).
+
+    ``budget`` (#1157 spec §3.6) selects the writer cache: None keeps the
+    in-process pass setting; ``"bulk-conversation"`` is a bulk child's.
+
+    #789 spec 5.7: ``reconcile_rollups`` runs the rollup-attribution drift
+    detector after a targeted pass too (a covered owner's cadence or a
+    ``codex_thread_metadata_revision`` bump); a full pass always runs it.
 
     #779 (the Codex twin, folded in by the Tranche 1 review): the
     incompatible-argument check below is the FIRST executable statement, for
@@ -29928,8 +32341,12 @@ def _sync_codex_conversations_locked(
         raise ValueError(
             "sync_codex_conversations: only_paths is incompatible with rebuild"
         )
+    _check_conversation_budget(budget)
     stats = CodexIngestStats()
+    evidence_refresh: list = []    # #789 spec 5.6
     did_from_zero_replay = False
+    retention_debt_armed = False   # #1157 spec §3.8 rule 6
+    slice_meter_token = None       # #1157 spec §3.8 rule 3
     rebuild_account_stamps: dict[tuple[str, int], str | None] = {}
     _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
     _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH.touch()
@@ -29947,33 +32364,15 @@ def _sync_codex_conversations_locked(
         _wal_checkpoint.arm(conn)
         # #939 D2: the pass's writer cache, restored in the `finally` below.
         # The W7 batch bounds are unchanged (#939 D3 was withdrawn).
-        previous_cache_size = _set_conversation_sync_cache(conn)
+        previous_cache_size = _set_conversation_sync_cache(conn, budget)
         # #1041 D1: the FTS indexes' merge policy, persisted in the store.
         _ensure_conversation_fts_merge_policy(conn)
         targeted = only_paths is not None
-        pending_rebuild = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_rebuild_codex_pending'"
-        ).fetchone() is not None
-        contract_row = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_conversation_contract_version'"
-        ).fetchone()
-        has_contract_state = conn.execute(
-            "SELECT 1 FROM codex_conversation_events LIMIT 1"
-        ).fetchone() is not None
-        contract_rebuild = (
-            has_contract_state
-            and (
-                contract_row is None
-                or contract_row[0]
-                != _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION
-            )
-        )
-        codex_replay_pending = conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key=?",
-            (CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,),
-        ).fetchone() is not None
+        # #1157 spec §3.2: the classifier's own read of the consumed markers.
+        rebuild_markers = _codex_conversation_rebuild_markers(conn)
+        pending_rebuild = rebuild_markers["pending_rebuild"]
+        contract_rebuild = rebuild_markers["contract_rebuild"]
+        codex_replay_pending = rebuild_markers["codex_replay_pending"]
         # Ordering (§4.2): the cache replay must finish first.
         # `_recompute_codex_rollups` reads `codex_conversation_threads` from
         # cache.db, and a missing thread row does not yield NULL — it stamps a
@@ -29981,23 +32380,25 @@ def _sync_codex_conversations_locked(
         # permanently, for any conversation with no later activity. The two
         # stores are synced by independent paths (the dashboard runs conversation
         # sync in its own worker), so nothing else orders them.
-        if _cache_side_replay_pending(conn):
-            stats.deferred_reason = "cache_replay_pending"
-            return stats
-        if _cache_side_history_heal_pending(conn):
-            stats.deferred_reason = "cache_heal_pending"
-            return stats
         # #968 spec 5.11: the barrier extends this admission point. Its state
         # or attachment missing fails closed rather than reading as "no
-        # population".
-        if not _ensure_codex_last_good_views(conn):
-            stats.deferred_reason = "barrier_unavailable"
+        # population". #1157 spec §3.2: the bulk predicate reads the same.
+        fence = codex_conversation_sync_deferral(conn)
+        if fence is not None:
+            stats.deferred_reason = fence
             return stats
         if (pending_rebuild or contract_rebuild or codex_replay_pending) and targeted:
             stats.deferred_reason = "rebuild_pending"
             return stats
+        stats.rebuild_reason = _codex_conversation_reason(
+            rebuild, rebuild_markers)
         rebuild = (
             rebuild or pending_rebuild or contract_rebuild or codex_replay_pending)
+        # #1157 spec §3.8 rule 1: a budgeted pass slices unless its walk
+        # rebuilds or replays (its clear empties the store before the replay
+        # refills it, so no boundary inside it is a consistent state).
+        slicing = slice_budget is not None and not rebuild
+        stats.slice_eligible = slicing
         rebuild_prune_scope: _CodexPruneScope | None = None
         if rebuild:
             rebuild_account_stamps = {
@@ -30010,28 +32411,13 @@ def _sync_codex_conversations_locked(
             # #485: establish positive root evidence before the destructive
             # clear. A rebuild against an empty or missing CODEX_HOME must keep
             # the retained transcript store and its pending replay marker.
-            preflight_files = _discover_codex_files_with_roots()
-            preflight_scope = _codex_prune_scope(preflight_files)
+            # #1157 spec §3.2: the bulk predicate runs this same preflight.
+            preflight = _codex_rebuild_preflight(
+                conn, "codex_conversation_source_files")
+            preflight_files = preflight.files
+            preflight_scope = preflight.scope
             rebuild_prune_scope = preflight_scope
-            preflight_sources = [
-                (path, root_key)
-                for path, root_key in conn.execute(
-                    "SELECT path,source_root_key "
-                    "FROM codex_conversation_source_files"
-                )
-            ]
-            preflight_roots = _codex_provider_roots()
-            (
-                _safe_sources,
-                refused_sources,
-                _safe_roots,
-                _refused_roots,
-            ) = _partition_codex_prune_candidates(
-                preflight_scope, preflight_sources, set(),
-                refusal=lambda p, k: _codex_witnessed_refusal(   # #970 A5
-                    preflight_scope, p, k, roots=preflight_roots, conn=conn,
-                    table="codex_conversation_source_files"),
-            )
+            refused_sources = preflight.refused_sources
             if refused_sources:
                 _codex_prune_refusal_record(
                     conn,
@@ -30047,7 +32433,8 @@ def _sync_codex_conversations_locked(
                     path for path, _root in refused_sources
                 })
                 return stats
-            refusal = _codex_compressed_rebuild_refusal(preflight_files)
+            refusal = _codex_compressed_rebuild_refusal(
+                preflight_files, decode_errors=stats.decode_error_containers)
             if refusal is not None:
                 stats.rebuild_refused = refusal
                 stats.files_total = len(preflight_files)
@@ -30065,13 +32452,19 @@ def _sync_codex_conversations_locked(
             conn.commit()
             _report_conversation_progress(progress, "prepare", stats)
             _clear_codex_conversation_store(conn)
+            # #1157 spec §3.8 rule 6: the replay restores rows older than the
+            # retention window, and counts no per-file reset (the clear
+            # removed the cursors), so the clear's own transaction arms the
+            # forced-retention debt with a new generation.
+            import _lib_conversation_retention as retention
+            retention.arm_forced_retention_debt(conn)
             conn.commit()
 
         discovery_skips: dict = {}
         files = (
             _qualify_codex_targets(only_paths)
             if only_paths is not None
-            else _discover_codex_files_with_roots(skipped=discovery_skips)
+            else _paced_codex_discovery(conn, discovery_skips)
         )
         stats.archive_unmapped = discovery_skips.get(ARCHIVE_UNMAPPED_SKIP_KEY, 0)
         stats.files_total = len(files)
@@ -30090,11 +32483,14 @@ def _sync_codex_conversations_locked(
                 set(stats.drain_requested) | {CODEX_REPLAY_DRAIN_COMMAND}))
         existing = {
             row[0]: tuple(row[1:])
-            for row in conn.execute(
-                f"SELECT {_CODEX_CONVERSATION_CURSOR_COLUMNS} "
-                "FROM codex_conversation_source_files"
-            )
+            for row in _counted_cursor_rows(
+                "codex_conversation_source_files", conn.execute(
+                    f"SELECT {_CODEX_CONVERSATION_CURSOR_COLUMNS} "
+                    "FROM codex_conversation_source_files"
+                ))
         }
+        codex_conv_evidence = _codex_source_evidence(
+            conn, "codex_conversation_source_files")
         if targeted:
             for discovered in files:
                 if str(discovered.source_path) in executor_paths:
@@ -30130,9 +32526,13 @@ def _sync_codex_conversations_locked(
             stale_sources += _codex_cursorless_archive_spelled_conversation_sources(
                 conn, walk_roots, existing)
 
+            witnessed_calls = itertools.count()
+
             def witnessed(path: str, root_key: "str | None") -> "str | None":
                 # #970 spec 5.6 (A5): recovery witness for a present
                 # container, else the deletion witness.
+                # #862 Task B: the partition opens no transaction.
+                _locked_walk_checkpoint(conn, next(witnessed_calls))
                 return _codex_witnessed_refusal(
                     prune_scope, path, root_key, roots=walk_roots, conn=conn,
                     table="codex_conversation_source_files")
@@ -30196,7 +32596,44 @@ def _sync_codex_conversations_locked(
             executor_paths=executor_paths, protected_paths=protected_paths,
             requal_held=requal_held)
         census = _CodexConversationCensus(stats)
-        for discovered, unit in work:
+        slice_meter = None
+        if slicing:
+            slice_meter_token = _rc.begin_decode_meter()
+            slice_meter = slice_meter_token[0]
+
+        def slice_limit() -> "str | None":
+            """#1157 spec §3.8 rule 3: which slice limit this pass reached,
+            if any (decoded work first, then this process's peak RSS)."""
+            stats.slice_decoded_bytes = slice_meter.decoded
+            stats.slice_peak_rss_bytes = max(stats.slice_peak_rss_bytes,
+                                             int(_codex_slice_peak_rss()))
+            if stats.slice_decoded_bytes >= slice_budget.bytes_limit:
+                return "bytes"
+            if stats.slice_peak_rss_bytes >= slice_budget.rss_limit:
+                return "rss"
+            return None
+
+        for index, (discovered, unit) in enumerate(work):
+            # #862 Task B: pauses only between batches (no transaction open).
+            _locked_walk_checkpoint(conn, index)
+            # #1157 spec §3.8 rule 3: the slice checks, before reading the
+            # next file and before starting the next publication unit. A
+            # reached limit commits the open batch (a unit is never split:
+            # the check runs only at a unit's start, with no batch open) and
+            # stops, but never before this pass's first commit.
+            if slicing and (unit is None and discovered is not None
+                            or unit is not None and batch.unit is not unit):
+                cause = slice_limit()
+                if cause is not None and unit is None:
+                    _commit_codex_conversation_batch(
+                        conn, batch, stats, progress)
+                    batch = _CodexConversationBatch()
+                if cause is not None and (stats.committed_batches
+                                          + stats.committed_units):
+                    stats.slice_stopped = True
+                    stats.slice_stop_cause = cause
+                    stats.budget_exhausted = True
+                    break
             if discovered is None:
                 if unit is None:          # the phase boundary
                     _commit_codex_conversation_batch(conn, batch, stats, progress)
@@ -30262,6 +32699,8 @@ def _sync_codex_conversations_locked(
                 continue
             if container_decision.action == "skip":
                 reason = container_decision.reason
+                if container_decision.bytes_failed:
+                    stats.decode_error_containers.append(_fp)
                 census.skip(path_str, reason, unit_phase=unit is not None)
                 if selected.kind == _rc.ZSTD and prev is None:
                     census.hold(path_str)
@@ -30290,11 +32729,30 @@ def _sync_codex_conversations_locked(
                 and _ingest_frontier.source_identity_replaced(
                     prev[12], prev[13], st.st_dev, st.st_ino)
             )
+            ev = codex_conv_evidence.get(path_str)
+            anchor_replaced = False
+            if (prev is not None and not replaced
+                    and selected.kind == _rc.PLAIN and prev[2] is not None):
+                # #789 spec 5.6: an anchor mismatch on a plain rollout whose
+                # evidence differs is a replacement too.
+                anchor_replaced = replaced = codex_plain_incarnation(
+                    str(selected.path), ev, size=size, mtime_ns=mtime_ns,
+                    ctime_ns=(_codex_ctime(selected.path, st)
+                              if size == prev[0] else None),
+                    inode=st.st_ino,
+                    prev_size=prev[0], prev_mtime_ns=prev[1],
+                    prev_inode=prev[13],
+                    prev_offset=int(prev[2])) == "replaced"
             if (
                 unit is None and path_str not in executor_resets
                 and prev is not None and not replaced and size == prev[0]
                 and prev[3] == discovered.source_root_key
             ):
+                cur_ctime = (None if ev is None
+                             else _codex_ctime(selected.path, st))
+                if cur_ctime is not None and (ev[0] != cur_ctime
+                                              or prev[1] != mtime_ns):
+                    evidence_refresh.append((mtime_ns, cur_ctime, path_str))
                 stats.files_skipped_unchanged += 1
                 _report_conversation_progress(progress, "ingest", stats)
                 continue
@@ -30344,7 +32802,11 @@ def _sync_codex_conversations_locked(
             initial_parent = prev[9] if prev else None
             initial_conversation = prev[10] if prev else None
             initial_turn = prev[11] if prev else None
-            if path_str in executor_resets:
+            if path_str in executor_resets or (anchor_replaced and reset_file):
+                # #789 fix9 R-REPLACED: an anchor replacement (the §5.6 check
+                # #789 added; `main` skipped such a file) is a new
+                # incarnation read from byte zero, so it never resumes the
+                # previous bytes' thread, exactly as a from-zero rebuild.
                 initial_session_id = initial_model = None
                 initial_total_tokens = 0
                 initial_native = initial_root = initial_parent = None
@@ -30462,7 +32924,7 @@ def _sync_codex_conversations_locked(
                             yielded += 1
                     final_offset = fh.tell()
                     if (selected.kind == _rc.ZSTD
-                            and _rc.fingerprint_of(selected.path, selected.kind) != _fp):
+                            and _codex_container_moved(selected, _fp)):
                         raise _rc.ContainerError("unstable-stat")
             except _rc.ContainerError as exc:
                 reason = _container_skip_reason(exc.category)
@@ -30481,6 +32943,11 @@ def _sync_codex_conversations_locked(
                     continue
                 _report_conversation_progress(progress, "ingest", stats)
                 continue
+            if slice_meter is not None and selected.kind == _rc.PLAIN:
+                # The decoder charges compressed bytes itself; a plain read
+                # is charged here, whether the file then joins or defers.
+                slice_meter.decoded += max(0, int(final_offset)
+                                           - int(start_offset))
 
             try:
                 normalized = _lib_codex_conversation.normalize_codex_events(
@@ -30584,6 +33051,13 @@ def _sync_codex_conversations_locked(
                     if conn.total_changes != changes_before_inputs else set()
                 )
                 terminal = state.thread
+                # #789 spec 5.6: the evidence for the bytes now covered, in
+                # the cursor's own statement.
+                ev_head = ev_tail = None
+                ev_ctime = _codex_ctime(selected.path, st)
+                if ev_ctime is not None and selected.kind == _rc.PLAIN:
+                    ev_head, ev_tail = codex_plain_anchors(
+                        str(selected.path), final_offset)
                 conn.execute(
                     "INSERT INTO codex_conversation_source_files "
                     "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
@@ -30592,8 +33066,9 @@ def _sync_codex_conversations_locked(
                     "last_conversation_key,last_turn_id,device_id,inode,"
                     "container_kind,container_path,container_size_bytes,decoded_size_bytes,"
                     "content_anchor_version,content_anchor,content_anchor_offset,"
-                    "container_state,container_state_reason,pending_container_fingerprint) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'accepted',NULL,NULL) "
+                    "container_state,container_state_reason,pending_container_fingerprint,"
+                    "source_ctime_ns,head_sha256,tail_sha256) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'accepted',NULL,NULL,?,?,?) "
                     "ON CONFLICT(path) DO UPDATE SET "
                     "size_bytes=excluded.size_bytes,mtime_ns=excluded.mtime_ns,"
                     "last_byte_offset=excluded.last_byte_offset,"
@@ -30612,7 +33087,9 @@ def _sync_codex_conversations_locked(
                     "container_size_bytes=excluded.container_size_bytes,decoded_size_bytes=excluded.decoded_size_bytes,"
                     "content_anchor_version=excluded.content_anchor_version,content_anchor=excluded.content_anchor,"
                     "content_anchor_offset=excluded.content_anchor_offset,container_state='accepted',"
-                    "container_state_reason=NULL,pending_container_fingerprint=NULL",
+                    "container_state_reason=NULL,pending_container_fingerprint=NULL,"
+                    "source_ctime_ns=excluded.source_ctime_ns,"
+                    "head_sha256=excluded.head_sha256,tail_sha256=excluded.tail_sha256",
                     (
                         path_str,
                         size,
@@ -30643,6 +33120,7 @@ def _sync_codex_conversations_locked(
                         _rc.ANCHOR_VERSION if fh.result(final_offset) is not None else None,
                         fh.result(final_offset),
                         final_offset if fh.result(final_offset) is not None else None,
+                        ev_ctime, ev_head, ev_tail,
                     ),
                 )
                 conn.execute(_CODEX_FILE_RELEASE)
@@ -30673,13 +33151,27 @@ def _sync_codex_conversations_locked(
                 _commit_codex_conversation_batch(conn, batch, stats, progress)
                 batch = _CodexConversationBatch()
         _commit_codex_conversation_batch(conn, batch, stats, progress)
-        if only_paths is None:
+        # #1157 spec §3.8 rule 4: a stopped slice completes nothing (no
+        # finalization, census, contract or debt-only stamp, reconciliation,
+        # seal or fence clear); its writeback below still happens.
+        stopped = stats.slice_stopped
+        if slice_meter is not None:
+            stats.slice_decoded_bytes = slice_meter.decoded
+            stats.slice_peak_rss_bytes = max(stats.slice_peak_rss_bytes,
+                                             int(_codex_slice_peak_rss()))
+        if evidence_refresh:
+            conn.executemany(
+                "UPDATE codex_conversation_source_files SET mtime_ns=?, "
+                "source_ctime_ns=? WHERE path=?", evidence_refresh)
+            conn.commit()
+        if (only_paths is None or reconcile_rollups) and not stopped:
             # #972 §5.4: the rollups the walk did not rewrite still follow the
             # current thread metadata and filesystem. Failed files do not stop
-            # it; a targeted pass never runs it.
+            # it; a targeted pass runs it only when a covered owner asks
+            # (#789 spec 5.7: its 120 s cadence or a metadata revision).
             _reconcile_codex_rollup_attribution(conn, stats)
         if (work.seal_seq is not None and work.backlog_complete
-                and not stats.barrier_retry):
+                and not stats.barrier_retry and not stopped):
             # Every certificate sealed up to this token was considered. Units
             # still waiting on the cache are re-triggered by its next seal.
             _set_cache_meta_if_changed(conn, _barrier.PUBLISHED_SEQ_KEY,
@@ -30703,7 +33195,7 @@ def _sync_codex_conversations_locked(
                 set(stats.drain_requested) | {CODEX_REPLAY_DRAIN_COMMAND}))
         run_codex_find_projection_backfill(conn)
         _report_conversation_progress(progress, "finalize", stats)
-        if only_paths is None and stats.files_failed == 0:
+        if only_paths is None and stats.files_failed == 0 and not stopped:
             recovery_scope = rebuild_prune_scope or ordinary_prune_scope
             if (
                 recovery_scope is not None
@@ -30740,7 +33232,8 @@ def _sync_codex_conversations_locked(
             conn.commit()
         _record_codex_container_status(
             conn, stats,
-            census_complete=(only_paths is None and not stats.files_failed
+            census_complete=(only_paths is None and not stopped
+                             and not stats.files_failed
                              and not stats.prune_refused
                              and not stats.files_deferred_torn
                              and not stats.container_pending
@@ -30749,11 +33242,23 @@ def _sync_codex_conversations_locked(
                              == stats.files_total),
             cursor_table="codex_conversation_source_files")
         conn.commit()
-        if only_paths is None:
+        if only_paths is None and not stopped:
             _stamp_codex_debt_only_walk(
                 conn, _ingest_frontier.CODEX_CONVERSATION_WALK_DEBT_ONLY_KEY,
                 _ingest_frontier.debt_only_refusal(
                     _ingest_frontier.conversation_sync_certifiable, "full", stats))
+            if conn.in_transaction:
+                conn.commit()
+            # #1157 spec §3.8 rules 5-6: a whole-scope pass that did not stop
+            # clears the slice fence in its final commit under the Codex
+            # lock (failed files keep nothing fenced: they changed no rows),
+            # and reads the debt its retention visit below settles.
+            import _lib_conversation_retention as retention
+            stats.slice_fence_cleared = conn.execute(
+                "DELETE FROM cache_meta WHERE key=?",
+                (retention.SLICE_FENCE_KEY,)).rowcount > 0
+            retention_debt_armed = _meta_present(
+                conn, retention.FORCED_RETENTION_DEBT_KEY)
             if conn.in_transaction:
                 conn.commit()
         _report_conversation_progress(progress, "checkpoint", stats)
@@ -30771,6 +33276,8 @@ def _sync_codex_conversations_locked(
                 pass
         raise
     finally:
+        if slice_meter_token is not None:
+            _rc.end_decode_meter(slice_meter_token)
         # #901 §5.3c (W9): the end of a conversation-sync pass is a boundary.
         _wal_checkpoint.at_boundary(conn)
         _restore_conversation_sync_cache(conn, previous_cache_size)
@@ -30779,7 +33286,15 @@ def _sync_codex_conversations_locked(
         except OSError:
             pass
         lock_fh.close()
-    if did_from_zero_replay:
+    # #1157 spec §3.8 rule 6: the forced visit runs at the end of a
+    # whole-scope pass that did not stop, when the debt is armed (a reset or a
+    # rebuild clear committed, by this pass or an earlier one that lost its
+    # visit) or this pass replayed from zero; never after a stopped slice or a
+    # targeted pass, and never inline in a dashboard (its conversation
+    # thread's ordinary budgeted visit, due while the debt is armed, services
+    # it in bounded slices).
+    if (only_paths is None and not stats.slice_stopped
+            and (did_from_zero_replay or retention_debt_armed)):
         _report_conversation_progress(progress, "retention", stats)
         _request = (
             _cctally_core.current_request_ingest("sync_claude_conversations")
@@ -30789,8 +33304,10 @@ def _sync_codex_conversations_locked(
             # #787 spec 5.9 (X15): the prune after a from-zero replay is an
             # owner duty; a request entry hands it over as pending.
             _request.pending.add("retention_prune_pending")
-        else:
-            _force_retention_prune_after_replay()
+        elif not _cctally_core.dashboard_process():
+            outcome = _force_retention_prune_after_replay()
+            stats.retention_debt_settled = bool(
+                getattr(outcome, "debt_settled", False))
     _report_conversation_progress(progress, "complete", stats)
     return stats
 
@@ -30811,7 +33328,12 @@ def sync_codex_conversations(conn: sqlite3.Connection, *,
     stats = _sync_codex_conversations_locked(conn, **kwargs)
     if maintenance == "defer":
         for command in stats.drain_requested:
-            _request_codex_drain_worker(command)
+            if command == CODEX_PRUNE_DRAIN_COMMAND:
+                # #862 §1 F2.4(d), FIX14 item 1 (M-FULL5 finding B): the
+                # inventory first, so the drain's settlement can run.
+                request_codex_prune_drain_in_order()
+            else:
+                _request_codex_drain_worker(command)
     return stats
 
 class _TranscriptRebuildOutcome(NamedTuple):
@@ -30885,6 +33407,526 @@ def _refused_request(store: str, reason: str, *, debt: bool):
         obligations=frozenset({"codex_maintenance_debt"}) if debt
         else frozenset()))
     return RequestIngestResult(ingested=False, pending=frozenset({reason}))
+
+
+#: #789/#863 D12: the sync entry point behind each (provider, consumer).
+_DISCOVERY_SYNC_ENTRIES = {
+    ("claude", "accounting"): "sync_cache",
+    ("codex", "accounting"): "sync_codex_cache",
+    ("claude", "transcripts"): "sync_claude_conversations",
+    ("codex", "transcripts"): "sync_codex_conversations",
+}
+#: ``holder`` (the dashboard owner that holds the producer lease),
+#: ``observer`` (a dashboard that does not), ``one_shot`` (reports, hooks, the
+#: TUI tick) and ``explicit`` (``cache-sync`` and other user-invoked syncs).
+DISCOVERY_SYNC_ROLES = frozenset({"holder", "observer", "one_shot", "explicit"})
+_DISCOVERY_UNSET = object()
+
+
+@dataclass
+class DiscoverySyncResult:
+    """One adapter call's outcome: the sync's own result (the last sync run,
+    the full one when D11 escalated), the plan it ran (``full``,
+    ``targeted`` or ``caught_up``) and the paths whose reads did not reach
+    their complete-record boundary (spec 5.5)."""
+
+    stats: object
+    plan_mode: str
+    outstanding_paths: frozenset
+
+
+#: The frontier owner class behind each consumer.
+_DISCOVERY_OWNER_CLASS = {
+    "accounting": "DashboardIngestFrontier",
+    "transcripts": "ConversationSyncFrontier",
+}
+rotate_population = _ingest_frontier.rotate_population
+
+
+def _discovery_owner(consumer: str):
+    return getattr(_ingest_frontier, _DISCOVERY_OWNER_CLASS[consumer])(
+        _cctally_core.APP_DIR)
+
+
+def _discovery_roots(provider: str):
+    """The frontier roots the dashboard plans with (its validators)."""
+    if provider == "claude":
+        return tuple(_cctally_core._resolve_claude_projects_dirs())
+    return _ingest_frontier.codex_frontier_roots(_cctally()._codex_home_roots())
+
+
+def _discovery_spellings(provider: str):
+    """``(realpath, walk spelling)`` per root, so a producer record (spelled
+    canonically) targets the walk's cursor row, never a second one."""
+    out = []
+    if provider == "claude":
+        for root in _cctally_core._resolve_claude_projects_dirs():
+            out.append((os.path.realpath(os.fspath(root)), os.fspath(root)))
+    else:
+        for root in _codex_provider_roots():
+            for path in (root.walk_root, root.archive_root):
+                if path is not None:
+                    out.append((os.path.realpath(os.fspath(path)),
+                                os.fspath(path)))
+    return tuple(out)
+
+
+def _discovery_mechanism_available() -> bool:
+    try:
+        return bool(_load_lib("_lib_fsevents").available())
+    except Exception:
+        return False
+
+
+def _discovery_engaged(conn, provider: str) -> bool:
+    """Whether a one-shot or explicit call takes part in discovery: whenever
+    the mechanism is available (spec D11, §5.8, M28). An unseeded store
+    then plans full once (``unseeded``) and acknowledges the certified
+    complete walk as its baseline, so the next invocation is covered, on a
+    CLI-only install too. With the mechanism unavailable (off macOS, or the
+    hidden ``CCTALLY_DISCOVERY_MECHANISM=unavailable`` seam) the call is
+    today's sync, byte for byte (no catch-up, no registry or store write).
+
+    Never for a provider coverage cannot prove (Codex, #789 fix12, spec
+    §5.5 "The provider decision"): every Codex caller takes its existing
+    fallback entry point, exactly as with the mechanism unavailable."""
+    del conn
+    return (_ingest_frontier.discovery_covers(provider)
+            and _discovery_mechanism_available())
+
+
+def _discovery_certifiable(consumer: str, mode: str, stats,
+                           expected_paths: int = 0) -> bool:
+    """Whether a result may write its consumer's ack. Accounting keeps its
+    sync certification. A transcripts pass acks once it visited its census
+    with no pass-level deferral; its per-file residuals become outstanding
+    (#789 fix8 R-BARRIER, `_discovery_residual`)."""
+    if consumer == "accounting":
+        return _ingest_frontier.provider_sync_certifiable(mode, stats)
+    return _ingest_frontier.conversation_ack_certifiable(
+        mode, stats, expected_paths=expected_paths)
+
+
+def _discovery_residual(consumer: str, stats) -> frozenset:
+    """A transcripts result's per-file residual paths (#789 fix8); none for
+    accounting, whose outstanding set is its sync's own."""
+    if consumer == "accounting":
+        return frozenset()
+    return _ingest_frontier.conversation_residual_paths(stats) or frozenset()
+
+
+def discovery_plan(owner, provider: str, consumer: str, conn, *, role: str,
+                   coverage=None, fallback=None):
+    """Plan one discovery consumer (spec 5.5) for T4's holder and observer
+    and for the one-shot adapter. ``coverage`` is a `catch_up` result for a
+    one-shot; a holder or observer passes none and gets `live_coverage`
+    (an observer's is re-checked for an unchanged generation after the
+    plan). ``fallback`` is the owner's own `plan_provider` call (today's
+    planner, unchanged). A full plan carries the journal tail captured now,
+    before its walk, as the position its completion acknowledges."""
+    if role not in DISCOVERY_SYNC_ROLES:
+        raise ValueError(f"discovery_plan: unknown role {role!r}")
+    specs = discovery_root_specs()
+    app_dir = _cctally_core.APP_DIR
+    recheck = None
+    if coverage is None:
+        coverage = _ingest_frontier.live_coverage(app_dir, specs)
+        if role == "observer":
+            dp = _load_lib("_lib_discovery_producer")
+
+            def recheck():
+                return dp._read_coverage(app_dir).get("generation")
+    plan = _ingest_frontier.plan_discovery(
+        owner, provider, conn, coverage=coverage, specs=specs,
+        roots=_discovery_roots(provider),
+        spellings=_discovery_spellings(provider), fallback=fallback,
+        recheck_generation=recheck)
+    plan = _discovery_pricing_plan(consumer, provider, conn, plan)
+    _record_discovery_consumer(consumer, provider, conn, plan)
+    if plan.mode == "full" and plan.discovery is not None:
+        cutoff = owner.capture_cutoff()
+        if isinstance(cutoff, _ingest_frontier.MarkerCutoff):
+            plan = _ingest_frontier.replace(
+                plan, discovery=_ingest_frontier.replace(
+                    plan.discovery,
+                    cutoff=(cutoff.ledger_epoch, cutoff.ledger_sequence)))
+        else:
+            plan = _ingest_frontier.replace(
+                plan, discovery=_ingest_frontier.replace(
+                    plan.discovery, cutoff=None))
+    return plan
+
+
+#: #789 spec 5.11: this process's latest plan per (store, provider), for the
+#: dashboard's `discovery` diagnostics block. Closed values and counts only:
+#: the reason is mapped to its closed code where it is serialized.
+_DISCOVERY_CONSUMERS: "dict[tuple[str, str], dict]" = {}
+_DISCOVERY_CONSUMERS_LOCK = threading.Lock()
+#: #789 spec 5.11: the orphan candidates the latest covered heal decided.
+_DISCOVERY_ORPHAN_CANDIDATES = [0]
+
+
+def _record_discovery_consumer(consumer: str, provider: str, conn,
+                               plan) -> None:
+    store = "conversations" if consumer == "transcripts" else "cache"
+    context = plan.discovery
+    lag = 0
+    outstanding = 0
+    polled = 0
+    if context is not None:
+        pending = context.outstanding
+        if isinstance(pending, (set, frozenset, tuple, list)):
+            outstanding = len(pending)
+        polled = len(getattr(context, "polled", ()) or ())
+        try:
+            ack = _ingest_frontier.read_durable_ack(conn, provider)
+        except Exception:  # noqa: BLE001 — diagnostics only
+            ack = None
+        cutoff = context.cutoff
+        if (ack is not None and cutoff is not None
+                and cutoff[0] == ack.epoch):
+            lag = max(0, int(cutoff[1]) - int(ack.sequence))
+    covered = bool(context is not None and context.covered)
+    reason = plan.reason
+    if covered and reason in (None, "", "none"):
+        reason = "covered"
+    with _DISCOVERY_CONSUMERS_LOCK:
+        _DISCOVERY_CONSUMERS[(store, provider)] = {
+            "store": store, "provider": provider, "lagRecords": lag,
+            "lastPlan": plan.mode, "reason": reason,
+            "outstanding": outstanding, "polled": polled}
+
+
+def discovery_consumer_states() -> "list[dict]":
+    """The latest plan per (store, provider), sorted (spec 5.11). A consumer
+    whose latest pass was refused at the pass level reports that refusal as
+    its reason until a later pass certifies (#789 fix9 R-BARRIER (k))."""
+    with _DISCOVERY_CONSUMERS_LOCK:
+        out = []
+        for key in sorted(_DISCOVERY_CONSUMERS):
+            entry = dict(_DISCOVERY_CONSUMERS[key])
+            refusal = _DISCOVERY_REFUSALS.get(key)
+            if refusal is not None:
+                entry["reason"] = refusal
+            out.append(entry)
+        return out
+
+
+#: #789 fix9 R-BARRIER (k), spec 5.5: per (store, provider), the closed
+#: reason of a transcripts pass refused at the pass level, kept until a
+#: later pass certifies. The diagnostics list such a provider incomplete.
+_DISCOVERY_REFUSALS: "dict[tuple[str, str], str]" = {}
+
+
+def discovery_refused_providers() -> "set[str]":
+    """The providers a pass-level refusal currently lists incomplete."""
+    with _DISCOVERY_CONSUMERS_LOCK:
+        return {provider for (_store, provider) in _DISCOVERY_REFUSALS}
+
+
+def _note_discovery_refusal(consumer: str, provider: str, mode: str, stats,
+                            certifiable: bool) -> None:
+    if consumer != "transcripts":
+        return
+    key = ("conversations", provider)
+    reason = (None if certifiable
+              else _ingest_frontier.conversation_pass_refusal(mode, stats))
+    with _DISCOVERY_CONSUMERS_LOCK:
+        if certifiable:
+            _DISCOVERY_REFUSALS.pop(key, None)
+        elif reason is not None:
+            _DISCOVERY_REFUSALS[key] = reason
+
+
+#: #789 spec 5.7: the ``cache.db`` revision accounting bumps whenever it
+#: writes Codex thread metadata.
+CODEX_THREAD_METADATA_REVISION_KEY = "codex_thread_metadata_revision"
+#: #789 spec 5.7: a covered conversation owner's rollup-attribution cadence
+#: (the effective cadence the certificate expiry gave it before).
+CODEX_ROLLUP_ATTRIBUTION_CADENCE_S = 120.0
+#: #789 spec 5.7: above this many candidates the orphan heal runs today's
+#: census instead of named-path gates.
+ORPHAN_HEAL_CANDIDATE_CAP = 10_000
+
+
+def _discovery_pricing_plan(consumer: str, provider: str, conn, plan):
+    """#789 spec 5.7 (#302): a covered Claude transcript plan that would not
+    reach the rollup's pricing re-arm (only a full pass arms it) plans full
+    when the store's rollup was priced by an OLDER pricing snapshot than this
+    process's. A current store, a newer one (a refusal: never a full walk on
+    every tick) or an unrecorded one (the full pass that follows owns it)
+    keeps the plan. One ``cache_meta`` read when unchanged."""
+    if (consumer != "transcripts" or provider != "claude"
+            or plan.mode == "full" or plan.discovery is None
+            or not plan.discovery.covered):
+        return plan
+    try:
+        obs = _read_pricing_fingerprint_observation(conn)
+    except Exception:  # noqa: BLE001 — no evidence, no re-plan
+        return plan
+    if (obs.raw is None or obs.raw == PRICING_SNAPSHOT_DATE
+            or not may_write_materialized_cost(obs, PRICING_SNAPSHOT_DATE)):
+        return plan
+    return _ingest_frontier.replace(plan, mode="full", paths=frozenset(),
+                                    reason="pricing_changed")
+
+
+def discovery_derived_triggers(consumer: str, provider: str, plan) -> None:
+    """The per-iteration derived work of a covered owner (#789 spec 5.7).
+
+    The Codex accounting owner calls ``reconcile_codex_quota_projection`` on
+    every covered iteration, ``caught_up`` included, exactly as the
+    post-ingest callers call it: its preparation short-circuits through the
+    change ledger, the projector state and the verification deadline, so a
+    projection lost on the stats side, a rebuilt projector or an overdue
+    verification is repaired with no filesystem change. An uncovered plan is
+    today's iteration unchanged. A failure is logged and contained: it is a
+    stats-side fault, never a reason to restart the accounting family."""
+    context = getattr(plan, "discovery", None)
+    if context is None or not context.covered:
+        return
+    if consumer == "accounting" and provider == "codex":
+        try:
+            import _cctally_quota
+            _cctally_quota.reconcile_codex_quota_projection()
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"[cache] codex quota reconcile deferred: "
+                   f"{type(exc).__name__}")
+
+
+class CodexRollupAttributionClock:
+    """When a covered conversation owner runs the Codex rollup-attribution
+    detector (#789 spec 5.7): on its first pass, every
+    `CODEX_ROLLUP_ATTRIBUTION_CADENCE_S` (a worktree removed outside the
+    watched roots), and at once when accounting has bumped
+    `CODEX_THREAD_METADATA_REVISION_KEY` since the last run."""
+
+    def __init__(self) -> None:
+        self.last_run: "float | None" = None
+        self.last_revision: "str | None" = None
+
+    @staticmethod
+    def _revision(conv) -> "str | None":
+        try:
+            row = conv.execute(
+                "SELECT value FROM cache_db.cache_meta WHERE key=?",
+                (CODEX_THREAD_METADATA_REVISION_KEY,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if row is None else str(row[0])
+
+    def due(self, conv, *, now: float) -> bool:
+        if self.last_run is None:
+            return True
+        if now - self.last_run >= CODEX_ROLLUP_ATTRIBUTION_CADENCE_S:
+            return True
+        return self._revision(conv) != self.last_revision
+
+    def ran(self, conv, *, now: float) -> None:
+        self.last_run = now
+        self.last_revision = self._revision(conv)
+
+
+def orphan_heal_scope(conn) -> "list[str] | None":
+    """The orphan heal's work (#789 spec 5.7): the Claude accounting
+    consumer's `discovery_orphan_candidates` while its coverage is proven
+    and they number at most `ORPHAN_HEAL_CANDIDATE_CAP`; otherwise ``None``,
+    today's census."""
+    try:
+        if not _discovery_mechanism_available():
+            return None
+        app_dir = _cctally_core.APP_DIR
+        specs = discovery_root_specs()
+        coverage = _ingest_frontier.live_coverage(app_dir, specs)
+        ack = _ingest_frontier.read_durable_ack(conn, "claude")
+        proven, _reason = _ingest_frontier.coverage_proven(
+            _discovery_owner("accounting"), "claude", conn,
+            coverage=coverage, ack=ack, specs=specs)
+        if not proven:
+            return None
+        if not _cctally_db_sib._table_exists(
+                conn, "discovery_orphan_candidates"):
+            return None
+        rows = conn.execute(
+            "SELECT path FROM discovery_orphan_candidates ORDER BY path "
+            "LIMIT ?", (ORPHAN_HEAL_CANDIDATE_CAP + 1,)).fetchall()
+    except Exception:  # noqa: BLE001 — no evidence: the census
+        return None
+    if len(rows) > ORPHAN_HEAL_CANDIDATE_CAP:
+        return None
+    _DISCOVERY_ORPHAN_CANDIDATES[0] = len(rows)
+    return [r[0] for r in rows]
+
+
+def _walk_report_aliases(report) -> dict:
+    return dict(getattr(report, "aliases", None) or {})
+
+
+def _publish_walk_report(provider: str, report) -> None:
+    """Ruling 4: a full walk that met an unreadable directory, or more
+    symlinked sources than an ack may poll (``too_many_aliases``, #789 fix4
+    R-ALIAS), lists its provider ``incomplete`` (the producer owns
+    ``child_mount``); a complete, clean one clears those entries and an
+    older binary's ``alias`` entry."""
+    too_many = (len(_walk_report_aliases(report))
+                > _ingest_frontier.DISCOVERY_POLLED_CAP)
+    reasons = [r for r, flag in (("unreadable", report.unreadable),
+                                 ("too_many_aliases", too_many)) if flag]
+    try:
+        if reasons:
+            _ingest_frontier.write_registry(_cctally_core.APP_DIR, coverage={
+                "incomplete_add": [{"provider": provider, "reason": r}
+                                   for r in reasons]})
+            return
+        dp = _load_lib("_lib_discovery_producer")
+        listed = {(e["provider"], e["reason"]) for e in
+                  _ingest_frontier._incomplete_entries(
+                      dp._read_coverage(_cctally_core.APP_DIR).get(
+                          "incomplete"))}
+        clear = [[provider, r] for r in ("unreadable", "alias",
+                                         "too_many_aliases")
+                 if (provider, r) in listed]
+        if clear:
+            _ingest_frontier.write_registry(
+                _cctally_core.APP_DIR, coverage={"incomplete_clear": clear})
+    except (OSError, ValueError):
+        pass
+
+
+def discovery_complete(owner, provider: str, consumer: str, conn, plan,
+                       result, *, walk_report=None) -> None:
+    """Completion before acknowledgement for one plan's sync result (spec
+    5.5): ``result`` is the sync's stats (or a `DiscoverySyncResult`).
+    ``walk_report`` is the `collect_walk_report` report of a full walk: an
+    unreadable finding, or a polled set past the cap, lists the provider
+    incomplete and withholds the ack; its symlinked sources are the ack's
+    polled set (#789 fix4 R-ALIAS: an alias no longer withholds)."""
+    if not _ingest_frontier.discovery_covers(provider):
+        return       # #789 fix12: Codex completes through its fallback
+    stats = getattr(result, "stats", result) if isinstance(
+        result, DiscoverySyncResult) else result
+    mode = plan.mode
+    certifiable = _discovery_certifiable(
+        consumer, mode, stats, expected_paths=len(plan.paths))
+    complete = True
+    polled = None
+    if mode == "full" and walk_report is not None:
+        _publish_walk_report(provider, walk_report)
+        polled = _walk_report_aliases(walk_report)
+        complete = not (walk_report.unreadable or len(polled)
+                        > _ingest_frontier.DISCOVERY_POLLED_CAP)
+    _note_discovery_refusal(consumer, provider, mode, stats, certifiable)
+    _ingest_frontier.complete_discovery(
+        owner, provider, conn, plan, certifiable=certifiable,
+        complete=complete, polled=polled,
+        outstanding_paths=getattr(stats, "outstanding_paths", frozenset()),
+        residual_paths=(_discovery_residual(consumer, stats)
+                        if certifiable else frozenset()),
+        orphans=(getattr(stats, "orphan_paths", frozenset())
+                 if mode == "full" else frozenset()),
+        truncated=getattr(stats, "deferred_reason", None) == "truncation")
+
+
+def discovery_sync(conn, provider: str, consumer: str, *, role: str,
+                   only_paths=_DISCOVERY_UNSET, sync_fn=None,
+                   carry_outstanding: bool = False,
+                   **sync_kwargs) -> DiscoverySyncResult:
+    """The one adapter every runtime sync goes through (#789/#863 D12, spec
+    5.8). ``provider`` is ``claude`` or ``codex``, ``consumer`` is
+    ``accounting`` (``cache.db``) or ``transcripts`` (``conversations.db``),
+    and ``role`` is one of `DISCOVERY_SYNC_ROLES`.
+
+    ``sync_fn`` calls the sync the way the caller always did: runtime callers
+    pass a lambda calling their own spelling (their module seam), which also
+    keeps each caller's edge to exactly its own sync visible to the
+    detector-access call graph. Without it the entry point is looked up on
+    this module at call time.
+
+    ``one_shot`` and ``explicit`` (T3): when discovery is engaged
+    (`_discovery_engaged`), a one-shot runs ``catch_up`` (1 s), plans,
+    syncs its covered targets and acknowledges after a certified sync; a
+    covered ``full`` plan, an uncertifiable covered result, or (unless
+    ``carry_outstanding``, the Claude hook child's choice) a covered result
+    that left a path outstanding runs today's full path in the same
+    invocation (D11). ``explicit`` always walks in full and acknowledges a
+    complete walk. A call that names ``only_paths`` itself, a ``holder`` or
+    ``observer`` (T4 plans with `discovery_plan` / `discovery_complete`), or
+    a call while discovery is not engaged, is today's sync unchanged."""
+    name = _DISCOVERY_SYNC_ENTRIES.get((provider, consumer))
+    if name is None:
+        raise ValueError(
+            f"discovery_sync: no sync for {provider!r}/{consumer!r}")
+    if role not in DISCOVERY_SYNC_ROLES:
+        raise ValueError(f"discovery_sync: unknown role {role!r}")
+    targeted = only_paths is not _DISCOVERY_UNSET and only_paths is not None
+    if sync_fn is None:
+        sync_fn = globals()[name]
+    if (role in ("one_shot", "explicit") and not targeted
+            and not sync_kwargs.get("rebuild")
+            and _discovery_engaged(conn, provider)):
+        return _discovery_sync_engaged(
+            conn, provider, consumer, role=role, sync_fn=sync_fn,
+            carry_outstanding=carry_outstanding, sync_kwargs=sync_kwargs,
+            passed_only_paths=only_paths is not _DISCOVERY_UNSET)
+    if only_paths is not _DISCOVERY_UNSET:
+        sync_kwargs["only_paths"] = only_paths
+    stats = sync_fn(conn, **sync_kwargs)
+    return DiscoverySyncResult(
+        stats=stats, plan_mode="targeted" if targeted else "full",
+        outstanding_paths=frozenset(
+            getattr(stats, "outstanding_paths", None) or ()))
+
+
+def _discovery_sync_engaged(conn, provider, consumer, *, role, sync_fn,
+                            carry_outstanding, sync_kwargs,
+                            passed_only_paths) -> DiscoverySyncResult:
+    owner = _discovery_owner(consumer)
+    coverage = None
+    if role == "one_shot":
+        coverage = _load_lib("_lib_discovery_producer").catch_up(
+            _cctally_core.APP_DIR, discovery_root_specs(), budget_s=1.0)
+        plan = discovery_plan(owner, provider, consumer, conn, role=role,
+                              coverage=coverage)
+        if plan.mode in ("targeted", "caught_up"):
+            stats = sync_fn(conn, **{**sync_kwargs,
+                                     "only_paths": set(plan.paths)})
+            certifiable = _discovery_certifiable(
+                consumer, plan.mode, stats, expected_paths=len(plan.paths))
+            outstanding = frozenset(getattr(stats, "outstanding_paths", ())
+                                    or ())
+            if certifiable and (carry_outstanding or not outstanding):
+                discovery_complete(owner, provider, consumer, conn, plan,
+                                   stats)
+                return DiscoverySyncResult(stats, plan.mode, outstanding)
+            if certifiable:
+                # A reporting one-shot never prints from a read that stopped
+                # short; the ack still records the targeted work it did.
+                discovery_complete(owner, provider, consumer, conn, plan,
+                                   stats)
+    # D11 / explicit / unproven: today's full path, in this invocation.
+    plan = discovery_plan(owner, provider, consumer, conn, role=role,
+                          coverage=coverage if coverage is not None else
+                          _load_lib("_lib_discovery_producer").Coverage(
+                              frozenset(), {}, {provider: "explicit"}, None))
+    if plan.mode != "full":
+        plan = _ingest_frontier.replace(plan, mode="full", paths=frozenset())
+        cutoff = owner.capture_cutoff()
+        plan = _ingest_frontier.replace(plan, discovery=(
+            None if plan.discovery is None
+            or not isinstance(cutoff, _ingest_frontier.MarkerCutoff)
+            else _ingest_frontier.replace(
+                plan.discovery, covered=False,
+                cutoff=(cutoff.ledger_epoch, cutoff.ledger_sequence))))
+    full_kwargs = dict(sync_kwargs)
+    if passed_only_paths:
+        full_kwargs["only_paths"] = None
+    with collect_walk_report(provider) as report:
+        stats = sync_fn(conn, **full_kwargs)
+    discovery_complete(owner, provider, consumer, conn, plan, stats,
+                       walk_report=report)
+    return DiscoverySyncResult(
+        stats, "full", frozenset(getattr(stats, "outstanding_paths", ())
+                                 or ()))
 
 
 def sync_cache_request(conn, only_paths) -> RequestIngestResult:
@@ -31074,12 +34116,13 @@ def _run_transcript_rebuild_worker(
                 if provider == "claude"
                 else sync_codex_conversations
             )
-            stats = sync(
-                conn,
+            stats = discovery_sync(
+                conn, "claude" if provider == "claude" else "codex",
+                "transcripts", role="explicit", sync_fn=sync,
                 rebuild=True,
                 lock_timeout=lock_timeout,
                 progress=progress,
-            )
+            ).stats
             emit({"event": "progress", "phase": "close", "filesDone": 0,
                   "filesTotal": 0})
             conn.close()
@@ -31255,6 +34298,81 @@ def _cache_sync_verify_conversation_fts() -> None:
                                             error=exc))
 
 
+def _cache_sync_read_model_owner_phase(conn: sqlite3.Connection) -> None:
+    """#862 §5.13: the 054 owner phase from explicit ``cache-sync``.
+
+    Arms the feed once ``user_version >= 54`` is committed, seeds unseeded
+    counts and schedules bootstraps. Best-effort: a lock error, a store
+    without 054 or any other failure leaves arming to the next owner and is
+    recorded in the diagnostic log, never printed (the command's output stays
+    byte-identical)."""
+    import _cctally_read_model_owner as _rm
+    try:
+        _rm.arm_owner_phase(conn)
+    except Exception as exc:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        locked = isinstance(exc, sqlite3.OperationalError) and \
+            _rm._is_lock_error(exc)
+        _rm._diagnostic("read-model-arm", "contended" if locked else "error",
+                        exc=exc)
+
+
+def _cache_sync_drain_read_models(source: str) -> None:
+    """#862 §5.5: run each synced provider's projector through the head the
+    walks committed, registering the real applier when none is. Best-effort
+    like the owner phase: a failure is logged to the diagnostic log and the
+    next owner continues."""
+    import _cctally_read_model_owner as _rm
+    providers = {"claude": ("claude",), "codex": ("codex",),
+                 "all": ("claude", "codex")}.get(source, ())
+    if not providers:
+        return
+    if _rm.DEFAULT_APPLIER is None:
+        import _cctally_read_model_apply
+        _cctally_read_model_apply.register()
+    try:
+        conn = open_cache_db()
+    except sqlite3.Error:
+        return
+    try:
+        for provider in providers:
+            try:
+                _rm.drain_through(conn, provider, _rm.feed_head(conn, provider))
+            except Exception as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+                locked = isinstance(exc, sqlite3.OperationalError) and \
+                    _rm._is_lock_error(exc)
+                _rm._diagnostic("read-model-drain",
+                                "contended" if locked else "error",
+                                provider=provider, exc=exc)
+                if isinstance(exc, _rm._InstallerInvariant):
+                    # #1175 §5.5: the installer refused this connection
+                    # (unsafe state or a TEMP shadow); the remaining
+                    # providers run on a fresh one, or not at all. The
+                    # drain is best-effort, so a failed close or reopen,
+                    # whatever it raises, only stops it.
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                    try:
+                        conn = open_cache_db()
+                    except Exception:
+                        return
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def cmd_cache_sync(args: argparse.Namespace) -> int:
     """Explicitly sync (or rebuild) the session-entry cache.
 
@@ -31419,16 +34537,20 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
 
     plan: list[Callable[[sqlite3.Connection], Any]] = []
     plan_origins: list[str] = []
+    # #862 §5.13: an explicit cache-sync is an owner; it runs the 054 owner
+    # phase before its walks (silently: output stays byte-identical).
+    _cache_sync_read_model_owner_phase(conn)
 
     if source in ("claude", "all"):
         def _sync_claude_leg(active_conn: sqlite3.Connection) -> IngestStats:
             with _perf.phase("sync_cache"):
-                return sync_cache(
-                    active_conn,
+                return discovery_sync(
+                    active_conn, "claude", "accounting", role="explicit",
+                    sync_fn=lambda conn, **kw: sync_cache(conn, **kw),
                     progress=_progress_stderr,
                     rebuild=args.rebuild,
                     lock_timeout=lt,
-                )
+                ).stats
 
         plan.append(_sync_claude_leg)
         plan_origins.append("cache_sync.cli.claude")
@@ -31453,13 +34575,14 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
                     return CodexIngestStats(lock_contended=True)
                 return heal.stats or CodexIngestStats()
             with _perf.phase("sync_codex_cache"):
-                return sync_codex_cache(
-                    active_conn,
+                return discovery_sync(
+                    active_conn, "codex", "accounting", role="explicit",
+                    sync_fn=lambda conn, **kw: sync_codex_cache(conn, **kw),
                     progress=_progress_codex_stderr,
                     rebuild=args.rebuild,
                     lock_timeout=lt,
                     maintenance="caller",
-                )
+                ).stats
 
         plan.append(_sync_codex_leg)
         plan_origins.append("cache_sync.cli.codex")
@@ -31741,9 +34864,13 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
             return 1 if contended else 0
         try:
             if source in ("claude", "all"):
-                conv_stats = sync_claude_conversations(
-                    conversation_conn, rebuild=False, lock_timeout=lt
-                )
+                conv_stats = discovery_sync(
+                    conversation_conn, "claude", "transcripts",
+                    role="explicit",
+                    sync_fn=lambda conn, **kw: sync_claude_conversations(
+                        conn, **kw),
+                    rebuild=False, lock_timeout=lt,
+                ).stats
                 if conv_stats.lock_contended:
                     eprint(
                         "[cache-sync] transcript sync skipped (claude): "
@@ -31767,10 +34894,14 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
                         f"{conv_stats.files_skipped_unchanged} skipped"
                     )
             if source in ("codex", "all"):
-                conv_stats = sync_codex_conversations(
-                    conversation_conn, rebuild=False, lock_timeout=lt,
+                conv_stats = discovery_sync(
+                    conversation_conn, "codex", "transcripts",
+                    role="explicit",
+                    sync_fn=lambda conn, **kw: sync_codex_conversations(
+                        conn, **kw),
+                    rebuild=False, lock_timeout=lt,
                     maintenance="caller",
-                )
+                ).stats
                 if conv_stats.rebuild_refused:
                     eprint(CODEX_REBUILD_REFUSED_MESSAGE)
                     _p_root.__exit__(None, None, None)
@@ -31806,7 +34937,12 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
         if sealed.sealed:
             conversation_conn = open_conversations_db()
             try:
-                sync_codex_conversations(conversation_conn, maintenance="caller")
+                discovery_sync(
+                    conversation_conn, "codex", "transcripts",
+                    role="explicit",
+                    sync_fn=lambda conn, **kw: sync_codex_conversations(
+                        conn, **kw),
+                    maintenance="caller")
             finally:
                 conversation_conn.close()
         if (prune_result.outcome == "busy" or verify_result.outcome == "busy"
@@ -31820,6 +34956,8 @@ def cmd_cache_sync(args: argparse.Namespace) -> int:
     # the Codex drains, or `--rebuild`'s conversation rebuild, are done. Its
     # outcome never changes this command's exit code.
     _cache_sync_verify_conversation_fts()
+    # #862 §5.5: drain the projector through the committed head.
+    _cache_sync_drain_read_models(source)
 
     _p_root.__exit__(None, None, None)
     # #276 perf: when tracing is enabled, flush the completed "cache-sync"

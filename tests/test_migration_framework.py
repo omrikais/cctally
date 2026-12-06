@@ -382,6 +382,65 @@ def test_dispatcher_fresh_install_clears_only_durably_stamped_error_entries(
     conn.close()
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected_stream"),
+    [
+        (["project"], "stdout"),
+        (["project", "--json"], "stderr"),
+        (["project", "--format", "md"], "stderr"),
+        (["transcript", "export", "0000-session"], "stderr"),
+        (["transcript", "export", "0000-session", "-o", "out.md"], "stderr"),
+        (["transcript", "search", "needle"], "stdout"),
+        (["config", "get", "display.tz"], "stderr"),
+        (["config", "get"], "stdout"),
+        (["config", "set", "display.tz", "UTC"], "stdout"),
+        (["statusline"], "stdout"),
+        (["claude", "statusline"], "stdout"),
+        (["codex", "quota", "statusline"], "stdout"),
+        (["range-cost", "-s", "2026-01-01T00:00:00Z", "--total-only"], "stderr"),
+        (["alerts", "test"], "stderr"),
+    ],
+    ids=[
+        "human-report", "json", "share-format", "transcript-export",
+        "transcript-export-file", "transcript-search", "config-get-key",
+        "config-get-all", "config-set", "statusline", "claude-statusline",
+        "codex-quota-statusline", "range-cost-total-only", "alerts-test",
+    ],
+)
+def test_migration_banner_stream_routing(
+    cctally_module, tmp_path, monkeypatch, capsys, argv, expected_stream
+):
+    """The migration-error banner keeps documented stdout contracts intact.
+
+    Detects (#1178): a pending migration warning landing inside a JSON,
+    share-artifact, transcript-export, config-value, bare-number
+    (``range-cost --total-only``) or ``alerts test`` stdout, or disappearing
+    from a route where it belongs on stdout (human reports, unkeyed
+    ``config get``, and the Claude Code status line, whose stdout is the only
+    place a status-bar user sees it). The namespaces come from the real
+    parser, so renaming a destination the routing reads fails here.
+    """
+    import _cctally_core
+
+    log_path = tmp_path / "migration-errors.log"
+    monkeypatch.setattr(_cctally_core, "MIGRATION_ERROR_LOG_PATH", log_path)
+    log_path.write_text(
+        "[2026-12-05T00:00:00Z] stats.db:999_unresolved\n"
+        "  RuntimeError: seeded\n\n"
+    )
+    banner = cctally_module._render_migration_error_banner()
+    assert banner
+
+    args = cctally_module.build_parser().parse_args(argv)
+    cctally_module._print_migration_error_banner_if_needed(args)
+
+    captured = capsys.readouterr()
+    streams = {"stdout": captured.out, "stderr": captured.err}
+    other = "stderr" if expected_stream == "stdout" else "stdout"
+    assert streams[expected_stream] == banner + "\n"
+    assert streams[other] == ""
+
+
 def test_dispatcher_fresh_install_commit_failure_preserves_error_entry(
     cctally_module, tmp_path, monkeypatch
 ):

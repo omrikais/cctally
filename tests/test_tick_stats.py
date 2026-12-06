@@ -560,10 +560,35 @@ def test_the_cache_pin_accumulates_and_clamps():
     assert record.as_wire()["cache_pin_ns"] == 3500
 
 
+def test_the_cut_handle_hold_accumulates_with_its_wal_figures():
+    """`mark_cut_handle` (#862 §5.5 amendment 5a: a build's held read-model
+    snapshot) sums holds within a tick and clamps like the cache pin, keeps
+    the largest WAL peak and sums the checkpoint catch-up, and stays apart
+    from the cache pin. Detects: an operator reading `/api/debug/backend`
+    for how long builds pin cache.db's WAL and being shown the last build's
+    hold, a negative clock step, or the source bundle's pin instead."""
+    import _lib_tick_stats as ts
+    ts.reset_for_tests()
+
+    t = ts.begin_tick()
+    t.mark_cut_handle(1000, wal_peak_bytes=4096, catchup_bytes=0)
+    t.mark_cut_handle(2500, wal_peak_bytes=1024, catchup_bytes=512)
+    t.mark_cut_handle(-9999, wal_peak_bytes=None, catchup_bytes=None)
+    t.mark_cut_handle("not a number", wal_peak_bytes="x", catchup_bytes=-1)
+    t.finish(published_ns=1, published_at="p")
+    record = ts.snapshot().records[-1]
+    wire = record.as_wire()
+    assert wire["cut_handle_ns"] == 3500
+    assert wire["cut_handle_wal_peak_bytes"] == 4096
+    assert wire["cut_handle_catchup_bytes"] == 512
+    assert wire["cache_pin_ns"] == 0, "the two holds stay apart"
+
+
 def test_a_tick_that_never_pinned_reports_zero_rather_than_none():
     """The field is a fixed-size scalar on every record.
 
-    `period_ns` is the module's only nullable field and it is null for a
+    `period_ns` and the two cut-handle WAL figures (no handle, no WAL
+    reading) are the module's only nullable fields, each null for a
     documented reason. A tick that opened no cache pin held one for zero
     nanoseconds, which is a number, and making this nullable too would force
     every consumer to distinguish "did not pin" from "no data".
@@ -572,7 +597,13 @@ def test_a_tick_that_never_pinned_reports_zero_rather_than_none():
     ts.reset_for_tests()
     t = ts.begin_tick()
     t.finish(published_ns=1, published_at="p")
-    assert ts.snapshot().records[-1].cache_pin_ns == 0
+    record = ts.snapshot().records[-1]
+    assert record.cache_pin_ns == 0
+    assert record.cut_handle_ns == 0
+    # A tick that held no cut handle has no WAL figure, rather than a zero
+    # that reads as "the WAL was empty".
+    assert record.cut_handle_wal_peak_bytes is None
+    assert record.cut_handle_catchup_bytes is None
 
 
 # --- #780: the maintenance phase ring ---------------------------------------

@@ -4392,7 +4392,7 @@ def test_cache_sync_heal_rerun_refusal_exits_3(env, monkeypatch, capsys):
 
     monkeypatch.setattr(cc, "_codex_heal_owed_files", owed)
     monkeypatch.setattr(cc, "_codex_compressed_rebuild_refusal",
-                        lambda files: "decode-error")
+                        lambda files, **_k: "decode-error")
     monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
     capsys.readouterr()
     code = cc.cmd_cache_sync(_argparse.Namespace(

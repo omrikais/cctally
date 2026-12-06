@@ -44,8 +44,8 @@ PER_MIGRATION_ROOT = (
 # Pinned registry sizes. Bump the matching one when a migration ships (see
 # module docstring).
 EXPECTED_STATS_COUNT = 13
-EXPECTED_CACHE_COUNT = 53
-EXPECTED_CONVERSATIONS_COUNT = 13
+EXPECTED_CACHE_COUNT = 58
+EXPECTED_CONVERSATIONS_COUNT = 14
 
 # migration name -> its per-migration golden TEST MODULE (stem). The module must
 # declare ``IDEMPOTENCY_COVERED = True``. The historical mixed naming is why this
@@ -122,6 +122,11 @@ MANIFEST = {
     "051_codex_retained_identities": "test_cache_migration_051_per_migration_goldens",
     "052_codex_delete_trigger_plans": "test_cache_migration_052_per_migration_goldens",
     "053_codex_reset_anchor_evidence": "test_cache_migration_053_per_migration_goldens",
+    "054_accounting_read_models": "test_cache_migration_054_per_migration_goldens",
+    "055_claude_attribution_revisions": "test_cache_migration_055_per_migration_goldens",
+    "056_codex_quota_recent_read_indexes": "test_cache_migration_056_per_migration_goldens",
+    "057_codex_quota_anchor_capture_index": "test_cache_migration_057_per_migration_goldens",
+    "058_discovery_source_evidence": "test_cache_migration_058_per_migration_goldens",
     # ── conversations registry (DB journal redesign spec §7.2) ──
     "001_adopt_schema_version_marker": "test_conversations_migration_001_per_migration_goldens",
     "002_codex_thread_source_inference_replay": "test_conversations_migration_002_per_migration_goldens",
@@ -136,6 +141,7 @@ MANIFEST = {
     "011_conversation_latest_meta_indexes": "test_conversations_migration_011_per_migration_goldens",
     "012_codex_conversation_containers": "test_conversations_migration_012_per_migration_goldens",
     "013_conversation_sessions_input_fingerprint": "test_conversations_migration_013_per_migration_goldens",
+    "014_discovery_source_evidence": "test_conversations_migration_014_per_migration_goldens",
 }
 
 # Golden dir names for conversations migrations carry a ``conversations_``

@@ -9,6 +9,8 @@ import os
 import pathlib
 import sqlite3
 import sys
+import contextlib
+import functools
 import threading
 import time
 from collections import OrderedDict
@@ -18,6 +20,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
+import _cctally_quota
 from _cctally_core import get_week_start_name
 from _cctally_cache import codex_root_scope_identity, codex_root_withheld
 from _cctally_quota import (
@@ -53,6 +56,7 @@ import _lib_log
 import _lib_accounts
 import _lib_perf
 import _lib_snapshot_cache
+import _lib_exact_sum
 from _lib_retained_size import retained_size_bytes
 from _lib_dashboard_sources import (
     CapabilityRecord,
@@ -100,6 +104,7 @@ from _lib_source_analytics import (
     assign_collision_safe_project_labels,
     build_codex_project_result,
     collision_safe_project_label_map,
+    opaque_project_key,
 )
 from _lib_source_identity import identity_path
 from _lib_view_models import (
@@ -213,6 +218,17 @@ def _journal_source_removed(cache, key, prior) -> None:
         overlay.record_removed(cache, key, prior)
 
 
+def _owner_cache_section(function):
+    """Run ``function`` as an owner section of the #862 FIX5 fold gate: an
+    owner-side mutation of the source caches outside a build journal (see
+    `_CODEX_SOURCE_FOLD_GATE`)."""
+    @functools.wraps(function)
+    def gated(*args, **kwargs):
+        with _codex_owner_section():
+            return function(*args, **kwargs)
+    return gated
+
+
 def _journal_source_clear(cache) -> None:
     overlay = getattr(_CODEX_SOURCE_OVERLAY_STATE, "overlay", None)
     if overlay is not None:
@@ -312,18 +328,30 @@ class _ObservedCacheMixin:
         self._cache_entry_bytes[key] = entry_bytes
         self._cache_retained_bytes += entry_bytes
 
-    def _discharge(self, key) -> None:
+    def _discharge(self, key, *, replacing: bool = False) -> None:
         self._cache_entry_recency.pop(key, None)
-        if self._cache_owner_charge is None:
+        charge = self._cache_owner_charge
+        if charge is None:
             return
         self._cache_retained_bytes -= self._cache_entry_bytes.pop(key, 0)
+        # #862 §1 F3.3: an incremental charge keeps the components a key's
+        # entry holds. A replacement releases the old ones inside the new
+        # charge, after acquiring the new ones, so a component both carry is
+        # never walked again; a removal releases them here.
+        release = getattr(charge, "release", None)
+        if release is not None and not replacing:
+            release(key)
 
     def _discharge_all(self) -> None:
         self._cache_entry_recency.clear()
-        if self._cache_owner_charge is None:
+        charge = self._cache_owner_charge
+        if charge is None:
             return
         self._cache_entry_bytes.clear()
         self._cache_retained_bytes = 0
+        release_all = getattr(charge, "release_all", None)
+        if release_all is not None:
+            release_all()
 
     def eviction_candidates(self) -> "list[tuple[int, object, int]]":
         """`(recency, key, bytes)` for everything this owner could give up."""
@@ -365,7 +393,7 @@ class _ObservedCacheMixin:
         _journal_source_mutation(self, key)
         # Subtract before adding: a same-key overwrite otherwise leaves the
         # superseded entry's charge standing in the running total forever.
-        self._discharge(key)
+        self._discharge(key, replacing=True)
         super().__setitem__(key, value)
         self._charge(key, value)
         self._refuse_if_oversized(key)
@@ -408,15 +436,19 @@ class _ObservedCacheMixin:
         return value
 
     def setdefault(self, key, default=None):
-        existed = key in self
-        if not existed:
-            _journal_source_mutation(self, key)
-        value = super().setdefault(key, default)
-        if not existed:
-            self._charge(key, value)
-            self._refuse_if_oversized(key)
-            _mark_codex_source_accelerators_dirty()
-        return value
+        # #862 §1 F3.9 Q10. A hit returns the stored object and changes
+        # nothing: no order, recency, bytes or generation. A miss goes through
+        # the accounted setter exactly once, which owns journaling, charging,
+        # oversized refusal and the dirty mark. Delegating to the base
+        # `setdefault` charged an ordered map twice, because
+        # `OrderedDict.setdefault` routes a miss through the overridden
+        # `__setitem__` and the mixin then charged the key again. The
+        # supplied default is returned directly, so a refused (oversized)
+        # admission still hands the caller its result.
+        if key in self:
+            return super().__getitem__(key)
+        self[key] = default
+        return default
 
     def update(self, *args, **kwargs):
         before = len(self)
@@ -455,7 +487,7 @@ class _ObservedCacheMixin:
         changed = list(dict.fromkeys(changed))
         for key in changed:
             _journal_source_mutation(self, key)
-            self._discharge(key)
+            self._discharge(key, replacing=True)
         super().update(*sources, **kwargs)
         for key in changed:
             self._charge(key, self[key])
@@ -2209,9 +2241,21 @@ def _cached_codex_session_view(
     now_utc: dt.datetime,
     tz_name: str | None,
     speed: str,
+    retention: "_CodexRetention | None" = None,
 ) -> Any:
-    """Rebuild only session-file groups touched by accounting changes."""
+    """Rebuild only session-file groups touched by accounting changes.
+
+    #862 §1 F3.9 Q9: a projected build (``retention``) carries no delta, so
+    its rows come from the retained session groups instead
+    (`_retained_codex_session_view`)."""
     values = tuple(entries)
+    if retention is not None:
+        return _retained_codex_session_view(
+            values, retention=retention,
+            scope="" if tuple(cache_key) == ("parent",)
+            else str(tuple(cache_key)[-1]),
+            identity=repr((retention.identity, tz_name, speed)),
+            now_utc=now_utc, tz_name=tz_name, speed=speed)
     signature = (semantic_signature, tz_name, speed)
     state = _CODEX_SESSION_VIEW_CACHE.get(cache_key)
     _CODEX_SESSION_VIEW_CACHE.touch(cache_key)
@@ -2289,11 +2333,14 @@ def _cached_codex_session_view(
     rows = tuple(sorted(
         rows_by_encounter, key=lambda row: row.last_activity, reverse=True,
     ))
-    total_cost = 0.0
+    # #862 §5.3a: an exact sum of the rows rounded once inside a build.
+    import _lib_exact_sum
+    total_cost = _lib_exact_sum.money_zero()
     total_tokens = 0
     for row in rows:
-        total_cost += row.cost_usd
+        total_cost = _lib_exact_sum.money_add(total_cost, row.cost_usd)
         total_tokens += row.total_tokens
+    total_cost = _lib_exact_sum.money_value(total_cost)
     view = replace(
         state[1], rows=rows, total_sessions=len(rows),
         total_cost_usd=total_cost,
@@ -2383,11 +2430,14 @@ def _cached_codex_period_view(
         ),
         key=lambda row: row.bucket,
     ))
-    total_cost = 0.0
+    # #862 §5.3a: an exact sum of the rows rounded once inside a build.
+    import _lib_exact_sum
+    total_cost = _lib_exact_sum.money_zero()
     total_tokens = 0
     for row in rows:
-        total_cost += row.cost_usd
+        total_cost = _lib_exact_sum.money_add(total_cost, row.cost_usd)
         total_tokens += row.total_tokens
+    total_cost = _lib_exact_sum.money_value(total_cost)
     period_start = None
     if rows:
         if kind == "daily":
@@ -2409,6 +2459,670 @@ def _cached_codex_period_view(
     return view
 
 
+# ── #862 §1 F3.9 Q9: retained projected report components and session rows ──
+#
+# A projected capture names its population by the cut it read and carries no
+# delta: `changed_old`/`changed_new` are empty, it has no base, and the base
+# check and the covered build's exit both clear the delta-advanced caches.
+# Before F3.9 the cache report therefore wrapped, refroze and recharged its
+# whole 14-day window, and the session view rebuilt every session, on every
+# changed version (2.26 s and 3.24 M walk steps, 0.54 s and 0.32 M, per fold
+# at current size). Changing the two caches' signatures alone would have
+# served stale results, because nothing would have said what changed.
+#
+# These two stores keep bounded, immutable components of the projected views
+# across successful publications instead, each under one key of the existing
+# owner (`cache_report_rows`, `session_views`), and certify reuse themselves:
+#
+# - REUSE KEYS. A store is reused only by a build whose retention identity it
+#   names: the store identity and incarnation, the Codex projection generation,
+#   feed epoch and pricing digest, the speed, the admitted roots and read
+#   scope, and (per view) the display zone, the effective bucket zone and the
+#   report window. Anything else starts the store empty.
+# - MEMBERSHIP. Within a key, a component is reused only after the slice it
+#   covers is compared with the build's complete current projected membership
+#   once, entry by entry, by rooted contribution identity and every value the
+#   view consumes: timestamp and encounter order, account, model, resolved
+#   project, the token and clamped cache lanes, and the carried exact savings
+#   and cost (the report consumes the cost rounded; the session view consumes
+#   it exact). A group can keep its first entry id while its amounts change,
+#   an entry can move day or account, a member can be deleted or age past the
+#   rolling cutoff with no row write, and a relabel changes only the resolved
+#   project: each is a value or membership difference, so each refreezes the
+#   old and the new slice and nothing else. The comparison allocates nothing
+#   for an unchanged entry, and the account children reuse the parent's
+#   verdicts for the same entry objects within one build.
+# - TRANSACTIONS. Every write goes through the owner mapping, so the build
+#   journal (`_CodexSourceBuildOverlay`) rolls a rejected build's writes back
+#   and a request route's fold, whose journal is always discarded, never
+#   advances the installed stores.
+# - BYTES. A store's charge is the sum of its components' charges, each walked
+#   once, by the owner's charge of the first store that holds it
+#   (`_component_bytes`): a report component holds
+#   its own copies of every string, timestamp and amount it keeps, so no two
+#   retained report components, and no other owner, share an object the walk
+#   could pay for twice; only the interpreter's shared singletons (small
+#   integers, `None`, booleans, interned strings, the empty tuple, the zero
+#   float) are left to the interpreter. An unchanged component is never
+#   walked again. A session group instead holds the build's projected entries
+#   by reference, and a session spanning two accounts has a parent group and
+#   an account child's group over the same entry objects (#862 R3-E R4): such
+#   a child group is charged without its members, which the parent's group
+#   pays for (`_retained_sessions_bytes`).
+
+#: The key each store occupies in its owner's mapping.
+_RETAINED_PROJECTION_KEY = ("retained-projection",)
+#: Shard and day versions: unique for the process, so a day's stamp names the
+#: exact shards it was frozen from.
+_RETAINED_VERSIONS = itertools.count(1)
+_ZERO_DELTA = dt.timedelta(0)
+_is_interned_str = getattr(sys, "_is_interned", None)
+
+
+class _CodexRetention:
+    """One projected build's retention context (#862 §1 F3.9 Q9): the
+    identity the stores must name, and the build-local verdicts the account
+    children reuse for the entry objects their parent already compared."""
+
+    __slots__ = ("identity", "report_memo", "session_memo", "path_keys",
+                 "accounts")
+
+    def __init__(self, identity: tuple, accounts=()) -> None:
+        self.identity = repr(identity)
+        #: The accounts the build's visible population holds (its account
+        #: partition's keys), which name the account children.
+        self.accounts = frozenset(accounts)
+        #: id(entry) -> (entry, retained report entry)
+        self.report_memo: dict[int, tuple] = {}
+        #: session group key -> (current members, retained group)
+        self.session_memo: dict[tuple, tuple] = {}
+        #: source path -> session group key
+        self.path_keys: dict[str, tuple] = {}
+
+
+def _interpreter_shared(obj) -> bool:
+    """An object the interpreter shares between unrelated holders, which no
+    retained component can own: left out of every component charge."""
+    kind = type(obj)
+    if obj is None or kind is bool:
+        return True
+    if kind is int:
+        return -5 <= obj <= 256
+    if kind is float:
+        return obj == 0.0
+    if kind is str:
+        if len(obj) <= 1:
+            return True
+        if _is_interned_str is not None:
+            return bool(_is_interned_str(obj))
+        return obj.isidentifier()
+    if kind is tuple:
+        return not obj
+    return False
+
+
+def _retained_component_bytes(component, *, borrowed=None) -> int:
+    """One retained component's charge: one walk of what it owns."""
+    def excluded(obj) -> bool:
+        return _interpreter_shared(obj) or (
+            borrowed is not None and borrowed(obj))
+    return retained_size_bytes(component, borrowed=excluded)
+
+
+def _fresh_str(value: str) -> str:
+    return value if len(value) <= 1 else (value + "\x00")[:-1]
+
+
+def _fresh_int(value: int) -> int:
+    return value + 0
+
+
+def _fresh_float(value: float) -> float:
+    return float.fromhex(float(value).hex())
+
+
+def _same_money(a, b) -> bool:
+    """Equal as an exact node consumes them: a carried exact sum by its
+    exact value, a plain float by its value and sign."""
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    exact = _lib_exact_sum.ExactFloat
+    if type(a) is exact or type(b) is exact:
+        return type(a) is type(b) and a.exact == b.exact
+    return a == b and (a != 0.0 or str(a) == str(b))
+
+
+class _RetainedReportEntry:
+    """One cache-report entry a retained report shard keeps: the shape the
+    report kernel reads (`_aggregate_cache_by_day`, the breakdowns), built
+    from its own copies of the values it holds."""
+
+    __slots__ = ("timestamp", "model", "cost_usd", "project_path",
+                 "input_tokens", "output_tokens", "cache_read_tokens",
+                 "cache_saved_usd", "_cache_entry_id", "_cache_order")
+
+    cache_creation_tokens = 0
+    cache_wasted_usd = 0.0
+
+    @property
+    def cache_net_usd(self):
+        return self.cache_saved_usd
+
+    @property
+    def usage(self) -> dict[str, int]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": self.cache_read_tokens,
+        }
+
+
+class _RetainedReportShard:
+    """The retained report entries of one bucket day and one account, in
+    encounter order, with their breakdown contributions (unrounded) and the
+    string pool every entry of the shard draws its strings from."""
+
+    __slots__ = ("key", "wrappers", "ids", "parts", "pool", "version",
+                 "bytes")
+
+
+class _RetainedReportDay:
+    """One scope's frozen report day, and the shard versions it froze."""
+
+    __slots__ = ("stamp", "unit", "bytes")
+
+
+class _RetainedReport:
+    """The retained cache report of one retention identity: its shards, the
+    entry index that locates each retained entry, and every scope's days."""
+
+    __slots__ = ("identity", "shards", "index", "days", "bytes")
+
+
+def _retained_report_entry(entry, project: str, bucket_tz):
+    """``(bucket day, retained entry)`` for one projected entry."""
+    timestamp = entry.timestamp + _ZERO_DELTA
+    cached, uncached, saved = entry.cache_lanes
+    cache_entry_id = _fresh_int(int(entry.cache_entry_id))
+    wrapped = _RetainedReportEntry()
+    wrapped.timestamp = timestamp
+    wrapped.model = str(getattr(entry, "model", "") or "unknown")
+    wrapped.cost_usd = _fresh_float(float(entry.cost_usd or 0.0))
+    wrapped.project_path = project
+    wrapped.input_tokens = _fresh_int(int(uncached))
+    wrapped.output_tokens = _fresh_int(int(entry.output_tokens))
+    wrapped.cache_read_tokens = _fresh_int(int(cached))
+    wrapped.cache_saved_usd = saved
+    wrapped._cache_entry_id = cache_entry_id
+    wrapped._cache_order = (
+        timestamp, str(entry.source_root_key or ""),
+        str(entry.conversation_key or ""), cache_entry_id)
+    return (timestamp.astimezone(bucket_tz).strftime("%Y-%m-%d"), wrapped)
+
+
+def _same_report_input(entry, wrapped, project: str) -> bool:
+    """Does ``wrapped`` still hold every value the report consumes from
+    ``entry``?"""
+    order = wrapped._cache_order
+    lanes = entry.cache_lanes
+    return (
+        wrapped.timestamp == entry.timestamp
+        and order[1] == str(entry.source_root_key or "")
+        and order[2] == str(entry.conversation_key or "")
+        and wrapped.model == str(getattr(entry, "model", "") or "unknown")
+        and wrapped.project_path == project
+        and wrapped.cache_read_tokens == lanes[0]
+        and wrapped.input_tokens == lanes[1]
+        and _same_money(lanes[2], wrapped.cache_saved_usd)
+        and wrapped.output_tokens == int(entry.output_tokens)
+        and _same_money(float(entry.cost_usd or 0.0), wrapped.cost_usd)
+    )
+
+
+def _retained_report_parts(wrappers) -> tuple:
+    """A shard's unrounded breakdown contributions per axis (project, then
+    model): ``(key, first encounter, exact net, input, creation, read)`` in
+    first-seen order, as the cold breakdown accumulates them."""
+    axes: tuple[dict, dict] = ({}, {})
+    for wrapped in wrappers:
+        if wrapped.model == "<synthetic>":
+            continue
+        for axis, key in ((axes[0], wrapped.project_path),
+                          (axes[1], wrapped.model)):
+            parts = axis.get(key)
+            if parts is None:
+                axis[key] = [wrapped._cache_order, [wrapped.cache_saved_usd],
+                             wrapped.input_tokens, wrapped.cache_read_tokens]
+            else:
+                parts[1].append(wrapped.cache_saved_usd)
+                parts[2] += wrapped.input_tokens
+                parts[3] += wrapped.cache_read_tokens
+    return tuple(
+        tuple((key, parts[0], _lib_exact_sum.ExactSum.of(parts[1]),
+               parts[2], 0, parts[3]) for key, parts in axis.items())
+        for axis in axes)
+
+
+def _new_retained_report_shard(prior, key, kept, added):
+    """A shard holding ``kept`` (already pooled) and ``added`` (pooled
+    here), or None when it holds nothing."""
+    if not kept and not added:
+        return None
+    pool = dict(prior.pool) if prior is not None else {}
+
+    def own(text: str) -> str:
+        pooled = pool.get(text)
+        if pooled is None:
+            pooled = _fresh_str(text)
+            if len(pooled) > 1:
+                pool[pooled] = pooled
+        return pooled
+
+    for wrapped in added:
+        wrapped.model = own(wrapped.model)
+        wrapped.project_path = own(wrapped.project_path)
+        order = wrapped._cache_order
+        wrapped._cache_order = (order[0], own(order[1]), own(order[2]),
+                                order[3])
+    wrappers = tuple(sorted((*kept, *added),
+                            key=lambda wrapped: wrapped._cache_order))
+    shard = _RetainedReportShard()
+    shard.key = prior.key if prior is not None else (own(key[0]), own(key[1]))
+    shard.wrappers = wrappers
+    shard.ids = {wrapped._cache_entry_id: wrapped for wrapped in wrappers}
+    shard.parts = _retained_report_parts(wrappers)
+    shard.pool = pool
+    shard.version = next(_RETAINED_VERSIONS)
+    shard.bytes = None
+    return shard
+
+
+def _component_bytes(component, *, borrowed=None) -> int:
+    """A retained component's charge, walked once, on the first charge of
+    a store that holds it, and kept on the component."""
+    if component.bytes is None:
+        charged = _retained_component_bytes(component, borrowed=borrowed)
+        component.bytes = charged + sys.getsizeof(charged)
+    return component.bytes
+
+
+def _day_strings_borrowed(obj) -> bool:
+    # A frozen day's strings are its shards' own, or the kernel's date text.
+    return type(obj) is str
+
+
+def _retained_report_bytes(state) -> int:
+    if state.bytes is not None:
+        return state.bytes
+    total = (sys.getsizeof(state) + sys.getsizeof(state.identity)
+             + sys.getsizeof(state.shards) + sys.getsizeof(state.index)
+             + sys.getsizeof(state.days))
+    total += sum(_component_bytes(shard) for shard in state.shards.values())
+    total += sum(_component_bytes(day, borrowed=_day_strings_borrowed)
+                 for day in state.days.values())
+    state.bytes = total + sys.getsizeof(total)
+    return state.bytes
+
+
+def _retained_cache_report_days(values, *, retention, scope: str,
+                                identity: str, cutoff, bucket_tz,
+                                project_of, freeze_day):
+    """The retained report's frozen days for ``scope`` (``""``: the parent,
+    else one account) and the scope's shards, after reconciling the store
+    with ``values`` (#862 §1 F3.9 Q9); None when an entry is not a
+    projected one, and the caller folds cold."""
+    import heapq
+    prior = _CODEX_CACHE_REPORT_ROWS.get(_RETAINED_PROJECTION_KEY)
+    if not isinstance(prior, _RetainedReport) or prior.identity != identity:
+        prior = None
+    shards = prior.shards if prior is not None else {}
+    index = prior.index if prior is not None else {}
+    days = prior.days if prior is not None else {}
+    memo = retention.report_memo
+    unattributed = _lib_accounts.UNATTRIBUTED
+    verified: set[int] = set()
+    seen: dict[tuple, int] = {}
+    foreign: dict[tuple, set[int]] = {}
+    added: dict[tuple, list] = {}
+
+    def in_scope(key) -> bool:
+        return not scope or key[1] == scope
+
+    for entry in values:
+        if getattr(entry, "cache_lanes", None) is None:
+            return None
+        if entry.timestamp < cutoff:
+            continue
+        cache_entry_id = int(entry.cache_entry_id)
+        account = str(getattr(entry, "account_key", "") or unattributed)
+        key = index.get(cache_entry_id)
+        shard = shards.get(key) if key is not None else None
+        retained = (shard.ids.get(cache_entry_id)
+                    if shard is not None else None)
+        if retained is not None and key[1] == account:
+            hit = memo.get(id(entry))
+            if hit is not None and hit[0] is entry and hit[1] is retained:
+                verified.add(cache_entry_id)
+                seen[key] = seen.get(key, 0) + 1
+                continue
+        project = project_of(entry)
+        if (retained is not None and key[1] == account
+                and _same_report_input(entry, retained, project)):
+            verified.add(cache_entry_id)
+            seen[key] = seen.get(key, 0) + 1
+            memo[id(entry)] = (entry, retained)
+            continue
+        if retained is not None and not in_scope(key):
+            foreign.setdefault(key, set()).add(cache_entry_id)
+        day, wrapped = _retained_report_entry(entry, project, bucket_tz)
+        added.setdefault((day, account), []).append(wrapped)
+        memo[id(entry)] = (entry, wrapped)
+
+    rebuild = set(foreign) | {
+        shard.key for shard in (shards.get(key) for key in added)
+        if shard is not None}
+    for key, shard in shards.items():
+        if in_scope(key) and seen.get(key, 0) != len(shard.wrappers):
+            rebuild.add(key)
+    new_keys = [key for key in added if key not in shards]
+    changed = bool(rebuild or new_keys or prior is None)
+    new_shards = dict(shards) if changed else shards
+    new_index = dict(index) if changed else index
+    # Old contributions leave before their replacements arrive.
+    rebuilt: list[tuple] = []
+    for key in rebuild:
+        shard = shards[key]
+        drop = foreign.get(key) if not in_scope(key) else None
+        kept = tuple(
+            wrapped for wrapped in shard.wrappers
+            if (int(wrapped._cache_entry_id) not in drop if drop is not None
+                else int(wrapped._cache_entry_id) in verified))
+        kept_ids = {id(wrapped) for wrapped in kept}
+        for wrapped in shard.wrappers:
+            if (id(wrapped) not in kept_ids
+                    and new_index.get(wrapped._cache_entry_id) is shard.key):
+                del new_index[wrapped._cache_entry_id]
+        rebuilt.append((shard, kept))
+    for shard, kept in rebuilt:
+        replacement = _new_retained_report_shard(
+            shard, shard.key, kept, added.get(shard.key, ()))
+        if replacement is None:
+            new_shards.pop(shard.key, None)
+            continue
+        new_shards[replacement.key] = replacement
+    for key in new_keys:
+        new_shards_entry = _new_retained_report_shard(None, key, (), added[key])
+        new_shards[new_shards_entry.key] = new_shards_entry
+    if changed:
+        for key, wrappers in added.items():
+            shard = new_shards.get(key)
+            for wrapped in wrappers:
+                new_index.pop(wrapped._cache_entry_id, None)
+                new_index[wrapped._cache_entry_id] = shard.key
+
+    by_day: dict[str, list] = {}
+    accounts: set[str] = set()
+    for key, shard in new_shards.items():
+        accounts.add(key[1])
+        if in_scope(key):
+            by_day.setdefault(key[0], []).append(shard)
+    new_days = None
+    cached_days: dict[str, object] = {}
+    for day, members in by_day.items():
+        members.sort(key=lambda shard: shard.version)
+        stamp = "|".join(str(shard.version) for shard in members)
+        current = days.get((scope, day))
+        if current is not None and current.stamp == stamp:
+            if current.unit is not None:
+                cached_days[day] = current.unit
+            continue
+        merged = (list(members[0].wrappers) if len(members) == 1
+                  else list(heapq.merge(
+                      *(shard.wrappers for shard in members),
+                      key=lambda wrapped: wrapped._cache_order)))
+        unit = freeze_day(merged)
+        record = _RetainedReportDay()
+        record.stamp = stamp
+        record.unit = unit
+        record.bytes = None
+        if new_days is None:
+            new_days = dict(days)
+        new_days[(scope, day)] = record
+        if unit is not None:
+            cached_days[day] = unit
+    for day_key in tuple(days):
+        if ((day_key[0] == scope and day_key[1] not in by_day)
+                or (day_key[0] and day_key[0] not in accounts)):
+            if new_days is None:
+                new_days = dict(days)
+            new_days.pop(day_key, None)
+    if changed or new_days is not None:
+        state = _RetainedReport()
+        state.identity = identity
+        state.shards = new_shards
+        state.index = new_index
+        state.days = new_days if new_days is not None else days
+        state.bytes = None
+        _CODEX_CACHE_REPORT_ROWS[_RETAINED_PROJECTION_KEY] = state
+    else:
+        _CODEX_CACHE_REPORT_ROWS.touch(_RETAINED_PROJECTION_KEY)
+    return cached_days, [shard for key, shard in new_shards.items()
+                         if in_scope(key)]
+
+
+def _retained_report_breakdowns(shards, kept_dates, crk):
+    """The project and model breakdowns over ``kept_dates``, merged from
+    the shards' unrounded contributions: one exact sum per key rounded once,
+    and first-seen order by the key's earliest entry, as the cold fold."""
+    axes: tuple[dict, dict] = ({}, {})
+    for shard in shards:
+        if shard.key[0] not in kept_dates:
+            continue
+        for axis, rows in zip(axes, shard.parts):
+            for key, first, net, input_tokens, creation, read in rows:
+                parts = axis.get(key)
+                if parts is None:
+                    axis[key] = [first, net, input_tokens, creation, read]
+                    continue
+                if first < parts[0]:
+                    parts[0] = first
+                parts[1] = parts[1] + net
+                parts[2] += input_tokens
+                parts[3] += creation
+                parts[4] += read
+    result = []
+    for axis in axes:
+        rows = [
+            crk.CacheBreakdownRow(
+                key=key,
+                cache_hit_percent=crk._compute_cache_hit_percent(
+                    parts[2], parts[3], parts[4]),
+                net_usd=parts[1].value("fsum"),
+                input_tokens=parts[2],
+                cache_creation_tokens=parts[3],
+                cache_read_tokens=parts[4],
+            )
+            for key, parts in sorted(axis.items(),
+                                     key=lambda item: item[1][0])
+        ]
+        result.append(crk._finalize_breakdown_rows(rows))
+    return result[0], result[1]
+
+
+class _RetainedSessionGroup:
+    """One canonical rooted session-path group's members and its row."""
+
+    __slots__ = ("key", "members", "row", "bytes", "shared_bytes")
+
+
+class _RetainedSessions:
+    """The retained session rows of one retention identity, per scope."""
+
+    __slots__ = ("identity", "scopes", "bytes")
+
+
+def _codex_session_group_key(source_path: str) -> tuple[str, str]:
+    """The session aggregator's own group key for one source path
+    (`_lib_aggregators._aggregate_codex_sessions`)."""
+    import _lib_aggregators
+    id_path, _file_name, _directory = _lib_aggregators._session_path_parts(
+        source_path)
+    suffix = id_path + ".jsonl"
+    root_prefix = (source_path[: -len(suffix)]
+                   if source_path.endswith(suffix) else source_path)
+    return (_fresh_str(root_prefix), _fresh_str(id_path))
+
+
+def _same_session_members(old, new) -> bool:
+    if len(old) != len(new):
+        return False
+    for a, b in zip(old, new):
+        if a is b:
+            continue
+        if (a != b or a.cache_entry_id != b.cache_entry_id
+                or a.source_root_key != b.source_root_key
+                or a.conversation_key != b.conversation_key
+                or not _same_money(a.cost_usd, b.cost_usd)):
+            return False
+    return True
+
+
+def _session_group_bytes_without_members(group) -> int:
+    """A session group's charge without its member entries (held, and paid
+    for, by the parent's group of the same session), walked once and kept
+    on the group: its members never change."""
+    if group.shared_bytes is None:
+        members = {id(entry) for entry in group.members}
+        charged = _retained_component_bytes(
+            group, borrowed=lambda obj: id(obj) in members)
+        group.shared_bytes = charged + sys.getsizeof(charged)
+    return group.shared_bytes
+
+
+def _retained_sessions_bytes(state) -> int:
+    if state.bytes is not None:
+        return state.bytes
+    total = (sys.getsizeof(state) + sys.getsizeof(state.identity)
+             + sys.getsizeof(state.scopes))
+    parent = state.scopes.get("") or {}
+    parent_groups = {id(group) for group in parent.values()}
+    parent_entries: "set[int] | None" = None
+    groups: dict[int, int] = {}
+    for scope, scope_groups in state.scopes.items():
+        total += sys.getsizeof(scope_groups)
+        if not _interpreter_shared(scope):
+            total += sys.getsizeof(scope)
+        for group in scope_groups.values():
+            if id(group) in groups:
+                continue
+            if scope and id(group) not in parent_groups and group.members:
+                # #862 R3-E R4: a child group of a session spanning accounts
+                # holds entries its parent group already pays for.
+                if parent_entries is None:
+                    parent_entries = {id(entry) for held in parent.values()
+                                      for entry in held.members}
+                if all(id(entry) in parent_entries
+                       for entry in group.members):
+                    groups[id(group)] = (
+                        _session_group_bytes_without_members(group))
+                    continue
+            groups[id(group)] = _component_bytes(group)
+    total += sum(groups.values())
+    state.bytes = total + sys.getsizeof(total)
+    return state.bytes
+
+
+def _retained_codex_session_view(values, *, retention, scope: str,
+                                 identity: str, now_utc, tz_name, speed):
+    """The session view of ``values`` from retained session rows (#862 §1
+    F3.9 Q9): a group whose complete current membership equals its retained
+    members keeps its row, and only a changed, new or departed group is
+    folded. Rows keep the cold order: first encounter, then a stable sort
+    by last activity; totals are the cold builder's."""
+    import _lib_aggregators
+    import _lib_view_models
+    prior = _CODEX_SESSION_VIEW_CACHE.get(_RETAINED_PROJECTION_KEY)
+    if not isinstance(prior, _RetainedSessions) or prior.identity != identity:
+        prior = None
+    prior_groups = prior.scopes.get(scope) if prior is not None else None
+    path_keys = retention.path_keys
+    current: dict[tuple, list] = {}
+    for entry in values:
+        source_path = entry.source_path
+        key = path_keys.get(source_path)
+        if key is None:
+            key = _codex_session_group_key(source_path)
+            path_keys[source_path] = key
+        bucket = current.get(key)
+        if bucket is None:
+            current[key] = [entry]
+        else:
+            bucket.append(entry)
+    memo = retention.session_memo
+    groups: dict[tuple, _RetainedSessionGroup] = {}
+    changed = prior_groups is None
+    for key, members in current.items():
+        hit = memo.get(key)
+        if (hit is not None and len(hit[0]) == len(members)
+                and all(a is b for a, b in zip(hit[0], members))):
+            group = hit[1]
+        else:
+            group = prior_groups.get(key) if prior_groups else None
+            if group is None or not _same_session_members(
+                    group.members, members):
+                rows = _lib_aggregators._aggregate_codex_sessions(
+                    members, speed=speed)
+                if len(rows) != 1:
+                    raise AssertionError(
+                        "one session group produced several rows")
+                group = _RetainedSessionGroup()
+                group.key = key
+                group.members = tuple(members)
+                group.row = rows[0]
+                group.bytes = None
+                group.shared_bytes = None
+            memo[key] = (members, group)
+        if prior_groups is None or prior_groups.get(group.key) is not group:
+            changed = True
+        groups[group.key] = group
+    if prior_groups is not None and len(prior_groups) != len(groups):
+        changed = True
+    if changed:
+        scopes = dict(prior.scopes) if prior is not None else {}
+        scopes[_fresh_str(scope)] = groups
+        if not scope:
+            # A child naming an account the parent population no longer
+            # holds is pruned; it rebuilds if asked. #862 R3-E R4: by
+            # account, not by shared groups, so a child whose every session
+            # spans accounts (none of its groups the parent's) is kept.
+            accounts = retention.accounts
+            for name in tuple(scopes):
+                if name and name not in accounts:
+                    del scopes[name]
+        state = _RetainedSessions()
+        state.identity = identity
+        state.scopes = scopes
+        state.bytes = None
+        _CODEX_SESSION_VIEW_CACHE[_RETAINED_PROJECTION_KEY] = state
+    else:
+        _CODEX_SESSION_VIEW_CACHE.touch(_RETAINED_PROJECTION_KEY)
+    rows = [group.row for group in groups.values()]
+    rows.sort(key=lambda row: row.last_activity, reverse=True)
+    return _lib_view_models._build_codex_session_view_from_rows(
+        rows, now_utc=now_utc, tz_name=tz_name)
+
+
+def _charge_cache_report_entry(key, value) -> int:
+    """The cache report owner's charge: the retained store's own component
+    charge, or one walk of a cold entry's own structure."""
+    if isinstance(value, _RetainedReport):
+        return _retained_report_bytes(value)
+    return _charge_borrowing_payloads(key, value)
+
+
 def _codex_cache_report_wire(
     entries: Iterable[object],
     *,
@@ -2424,6 +3138,7 @@ def _codex_cache_report_wire(
     changed_old: Iterable[object] = (),
     changed_new: Iterable[object] = (),
     semantic_signature: object | None = None,
+    retention: "_CodexRetention | None" = None,
 ) -> dict[str, object]:
     """Compute the canonical cache report from Codex's inclusive counters.
 
@@ -2440,36 +3155,9 @@ def _codex_cache_report_wire(
     cutoff = now_utc - dt.timedelta(days=window_days)
     bucket_tz = crk._resolve_bucket_tz(display_tz)
 
-    def _tiered_cost(tokens: int, long_context: bool,
-                     pricing: Mapping[str, object], base: str, above: str) -> float:
-        if tokens <= 0:
-            return 0.0
-        base_rate = float(pricing.get(base, 0.0) or 0.0)
-        above_rate = pricing.get(above)
-        rate = float(above_rate) if long_context and above_rate is not None else base_rate
-        return tokens * rate
+    cache_saved_usd = c._load_sibling("_lib_pricing").codex_cache_saved_usd
 
-    def _wrap_entry(entry: object) -> object | None:
-        timestamp = getattr(entry, "timestamp", None)
-        if not isinstance(timestamp, dt.datetime) or timestamp < cutoff:
-            return None
-        model = str(getattr(entry, "model", "") or "unknown")
-        input_tokens = int(getattr(entry, "input_tokens", 0))
-        cached_tokens = min(input_tokens, int(getattr(entry, "cached_input_tokens", 0)))
-        uncached_tokens = max(0, input_tokens - cached_tokens)
-        long_context = input_tokens > int(c.CODEX_TIERED_THRESHOLD)
-        pricing, _is_fallback = c._resolve_codex_pricing(model)
-        pricing = pricing or {}
-        uncached_counterfactual = _tiered_cost(
-            cached_tokens, long_context, pricing,
-            "input_cost_per_token", "input_cost_per_token_above_272k_tokens",
-        )
-        cached_actual = _tiered_cost(
-            cached_tokens, long_context, pricing,
-            "cache_read_input_token_cost", "cache_read_input_token_cost_above_272k_tokens",
-        )
-        multiplier = c._codex_fast_multiplier(model) if speed == "fast" else 1.0
-        saved = max(0.0, uncached_counterfactual - cached_actual) * multiplier
+    def _project_of(entry: object) -> str:
         # #845 §4.4: in the partial generation the lookup is by accounting
         # identity, so one rollout path hosting a healthy and a malformed
         # conversation does not publish one decision for both. An entry the
@@ -2485,15 +3173,38 @@ def _codex_cache_report_wire(
                 str(getattr(entry, "source_path", "") or ""),
             )
             item_metadata = metadata.get(identity) or {}
-        project = (
+        return (
             str(getattr(entry, "project_label", "") or "").strip()
             or str(item_metadata.get("project_label") or "").strip()
             or "(unknown)"
         )
+
+    def _wrap_entry(entry: object) -> object | None:
+        timestamp = getattr(entry, "timestamp", None)
+        if not isinstance(timestamp, dt.datetime) or timestamp < cutoff:
+            return None
+        model = str(getattr(entry, "model", "") or "unknown")
+        input_tokens = int(getattr(entry, "input_tokens", 0))
+        projected = getattr(entry, "cache_lanes", None)
+        if projected is not None:
+            # #862 T10: a projected contribution group carries the per-entry
+            # clamp and saving already summed (the projector applies the same
+            # kernel to each member entry), since neither is linear in the
+            # group's summed counters.
+            cached_tokens, uncached_tokens, saved = projected
+        else:
+            cached_tokens = min(
+                input_tokens, int(getattr(entry, "cached_input_tokens", 0)))
+            uncached_tokens = max(0, input_tokens - cached_tokens)
+            saved = cache_saved_usd(
+                model, input_tokens,
+                int(getattr(entry, "cached_input_tokens", 0)), speed)
+        project = _project_of(entry)
         return SimpleNamespace(
             timestamp=timestamp,
             model=model,
-            cost_usd=float(getattr(entry, "cost_usd", 0.0)),
+            cost_usd=_lib_exact_sum.carried_float(
+                getattr(entry, "cost_usd", 0.0)),
             project_path=project,
             input_tokens=uncached_tokens,
             output_tokens=int(getattr(entry, "output_tokens", 0)),
@@ -2587,7 +3298,24 @@ def _codex_cache_report_wire(
     )
     signature = (semantic_signature, speed, window_days, display_tz_name)
     cached_days = None
-    if not cacheable:
+    retained = None
+    if (retention is not None and cache_key is not None
+            and by_accounting_identity is None
+            and _lib_exact_sum.exact_money()):
+        # #862 §1 F3.9 Q9: a projected build's report reconciles the
+        # retained components with this population instead.
+        retained = _retained_cache_report_days(
+            values, retention=retention,
+            scope="" if tuple(cache_key) == ("parent",)
+            else str(tuple(cache_key)[-1]),
+            identity=repr((retention.identity, window_days, display_tz_name,
+                           str(bucket_tz), speed)),
+            cutoff=cutoff, bucket_tz=bucket_tz, project_of=_project_of,
+            freeze_day=_freeze_day)
+    if retained is not None:
+        cached_days, retained_shards = retained
+        wrapped = []
+    elif not cacheable:
         wrapped = [
             wrapped_entry for entry in values
             if (wrapped_entry := _wrap_entry(entry)) is not None
@@ -2791,7 +3519,10 @@ def _codex_cache_report_wire(
     baseline = result.today_baseline_median
     today_hit = today_row.cache_hit_percent if today_row else 0.0
     kept_dates = {row["date"] for row in days}
-    if cached_days is None:
+    if retained is not None:
+        by_project, by_model = _retained_report_breakdowns(
+            retained_shards, kept_dates, crk)
+    elif cached_days is None:
         kept_entries = [
             entry for entry in wrapped
             if entry.timestamp.astimezone(bucket_tz).strftime("%Y-%m-%d")
@@ -2958,6 +3689,60 @@ _CODEX_CONVERSATION_METADATA_CORE_SQL = (
 )
 
 
+#: The two metadata reads over named rows only (#862 T10 item 2): the same
+#: projection as the whole-table statements above, restricted to the thread
+#: and file-alias rows ``codex_metadata_scope`` names and returned unordered
+#: (each lookup is a primary-key seek, so no statement reads a row it does
+#: not return); the caller restores the whole-table statement's order with
+#: the SQLite storage-class order keys.
+_CODEX_CONVERSATION_METADATA_SCOPED_SQL = (
+    _CODEX_CONVERSATION_METADATA_CORE_SQL.replace(
+        "t.last_seen_utc FROM codex_conversation_threads AS t "
+        "ORDER BY t.last_seen_utc DESC, t.conversation_key DESC",
+        "t.last_seen_utc, t.conversation_key "
+        "FROM codex_conversation_threads AS t "
+        "WHERE t.conversation_key IN (SELECT value FROM json_each(?))")
+)
+_CODEX_FILE_ALIAS_SCOPED_SQL = (
+    _CODEX_FILE_ALIAS_SQL.replace(
+        "f.path) FROM codex_session_files AS f "
+        "WHERE f.last_native_thread_id IS NOT NULL",
+        "f.path), f.last_ingested_at FROM codex_session_files AS f "
+        "WHERE f.path IN (SELECT value FROM json_each(?)) "
+        "AND f.last_native_thread_id IS NOT NULL").replace(
+        " ORDER BY f.last_ingested_at DESC, f.path DESC", "")
+)
+if (_CODEX_CONVERSATION_METADATA_SCOPED_SQL
+        == _CODEX_CONVERSATION_METADATA_CORE_SQL
+        or "ORDER BY" in _CODEX_FILE_ALIAS_SCOPED_SQL
+        or "json_each" not in _CODEX_FILE_ALIAS_SCOPED_SQL):
+    raise RuntimeError("the scoped Codex metadata statements no longer "
+                       "derive from the whole-table statements")
+
+
+def _codex_scoped_metadata_rows(
+    cache_conn: sqlite3.Connection, scope: "tuple[Sequence[str], Sequence[str]]",
+) -> "tuple[tuple, tuple]":
+    """``(core rows, file-alias rows)`` of the scope's named rows, in the
+    whole-table statements' order and shape (#862 T10 item 2)."""
+    from _cctally_source_analytics import _sqlite_order_key
+    thread_keys, file_paths = scope
+    core = sorted(
+        cache_conn.execute(_CODEX_CONVERSATION_METADATA_SCOPED_SQL,
+                           (json.dumps(list(thread_keys), allow_nan=False),)),
+        key=lambda row: (_sqlite_order_key(row[7]),
+                         _sqlite_order_key(row[8])),
+        reverse=True)
+    aliases = sorted(
+        cache_conn.execute(_CODEX_FILE_ALIAS_SCOPED_SQL,
+                           (json.dumps(list(file_paths), allow_nan=False),)),
+        key=lambda row: (_sqlite_order_key(row[5]),
+                         _sqlite_order_key(row[1])),
+        reverse=True)
+    return (tuple(row[:8] for row in core),
+            tuple(row[:5] for row in aliases))
+
+
 @dataclass(frozen=True)
 class _CodexConversationMetadataRead:
     """The typed result of the conversation-metadata read (#845 §4.5).
@@ -3072,12 +3857,141 @@ def codex_unattributed_paths(
     return frozenset(unattributed)
 
 
+def _codex_read_task_titles(
+    root_path: "str | pathlib.Path", native_ids: "Iterable[str]",
+) -> dict[str, str]:
+    """Task names for ``native_ids`` from one provider root's
+    ``state_5.sqlite`` (``threads.title``, cleaned for display); an absent or
+    unreadable state file names nothing."""
+    ids = tuple(sorted({str(item) for item in native_ids if item}))
+    found: dict[str, str] = {}
+    if not ids or not root_path:
+        return found
+    state_path = pathlib.Path(root_path) / "state_5.sqlite"
+    if not state_path.is_file():
+        return found
+    state_conn: sqlite3.Connection | None = None
+    try:
+        state_conn = sqlite3.connect(
+            f"{state_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=0.05,
+        )
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            for thread_id, title in state_conn.execute(
+                f"SELECT id, title FROM threads WHERE id IN ({placeholders})",
+                batch,
+            ):
+                clean_title = _codex_display_title(
+                    str(title) if title is not None else None
+                )
+                if clean_title:
+                    found[str(thread_id)] = clean_title
+    except (OSError, sqlite3.Error):
+        # The names read before the fault stand, as they always have.
+        pass
+    finally:
+        if state_conn is not None:
+            state_conn.close()
+    return found
+
+
+#: Server-private ``clock_data`` key of a projected generation: each
+#: published Codex session row's ``(resource key, provider root path, native
+#: thread id)``, so its task name is re-read before installation (#862 §7.3).
+_CODEX_SESSION_TITLES_KEY = "codex_session_titles"
+
+
+class _CodexTaskTitles:
+    """Task names read on demand for the session rows a build publishes
+    (#862 §7.3), keyed ``(provider root, native id)``, and the identity of
+    every row that asked, for the re-read before installation."""
+
+    def __init__(self) -> None:
+        self._found: dict[tuple[str, str], "str | None"] = {}
+        self.identities: dict[str, tuple[str, str]] = {}
+
+    def prefetch(self, keys: "Iterable[tuple[str, str]]") -> None:
+        wanted: dict[str, set[str]] = {}
+        for root_path, native_id in keys:
+            if (root_path, native_id) in self._found:
+                continue
+            if root_path and native_id:
+                wanted.setdefault(root_path, set()).add(native_id)
+            else:
+                self._found[(root_path, native_id)] = None
+        for root_path, native_ids in sorted(wanted.items()):
+            names = _codex_read_task_titles(root_path, native_ids)
+            for native_id in native_ids:
+                self._found[(root_path, native_id)] = names.get(native_id)
+
+    def get(self, root_path: str, native_id: str) -> "str | None":
+        self.prefetch(((root_path, native_id),))
+        return self._found.get((root_path, native_id))
+
+
+class _TitledCodexMetadata(Mapping):
+    """The read-only conversation-metadata path map of a projected build:
+    its items carry no task name, and ``task_titles`` reads the names of the
+    rows a session wire publishes. It keeps the capture's one session-row
+    lookup (``session_lookup``, #862 §1 F3.3), shared by every session wire
+    the build assembles."""
+
+    def __init__(self, metadata: Mapping, task_titles: _CodexTaskTitles):
+        self._metadata = metadata
+        self.task_titles = task_titles
+        self._session_lookup: "_CodexSessionMetadataLookup | None" = None
+
+    def session_lookup(self) -> "_CodexSessionMetadataLookup":
+        if self._session_lookup is None:
+            self._session_lookup = _CodexSessionMetadataLookup(self)
+        return self._session_lookup
+
+    def __getitem__(self, key):
+        return self._metadata[key]
+
+    def __iter__(self):
+        return iter(self._metadata)
+
+    def __len__(self) -> int:
+        return len(self._metadata)
+
+
+@_owner_cache_section
+def refresh_codex_session_titles(
+    state: SourceDashboardState,
+) -> SourceDashboardState:
+    """Re-read the task names of a projected generation's published session
+    rows before it is installed (#862 §7.3), so a task renamed after the
+    build, which no feed change reports, is the label the installed bundle
+    carries. Any other generation is returned unchanged."""
+    clock = state.clock_data if isinstance(state.clock_data, Mapping) else {}
+    identities = clock.get(_CODEX_SESSION_TITLES_KEY)
+    if state.source != "codex" or not identities:
+        return state
+    titles = _CodexTaskTitles()
+    titles.prefetch((root_path, native_id)
+                    for _key, root_path, native_id in identities)
+    labels = {
+        key: title for key, root_path, native_id in identities
+        if (title := _codex_display_title(titles.get(root_path, native_id)))
+    }
+    if labels == dict(state.private_session_labels or {}):
+        return state
+    return replace(state, private_session_labels=labels)
+
+
 def _codex_conversation_metadata(
     cache_conn: sqlite3.Connection,
     *,
     accounting_entries: "Iterable[object]" = (),
     build_identity_map: bool = False,
     inventory: "CodexThreadMetadataInventory | None" = None,
+    read_titles: bool = True,
+    scope: "tuple[Sequence[str], Sequence[str]] | None" = None,
+    identity_map: "Mapping[tuple[str, str, str], Mapping[str, object]] | None" = None,
 ) -> _CodexConversationMetadataRead:
     """Read task short names and cached project metadata by rooted rollout.
 
@@ -3086,11 +4000,22 @@ def _codex_conversation_metadata(
     never be substituted for that name on the dashboard. Project attribution
     is derived from the compact thread ``cwd``/``git_json`` retained in
     ``cache.db`` so non-conversation panels never open ``conversations.db``.
+    ``read_titles=False`` (a projected build, #862 §7.3) reads no task name:
+    the session wire reads the names of the rows it publishes instead.
+
+    ``scope`` (a projected build, #862 T10 item 2) names the thread and
+    file-alias rows ``codex_metadata_scope`` found to decide the published
+    rows' entries, so the read grows with the published rows rather than
+    with every thread and alias the cache retains; ``identity_map`` is that
+    build's per-accounting-identity map, decided from ``codex_metadata_class``
+    instead of the whole-table inventory.
     """
     metadata: dict[tuple[str, str], dict[str, object]] = {}
     try:
-        core_rows = tuple(cache_conn.execute(
-            _CODEX_CONVERSATION_METADATA_CORE_SQL))
+        scoped = (None if scope is None
+                  else _codex_scoped_metadata_rows(cache_conn, scope))
+        core_rows = (scoped[0] if scoped is not None else tuple(
+            cache_conn.execute(_CODEX_CONVERSATION_METADATA_CORE_SQL)))
         from _cctally_cache import _codex_conversation_project_attribution
 
         def _attribution(root_key, cwd_blob, git_json_blob):
@@ -3115,7 +4040,8 @@ def _codex_conversation_metadata(
                 cwd_blob, git_json_blob, first_seen_at, _last_seen_at,
             ) in core_rows
         )
-        file_aliases = tuple(cache_conn.execute(_CODEX_FILE_ALIAS_SQL))
+        file_aliases = (scoped[1] if scoped is not None else tuple(
+            cache_conn.execute(_CODEX_FILE_ALIAS_SQL)))
         native_ids = tuple(sorted({
             str(native_thread_id) for _, _, native_thread_id, *_ in rows
             if isinstance(native_thread_id, str) and native_thread_id
@@ -3132,37 +4058,15 @@ def _codex_conversation_metadata(
             if isinstance(root_key, str) and root_key
             and isinstance(root_path, str) and root_path
         }
-        short_names: dict[str, str] = {}
-        for provider_root in provider_roots.values():
-            state_path = provider_root / "state_5.sqlite"
-            if not state_path.is_file():
-                continue
-            state_conn: sqlite3.Connection | None = None
-            try:
-                state_conn = sqlite3.connect(
-                    f"{state_path.resolve().as_uri()}?mode=ro",
-                    uri=True,
-                    timeout=0.05,
-                )
-                for offset in range(0, len(native_ids), 500):
-                    batch = native_ids[offset:offset + 500]
-                    if not batch:
-                        continue
-                    placeholders = ",".join("?" for _ in batch)
-                    for thread_id, title in state_conn.execute(
-                        f"SELECT id, title FROM threads WHERE id IN ({placeholders})",
-                        batch,
-                    ):
-                        clean_title = _codex_display_title(
-                            str(title) if title is not None else None
-                        )
-                        if clean_title:
-                            short_names[str(thread_id)] = clean_title
-            except (OSError, sqlite3.Error):
-                continue
-            finally:
-                if state_conn is not None:
-                    state_conn.close()
+        # #862 §7.3: keyed ``(root_key, native_id)``. Each root's task names
+        # come from that root's own ``state_5.sqlite``; one map keyed by the
+        # bare native id gave two roots sharing an id the last root's title.
+        short_names: dict[tuple[str, str], str] = {}
+        for title_root_key, provider_root in (
+                provider_roots.items() if read_titles else ()):
+            for thread_id, clean_title in _codex_read_task_titles(
+                    provider_root, native_ids).items():
+                short_names[(title_root_key, thread_id)] = clean_title
 
         metadata_by_native: dict[tuple[str, str], dict[str, object]] = {}
         for (
@@ -3173,7 +4077,8 @@ def _codex_conversation_metadata(
             if not all(identity) or identity in metadata:
                 continue
             item = {
-                "title": short_names.get(str(native_thread_id or "")),
+                "title": short_names.get(
+                    (identity[0], str(native_thread_id or ""))),
                 "native_thread_id": native_thread_id,
                 "accounting_session_id": accounting_session_id,
                 "root_path": str(provider_roots.get(identity[0]) or ""),
@@ -3203,7 +4108,7 @@ def _codex_conversation_metadata(
             native_identity = (identity[0], str(native_thread_id or ""))
             inherited = metadata_by_native.get(native_identity)
             metadata[identity] = {
-                "title": short_names.get(native_identity[1]) or (inherited or {}).get("title"),
+                "title": short_names.get(native_identity) or (inherited or {}).get("title"),
                 "native_thread_id": native_thread_id,
                 "accounting_session_id": accounting_session_id,
                 "root_path": str(provider_roots.get(identity[0]) or ""),
@@ -3214,13 +4119,103 @@ def _codex_conversation_metadata(
     except sqlite3.Error as exc:
         return _CodexConversationMetadataRead({}, {}, exc)
     by_identity: dict[tuple[str, str, str], dict[str, object]] = {}
-    if build_identity_map:
+    if build_identity_map and identity_map is not None:
+        by_identity = {key: dict(value) for key, value in identity_map.items()}
+    elif build_identity_map:
         try:
             by_identity = _codex_identity_map(
                 cache_conn, accounting_entries, inventory)
         except sqlite3.Error as exc:
             return _CodexConversationMetadataRead({}, {}, exc)
     return _CodexConversationMetadataRead(metadata, by_identity, None)
+
+
+class _CodexSessionMetadataLookup:
+    """One path map's session-row lookup (#862 §1 F3.3, D-TC3 Q3/Q6).
+
+    A row resolves to its own ``(root, path)`` entry, else to the FIRST
+    entry in the map's order that names its session as a native id or an
+    accounting session, or names its path, and that lies under the row's
+    root (its key or its root path) when the row has one. That rule used to
+    be a linear search of the whole map for every row that missed, run
+    twice per row (title prefetch and wire assembly) on every changed Codex
+    version. Here the map is indexed once, at the first miss, by session
+    spelling and by path, each index in the map's order, so a miss reads
+    only its own candidates and the first eligible one by map position is
+    the one the search found."""
+
+    __slots__ = ("_metadata", "_by_session", "_by_path")
+
+    def __init__(self, metadata: "Mapping[tuple[str, str], Mapping[str, object]]"):
+        self._metadata = metadata
+        self._by_session: "dict[str, list[tuple]] | None" = None
+        self._by_path: "dict[object, list[tuple]] | None" = None
+
+    def _index(self) -> None:
+        by_session: "dict[str, list[tuple]]" = {}
+        by_path: "dict[object, list[tuple]]" = {}
+        for position, ((root_key, source_path), value) in enumerate(
+                self._metadata.items()):
+            candidate = (position, root_key,
+                         str(value.get("root_path") or ""), value)
+            native = str(value.get("native_thread_id") or "")
+            accounting = str(value.get("accounting_session_id") or "")
+            by_session.setdefault(native, []).append(candidate)
+            if accounting != native:
+                by_session.setdefault(accounting, []).append(candidate)
+            by_path.setdefault(source_path, []).append(candidate)
+        self._by_session, self._by_path = by_session, by_path
+
+    def get(self, row: Any) -> "Mapping[str, object] | None":
+        found = self._metadata.get(
+            (str(row.codex_root or ""), str(row.session_id_path)))
+        if found is not None:
+            return found
+        if self._by_session is None:
+            self._index()
+        root = str(row.codex_root) if row.codex_root else ""
+        best: "tuple | None" = None
+        for candidates in (
+                self._by_session.get(str(row.session_id or ""), ()),
+                self._by_path.get(str(row.session_id_path), ())):
+            for position, root_key, root_path, value in candidates:
+                if best is not None and position >= best[0]:
+                    break
+                if not root or root in (root_key, root_path):
+                    best = (position, value)
+                    break
+        return None if best is None else best[1]
+
+
+def _codex_session_metadata_lookup(
+    metadata: "Mapping[tuple[str, str], Mapping[str, object]]",
+) -> _CodexSessionMetadataLookup:
+    """The capture's lookup when the map carries one, else a new one."""
+    shared = getattr(metadata, "session_lookup", None)
+    if callable(shared):
+        return shared()
+    return _CodexSessionMetadataLookup(metadata)
+
+
+def _session_row_metadata(
+    row: Any, metadata: "Mapping[tuple[str, str], Mapping[str, object]] | None",
+) -> "Mapping[str, object] | None":
+    """One session row's path-map entry: its own ``(root, path)``, else the
+    entry naming its session, accounting session or path under its root
+    (``_CodexSessionMetadataLookup``)."""
+    if metadata is None:
+        return None
+    return _codex_session_metadata_lookup(metadata).get(row)
+
+
+def _codex_row_title_identity(
+    row_metadata: "Mapping[str, object] | None",
+) -> tuple[str, str]:
+    """The ``(provider root path, native thread id)`` naming a row's task."""
+    if not row_metadata:
+        return ("", "")
+    return (str(row_metadata.get("root_path") or ""),
+            str(row_metadata.get("native_thread_id") or ""))
 
 
 def _session_wire(
@@ -3240,7 +4235,18 @@ def _session_wire(
     generation. Titles and ``started_at`` always come from the path map.
     """
     rows = []
-    for row in view.rows:
+    task_titles = getattr(metadata, "task_titles", None)
+    # #862 §1 F3.3: each row resolves once, for the title prefetch and the
+    # wire alike, through the capture's one lookup.
+    lookup = (None if metadata is None
+              else _codex_session_metadata_lookup(metadata))
+    resolved = [None if lookup is None else lookup.get(row)
+                for row in view.rows]
+    if task_titles is not None:
+        task_titles.prefetch(
+            _codex_row_title_identity(row_metadata)
+            for row_metadata in resolved)
+    for row, row_metadata in zip(view.rows, resolved):
         # The Codex session aggregator intentionally splits equal relative
         # session paths from distinct $CODEX_HOME roots.  The opaque detail
         # key must use that same grouping identity or two visible rows route
@@ -3248,23 +4254,14 @@ def _session_wire(
         root_identity = (
             identity_path(row.codex_root) if row.codex_root else "single-root"
         )
-        row_metadata = (metadata or {}).get((str(row.codex_root or ""), str(row.session_id_path)))
-        if row_metadata is None and metadata is not None:
-            row_metadata = next((
-                value for (root_key, source_path), value in metadata.items()
-                if (
-                    str(value.get("native_thread_id") or "") == str(row.session_id or "")
-                    or str(value.get("accounting_session_id") or "") == str(row.session_id or "")
-                    or source_path == str(row.session_id_path)
-                )
-                and (
-                    not row.codex_root
-                    or str(row.codex_root) in (
-                        root_key,
-                        str(value.get("root_path") or ""),
-                    )
-                )
-            ), None)
+        if task_titles is not None and row_metadata is not None:
+            title_identity = _codex_row_title_identity(row_metadata)
+            row_metadata = {
+                **row_metadata, "title": task_titles.get(*title_identity)}
+            if all(title_identity):
+                task_titles.identities[dashboard_resource_key(
+                    "session", "codex", root_identity, row.session_id_path,
+                )] = title_identity
         title = _codex_display_title(
             str(row_metadata.get("title"))
             if row_metadata and row_metadata.get("title") is not None
@@ -3441,7 +4438,8 @@ def _quota_wire(
             aggregate["outputTokens"] += int(getattr(entry, "output_tokens", 0))
             aggregate["reasoningOutputTokens"] += int(getattr(entry, "reasoning_output_tokens", 0))
             aggregate["totalTokens"] += int(getattr(entry, "total_tokens", 0))
-            aggregate["costParts"].append(float(getattr(entry, "cost_usd", 0.0)))
+            aggregate["costParts"].append(
+                _lib_exact_sum.carried_float(getattr(entry, "cost_usd", 0.0)))
         breakdowns: list[dict[str, object]] = []
         for aggregate in by_model.values():
             cost = stable_sum(aggregate.pop("costParts"))
@@ -3659,14 +4657,17 @@ def _codex_budget_status_domain(
         _lib_log.get_logger("dashboard").error(
             "codex budget status could not be computed", exc_info=True,
         )
-        return {
-            "status": None,
-            "status_unavailable": {
-                "code": "budget_compute_failed",
-                "message": "Codex's budget status could not be computed.",
-                "provider": "codex",
-            },
-        }
+        return {"status": None,
+                "status_unavailable": _codex_budget_status_unavailable()}
+
+
+def _codex_budget_status_unavailable() -> dict[str, str]:
+    """The withheld Codex budget status's cause (D2.17)."""
+    return {
+        "code": "budget_compute_failed",
+        "message": "Codex's budget status could not be computed.",
+        "provider": "codex",
+    }
 
 
 def _configured_codex_budget_window(
@@ -3728,6 +4729,23 @@ def _quota_breakdown_capture_key(
     )
 
 
+def _projected_quota_breakdown(
+    context: DashboardReadContext, identity: object, resets_at: object,
+    account_key: str | None,
+) -> "tuple | None":
+    """#862 §5.4 H9: one canonical block's crossings from the crossing
+    projection under the build's matching Codex cut (exact sums), or None
+    for the cold ``codex_quota_breakdown`` (no cut, the cut moved, or a
+    ladder the projection cannot represent)."""
+    import _cctally_read_model_query as rmq
+    projected = rmq.read_through("codex", lambda cut: (
+        _cctally_quota.projected_codex_quota_breakdown(
+            cut, identity, resets_at, speed=context.speed,
+            cache_conn=context.cache_conn, stats_conn=context.stats_conn,
+            account_key=account_key)))
+    return None if projected is rmq.MISS else projected
+
+
 def _capture_quota_breakdown_evidence(
     context: DashboardReadContext,
     observations: Iterable[object],
@@ -3758,14 +4776,18 @@ def _capture_quota_breakdown_evidence(
             key = _quota_breakdown_capture_key(
                 account_key, identity, block.resets_at)
             try:
-                canonical_rows = codex_quota_breakdown(
-                    identity,
-                    block.resets_at,
-                    speed=context.speed,
-                    cache_conn=context.cache_conn,
-                    stats_conn=context.stats_conn,
-                    account_key=account_key,
-                )
+                canonical_rows = _projected_quota_breakdown(
+                    context, identity, block.resets_at, account_key)
+                if canonical_rows is None:
+                    canonical_rows = codex_quota_breakdown(
+                        identity,
+                        block.resets_at,
+                        speed=context.speed,
+                        cache_conn=context.cache_conn,
+                        stats_conn=context.stats_conn,
+                        account_key=account_key,
+                        arithmetic=_cctally_quota.DASHBOARD_CROSSING_ARITHMETIC,
+                    )
             except sqlite3.Error:
                 canonical_rows = ()
             correlated_five_hour: tuple = ()
@@ -3922,14 +4944,19 @@ def _quota_read_model(
                 )
             else:
                 try:
-                    canonical_rows = codex_quota_breakdown(
-                        identity,
-                        block.resets_at,
-                        speed=context.speed,
-                        cache_conn=context.cache_conn,
-                        stats_conn=context.stats_conn,
-                        account_key=account_key,
-                    )
+                    canonical_rows = _projected_quota_breakdown(
+                        context, identity, block.resets_at, account_key)
+                    if canonical_rows is None:
+                        canonical_rows = codex_quota_breakdown(
+                            identity,
+                            block.resets_at,
+                            speed=context.speed,
+                            cache_conn=context.cache_conn,
+                            stats_conn=context.stats_conn,
+                            account_key=account_key,
+                            arithmetic=(
+                                _cctally_quota.DASHBOARD_CROSSING_ARITHMETIC),
+                        )
                 except sqlite3.Error:
                     # Older or partially migrated stores retain the bounded
                     # observation-derived fallback below.  A coherent current
@@ -3988,7 +5015,7 @@ def _quota_read_model(
         previous_cumulative = 0.0
         for milestone in percent_milestones(block):
             cumulative_usd = stable_sum(
-                float(getattr(entry, "cost_usd", 0.0))
+                _lib_exact_sum.carried_float(getattr(entry, "cost_usd", 0.0))
                 for entry in block_cost_entries
                 if getattr(entry, "timestamp").astimezone(UTC) <= milestone.captured_at
             )
@@ -4109,8 +5136,13 @@ def _refresh_budget_status_clock(
     now_utc: dt.datetime,
     *,
     cost_events: object = (),
+    recent_24h_usd: float | None = None,
 ) -> dict[str, object] | None:
-    """Re-run only the pure pace kernel from already-published budget facts."""
+    """Re-run only the pure pace kernel from already-published budget facts.
+
+    ``recent_24h_usd`` (Claude, #862 T9; a projected Codex generation, T10)
+    is the rolling spend already read at ``now_utc`` from the read-model
+    projections; ``cost_events`` is then unused."""
     if status is None:
         return None
     try:
@@ -4124,12 +5156,13 @@ def _refresh_budget_status_clock(
         recent_start = max(start_at, now_utc - dt.timedelta(hours=24))
         # stable_sum, not sum: same byte-compared budget wire as the producer
         # above, and the same CPython 3.12 sum() change applies.
-        recent_24h_usd = stable_sum(
-            float(cost) for timestamp, cost in cost_events
-            if isinstance(timestamp, dt.datetime)
-            and start_at <= timestamp.astimezone(UTC) < now_utc
-            and timestamp.astimezone(UTC) >= recent_start
-        )
+        if recent_24h_usd is None:
+            recent_24h_usd = stable_sum(
+                float(cost) for timestamp, cost in cost_events
+                if isinstance(timestamp, dt.datetime)
+                and start_at <= timestamp.astimezone(UTC) < now_utc
+                and timestamp.astimezone(UTC) >= recent_start
+            )
         inputs = c.BudgetInputs(
             target_usd=float(status["budget_usd"]),
             spent_usd=float(status["spent_usd"]),
@@ -4269,6 +5302,109 @@ def _reclock_quota_domain(
     return refreshed
 
 
+def _codex_recent_24h_usd(
+    status: Mapping[str, object], now_utc: dt.datetime, *, speed: str,
+    account_key: "str | None", root_scope: object | None,
+) -> float:
+    """A projected Codex budget's rolling-24 h spend at ``now_utc`` (#862
+    §5.4, *Rolling budgets without retained events*): the entries in
+    ``[max(start, now - 24h), min(now, end))`` priced at ``speed``, summed
+    exactly and rounded with the producer's ``fsum`` semantics.
+
+    Read over the build's matching cut when one is installed, else over a
+    cut captured in one short query session; with no matching cut (the
+    projector behind) the same session reads the trailing day's base rows,
+    the cold sum."""
+    import _cctally_read_model_query as query
+    import _cctally_store_access
+    import _lib_read_models as rm
+    start_at = dt.datetime.fromisoformat(
+        str(status["window_start_at"]).replace("Z", "+00:00")).astimezone(UTC)
+    end_at = dt.datetime.fromisoformat(
+        str(status["window_end_at"]).replace("Z", "+00:00")).astimezone(UTC)
+    recent_start = max(start_at, now_utc - dt.timedelta(hours=24))
+    stop = max(recent_start, min(now_utc, end_at))
+
+    def spend(cut, conn=None):
+        return query.codex_budget_spend(
+            cut, recent_start, stop, speed=speed, account=account_key,
+            root_scope=root_scope, conn=conn).value("fsum")
+
+    projected = query.read_through("codex", spend)
+    if projected is not query.MISS:
+        return projected
+    with _cctally_store_access.QueryService.session("cache") as session:
+        cut = query.capture_cut(session, ("codex",))
+        if cut is not None:
+            return spend(cut, session.conn)
+        lo, hi = rm.outward_text_bounds(query.to_us(recent_start),
+                                        query.to_us(stop))
+        sql = ("SELECT source_root_key, source_path, timestamp_utc, model,"
+               " input_tokens, cached_input_tokens, output_tokens,"
+               " reasoning_output_tokens FROM codex_session_entries"
+               " WHERE timestamp_utc >= ? AND timestamp_utc <= ?")
+        extra, params = query._account_sql(account_key)
+        rows = tuple(session.conn.execute(sql + extra, (lo, hi, *params)))
+    c = sys.modules["cctally"]
+    costs = []
+    for root, path, stamp, model, inp, cached, out, reasoning in rows:
+        ts_us = rm.try_parse_ts_us(stamp)
+        if ts_us is None or not (
+                query.to_us(recent_start) <= ts_us < query.to_us(stop)):
+            continue
+        if not query.codex_admitted(root_scope, root,
+                                    rm.path_absolute(path)):
+            continue
+        costs.append(c._calculate_codex_entry_cost(
+            str(model), int(inp), int(cached), int(out), int(reasoning),
+            speed=speed))
+    return stable_sum(costs)
+
+
+#: `_reclock_projected_codex_budget`'s answer when the trailing day cannot
+#: be read: the budget publishes `status_unavailable` (D2.17), never the
+#: build instant's rolling spend as if it were current.
+_CODEX_BUDGET_RECLOCK_FAILED = object()
+
+
+def _reclocked_codex_budget_domain(
+    budget: Mapping[str, object], reclocked: object,
+) -> dict[str, object]:
+    if reclocked is _CODEX_BUDGET_RECLOCK_FAILED:
+        return {**dict(budget), "status": None,
+                "status_unavailable": _codex_budget_status_unavailable()}
+    return {**dict(budget), "status": reclocked}
+
+
+def _reclock_projected_codex_budget(
+    status: "Mapping[str, object] | None", now_utc: dt.datetime, *,
+    state: SourceDashboardState, account_key: "str | None",
+) -> "dict[str, object] | None | object":
+    """``_refresh_budget_status_clock`` for a projected generation (#862
+    T10), whose trailing day is read from the projections, not retained
+    events. At the build's own instant the published status already is the
+    answer (same-instant identity). ``_CODEX_BUDGET_RECLOCK_FAILED`` when
+    the trailing day cannot be read."""
+    if status is None:
+        return None
+    if state.last_success_at == now_utc:
+        return dict(status)
+    clock = state.clock_data if isinstance(state.clock_data, Mapping) else {}
+    info = clock.get(_CODEX_BUDGET_PROJECTED_KEY) or {}
+    try:
+        recent = _codex_recent_24h_usd(
+            status, now_utc, speed=str(info.get("speed") or "standard"),
+            account_key=account_key,
+            root_scope=clock.get("codex_root_scope"))
+    except Exception:
+        _lib_log.get_logger("dashboard").error(
+            "codex budget rolling spend could not be reclocked",
+            exc_info=True)
+        return _CODEX_BUDGET_RECLOCK_FAILED
+    return _refresh_budget_status_clock(status, now_utc, recent_24h_usd=recent)
+
+
+@_owner_cache_section
 def refresh_codex_source_clock(
     state: SourceDashboardState,
     *,
@@ -4307,6 +5443,8 @@ def refresh_codex_source_clock(
         domain_freshness["quota"] = (
             "stale" if quota["summary"]["freshness"] == "stale" else "fresh"
         )
+    projected_budget = isinstance(state.clock_data, Mapping) and bool(
+        state.clock_data.get(_CODEX_BUDGET_PROJECTED_KEY))
     # #429 §4.3: the per-account scopes are independent evidence domains and
     # were never clocked at all, so a focused account read frozen freshness
     # forever. The published state is recursively frozen (`MappingProxyType`),
@@ -4343,20 +5481,23 @@ def refresh_codex_source_clock(
             if isinstance(scope_budget, Mapping) and isinstance(
                 scope_budget.get("status"), Mapping,
             ):
-                reclocked_child_budget = _refresh_budget_status_clock(
-                    scope_budget["status"],
-                    now_utc,
-                    cost_events=child_budget_events.get(scope_key, ()),
-                )
+                reclocked_child_budget = (
+                    _reclock_projected_codex_budget(
+                        scope_budget["status"], now_utc, state=state,
+                        account_key=str(scope_key))
+                    if projected_budget else _refresh_budget_status_clock(
+                        scope_budget["status"],
+                        now_utc,
+                        cost_events=child_budget_events.get(scope_key, ()),
+                    ))
                 if (
                     reclocked_child_budget is not None
                     and reclocked_child_budget != scope_budget["status"]
                 ):
                     if rebuilt_scope is None:
                         rebuilt_scope = dict(scope)
-                    rebuilt_scope["budget"] = {
-                        **dict(scope_budget), "status": reclocked_child_budget,
-                    }
+                    rebuilt_scope["budget"] = _reclocked_codex_budget_domain(
+                        scope_budget, reclocked_child_budget)
             if rebuilt_scope is None:
                 continue
             rebuilt_scopes[scope_key] = rebuilt_scope
@@ -4368,16 +5509,23 @@ def refresh_codex_source_clock(
     refreshed_budget = None
     if isinstance(budget_domain, Mapping):
         budget_domain = dict(budget_domain)
-        refreshed_budget = _refresh_budget_status_clock(
-            budget_domain.get("status") if isinstance(budget_domain.get("status"), Mapping) else None,
-            now_utc,
-            cost_events=(
-                state.clock_data.get("codex_budget_cost_events", ())
-                if isinstance(state.clock_data, Mapping) else ()
-            ),
-        )
+        parent_status = (
+            budget_domain.get("status")
+            if isinstance(budget_domain.get("status"), Mapping) else None)
+        refreshed_budget = (
+            _reclock_projected_codex_budget(
+                parent_status, now_utc, state=state, account_key=None)
+            if projected_budget else _refresh_budget_status_clock(
+                parent_status,
+                now_utc,
+                cost_events=(
+                    state.clock_data.get("codex_budget_cost_events", ())
+                    if isinstance(state.clock_data, Mapping) else ()
+                ),
+            ))
         if refreshed_budget is not None:
-            budget_domain["status"] = refreshed_budget
+            budget_domain = _reclocked_codex_budget_domain(
+                budget_domain, refreshed_budget)
             data["budget"] = budget_domain
             budget_changed = True
     # #429 §4.5: all three hero mutations compose on ONE copy, in a stated
@@ -4437,7 +5585,10 @@ def refresh_codex_source_clock(
             cycle_changed = True
         # 3. budget last
         if refreshed_budget is not None:
-            hero["budget"] = refreshed_budget
+            # The hero carries the parent status itself (None when withheld).
+            hero["budget"] = (
+                None if refreshed_budget is _CODEX_BUDGET_RECLOCK_FAILED
+                else refreshed_budget)
         data["hero"] = hero
     if not (quota_changed or budget_changed or cycle_changed or scopes_changed):
         return state
@@ -4864,6 +6015,11 @@ def _partial_projects_wire(
     omitted here, where the Projects-domain warning covers it. Every other
     entry keeps the project key the healthy fold publishes for it.
     """
+    # #862 §5.3a: inside a build each project, model and session cost is an
+    # exact sum rounded once (``_lib_exact_sum.money_*``), else a left fold.
+    import _lib_exact_sum
+    _zero, _add, _value = (_lib_exact_sum.money_zero, _lib_exact_sum.money_add,
+                           _lib_exact_sum.money_value)
     groups: dict[tuple[str, str], dict[str, object]] = {}
     for entry in entries:
         accounting_identity = _codex_accounting_identity(entry)
@@ -4880,7 +6036,7 @@ def _partial_projects_wire(
             "sessions": set(),
             "first_seen": getattr(entry, "timestamp"),
             "last_seen": getattr(entry, "timestamp"),
-            "cost_usd": 0.0,
+            "cost_usd": _zero(),
             "input_tokens": 0,
             "cached_input_tokens": 0,
             "output_tokens": 0,
@@ -4897,10 +6053,13 @@ def _partial_projects_wire(
             "cost_usd", "input_tokens", "cached_input_tokens", "output_tokens",
             "reasoning_output_tokens", "total_tokens",
         ):
-            group[field] += getattr(entry, field)
+            if field == "cost_usd":
+                group[field] = _add(group[field], getattr(entry, field))
+            else:
+                group[field] += getattr(entry, field)
         model = str(getattr(entry, "model", "") or "unknown")
         model_totals = group["models"].setdefault(model, {
-            "model": model, "cost_usd": 0.0, "input_tokens": 0,
+            "model": model, "cost_usd": _zero(), "input_tokens": 0,
             "cached_input_tokens": 0, "output_tokens": 0,
             "reasoning_output_tokens": 0, "total_tokens": 0,
         })
@@ -4910,7 +6069,7 @@ def _partial_projects_wire(
             # client, so retain only a non-sensitive generic label here.
             "label": "Session",
             "last_activity": timestamp.astimezone(UTC).isoformat(),
-            "cost_usd": 0.0, "input_tokens": 0, "cached_input_tokens": 0,
+            "cost_usd": _zero(), "input_tokens": 0, "cached_input_tokens": 0,
             "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 0,
         })
         if timestamp.astimezone(UTC).isoformat() > session_totals["last_activity"]:
@@ -4920,13 +6079,22 @@ def _partial_projects_wire(
             "reasoning_output_tokens", "total_tokens",
         ):
             value = getattr(entry, field)
-            model_totals[field] += value
-            session_totals[field] += value
+            if field == "cost_usd":
+                model_totals[field] = _add(model_totals[field], value)
+                session_totals[field] = _add(session_totals[field], value)
+            else:
+                model_totals[field] += value
+                session_totals[field] += value
 
     label_map = collision_safe_project_label_map(
         (f"{root_key}\0{project_key}", str(group["label"]))
         for (root_key, project_key), group in groups.items()
     )
+    for group in groups.values():
+        group["cost_usd"] = _value(group["cost_usd"])
+        for nested in (*group["models"].values(),
+                       *group["session_rows"].values()):
+            nested["cost_usd"] = _value(nested["cost_usd"])
     rows = []
     for (root_key, _project_key), group in groups.items():
         internal_identity = f"{root_key}\0{group['project_key']}"
@@ -4988,7 +6156,7 @@ def _codex_entries_from_accounting(entries: Iterable[object]) -> list[CodexEntry
             total_tokens=int(getattr(entry, "total_tokens")),
             source_path=source_path,
             cost_usd=(
-                float(entry.cost_usd)
+                _lib_exact_sum.carried_float(entry.cost_usd)
                 if getattr(entry, "cost_usd", None) is not None else None
             ),
             cache_entry_id=cache_entry_id,
@@ -5938,7 +7106,20 @@ def _codex_derived_coherence() -> _CodexDerivedCoherence:
     return _CodexDerivedCoherence(None, frozenset())
 
 
-def reset_codex_account_scope_cache(*, keep_counters: bool = False) -> None:
+def _clear_derived_view_cache(cache, *, keep_retained: bool) -> None:
+    """Clear one derived view cache, keeping its retained projection
+    store (#862 §1 F3.9 Q9) when ``keep_retained``."""
+    if not keep_retained or _RETAINED_PROJECTION_KEY not in cache:
+        cache.clear()
+        return
+    for key in tuple(cache):
+        if key != _RETAINED_PROJECTION_KEY:
+            del cache[key]
+
+
+@_owner_cache_section
+def reset_codex_account_scope_cache(*, keep_counters: bool = False,
+                                    keep_retained: bool = False) -> None:
     """Discard every delta-advanced derived Codex cache and the #872 record.
 
     The complete derived reset: a test/process reset, the metadata-incomplete
@@ -5947,6 +7128,12 @@ def reset_codex_account_scope_cache(*, keep_counters: bool = False) -> None:
     cumulative fallback counters `bin/cctally-snapshot-measure` reads (the
     card-totals fallbacks and the visible population's `fallback_count`), so
     it keeps them; the caches themselves are discarded either way.
+
+    `keep_retained` keeps the retained projected report and session stores
+    (#862 §1 F3.9 Q9). They hold no delta-advanced state, certify every reuse
+    against the build's own population, and are what a projected build
+    reuses across publications, so neither G1's discard nor the covered
+    build's exit retires them; every other caller discards them too.
     """
     global _CODEX_ACCOUNT_CARD_TOTALS_FALLBACKS
     visible_fallbacks = int(
@@ -5968,8 +7155,10 @@ def reset_codex_account_scope_cache(*, keep_counters: bool = False) -> None:
     _CODEX_PROJECT_LABEL_CACHE.clear()
     _CODEX_PERIOD_VIEW_CACHE.clear()
     _CODEX_WEEKLY_VIEW_CACHE.clear()
-    _CODEX_CACHE_REPORT_ROWS.clear()
-    _CODEX_SESSION_VIEW_CACHE.clear()
+    _clear_derived_view_cache(_CODEX_CACHE_REPORT_ROWS,
+                              keep_retained=keep_retained)
+    _clear_derived_view_cache(_CODEX_SESSION_VIEW_CACHE,
+                              keep_retained=keep_retained)
     _CODEX_PROJECT_WIRE_CACHE.clear()
     _CODEX_DERIVED_COHERENCE.clear()
 
@@ -5997,6 +7186,12 @@ def _codex_account_scopes_wire(
     visible_accounting_entries: Iterable[object],
     visible_rows_by_account: "Mapping[str, tuple[object, ...]] | None" = None,
     visible_entries_by_account: "Mapping[str, tuple[CodexEntry, ...]] | None" = None,
+    #: #862 F3: the aggregate views' populations per account (a projected
+    #: capture's compact rollup units); default the visible partitions.
+    aggregate_rows_by_account: "Mapping[str, tuple[object, ...]] | None" = None,
+    aggregate_entries_by_account: "Mapping[str, tuple[CodexEntry, ...]] | None" = None,
+    #: Whether each child's cache report is handed only its own 14 days.
+    cache_report_sliced: bool = False,
     active_roots: Iterable[str],
     accounting_end: dt.datetime,
     metadata_incomplete: bool,
@@ -6026,6 +7221,9 @@ def _codex_account_scopes_wire(
     changed_old_rows_by_account: Mapping[str, tuple[object, ...]] | None = None,
     changed_new_rows_by_account: Mapping[str, tuple[object, ...]] | None = None,
     captured_breakdowns: "Mapping[tuple[object, ...], tuple[tuple, tuple]] | None" = None,
+    #: #862 §1 F3.9 Q9: a projected build's retention context; each child's
+    #: report and sessions reuse the retained components under it.
+    retention: "_CodexRetention | None" = None,
 ) -> dict[str, dict[str, object]]:
     """The per-account CHILDREN of the merged Codex read model (spec §5.3).
 
@@ -6065,6 +7263,12 @@ def _codex_account_scopes_wire(
         )
     partition = visible_rows_by_account
     entries_partition = visible_entries_by_account
+    aggregate_partition = (
+        partition if aggregate_rows_by_account is None
+        else aggregate_rows_by_account)
+    aggregate_entries_partition = (
+        entries_partition if aggregate_entries_by_account is None
+        else aggregate_entries_by_account)
     obs_partition: dict[str, list[object]] = {}
     for observation in observations:
         obs_partition.setdefault(
@@ -6083,6 +7287,8 @@ def _codex_account_scopes_wire(
         rows = partition.get(key, ())
         account_observations = tuple(obs_partition.get(key, ()))
         entries = list(entries_partition.get(key, ()))
+        aggregate_rows = aggregate_partition.get(key, ())
+        aggregate_entries = list(aggregate_entries_partition.get(key, ()))
         cycle = cycle_by_account.get(key)
         sessions_view = (
             build_rooted_codex_session_view(
@@ -6097,10 +7303,11 @@ def _codex_account_scopes_wire(
                 semantic_signature=scope_signature,
                 now_utc=context.now_utc,
                 tz_name=context.display_tz_name, speed=context.speed,
+                retention=retention,
             )
         )
         quota = _quota_read_model(
-            context, account_observations, accounting_entries=rows,
+            context, account_observations, accounting_entries=aggregate_rows,
             account_key=key,
             # #429 §4.4: this wire is only ever reached under decoration — the
             # caller gates the whole `account_scopes` surface on it.
@@ -6127,7 +7334,8 @@ def _codex_account_scopes_wire(
         quota = {
             **quota,
             "blocks": _quota_wire(
-                context.stats_conn, accounting_entries=rows, cycle=cycle,
+                context.stats_conn, accounting_entries=aggregate_rows,
+                cycle=cycle,
                 now_utc=context.now_utc,
                 display_tz_name=context.display_tz_name,
                 account_key=key, decorated=True,
@@ -6141,7 +7349,7 @@ def _codex_account_scopes_wire(
             "is_empty": not rows and not account_observations,
             "periods": {
                 "daily": _period_wire(_cached_codex_period_view(
-                    entries,
+                    aggregate_entries,
                     changed_old=changed_old_by_account.get(key, ()),
                     changed_new=changed_new_by_account.get(key, ()),
                     kind="daily", cache_key=("account", key),
@@ -6150,7 +7358,7 @@ def _codex_account_scopes_wire(
                     speed=context.speed,
                 )),
                 "monthly": _period_wire(_cached_codex_period_view(
-                    entries,
+                    aggregate_entries,
                     changed_old=changed_old_by_account.get(key, ()),
                     changed_new=changed_new_by_account.get(key, ()),
                     kind="monthly", cache_key=("account", key),
@@ -6159,7 +7367,7 @@ def _codex_account_scopes_wire(
                     speed=context.speed,
                 )),
                 "weekly": _period_wire(_cached_codex_native_weekly_view(
-                    context.stats_conn, rows,
+                    context.stats_conn, aggregate_rows,
                     changed_old=changed_old_rows_by_account.get(key, ()),
                     changed_new=changed_new_rows_by_account.get(key, ()),
                     cache_key=("account", key),
@@ -6197,7 +7405,9 @@ def _codex_account_scopes_wire(
                 )
             ),
             "cache_report": _codex_cache_report_wire(
-                rows, metadata=conversation_metadata,
+                _codex_time_slice(rows, context.now_utc - dt.timedelta(days=14))
+                if cache_report_sliced else rows,
+                metadata=conversation_metadata,
                 by_accounting_identity=(
                     conversation_identity_metadata if metadata_incomplete
                     else None),
@@ -6209,10 +7419,11 @@ def _codex_account_scopes_wire(
                 changed_old=changed_old_rows_by_account.get(key, ()),
                 changed_new=changed_new_rows_by_account.get(key, ()),
                 semantic_signature=scope_signature,
+                retention=retention,
             ),
             "budget": {
                 **_codex_budget_status_domain(
-                    context, rows,
+                    context, aggregate_rows,
                     cost_events=budget_cost_events_by_account.get(key, ()),
                     account_key=key,
                 ),
@@ -6621,7 +7832,10 @@ def _codex_source_caches() -> tuple[dict, ...]:
 # of which the view models carry through by reference — pay for it twice, where
 # one walk of the whole graph would pay once. The predicate is type-based and
 # cannot see that a `str` belongs to a row. This direction errs toward evicting
-# early, which is the safe direction for a budget.
+# early, which is the safe direction for a budget. The three delta-advanced
+# owners that retain the history (session, period and weekly views) are
+# charged by component (`_IncrementalComponentCharge`, #862 §1 F3.3), so two
+# rows of ONE entry that share such a string pay for it twice as well.
 #
 # DOWNWARD, and NOT bounded. FOUR owners are charged in CLOSED FORM rather
 # than by a walk, deliberately, because walking them would make an ordinary
@@ -6658,6 +7872,181 @@ def _is_borrowed_codex_payload(obj) -> bool:
 def _charge_borrowing_payloads(_key, value) -> int:
     """Charge one entry's own structure, never a payload another owner holds."""
     return retained_size_bytes(value, borrowed=_is_borrowed_codex_payload)
+
+
+def _is_charge_component(obj) -> bool:
+    """A retained component the delta-advanced caches carry forward by
+    identity (#862 §1 F3.3): a rendered row or view (a dataclass instance)
+    or a group container (a tuple or list of borrowed payloads, the session,
+    period and weekly groups that hold every entry of the history). A
+    replacement entry reuses the unchanged ones, so their charge is kept
+    rather than walked again.
+
+    The cache report is not charged by component: it retains the 14-day
+    window, not the history, and its per-entry namespaces and per-day rows
+    share their attribute names, model and project strings and small
+    integers with one another, so charging them one by one paid those
+    objects once per component (measured at 1.68 and 1.07 times a walk of
+    the whole cache), past the bound the ownership graph holds a walked
+    owner to. It keeps ``_charge_borrowing_payloads`` for its cold entries.
+    Its retained projected store (#862 §1 F3.9 Q9) is charged by its own
+    components instead (`_charge_cache_report_entry`): each account-day
+    shard owns copies of the strings and amounts it holds, so no two
+    components share what a component walk pays for."""
+    kind = type(obj)
+    if hasattr(kind, "__dataclass_fields__"):
+        return not isinstance(obj, type)
+    return _is_payload_group(obj)
+
+
+def _is_payload_group(obj) -> bool:
+    """A group container of borrowed payloads (a view cache's groups: every
+    member is an accounting row or adapted entry, by construction)."""
+    kind = type(obj)
+    return ((kind is tuple or kind is list) and bool(obj)
+            and _is_borrowed_codex_payload(obj[0]))
+
+
+def _component_charge(value, *, known=None):
+    """One entry's charge as components (#862 §1 F3.3), and its components.
+
+    The charge is the entry's own structure down to its components, walked
+    once (shared references counted once), plus each distinct component's
+    own charge: the component walked on its own down to the components it
+    holds, borrowed payloads excluded. An ordinary object two components
+    share (a model name, a small integer) is therefore paid by each, the
+    UPWARD residual the ownership graph already declares for two entries
+    that share a string. ``known`` maps a component's id to its retained
+    record ``[component, bytes, holders, nested ids]``; a known component's
+    charge and nested components are read from it instead of walked, which
+    is what makes a replacement cost its changed components only.
+
+    Returns ``(bytes, {id: (component, bytes, nested ids)})`` over the
+    entry's closure of components."""
+    def collecting(into):
+        def hook(obj) -> bool:
+            if _is_borrowed_codex_payload(obj):
+                return True
+            if _is_charge_component(obj):
+                into.setdefault(id(obj), obj)
+                return True
+            return False
+        return hook
+
+    found: dict[int, object] = {}
+    total = retained_size_bytes(value, borrowed=collecting(found))
+    closure: dict[int, tuple] = {}
+    queue = list(found.items())
+    while queue:
+        object_id, component = queue.pop()
+        if object_id in closure:
+            continue
+        record = None if known is None else known.get(object_id)
+        if record is not None and record[0] is component:
+            component_bytes, nested_ids = record[1], record[3]
+            nested = [(nested_id, known[nested_id][0])
+                      for nested_id in nested_ids]
+        elif _is_payload_group(component):
+            # Its members are borrowed, so its charge is its own shell and
+            # references (the ``opaque`` seam's rule), in constant time: a
+            # changed group of a long session is not walked member by
+            # member.
+            component_bytes = sys.getsizeof(component)
+            nested, nested_ids = [], ()
+        else:
+            inner: dict[int, object] = {}
+            component_bytes = retained_size_bytes(
+                component, borrowed=collecting(inner))
+            nested = list(inner.items())
+            nested_ids = tuple(inner)
+        closure[object_id] = (component, component_bytes, nested_ids)
+        total += component_bytes
+        queue.extend(nested)
+    return total, closure
+
+
+class _IncrementalComponentCharge:
+    """The accelerator charge of a delta-advanced cache, kept incrementally
+    (#862 §1 F3.3, D-TC3 Q3).
+
+    ``_charge_borrowing_payloads`` walked every entry whole at every write.
+    The session, period and weekly view caches replace an entry on every
+    changed Codex version with a value that carries its unchanged rows
+    and groups forward by identity, so that walk revisited every unchanged
+    component (3.9 M walk steps per fold at current size). This charge is
+    ``_component_charge``: the entry's own structure is walked, and each
+    component is charged once, when it is first retained, and released when
+    the last entry holding it is replaced or removed (its final release).
+    Its records hold the component strongly, so an id is never reused while
+    it is charged. Borrowed payloads stay their owner's; F1.5's legacy
+    publication ledger is separate and unchanged.
+
+    The mixin calls it as the owner's charge for an insertion or a
+    replacement, which acquires the new value's components before it
+    releases the old value's, and calls ``release`` when a key is removed
+    and ``release_all`` when the cache is cleared."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        #: id -> [component, bytes, holders, nested ids]
+        self._components: dict[int, list] = {}
+        #: key -> the ids of its entry's components
+        self._held: dict[object, tuple[int, ...]] = {}
+
+    def __call__(self, key, value) -> int:
+        with self._lock:
+            try:
+                total, closure = _component_charge(
+                    value, known=self._components)
+            except BaseException:
+                self.release(key)
+                raise
+            for object_id, (component, component_bytes, nested_ids) in (
+                    closure.items()):
+                record = self._components.get(object_id)
+                if record is None or record[0] is not component:
+                    record = [component, component_bytes, 0, nested_ids]
+                    self._components[object_id] = record
+                record[2] += 1
+            self._release_ids(self._held.get(key, ()))
+            self._held[key] = tuple(closure)
+            return total
+
+    def _release_ids(self, ids) -> None:
+        for object_id in ids:
+            record = self._components.get(object_id)
+            if record is None:
+                continue
+            record[2] -= 1
+            if record[2] <= 0:
+                del self._components[object_id]
+
+    def release(self, key) -> None:
+        with self._lock:
+            self._release_ids(self._held.pop(key, ()))
+
+    def release_all(self) -> None:
+        with self._lock:
+            self._held.clear()
+            self._components.clear()
+
+    def retained_components(self) -> "dict[int, tuple[object, int]]":
+        """``{id: (component, holders)}``, for verification."""
+        with self._lock:
+            return {object_id: (record[0], record[2])
+                    for object_id, record in self._components.items()}
+
+
+class _SessionViewCharge(_IncrementalComponentCharge):
+    """The session view owner's charge: the retained projected store's own
+    component charge (#862 §1 F3.9 Q9), or a cold entry's incremental
+    component charge."""
+
+    def __call__(self, key, value) -> int:
+        if isinstance(value, _RetainedSessions):
+            self.release(key)
+            return _retained_sessions_bytes(value)
+        return super().__call__(key, value)
 
 
 def _charge_adapter_entry(_key, value) -> int:
@@ -6882,20 +8271,22 @@ def _declare_codex_source_cache_owners() -> tuple[_CodexCacheOwner, ...]:
         ),
         _CodexCacheOwner(
             "period_views", _CODEX_PERIOD_VIEW_CACHE,
-            _charge_borrowing_payloads, None,
+            _IncrementalComponentCharge(), None,
             owns="the rendered daily/monthly view models",
             borrows="accounting rows and adapted entries",
         ),
         _CodexCacheOwner(
             "cache_report_rows", _CODEX_CACHE_REPORT_ROWS,
-            _charge_borrowing_payloads, None,
-            owns="the rendered cache-report rows",
+            _charge_cache_report_entry, None,
+            owns="the rendered cache-report rows, and the retained projected "
+                 "report's shards and days (#862 F3.9 Q9)",
             borrows="accounting rows and adapted entries",
         ),
         _CodexCacheOwner(
             "session_views", _CODEX_SESSION_VIEW_CACHE,
-            _charge_borrowing_payloads, None,
-            owns="the rendered session view models",
+            _SessionViewCharge(), None,
+            owns="the rendered session view models, and the retained "
+                 "projected session groups (#862 F3.9 Q9)",
             borrows="accounting rows and adapted entries",
         ),
         _CodexCacheOwner(
@@ -6936,7 +8327,7 @@ def _declare_codex_source_cache_owners() -> tuple[_CodexCacheOwner, ...]:
         ),
         _CodexCacheOwner(
             "weekly_views", _CODEX_WEEKLY_VIEW_CACHE,
-            _charge_borrowing_payloads, None,
+            _IncrementalComponentCharge(), None,
             owns="the rendered native weekly view models",
             borrows="accounting rows and adapted entries",
         ),
@@ -7206,6 +8597,7 @@ def _evict_codex_source_buckets(caches) -> tuple[int, bool]:
     return evicted, oversized
 
 
+@_owner_cache_section
 def enforce_codex_source_accelerator_bounds() -> None:
     """Apply byte and entry admission from the incrementally maintained total.
 
@@ -7269,6 +8661,311 @@ def codex_source_accelerator_memory_stats() -> Mapping[str, int]:
             # something. There is no verifier thread to be alive.
             "workerAlive": 0,
         })
+
+
+# ── the retained legacy source graph (#862 §1 Amendment F1, F1.5) ──────────
+#
+# A source state the legacy path built (an uncovered provider's cold build, or
+# F1.3's per-provider fallback for a ready provider with no live publication)
+# is retained by whatever holds the published snapshot: the delivery hub, the
+# next build's prior, the serving layer's live publication. None of the
+# declared cache owners above charges it, so at double size the ten-million
+# block legacy Codex graph was invisible to owner accounting and R6's
+# retained-owner gate was blind exactly while it mattered.
+#
+# THE OWNER is a reference-counted registry of the graph's CONTAINERS (a
+# published state's mappings are frozen into ``MappingProxyType``s, which are
+# what consecutive publications and derived copies share). Each
+# HOLDER (a published state the legacy path built, and every copy a later tick
+# derives from one, ``dataclasses.replace`` and ``dict(state.data)`` as the
+# clock and account-scope refreshes do) is tracked by a weak reference and
+# charged its own shell. Each container it reaches, down to
+# ``_LEGACY_GRAPH_DEPTH`` levels below the state, is ONE registry entry,
+# charged once however many holders or parent containers reach it, so a child
+# two publications share is paid once, container overhead included; the
+# containers at the last level are charged by one walk of everything under
+# them. A container an accelerator retains (a cache value, or a container one
+# or two levels inside one) and the accounting carrier's row types are that
+# accelerator's charge: neither charged nor descended into.
+#
+# CHANGE COST. Registering a holder charges only what is not registered yet,
+# so a derived copy pays for its own new shells (a new ``data`` dict over the
+# same children costs that dict's shell), and only a legacy build's new
+# containers are walked. A holder's release, when its weak reference fires,
+# decrements what it reached and removes what no one reaches any more: the
+# charge drops at the last reference and, when the provider's consumers switch
+# to a projection, at its retirement (§5.9), with nothing walked. The registry
+# holds the registered containers strongly until that release is applied, so
+# an identity it names is never reused by a newer object while named.
+#
+# FIDELITY. Exact for containers; an atom (a string, a float) shared by two
+# separately charged containers is paid by each (UPWARD and bounded, as the
+# accelerators' shared strings are above). Temporary build allocations are not
+# part of this charge: §5.11 measures them separately (the allocation
+# high-water and the build's tracemalloc peak).
+#
+# Polling reads one tuple of integers; it never walks.
+
+import weakref as _weakref
+from collections import deque as _deque
+
+_LEGACY_GRAPH_DEPTH = 3
+_LEGACY_CONTAINERS = (dict, tuple, list, set, frozenset, Mapping)
+
+_LEGACY_GRAPH_LOCK = threading.Lock()
+#: Releases queued by weak-reference callbacks that found the lock held.
+_LEGACY_GRAPH_PENDING: "_deque[int]" = _deque()
+#: state id -> (weak reference, own bytes, registered child ids).
+_LEGACY_GRAPH_HOLDERS: "dict[int, tuple]" = {}
+#: container id -> [container, bytes, references, registered child ids].
+_LEGACY_GRAPH_CHILDREN: "dict[int, list]" = {}
+_LEGACY_GRAPH_BYTES = 0
+_LEGACY_GRAPH_WALKS = 0
+_LEGACY_GRAPH_RELEASES = 0
+#: ``(estimated bytes, holders, containers, walks, releases)``, rebound whole
+#: so a poll reads one consistent tuple without the lock.
+_LEGACY_GRAPH_COUNTERS: "tuple[int, int, int, int, int]" = (0, 0, 0, 0, 0)
+
+
+def _legacy_accelerator_ids() -> "set[int]":
+    """Identities of the containers the accelerators retain: every cache
+    value, and the containers one and two levels inside it."""
+    roots = list(_codex_source_caches())
+    snapshot_roots = getattr(_lib_snapshot_cache,
+                             "_snapshot_accelerator_roots", None)
+    if callable(snapshot_roots):
+        try:
+            roots.extend(snapshot_roots())
+        except Exception:  # noqa: BLE001 -- a missing root borrows nothing.
+            pass
+    found: "set[int]" = set()
+
+    def collect(obj, depth: int) -> None:
+        if not isinstance(obj, _LEGACY_CONTAINERS) or id(obj) in found:
+            return
+        found.add(id(obj))
+        if depth >= 2:
+            return
+        items = obj.values() if isinstance(obj, Mapping) else obj
+        for item in tuple(items):
+            collect(item, depth + 1)
+
+    for root in roots:
+        values = (root.values() if isinstance(root, Mapping)
+                  else root if isinstance(root, _LEGACY_CONTAINERS) else ())
+        for value in tuple(values):
+            collect(value, 0)
+    return found
+
+
+class _LegacyCharge:
+    """One registration's accelerator identities, read once and lazily."""
+
+    __slots__ = ("_accelerated",)
+
+    def __init__(self) -> None:
+        self._accelerated = None
+
+    def accelerated(self, obj) -> bool:
+        if _is_borrowed_codex_payload(obj):
+            return True
+        if not isinstance(obj, _LEGACY_CONTAINERS):
+            return False
+        if self._accelerated is None:
+            self._accelerated = _legacy_accelerator_ids()
+        return id(obj) in self._accelerated
+
+    def walk(self, value, borrowed) -> int:
+        global _LEGACY_GRAPH_WALKS
+        _LEGACY_GRAPH_WALKS += 1
+        return int(retained_size_bytes(
+            value, borrowed=lambda obj: borrowed(obj) or self.accelerated(obj)))
+
+    @staticmethod
+    def members(container) -> tuple:
+        """The container members this owner may register on their own."""
+        if isinstance(container, Mapping):
+            items = tuple(itertools.chain.from_iterable(container.items()))
+        else:
+            items = tuple(container)
+        return tuple(item for item in items
+                     if isinstance(item, _LEGACY_CONTAINERS))
+
+    def register_all(self, containers, depth: int) -> tuple:
+        return tuple(key for key in (self.register(container, depth)
+                                     for container in containers)
+                     if key is not None)
+
+    def register(self, container, depth: int) -> "int | None":
+        """Reference ``container`` once more and return its key, charging
+        it if it is new; None for an accelerator's container."""
+        global _LEGACY_GRAPH_BYTES
+        key = id(container)
+        entry = _LEGACY_GRAPH_CHILDREN.get(key)
+        if entry is not None:
+            entry[2] += 1
+            return key
+        if self.accelerated(container):
+            return None
+        entry = [container, 0, 1, ()]
+        _LEGACY_GRAPH_CHILDREN[key] = entry
+        if depth >= _LEGACY_GRAPH_DEPTH:
+            # The last level: everything under it in one walk, except the
+            # containers already registered, which it references instead.
+            reached: "list[int]" = []
+
+            def registered(obj) -> bool:
+                if obj is not container and id(obj) in _LEGACY_GRAPH_CHILDREN:
+                    reached.append(id(obj))
+                    return True
+                return False
+
+            entry[1] = self.walk(container, registered)
+            for found in reached:
+                _LEGACY_GRAPH_CHILDREN[found][2] += 1
+            entry[3] = tuple(reached)
+        else:
+            # Its shell: everything it holds except its direct container
+            # members, which are registered on their own. A container nested
+            # inside a non-container member (a record's ``__dict__``) is part
+            # of that member and charged here.
+            members = self.members(container)
+            direct = {id(member) for member in members}
+            entry[1] = self.walk(container, lambda obj: obj is not container
+                                 and id(obj) in direct)
+            entry[3] = self.register_all(members, depth + 1)
+        _LEGACY_GRAPH_BYTES += entry[1]
+        return key
+
+
+def _legacy_unreference(keys) -> None:
+    """Drop one reference to each of ``keys`` (lock held)."""
+    global _LEGACY_GRAPH_BYTES
+    stack = list(keys)
+    while stack:
+        entry = _LEGACY_GRAPH_CHILDREN.get(stack.pop())
+        if entry is None:
+            continue
+        entry[2] -= 1
+        if entry[2] > 0:
+            continue
+        del _LEGACY_GRAPH_CHILDREN[id(entry[0])]
+        _LEGACY_GRAPH_BYTES -= entry[1]
+        stack.extend(entry[3])
+
+
+def _legacy_publish_counters() -> None:
+    global _LEGACY_GRAPH_COUNTERS
+    _LEGACY_GRAPH_COUNTERS = (
+        int(_LEGACY_GRAPH_BYTES), len(_LEGACY_GRAPH_HOLDERS),
+        len(_LEGACY_GRAPH_CHILDREN), int(_LEGACY_GRAPH_WALKS),
+        int(_LEGACY_GRAPH_RELEASES))
+
+
+def _legacy_drain() -> None:
+    """Apply every queued holder release (lock held)."""
+    global _LEGACY_GRAPH_BYTES, _LEGACY_GRAPH_RELEASES
+    while _LEGACY_GRAPH_PENDING:
+        found = _LEGACY_GRAPH_HOLDERS.pop(_LEGACY_GRAPH_PENDING.popleft(),
+                                          None)
+        if found is None:
+            continue
+        _ref, own, keys = found
+        _LEGACY_GRAPH_BYTES -= own
+        _LEGACY_GRAPH_RELEASES += 1
+        _legacy_unreference(keys)
+    _legacy_publish_counters()
+
+
+def _legacy_settle() -> None:
+    """Drain queued releases whenever the registry is free. A release that
+    arrives while another thread holds the lock is drained by that thread
+    before it lets go, or by the loop here once it has."""
+    while _LEGACY_GRAPH_PENDING:
+        if not _LEGACY_GRAPH_LOCK.acquire(blocking=False):
+            return
+        try:
+            _legacy_drain()
+        finally:
+            _LEGACY_GRAPH_LOCK.release()
+
+
+def _legacy_released(state_id: int) -> None:
+    _LEGACY_GRAPH_PENDING.append(state_id)
+    try:
+        _legacy_settle()
+    except Exception:  # noqa: BLE001 -- a callback must never raise.
+        pass
+
+
+def _legacy_reaches_registered(state) -> bool:
+    data = state.data
+    if id(data) in _LEGACY_GRAPH_CHILDREN:
+        return True
+    values = data.values() if isinstance(data, Mapping) else ()
+    return any(id(value) in _LEGACY_GRAPH_CHILDREN for value in values)
+
+
+def _legacy_track(states, *, create: bool) -> None:
+    global _LEGACY_GRAPH_BYTES
+    states = tuple(state for state in states
+                   if state is not None
+                   and getattr(state, "data", None) is not None
+                   and hasattr(state, "__dict__"))
+    if not states:
+        return
+    with _LEGACY_GRAPH_LOCK:
+        _legacy_drain()
+        charge = _LegacyCharge()
+        for state in states:
+            if id(state) in _LEGACY_GRAPH_HOLDERS:
+                continue
+            if not create and not _legacy_reaches_registered(state):
+                continue
+            namespace = vars(state)
+            members = charge.members(namespace)
+            direct = {id(member) for member in members}
+            own = charge.walk(state, lambda obj: id(obj) in direct)
+            keys = charge.register_all(members, 1)
+            _LEGACY_GRAPH_BYTES += own
+            ref = _weakref.ref(state, lambda _r, s=id(state):
+                               _legacy_released(s))
+            _LEGACY_GRAPH_HOLDERS[id(state)] = (ref, own, keys)
+        _legacy_drain()
+    _legacy_settle()
+
+
+def charge_legacy_source_states(states: "Iterable[Any]") -> None:
+    """Charge the source states a legacy build just produced (#862 F1.5):
+    each becomes a holder of the retained legacy graph, and what it reaches
+    that is not registered yet is charged. Never called by a poll."""
+    _legacy_track(states, create=True)
+
+
+def note_source_states(states: "Iterable[Any]") -> None:
+    """Record the published states that hold part of the charged legacy
+    graph (a reused or re-clocked copy of a legacy state), so what they
+    retain stays charged while they retain it. A state reaching nothing
+    registered (a projected one) is ignored and walks nothing."""
+    _legacy_track(states, create=False)
+
+
+def legacy_source_graph_memory_stats() -> Mapping[str, int]:
+    """The retained legacy source graph's counters; reads, never walks."""
+    estimated, holders, containers, walks, releases = _LEGACY_GRAPH_COUNTERS
+    return MappingProxyType({
+        "estimatedBytes": int(estimated),
+        # No admission: the graph is a publication, not a cache this owner
+        # may evict, so it states no ceiling of its own.
+        "maxBytes": 0,
+        "entryCount": int(containers),
+        "maxEntries": 0,
+        "evictionCount": 0,
+        "fallbackCount": 0,
+        "holderCount": int(holders),
+        "chargeWalkCount": int(walks),
+        "releaseCount": int(releases),
+    })
 
 
 def reset_codex_source_caches() -> None:
@@ -7349,7 +9046,186 @@ CODEX_SOURCE_OVERLAY_BUNDLE = MappingProxyType({
 #: that keeps a share render and a dashboard tick from publishing into each
 #: other's generation.
 _CODEX_SOURCE_PUBLISH_EPOCH = 0
-_CODEX_SOURCE_PUBLISH_LOCK = threading.Lock()
+#: Reentrant: the #862 FIX5 fold gate's condition shares it, and a journal
+#: opened under it takes it again.
+_CODEX_SOURCE_PUBLISH_LOCK = threading.RLock()
+#: #862 FIX3b (§5.8): the build journals currently open, in every thread.
+_CODEX_SOURCE_OPEN_OVERLAYS = 0
+
+# #862 FIX5 item 5 (§5.8): A REQUEST ROUTE'S CODEX FOLD NEVER OVERLAPS AN
+# OWNER'S. FIX3b discarded a route's generation only while no other journal
+# was open and the epoch had not moved, and otherwise PUBLISHED it under the
+# compare-and-swap. A share overlapping an owner capture therefore either
+# published its request-local generation into the owner's caches or made the
+# owner's publication fail into a cold drop of all twelve. The derived caches
+# consume the accounting carrier's DELTAS, so no journal can make two
+# concurrent folds over one set of module-global caches each see its own
+# generation; the folds are excluded instead.
+#
+# The gate counts OWNER SECTIONS (each open owner journal, and each owner-side
+# cache mutation outside one: clock and title refreshes, the scope-cache
+# release, admission's eviction) and ROUTE FOLDS (a route journal, opened only
+# while nothing else is). A route waits until no owner section and no other
+# route fold is active; an owner section waits until no route fold is active,
+# and an OUTERMOST one also lets an already-waiting route go first, so a
+# steady owner cannot starve a share. No deadlock: each side waits holding
+# nothing the other needs. The wait releases the gate's lock; an owner section
+# re-entered on its own thread (a nested section inside an open journal) never
+# waits, since no route can be active while it holds the outer one; a route
+# fold's own nested owner-side calls are part of the fold and never wait; and
+# the owner closes an abandoned journal before it waits to open the next. A
+# route's wait is bounded (`_CODEX_ROUTE_FOLD_WAIT_SECONDS`): an owner whose
+# journal stays open that long refuses the share with `CodexSourceFoldBusy`
+# rather than letting the two folds overlap. The owner's wait is bounded by
+# one route fold, which reads only its own query session, and (FIX7 item 3)
+# by the rest of its cut handle's pin lifetime when it holds one: on expiry
+# it releases the handle and takes F1.3's fallback (`_enter_owner_section`).
+_CODEX_SOURCE_FOLD_GATE = threading.Condition(_CODEX_SOURCE_PUBLISH_LOCK)
+_CODEX_SOURCE_OWNER_SECTIONS = 0
+_CODEX_SOURCE_ROUTE_FOLDS = 0
+_CODEX_SOURCE_ROUTES_WAITING = 0
+_CODEX_ROUTE_FOLD_WAIT_SECONDS = 60.0
+_CODEX_SOURCE_GATE_THREAD = threading.local()
+
+
+class CodexSourceFoldBusy(RuntimeError):
+    """A route's Codex fold waited out the owner's open generation."""
+
+
+def _in_route_fold() -> bool:
+    """Whether this thread is folding Codex for a request route."""
+    return bool(getattr(_CODEX_SOURCE_GATE_THREAD, "route_fold", False))
+
+
+def _owner_section_admitted() -> bool:
+    return _CODEX_SOURCE_ROUTE_FOLDS == 0 and _CODEX_SOURCE_ROUTES_WAITING == 0
+
+
+def _owner_pin_remaining(handle) -> float:
+    """Seconds left of ``handle``'s pin ceiling, on the handle's own clock
+    (the read-model query module's monotonic clock, which set its
+    ``deadline``)."""
+    import _cctally_read_model_query
+    return handle.deadline - _cctally_read_model_query.time.monotonic()
+
+
+def _enter_owner_section() -> None:
+    """Enter an owner section, waiting for every active or waiting route
+    fold.
+
+    #862 §1 F2.3, FIX7 item 3: an owner whose build holds its cut handle
+    (an owner entering a covered Codex capture) holds the handle's WAL pin
+    while it waits, so it waits only for the rest of the pin's lifetime
+    (F1.2's 60 s ceiling from the pin). When that runs out with a route
+    fold still active it takes F1.3's fallback: the handle is released and
+    the build unwinds with ``CutHandleExpired`` (``CutHandle.check``), which
+    the coherent build turns into its keep-plan retry, whose reads hold no
+    pin. It enters no section, so the gate is left as it was. The deadline
+    counts from the pin's acquisition, and (revision 5) the expiry is
+    checked before the section is claimed, first and on every wake, so a
+    route that exits just as the deadline passes cannot admit an expired
+    pin. Without an open handle the wait is bounded by one route fold, as
+    before."""
+    global _CODEX_SOURCE_OWNER_SECTIONS
+    depth = int(getattr(_CODEX_SOURCE_GATE_THREAD, "owner_depth", 0))
+    handle = None
+    if depth == 0:
+        import _cctally_read_model_query
+        handle = _cctally_read_model_query.build_handle()
+    with _CODEX_SOURCE_FOLD_GATE:
+        if depth > 0:
+            admitted = True
+        elif handle is None:
+            _CODEX_SOURCE_FOLD_GATE.wait_for(_owner_section_admitted)
+            admitted = True
+        else:
+            while True:
+                # Expiry before admission, on every wake (F2.3, revision 5).
+                remaining = _owner_pin_remaining(handle)
+                if remaining <= 0:
+                    admitted = False
+                    break
+                if _owner_section_admitted():
+                    admitted = True
+                    break
+                _CODEX_SOURCE_FOLD_GATE.wait(timeout=remaining)
+        if admitted:
+            _CODEX_SOURCE_OWNER_SECTIONS += 1
+    if not admitted:
+        # Outside the gate's lock: the release ends a query session.
+        handle.check()
+        raise AssertionError("the pin ceiling passed without expiring")
+    _CODEX_SOURCE_GATE_THREAD.owner_depth = depth + 1
+
+
+def _exit_owner_section() -> None:
+    global _CODEX_SOURCE_OWNER_SECTIONS
+    _CODEX_SOURCE_GATE_THREAD.owner_depth = max(
+        0, int(getattr(_CODEX_SOURCE_GATE_THREAD, "owner_depth", 1)) - 1)
+    with _CODEX_SOURCE_FOLD_GATE:
+        _CODEX_SOURCE_OWNER_SECTIONS -= 1
+        _CODEX_SOURCE_FOLD_GATE.notify_all()
+
+
+def _enter_route_fold_section() -> None:
+    global _CODEX_SOURCE_ROUTE_FOLDS, _CODEX_SOURCE_ROUTES_WAITING
+    with _CODEX_SOURCE_FOLD_GATE:
+        _CODEX_SOURCE_ROUTES_WAITING += 1
+        try:
+            admitted = _CODEX_SOURCE_FOLD_GATE.wait_for(
+                lambda: (_CODEX_SOURCE_OWNER_SECTIONS == 0
+                         and _CODEX_SOURCE_ROUTE_FOLDS == 0),
+                timeout=_CODEX_ROUTE_FOLD_WAIT_SECONDS)
+        finally:
+            _CODEX_SOURCE_ROUTES_WAITING -= 1
+            _CODEX_SOURCE_FOLD_GATE.notify_all()
+        if not admitted:
+            raise CodexSourceFoldBusy(
+                "the owner's Codex generation stayed open past "
+                f"{_CODEX_ROUTE_FOLD_WAIT_SECONDS:g}s")
+        _CODEX_SOURCE_ROUTE_FOLDS += 1
+
+
+def _exit_route_fold_section() -> None:
+    global _CODEX_SOURCE_ROUTE_FOLDS
+    with _CODEX_SOURCE_FOLD_GATE:
+        _CODEX_SOURCE_ROUTE_FOLDS -= 1
+        _CODEX_SOURCE_FOLD_GATE.notify_all()
+
+
+@contextlib.contextmanager
+def _codex_owner_section():
+    """An owner-side mutation of the source caches outside a journal; a
+    route fold's own call is part of the fold and is not gated."""
+    if _in_route_fold():
+        yield
+        return
+    _enter_owner_section()
+    try:
+        yield
+    finally:
+        _exit_owner_section()
+
+
+@contextlib.contextmanager
+def route_private_codex_fold():
+    """Fold Codex for a request route (#862 FIX5 items 5 and 8).
+
+    The fold's accounting carrier is route-local
+    (`_lib_snapshot_cache.route_private_codex_state`, seeded from the owner's
+    carrier when its journal opens, under the gate), its journal is opened
+    only while no owner section is active, and its generation is always
+    discarded. Nothing the owner holds is checkpointed, restored, published
+    into or cleared by it."""
+    if _in_route_fold():
+        yield
+        return
+    _CODEX_SOURCE_GATE_THREAD.route_fold = True
+    try:
+        with _lib_snapshot_cache.route_private_codex_state():
+            yield
+    finally:
+        _CODEX_SOURCE_GATE_THREAD.route_fold = False
 
 
 class _CodexSourceBuildOverlay:
@@ -7369,14 +9245,21 @@ class _CodexSourceBuildOverlay:
     before the build rather than to an intermediate value.
     """
 
-    __slots__ = ("base_epoch", "_journal", "_touched", "_open", "_published")
+    __slots__ = ("base_epoch", "_journal", "_touched", "_open", "_published",
+                 "route")
 
-    def __init__(self, base_epoch: int) -> None:
+    def __init__(self, base_epoch: int, *, route: bool = False) -> None:
+        global _CODEX_SOURCE_OPEN_OVERLAYS
         self.base_epoch = int(base_epoch)
         self._journal: list[tuple[object, object, object]] = []
         self._touched: set[tuple[int, object]] = set()
         self._open = True
         self._published = False
+        #: #862 FIX5: a route fold's journal, which holds the gate's route
+        #: section (and not an owner section) until it closes.
+        self.route = bool(route)
+        with _CODEX_SOURCE_PUBLISH_LOCK:
+            _CODEX_SOURCE_OPEN_OVERLAYS += 1
 
     @property
     def open(self) -> bool:
@@ -7414,9 +9297,21 @@ class _CodexSourceBuildOverlay:
             self.record(cache, key)
 
     def _close(self) -> None:
+        global _CODEX_SOURCE_OPEN_OVERLAYS
+        was_open = self._open
+        if was_open:
+            with _CODEX_SOURCE_PUBLISH_LOCK:
+                _CODEX_SOURCE_OPEN_OVERLAYS -= 1
         self._open = False
         if getattr(_CODEX_SOURCE_OVERLAY_STATE, "overlay", None) is self:
             _CODEX_SOURCE_OVERLAY_STATE.overlay = None
+        if was_open:
+            # The journal's gate section ends with it (#862 FIX5). A journal
+            # is closed on the thread that opened it.
+            if self.route:
+                _exit_route_fold_section()
+            else:
+                _exit_owner_section()
 
     def publish(self) -> bool:
         """Commit this build's generation, or refuse because the base moved."""
@@ -7503,8 +9398,28 @@ def _open_codex_source_overlay() -> _CodexSourceBuildOverlay:
                 stale, _CODEX_ACCOUNT_CARD_TOTALS_FALLBACKS)
         else:
             stale.discard()
-    with _CODEX_SOURCE_PUBLISH_LOCK:
-        overlay = _CodexSourceBuildOverlay(_CODEX_SOURCE_PUBLISH_EPOCH)
+    # #862 FIX5: the gate is entered BEFORE the base epoch is read, and the
+    # abandoned journal above is closed before it, so an owner never waits
+    # while it still holds a section a waiting route needs.
+    route = _in_route_fold()
+    if route:
+        _enter_route_fold_section()
+    else:
+        _enter_owner_section()
+    try:
+        with _CODEX_SOURCE_PUBLISH_LOCK:
+            overlay = _CodexSourceBuildOverlay(
+                _CODEX_SOURCE_PUBLISH_EPOCH, route=route)
+        if route:
+            # Seeded under the route section: no owner journal is open, so
+            # the carrier and the caches name one generation.
+            _lib_snapshot_cache.seed_route_private_codex_state()
+    except BaseException:
+        if route:
+            _exit_route_fold_section()
+        else:
+            _exit_owner_section()
+        raise
     _CODEX_SOURCE_OVERLAY_STATE.overlay = overlay
     return overlay
 
@@ -7550,6 +9465,19 @@ class _CodexAccountingCapture:
     #: capture bypassed the qualified read, exactly like the fields above).
     base_population_signature: tuple | None = None
     base_provenance_token: int | None = None
+    #: #862 T10 (§5.9): the projected population (``_ProjectedCodexEntry``
+    #: units from the union start the capture asked for), set only when this
+    #: capture read the read-model projections instead of the carrier; the
+    #: account cards' wider population is sliced from it. #862 F3: these are
+    #: the aggregate views' compact rollup units (periods, weekly, budget,
+    #: quota, cards, hero); ``entries`` holds the contribution groups the
+    #: membership views (sessions, projects, cache report) read.
+    projected_population: "tuple[object, ...] | None" = None
+    #: #862 §1 F3.9 Q9: what a retained projected component must have been
+    #: built under to be reused here (the store identity and incarnation, the
+    #: Codex generation, feed epoch and pricing digest, the speed, roots and
+    #: read scope); set only by a projected capture.
+    retention_identity: "tuple | None" = None
 
 
 #: The detail routes' horizon: one year ending at the generation instant. The
@@ -7612,6 +9540,580 @@ def _probe_codex_detail_metadata_health_leg(
     return build_metadata_health("healthy"), None
 
 
+@dataclass(frozen=True)
+class _ProjectedCodexEntry(QualifiedCodexEntry):
+    """One unit of a projected Codex accounting population (#862 T10).
+
+    A whole contribution group of a complete slot stands as one entry at its
+    first witness (its exact sums rounded once, tokens summed) plus, when it
+    has more than one member, a zero-valued entry at its last witness, so
+    first-seen, last-activity and encounter order are the group's own; a
+    boundary-slot base row stands as itself. ``cache_lanes`` carries the
+    cache report's per-entry clamp and saving, summed: ``(cached, uncached,
+    saved)``."""
+
+    cache_lanes: "tuple[int, int, float] | None" = None
+
+
+#: The `clock_data` key that marks a generation whose budget was read from
+#: the projections: its idle reclock reads the trailing day there too instead
+#: of from retained cost events (#862 §5.4, *Rolling budgets without retained
+#: events*).
+_CODEX_BUDGET_PROJECTED_KEY = "codex_budget_projected"
+#: The process's last projected population name and the provenance token it
+#: minted for it (#857): a build over the same cut and window consumes
+#: nothing new, so it keeps the token and the idle gate keeps admitting.
+_CODEX_PROJECTED_PROVENANCE: "dict[str, object]" = {
+    "key": None, "token": None, "ledger_seq": None}
+
+
+def _codex_projected_provenance(key: tuple, *,
+                                ledger_seq: "int | None") -> int:
+    """The provenance token of projected population ``key``; records
+    ``ledger_seq``, the accounting ledger head read in the cut's snapshot,
+    as what that population consumed (`codex_accounting_pending`)."""
+    sc = _lib_snapshot_cache
+    token = _CODEX_PROJECTED_PROVENANCE["token"]
+    if (_CODEX_PROJECTED_PROVENANCE["key"] == key and token is not None
+            and sc.codex_accounting_consumed_provenance() == token):
+        _CODEX_PROJECTED_PROVENANCE["ledger_seq"] = ledger_seq
+        return int(token)
+    token = sc._consume_codex_accounting_provenance(
+        sc._mint_codex_accounting_provenance())
+    _CODEX_PROJECTED_PROVENANCE.update(key=key, token=token,
+                                       ledger_seq=ledger_seq)
+    return token
+
+
+def codex_accounting_pending(cache_conn: sqlite3.Connection) -> bool:
+    """Whether Codex accounting the last consumed population has not seen
+    is pending (the TUI's exact-version reuse and settled-retention leg).
+
+    #862 T10: when the population last consumed is a projected one, the
+    carrier was dropped (`_rm_drop_cold_cache`), so the carrier's own test
+    (`codex_accounting_cache_pending`) would answer pending forever and
+    rebuild Codex whenever another source rebuilds the bundle. Its ledger
+    cursor is instead the ledger head read in the projected cut's snapshot:
+    pending while the head moved since, or a regroup's re-qualification is
+    outstanding, or either is unknown. A #1059 regroup the build has not
+    yet republished is pending too: the dropped carrier holds no entry for
+    `force_codex_accounting_paths` to force, so the pending regroup
+    generation is the only record that the projected rows' project identity
+    moved. Otherwise the carrier answers."""
+    sc = _lib_snapshot_cache
+    token = _CODEX_PROJECTED_PROVENANCE["token"]
+    if token is None or sc.codex_accounting_consumed_provenance() != token:
+        return sc.codex_accounting_cache_pending(cache_conn)
+    if (sc.codex_accounting_work_outstanding()
+            or sc.project_regroup_pending() is not None):
+        return True
+    consumed = _CODEX_PROJECTED_PROVENANCE["ledger_seq"]
+    current = sc._codex_accounting_mutation_seq(cache_conn)
+    return consumed is None or current is None or current != consumed
+
+
+def _codex_population_boundaries(
+    context: DashboardReadContext,
+    *,
+    quota_observations: Sequence[object],
+    quota_roots: Sequence[str],
+    instants: Iterable[dt.datetime],
+    lo: dt.datetime,
+    hi: dt.datetime,
+) -> tuple[dt.datetime, ...]:
+    """Every instant inside ``[lo, hi)`` at which some Codex consumer splits
+    the accounting population (#862 T10): the windows' own ends, the trailing
+    day and the 14-day cache-report cutoff, the budget period, every weekly
+    cycle, every quota block of the observations (merged and per account) and
+    its milestones, and every durable 5-hour and 10,080-minute block
+    boundary of the displayed roots. A projected group whose slot holds none
+    of them belongs whole to every consumer's partition (display-zone days
+    and months fall on slot boundaries)."""
+    found: set[dt.datetime] = {
+        value.astimezone(UTC) for value in instants
+        if isinstance(value, dt.datetime)}
+    now = context.now_utc
+    found.update((now, now - dt.timedelta(hours=24), now - dt.timedelta(days=14),
+                  now - dt.timedelta(minutes=ACCOUNT_WEEKLY_WINDOW_MINUTES)))
+    if context.codex_budget is not None:
+        try:
+            _period, budget_start, budget_end = (
+                _configured_codex_budget_window(context))
+        except Exception:
+            pass
+        else:
+            found.update((budget_start, budget_end))
+    try:
+        cycles = _resolve_codex_weekly_cycle(quota_observations, now)
+    except CodexCycleUnavailable:
+        cycles = ()
+    for cycle in cycles:
+        found.update((cycle.start_at, cycle.resets_at))
+    values = tuple(quota_observations)
+    partitions = [values, *(
+        tuple(o for o in values if str(o.identity.account_key) == key)
+        for key in sorted({str(o.identity.account_key) for o in values}))]
+    for partition in partitions:
+        for block in build_blocks(partition):
+            found.update((block.nominal_start_at, block.resets_at))
+            for milestone in percent_milestones(block):
+                found.add(milestone.captured_at)
+    roots = tuple(sorted(set(quota_roots)))
+    if roots:
+        marks = ",".join("?" for _ in roots)
+        assert_projection_readable(context.stats_conn)
+        for start_raw, resets_raw in context.stats_conn.execute(
+                "SELECT nominal_start_at_utc, resets_at_utc"
+                " FROM quota_window_blocks WHERE source='codex'"
+                " AND window_minutes IN (300, 10080)"
+                f" AND source_root_key IN ({marks})"
+                " AND resets_at_utc > ? AND nominal_start_at_utc < ?",
+                (*roots, lo.astimezone(UTC).isoformat(),
+                 hi.astimezone(UTC).isoformat())):
+            for raw in (start_raw, resets_raw):
+                try:
+                    value = dt.datetime.fromisoformat(
+                        str(raw).replace("Z", "+00:00"))
+                except (TypeError, ValueError):
+                    continue
+                if value.tzinfo is not None:
+                    found.add(value.astimezone(UTC))
+    return tuple(sorted(value.astimezone(UTC) for value in found
+                        if lo <= value < hi))
+
+
+#: The rollout identity a projected aggregate unit carries (#862 F3): a
+#: compact rollup key has no path, conversation or session, and only the
+#: aggregate views (periods, weekly, budget, quota, account cards, hero),
+#: which never read them, are handed such units.
+_CODEX_ROLLUP_IDENTITY = "\x1fcodex-rollup"
+
+
+def _codex_time_slice(entries: Sequence[object], start: "dt.datetime | None",
+                      end: "dt.datetime | None" = None) -> tuple[object, ...]:
+    """The entries of a timestamp-ordered population (``_codex_incremental_
+    entry_order``) with ``start <= timestamp < end``, found by bisection, so
+    a view handed its own window never visits the rest (#862 F3)."""
+    def bound(instant: dt.datetime) -> int:
+        lo, hi = 0, len(entries)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if getattr(entries[mid], "timestamp") < instant:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+    lo = 0 if start is None else bound(start)
+    hi = len(entries) if end is None else bound(end)
+    return tuple(entries[lo:hi])
+
+
+def _projected_codex_unit_entries(
+    unit: object, *, speed: str, common: Mapping[str, object],
+) -> "list[_ProjectedCodexEntry]":
+    """One projected unit as its first-witness entry (exact sums) and, when
+    it has more than one member, a zero entry at its last witness."""
+    import _lib_exact_sum
+    import _lib_read_models as rm
+    saved_lane = rm.CODEX_CACHE_SAVED_LANES[speed]
+    money = unit.money
+    tokens = unit.tokens
+    result = [_ProjectedCodexEntry(
+        timestamp=rm.ts_from_us(unit.first[0]),
+        input_tokens=int(tokens.get("input", 0)),
+        cached_input_tokens=int(tokens.get("cached_input", 0)),
+        output_tokens=int(tokens.get("output", 0)),
+        reasoning_output_tokens=int(tokens.get("reasoning_output", 0)),
+        total_tokens=int(tokens.get("reported_total", 0)),
+        # §5.3a: the unit stands as one entry, so its money carries the
+        # exact sum: an exact node over units then equals the same node over
+        # their member entries bit for bit (`ExactFloat`).
+        cost_usd=(_lib_exact_sum.ExactFloat(money[speed], "ieee")
+                  if speed in money else 0.0),
+        cache_entry_id=int(unit.first[1]),
+        cache_lanes=(
+            int(tokens.get("cached_clamped", 0)),
+            int(tokens.get("uncached", 0)),
+            _lib_exact_sum.ExactFloat(money[saved_lane], "ieee")
+            if saved_lane in money else 0.0),
+        **common)]
+    if unit.n > 1:
+        result.append(_ProjectedCodexEntry(
+            timestamp=rm.ts_from_us(unit.last[0]),
+            input_tokens=0, cached_input_tokens=0, output_tokens=0,
+            reasoning_output_tokens=0, total_tokens=0, cost_usd=0.0,
+            cache_entry_id=int(unit.last[1]), cache_lanes=(0, 0, 0.0),
+            **common))
+    return result
+
+
+def _projected_codex_entries(
+    units: Sequence[object], *, speed: str,
+    classes: Mapping[tuple, object],
+    session_of: "Callable[[object], object]",
+    qualified_from: dt.datetime, attribute: bool = True,
+) -> tuple[_ProjectedCodexEntry, ...]:
+    """The projected contribution groups as qualified entries, in
+    encounter order (the membership views' population).
+
+    Project identity is resolved here from each identity class's merged
+    ``cwd``/``git_json`` through the qualified reader's own resolution and
+    the owner's observing memo (#1059), so a filesystem regroup the feed
+    cannot see moves the projected rows exactly as it moves the cold ones.
+    ``attribute=False`` (a partial-metadata generation) carries no project,
+    as the cache-only rooted reader's entries carry none: that generation
+    attributes through its per-identity map instead. ``session_of`` names a
+    unit's session (the first entry's of its rollout, #862 F3 finding 3)."""
+    import _lib_read_models as rm
+    from _cctally_source_analytics import _CodexProjectResolution
+    attribution: dict[tuple, tuple[str, str]] = {}
+    if attribute:
+        projects = _CodexProjectResolution(
+            "git-root",
+            resolver_cache=_lib_snapshot_cache.observing_project_memo())
+        for identity, item in classes.items():
+            resolved, label = projects.resolve(item.cwd, item.git_json)
+            attribution[identity] = (
+                opaque_project_key("codex", str(identity[0] or ""),
+                                   resolved),
+                label)
+    result: list[_ProjectedCodexEntry] = []
+    for unit in units:
+        first_at = rm.ts_from_us(unit.first[0])
+        identity = (unit.root_key, unit.conversation_key, unit.source_path)
+        project_key, project_label = (
+            attribution.get(identity, ("", ""))
+            if first_at >= qualified_from else ("", ""))
+        result.extend(_projected_codex_unit_entries(unit, speed=speed, common=dict(
+            source_root_key=str(unit.root_key or ""),
+            conversation_key=str(unit.conversation_key or ""),
+            project_key=project_key,
+            project_label=project_label,
+            model=unit.model,
+            session_id=str(session_of(unit) or ""),
+            source_path=unit.source_path,
+            account_key=str(unit.account_key or _lib_accounts.UNATTRIBUTED),
+        )))
+    result.sort(key=_codex_incremental_entry_order)
+    return tuple(result)
+
+
+def _projected_codex_rollup_entries(
+    units: Sequence[object], *, speed: str,
+) -> tuple[_ProjectedCodexEntry, ...]:
+    """The projected compact rollup units as entries, in encounter order
+    (the aggregate views' population, #862 F3 finding 4). A boundary-split
+    unit's member rows keep their own identity; a whole rollup key carries
+    `_CODEX_ROLLUP_IDENTITY` for its path and session, and its first entry
+    sorts by the unit's cold tie-break (`CodexUnit.order`, #862 FR-D2 F9):
+    the conversation and id of the cold reader's first member there."""
+    keyed: list[tuple[tuple, _ProjectedCodexEntry]] = []
+    for unit in units:
+        path = unit.source_path or _CODEX_ROLLUP_IDENTITY
+        order = getattr(unit, "order", None)
+        produced = _projected_codex_unit_entries(unit, speed=speed, common=dict(
+            source_root_key=str(unit.root_key or ""),
+            conversation_key=str(unit.conversation_key or ""),
+            project_key="",
+            project_label="",
+            model=unit.model,
+            session_id=str(unit.session_id or _CODEX_ROLLUP_IDENTITY),
+            source_path=path,
+            account_key=str(unit.account_key or _lib_accounts.UNATTRIBUTED),
+        ))
+        for index, entry in enumerate(produced):
+            key = _codex_incremental_entry_order(entry)
+            if index == 0 and order is not None:
+                key = (key[0], key[1], *order)
+            keyed.append((key, entry))
+    keyed.sort(key=lambda pair: pair[0])
+    return tuple(entry for _key, entry in keyed)
+
+
+@dataclass(frozen=True)
+class _ProjectedCodexRead:
+    """Everything a Codex capture reads from the projections under the
+    build's matching Codex cut (#862 T10): the accounting capture, the
+    accounting window's metadata-health partition and the detail-horizon
+    verdict (both counted from ``codex_metadata_class`` and the contribution
+    groups, never by a scan of the window's rows), and the rows the
+    conversation-metadata path map is decided from."""
+
+    accounting: "_CodexAccountingCapture"
+    health: object
+    detail_metadata_health: Mapping[str, object]
+    metadata_scope: "tuple[tuple[str, ...], tuple[str, ...]]"
+    identity_map: "Mapping[tuple[str, str, str], Mapping[str, object]] | None"
+
+
+def _capture_projected_codex_accounting(
+    context: DashboardReadContext,
+    *,
+    accounting_start: dt.datetime,
+    accounting_end: dt.datetime,
+    population_start: dt.datetime,
+    boundaries: Sequence[dt.datetime],
+    active_roots: tuple[str, ...],
+) -> "_ProjectedCodexRead | None":
+    """The Codex capture read from the projections under the build's
+    matching Codex cut (#862 T10, §5.9), or None for the cold capture.
+
+    One population over ``[population_start, accounting_end)`` serves the
+    accounting window and the account cards' wider window alike; nothing
+    here calls ``build_cached_codex_accounting``, the qualified or rooted
+    readers, the thread-metadata inventory or the health scans.
+
+    Every metadata health class is served (#862 T10 item 1): a window whose
+    identities are all healthy, partial or inherited publishes the qualified
+    generation; one holding a ``missing`` or ``malformed`` identity publishes
+    the partial-metadata generation the cold path publishes for it (the
+    cache-only population, attributed per accounting identity from the
+    stored classes), with the same partition counts.
+
+    None when no matching cut is installed, the cut moved, the display zone
+    has an offset that is not whole quarter hours (a day would split a slot),
+    or an identity of the window has no class row. A failed projection read
+    raises: the provider build fails and the combined figures withhold
+    (D6.8), never a silent fall back to the carrier."""
+    import _cctally_read_model_query as rmq
+    tz = ZoneInfo(context.display_tz_name) if context.display_tz_name else None
+    for instant in (population_start, accounting_end):
+        offset = (instant.astimezone(tz) if tz is not None
+                  else instant.astimezone()).utcoffset()
+        if offset is None or offset.total_seconds() % 900:
+            return None
+    window = rmq.Window.half_open_text(
+        population_start.astimezone(UTC), accounting_end.astimezone(UTC))
+    detail_window = rmq.Window.half_open_text(
+        min(context.now_utc - CODEX_DETAIL_HORIZON,
+            accounting_start).astimezone(UTC),
+        max(context.now_utc, accounting_end).astimezone(UTC))
+    # The cold health partition's own text range
+    # (`load_codex_project_metadata_health`).
+    health_window = rmq.Window.half_open_text(
+        accounting_start.astimezone(UTC), accounting_end.astimezone(UTC))
+    # I5e: this capture re-resolves every identity live, so it discharges a
+    # requalify-all marker that stands before it reads.
+    requalify_mark = _lib_snapshot_cache.codex_requalify_all_mark()
+
+    # #862 F3 (Amendment R5a): two populations, each bounded by its own
+    # readers' inputs. The membership views (sessions, projects, the cache
+    # report, the metadata-health partition) read contribution groups over
+    # the accounting window; the aggregate views (periods, weekly, budget,
+    # quota, account cards, hero) read compact rollup keys over the wider
+    # population window.
+    group_window = health_window
+    visible_from_us = rmq.to_us(context.range_start)
+
+    def read(cut):
+        # #862 FR-D2 F8: a row without a session identity in the population
+        # window is one the cold build refuses wherever it converts it, while
+        # a projected unit names its rollout segment by the first id; such a
+        # window publishes what the cold capture publishes.
+        if rmq.codex_lacks_session_identity(
+                cut, window, conn=context.cache_conn):
+            return None
+        units = rmq.codex_population(
+            cut, group_window, boundaries=boundaries,
+            root_scope=context.codex_root_scope, conn=context.cache_conn)
+        rollups = rmq.codex_population(
+            cut, window, boundaries=boundaries,
+            root_scope=context.codex_root_scope, rollup=True,
+            conn=context.cache_conn)
+        identities = {(u.root_key, u.conversation_key, u.source_path)
+                      for u in units}
+        classes = rmq.codex_identity_classes(
+            cut, identities, conn=context.cache_conn)
+        if any(identity not in classes for identity in identities):
+            return None
+        # Finding 3: a session row names the session of its rollout's first
+        # visible entry, so one session id is read per rollout segment (the
+        # first unit at or after the visible start, and the first before
+        # it), never one per group.
+        firsts: "dict[tuple, object]" = {}
+        for u in units:
+            segment = (u.root_key, u.source_path,
+                       u.first[0] >= visible_from_us)
+            firsts.setdefault(segment, u)
+        session_ids = rmq.codex_entry_session_ids(
+            cut, [u.first[1] for u in firsts.values()
+                  if not (u.n == 1 and u.session_id is not None)],
+            conn=context.cache_conn)
+        detail_unqualified = rmq.codex_unqualified_entries(
+            cut, detail_window, root_scope=context.codex_root_scope,
+            conn=context.cache_conn)
+        # Rows the cold parsers refuse reach no projection; the cold
+        # partitions count them (I5e).
+        refused = rmq.codex_refused_entries(
+            cut, health_window, root_scope=context.codex_root_scope,
+            conn=context.cache_conn)
+        detail_unqualified += sum(rmq.codex_refused_entries(
+            cut, detail_window, root_scope=context.codex_root_scope,
+            conn=context.cache_conn).values())
+        segment_sessions = {
+            segment: (u.session_id if u.n == 1 and u.session_id is not None
+                      else session_ids.get(u.first[1]))
+            for segment, u in firsts.items()}
+        # The published rows' metadata only: the visible rollouts' paths,
+        # spellings and session ids.
+        visible = [segment for segment in segment_sessions if segment[2]]
+        paths = {(root, path) for root, path, _v in visible}
+        sessions = {str(segment_sessions[segment] or "")
+                    for segment in visible}
+        scope = rmq.codex_metadata_scope(
+            cut, paths,
+            sessions={(root, session) for root in active_roots
+                      for session in sessions if session},
+            # A merged session row's `session_id_path` (the path under its
+            # provider home), which its fallback lookup compares with an
+            # item's stored path.
+            spellings={_codex_session_path_key(path)[1]
+                       for _root, path in paths},
+            conn=context.cache_conn)
+        pc = cut.of("codex")
+        # The accounting ledger head in this same snapshot: what the
+        # generation built here has consumed
+        # (`codex_accounting_pending`).
+        ledger_seq = _lib_snapshot_cache._codex_accounting_mutation_seq(
+            context.cache_conn)
+        return (units, rollups, classes, segment_sessions,
+                detail_unqualified, refused, scope,
+                (pc.generation, pc.applied_seq), ledger_seq,
+                (cut.incarnation, pc.generation, pc.feed_epoch,
+                 pc.pricing_digest))
+
+    try:
+        found = rmq.read_through("codex", read)
+    except rmq.CutMoved:
+        return None
+    if found is rmq.MISS or found is None:
+        return None
+    (units, rollups, classes, segment_sessions, detail_unqualified, refused,
+     scope, cut_name, ledger_seq, cut_identity) = found
+    window_units = units
+    missing_key = refused["missing_key"]
+    missing_join = refused["missing_join"]
+    malformed = refused["malformed"]
+    total = missing_key + missing_join + malformed
+    undecodable = 0
+    for unit in window_units:
+        total += unit.n
+        if not unit.conversation_key:
+            missing_key += unit.n
+            continue
+        health_class = classes[
+            (unit.root_key, unit.conversation_key, unit.source_path)
+        ].health_class
+        if health_class == "missing":
+            missing_join += unit.n
+        elif health_class == "malformed":
+            undecodable += unit.n
+    # A row with a refused operand never reaches a contribution; the
+    # refused-row membership supplies it under the reason the cold partition
+    # files it (I5e).
+    health = CodexProjectMetadataHealth(
+        total_rows=total,
+        qualified_rows=(total - missing_key - missing_join - undecodable
+                        - malformed),
+        missing_conversation_key_rows=missing_key,
+        missing_thread_join_rows=missing_join,
+        undecodable_metadata_rows=undecodable,
+        malformed_accounting_rows=malformed,
+    )
+    metadata_incomplete = health.incomplete_rows > 0
+    identity_map = None
+    if metadata_incomplete:
+        # `_codex_identity_map`'s decision per accounting identity, from the
+        # stored classes: a refused or malformed identity is unattributed;
+        # every other one attributes through the cache-side attribution over
+        # its merged fields, resolved now (#1059).
+        from _cctally_cache import _codex_conversation_project_attribution
+        identity_map = {}
+        for (root, conversation, path), item in classes.items():
+            key = (str(root or ""), str(conversation or ""), str(path))
+            if (not conversation
+                    or item.health_class in rmq.CODEX_UNQUALIFIED_CLASSES):
+                identity_map[key] = {"project_key": None,
+                                     "project_label": None}
+                continue
+            project_key, project_label = (
+                _codex_conversation_project_attribution(
+                    key[0], item.cwd, item.git_json))
+            identity_map[key] = {"project_key": project_key,
+                                 "project_label": project_label}
+
+    def session_of(unit):
+        if unit.n == 1 and unit.session_id is not None:
+            return unit.session_id
+        return segment_sessions.get(
+            (unit.root_key, unit.source_path,
+             unit.first[0] >= visible_from_us))
+
+    entries = _projected_codex_entries(
+        units, speed=context.speed, classes=classes, session_of=session_of,
+        qualified_from=accounting_start, attribute=not metadata_incomplete)
+    population = _projected_codex_rollup_entries(rollups, speed=context.speed)
+    name = (
+        "codex-projected-population-v2", *cut_name,
+        _cache_database_identity(context.cache_conn), context.speed,
+        active_roots, codex_root_scope_identity(context.codex_root_scope),
+        accounting_start, metadata_incomplete,
+    )
+    # #862 T12 (§5.8): a request route's capture is request-local; it
+    # consumes no provenance and discharges no obligation of the owner's.
+    route = rmq.in_route()
+    token = (_lib_snapshot_cache._mint_codex_accounting_provenance()
+             if route else
+             _codex_projected_provenance(name, ledger_seq=ledger_seq))
+    # Every identity is resolved; a marker set since `requalify_mark` (while
+    # this capture read) names an obligation it may not have seen.
+    requalified = not route and (
+        _lib_snapshot_cache.codex_requalify_all_mark() == requalify_mark)
+    dashboard_module = sys.modules.get("_cctally_dashboard")
+    if dashboard_module is not None:
+        # The carrier's ledger cursor stops at its last cold capture while
+        # the projections serve; drop it once so a later capture with no
+        # matching cut starts cold (the T9 `SessionCache` rule).
+        dashboard_module._rm_drop_cold_cache(
+            "codex_accounting",
+            _lib_snapshot_cache.reset_codex_accounting_cache_state)
+    if requalified:
+        # The drop may collapse forced paths into the marker; they were
+        # forced before this capture read and resolved live with the rest,
+        # so the marker's obligation is discharged as a cold capture
+        # discharges it (#1059 §6.4).
+        _lib_snapshot_cache.discharge_codex_requalify_all()
+    accounting = _CodexAccountingCapture(
+        qualified_entries=() if metadata_incomplete else entries,
+        dirty_accounts=tuple(sorted({str(e.account_key)
+                                     for e in (*entries, *population)})),
+        changed_old=(),
+        changed_new=(),
+        entries=entries,
+        metadata_incomplete=metadata_incomplete,
+        failed_legs=(),
+        population_signature=(*name, ("end", accounting_end)),
+        provenance_token=token,
+        projected_population=population,
+        retention_identity=(
+            "codex-retained-views-v1",
+            _cache_database_identity(context.cache_conn), *cut_identity,
+            context.speed, active_roots,
+            codex_root_scope_identity(context.codex_root_scope),
+            metadata_incomplete),
+    )
+    return _ProjectedCodexRead(
+        accounting=accounting,
+        health=health,
+        detail_metadata_health=(
+            build_metadata_health(
+                "malformed_row_partial", incomplete_rows=detail_unqualified)
+            if detail_unqualified > 0 else build_metadata_health("healthy")),
+        metadata_scope=scope,
+        identity_map=identity_map,
+    )
+
+
 def _capture_codex_accounting(
     context: DashboardReadContext,
     *,
@@ -7625,6 +10127,9 @@ def _capture_codex_accounting(
     inventory: "CodexThreadMetadataInventory | None" = None,
 ) -> _CodexAccountingCapture:
     """Read the incremental accounting carrier without folding public views.
+
+    #862 T10: a build holding a matching Codex cut reads the projections
+    instead (`_capture_projected_codex_accounting`); this is the cold path.
 
     #834 S2 (#828, #829): the caller passes the health read's ROW COUNT rather than
     a boolean, because the typed health result this capture returns has to
@@ -7671,6 +10176,9 @@ def _capture_codex_accounting(
     # already failed. Its result could not be published anyway, and issuing it
     # over a store whose metadata legs are failing only costs the tick.
     if not metadata_incomplete and not failed_legs:
+        dashboard_module = sys.modules.get("_cctally_dashboard")
+        if dashboard_module is not None:
+            dashboard_module._RM_COLD_CACHES_DROPPED.discard("codex_accounting")
         try:
             cached_accounting = _lib_snapshot_cache.build_cached_codex_accounting(
                 cache_conn=context.cache_conn,
@@ -8034,45 +10542,84 @@ def capture_codex_source_state(
         with _lib_perf.phase("source.accounting"):
             leg_errors: "list[tuple[str, BaseException]]" = []
             failed_legs: tuple[str, ...] = ()
-            inventory = _codex_build_metadata_inventory(context.cache_conn)
-            # §4.6, the first taxonomy hole. `load_codex_project_metadata_health`
-            # had no local classification `try`, so a SQLite failure here
-            # propagated to the broad handler below and failed the provider
-            # outright. It is a leg now.
-            try:
-                health = load_codex_project_metadata_health(
-                    cache_conn=context.cache_conn,
-                    start=accounting_start,
-                    end=accounting_end,
+            inventory = None
+            # #862 T10: with a matching Codex cut the whole capture reads the
+            # projections — the population, both health partitions and the
+            # rows the metadata path map is decided from — and the cold legs
+            # below run only when it declines. The projected population
+            # starts where the account cards' can (the earliest of the range,
+            # the trailing seven days and every live cycle), so one read
+            # serves both.
+            projected = None
+            import _cctally_read_model_query as _rmq
+            if _rmq.build_cut("codex") is not None:
+                try:
+                    projection_cycles = _resolve_codex_weekly_cycle(
+                        quota_observations, context.now_utc)
+                except CodexCycleUnavailable:
+                    projection_cycles = ()
+                population_start = min(
+                    accounting_start, context.range_start,
+                    context.now_utc - dt.timedelta(
+                        minutes=ACCOUNT_WEEKLY_WINDOW_MINUTES),
+                    *(cyc.start_at for cyc in projection_cycles))
+                projected = _capture_projected_codex_accounting(
+                    context, accounting_start=accounting_start,
+                    accounting_end=accounting_end,
+                    population_start=population_start,
+                    boundaries=_codex_population_boundaries(
+                        context, quota_observations=quota_observations,
+                        quota_roots=codex_quota_roots(
+                            active_roots, context.codex_root_scope),
+                        instants=(accounting_start, context.range_start,
+                                  population_start),
+                        lo=population_start, hi=accounting_end),
+                    active_roots=active_roots)
+            if projected is not None:
+                health = projected.health
+                detail_metadata_health = projected.detail_metadata_health
+                accounting = projected.accounting
+            else:
+                inventory = _codex_build_metadata_inventory(context.cache_conn)
+                # §4.6, the first taxonomy hole.
+                # `load_codex_project_metadata_health` had no local
+                # classification `try`, so a SQLite failure here propagated
+                # to the broad handler below and failed the provider
+                # outright. It is a leg now.
+                try:
+                    health = load_codex_project_metadata_health(
+                        cache_conn=context.cache_conn,
+                        start=accounting_start,
+                        end=accounting_end,
+                        inventory=inventory,
+                        root_scope=context.codex_root_scope,
+                    )
+                except sqlite3.Error as exc:
+                    failed_legs = (*failed_legs, "accounting_health")
+                    leg_errors.append(("accounting_health", exc))
+                    health = CodexProjectMetadataHealth(
+                        total_rows=0, qualified_rows=0,
+                        missing_conversation_key_rows=0,
+                        missing_thread_join_rows=0,
+                        undecodable_metadata_rows=0,
+                    )
+                detail_metadata_health, probe_error = (
+                    _probe_codex_detail_metadata_health_leg(
+                        context, inventory, accounting_start, accounting_end))
+                if probe_error is not None:
+                    failed_legs = (*failed_legs, "detail_probe")
+                    leg_errors.append(("detail_probe", probe_error))
+                accounting = _capture_codex_accounting(
+                    context,
+                    accounting_start=accounting_start,
+                    accounting_end=accounting_end,
+                    active_roots=active_roots,
+                    path_scope=path_scope,
+                    incomplete_rows=health.incomplete_rows,
+                    failed_legs=failed_legs,
+                    leg_errors=leg_errors,
                     inventory=inventory,
-                    root_scope=context.codex_root_scope,
                 )
-            except sqlite3.Error as exc:
-                failed_legs = (*failed_legs, "accounting_health")
-                leg_errors.append(("accounting_health", exc))
-                health = CodexProjectMetadataHealth(
-                    total_rows=0, qualified_rows=0,
-                    missing_conversation_key_rows=0,
-                    missing_thread_join_rows=0,
-                    undecodable_metadata_rows=0,
-                )
-            detail_metadata_health, probe_error = (
-                _probe_codex_detail_metadata_health_leg(
-                    context, inventory, accounting_start, accounting_end))
-            if probe_error is not None:
-                failed_legs = (*failed_legs, "detail_probe")
-                leg_errors.append(("detail_probe", probe_error))
-            accounting = _capture_codex_accounting(
-                context,
-                accounting_start=accounting_start,
-                accounting_end=accounting_end,
-                active_roots=active_roots,
-                path_scope=path_scope,
-                incomplete_rows=health.incomplete_rows,
-                failed_legs=failed_legs,
-                leg_errors=leg_errors,
-                inventory=inventory,
-            )
         try:
             accounting_exists = has_cached_codex_accounting_entries(
                 cache_conn=context.cache_conn,
@@ -8088,11 +10635,17 @@ def capture_codex_source_state(
             context.cache_conn,
             inventory=inventory,
             accounting_entries=accounting.entries,
+            read_titles=accounting.projected_population is None,
             # §4.4: the identity map's trigger is the accounting-window gate,
             # not the carrier. It is consulted exactly when the qualified read
             # was skipped and the partial fold runs, and a healthy generation
             # never consults it.
             build_identity_map=accounting.metadata_incomplete,
+            # #862 T10 item 2: a projected capture reads the published rows'
+            # metadata only, and its identity map from the stored classes.
+            scope=projected.metadata_scope if projected is not None else None,
+            identity_map=(
+                projected.identity_map if projected is not None else None),
         )
         if conversation_metadata.error is not None:
             accounting = replace(
@@ -8139,7 +10692,12 @@ def capture_codex_source_state(
                 card_population_start = min(
                     accounting_start, captured_cycles[0].start_at)
         card_population = (
-            accounting.entries
+            # #862 F3: the cards and the hero are aggregate views, so a
+            # projected capture hands them its rollup units.
+            _codex_time_slice(accounting.projected_population,
+                              card_population_start)
+            if accounting.projected_population is not None
+            else accounting.entries
             if card_population_start == accounting_start
             else load_cached_rooted_codex_accounting_entries(
                 card_population_start,
@@ -8212,6 +10770,12 @@ def build_codex_source_state_from_capture(
     except Exception:
         _restore_codex_source_capture(capture)
         raise
+    if capture.overlay.route:
+        # #862 FIX5: a route's generation serves only its request. Its
+        # journal was opened alone under the gate, so the restore replays
+        # exactly the route's own writes over the owner's generation.
+        _restore_codex_source_capture(capture)
+        return result
     if not capture.overlay.publish():
         # Another build published into the base generation this one started
         # from — the share render on an HTTP request thread reaching the same
@@ -8252,7 +10816,13 @@ def build_codex_source_state(
     # `_codex_quota_reuse_identity`. The clear that used to stand here existed
     # because a decoration or account-registry change advances no cache.db leg
     # and so could not move a cache-only key. Do not narrow that identity.
-    with codex_path_scope() as path_scope:
+    import _cctally_read_model_query as rmq
+    with contextlib.ExitStack() as stack:
+        if rmq.in_route():
+            # #862 FIX5: a route's fold, whether or not the caller declared
+            # it (the share route does, cut or no cut).
+            stack.enter_context(route_private_codex_fold())
+        path_scope = stack.enter_context(codex_path_scope())
         capture = capture_codex_source_state(
             context, path_scope=path_scope)
         return build_codex_source_state_from_capture(
@@ -8452,7 +11022,7 @@ def _build_codex_source_state(
         accounting_capture.provenance_token, context.range_start)
     prior_coherence = _codex_derived_coherence()
     if derived_base_name is None or prior_coherence.name != derived_base_name:
-        reset_codex_account_scope_cache(keep_counters=True)
+        reset_codex_account_scope_cache(keep_counters=True, keep_retained=True)
         prior_coherence = _CodexDerivedCoherence(None, frozenset())
 
     conversation_metadata_read = (
@@ -8463,6 +11033,7 @@ def _build_codex_source_state(
             inventory=builder_inventory,
             accounting_entries=accounting_entries,
             build_identity_map=metadata_incomplete,
+            read_titles=accounting_capture.projected_population is None,
         )
     )
     # Restored with the typed result of §4.5: this map used to be handed
@@ -8472,6 +11043,13 @@ def _build_codex_source_state(
     # capture-less path consume it.
     conversation_metadata = MappingProxyType(
         conversation_metadata_read.metadata)
+    task_titles: "_CodexTaskTitles | None" = None
+    if accounting_capture.projected_population is not None:
+        # #862 §7.3: the names of the published rows only, read by the
+        # session wires and re-read before installation.
+        task_titles = _CodexTaskTitles()
+        conversation_metadata = _TitledCodexMetadata(
+            conversation_metadata, task_titles)
     conversation_identity_metadata = (
         conversation_metadata_read.by_accounting_identity)
     conversation_metadata_failed = conversation_metadata_read.error is not None
@@ -8574,7 +11152,16 @@ def _build_codex_source_state(
     else:
         cycle_end = min(accounting_end, cycle.resets_at)
         cycle_rows = (
+            # #862 FR-D2 F7: a projected card population is timestamp
+            # ordered, so the hero bisects to its own cycle's rollup units.
             tuple(
+                row for row in _codex_time_slice(
+                    capture.card_population, cycle.start_at, cycle_end)
+                if str(row.source_root_key) in cycle.source_root_keys
+            )
+            if capture is not None
+            and capture.accounting.projected_population is not None
+            else tuple(
                 row for row in capture.card_population
                 if cycle.start_at <= row.timestamp.astimezone(UTC) < cycle_end
                 and str(row.source_root_key) in cycle.source_root_keys
@@ -8595,16 +11182,33 @@ def _build_codex_source_state(
             display_tz_name=context.display_tz_name,
             speed=context.speed,
         )
-    visible_accounting_entries = (
-        accounting_entries
-        if accounting_start == context.range_start
-        else tuple(
-            entry for entry in accounting_entries
-            if context.range_start
-            <= getattr(entry, "timestamp").astimezone(UTC)
-            < accounting_end
+    # #862 F3 (Amendment R5a): a projected capture carries two populations
+    # in timestamp order, and every view is handed its own window of the one
+    # its published inputs come from, by bisection: the membership views
+    # (sessions, projects, cache report) the contribution groups, the
+    # aggregate views (periods, weekly, budget, quota, cards, hero) the
+    # compact rollup units.
+    projected_rollups = accounting_capture.projected_population
+    if projected_rollups is not None:
+        visible_accounting_entries = _codex_time_slice(
+            accounting_entries, context.range_start, accounting_end)
+        aggregate_accounting = _codex_time_slice(
+            projected_rollups, accounting_start, accounting_end)
+        visible_aggregate = _codex_time_slice(
+            projected_rollups, context.range_start, accounting_end)
+    else:
+        visible_accounting_entries = (
+            accounting_entries
+            if accounting_start == context.range_start
+            else tuple(
+                entry for entry in accounting_entries
+                if context.range_start
+                <= getattr(entry, "timestamp").astimezone(UTC)
+                < accounting_end
+            )
         )
-    )
+        aggregate_accounting = accounting_entries
+        visible_aggregate = visible_accounting_entries
     changed_old_visible = tuple(
         entry for entry in accounting_changed_old
         if context.range_start <= entry.timestamp.astimezone(UTC) < accounting_end
@@ -8623,6 +11227,14 @@ def _build_codex_source_state(
         # #1108: the read scope names the population as much as its roots do.
         codex_root_scope_identity(context.codex_root_scope),
     )
+    # #862 T10: a projected population carries no delta, so every derived
+    # cache is keyed by its name (cut, window) and a new population is a
+    # miss, never an empty delta over a retained fold.
+    projected_name = (
+        ("projected", accounting_capture.population_signature)
+        if accounting_capture.projected_population is not None else None)
+    if projected_name is not None:
+        population_signature = (*population_signature, projected_name)
     # #681: the durable path delta updates only the affected account partitions.
     # A quota/stat-only generation returns the prior fold directly.  The parent
     # tuple is restored in authoritative accounting encounter order, preserving
@@ -8655,10 +11267,20 @@ def _build_codex_source_state(
             changed_new=changed_new_visible,
             semantic_signature=population_signature,
         )
+    if projected_rollups is not None:
+        (
+            aggregate_entries,
+            aggregate_rows_by_account,
+            aggregate_entries_by_account,
+        ) = _codex_fold_visible_rows(visible_aggregate)
+    else:
+        aggregate_entries = entries
+        aggregate_rows_by_account = visible_rows_by_account
+        aggregate_entries_by_account = visible_entries_by_account
     budget_entries = (
-        entries
+        aggregate_entries
         if accounting_start == context.range_start
-        else _codex_entries_from_accounting(accounting_entries)
+        else _codex_entries_from_accounting(aggregate_accounting)
     )
     changed_old_entries = tuple(_codex_entries_from_accounting(changed_old_visible))
     changed_new_entries = tuple(_codex_entries_from_accounting(changed_new_visible))
@@ -8695,6 +11317,15 @@ def _build_codex_source_state(
     period_signature = _codex_accounting_period_signature(
         context.cache_conn, context.range_start, metadata_incomplete,
     )
+    if projected_name is not None:
+        period_signature = (period_signature, projected_name)
+    # #862 §1 F3.9 Q9: a projected, fully attributed generation reuses the
+    # retained report components and session rows its identity names.
+    retention = (
+        _CodexRetention(accounting_capture.retention_identity,
+                        accounts=visible_entries_by_account)
+        if accounting_capture.retention_identity is not None
+        and not metadata_incomplete and not metadata_transient else None)
     # The project caches' name for this build's population: the visible
     # population name G1 computed from THIS build's own capture (sound across
     # a cleared carrier and a moved visible start, #872), plus the label
@@ -8703,13 +11334,13 @@ def _build_codex_source_state(
     project_population_signature = _codex_project_label_signature(
         derived_current_name)
     daily = _cached_codex_period_view(
-        entries, changed_old=changed_old_entries,
+        aggregate_entries, changed_old=changed_old_entries,
         changed_new=changed_new_entries, kind="daily", cache_key=("parent",),
         semantic_signature=period_signature, now_utc=context.now_utc,
         tz_name=context.display_tz_name, speed=context.speed,
     )
     monthly = _cached_codex_period_view(
-        entries, changed_old=changed_old_entries,
+        aggregate_entries, changed_old=changed_old_entries,
         changed_new=changed_new_entries, kind="monthly", cache_key=("parent",),
         semantic_signature=period_signature, now_utc=context.now_utc,
         tz_name=context.display_tz_name, speed=context.speed,
@@ -8730,7 +11361,7 @@ def _build_codex_source_state(
     _codex_decorated = account_registry.decorated
     weekly = _cached_codex_native_weekly_view(
         context.stats_conn,
-        visible_accounting_entries,
+        visible_aggregate,
         changed_old=changed_old_visible,
         changed_new=changed_new_visible,
         cache_key=("parent",),
@@ -8754,12 +11385,13 @@ def _build_codex_source_state(
             changed_new=changed_new_visible, cache_key=("parent",),
             semantic_signature=period_signature, now_utc=context.now_utc,
             tz_name=context.display_tz_name, speed=context.speed,
+            retention=retention,
         )
     )
     quota = _quota_read_model(
         context,
         quota_observations,
-        accounting_entries=visible_accounting_entries,
+        accounting_entries=visible_aggregate,
         decorated=_codex_decorated,
         captured_breakdowns=(
             capture.breakdowns if capture is not None else None),
@@ -8771,7 +11403,7 @@ def _build_codex_source_state(
     # byte-identical by construction rather than by golden observation.
     quota_blocks = _quota_wire(
         context.stats_conn,
-        accounting_entries=visible_accounting_entries,
+        accounting_entries=visible_aggregate,
         cycle=cycle,
         now_utc=context.now_utc,
         display_tz_name=context.display_tz_name,
@@ -8803,7 +11435,10 @@ def _build_codex_source_state(
     )
     configured_budget = configured_budget_domain["status"]
     cache_report = _codex_cache_report_wire(
-        visible_accounting_entries,
+        # The report's own 14 days (its `window_days`), not the range.
+        _codex_time_slice(visible_accounting_entries,
+                          context.now_utc - dt.timedelta(days=14))
+        if projected_rollups is not None else visible_accounting_entries,
         metadata=conversation_metadata,
         by_accounting_identity=(
             conversation_identity_metadata if metadata_incomplete else None),
@@ -8816,6 +11451,7 @@ def _build_codex_source_state(
         changed_old=changed_old_visible,
         changed_new=changed_new_visible,
         semantic_signature=period_signature,
+        retention=retention,
     )
     projects = (
         # §4.6 rule 1: empty on the parent and on every account child. A
@@ -9034,7 +11670,7 @@ def _build_codex_source_state(
             budget_events_by_account = ({
                 key: _codex_budget_cost_events(context, rows)
                 for key, rows in _codex_partition_by_account(
-                    accounting_entries).items()
+                    aggregate_accounting).items()
             } if context.codex_budget is not None else {})
             account_scopes = _codex_account_scopes_wire(
                 context,
@@ -9044,6 +11680,9 @@ def _build_codex_source_state(
                 visible_accounting_entries=visible_accounting_entries,
                 visible_rows_by_account=visible_rows_by_account,
                 visible_entries_by_account=visible_entries_by_account,
+                aggregate_rows_by_account=aggregate_rows_by_account,
+                aggregate_entries_by_account=aggregate_entries_by_account,
+                cache_report_sliced=projected_rollups is not None,
                 # The children's weekly views and the projection-only account
                 # discovery are displayed quota reads (#1108 §3.4).
                 active_roots=quota_roots,
@@ -9073,6 +11712,7 @@ def _build_codex_source_state(
                 # fresh quota sample cannot evict every clean child.
                 scope_signature=period_signature,
                 project_population_signature=project_population_signature,
+                retention=retention,
             )
             account_scope_status = "built"
             # #416 QA P1-A — the "All accounts" Blocks panel is the UNION of
@@ -9428,12 +12068,24 @@ def _build_codex_source_state(
             "sessions": "fresh",
         },
         clock_data={
-            "codex_budget_cost_events": budget_cost_events,
+            # #862 T10: a projected generation retains no cost events; its
+            # idle reclock reads the trailing day from the projections
+            # (`_CODEX_BUDGET_PROJECTED_KEY`).
+            "codex_budget_cost_events": (
+                () if projected_name is not None else budget_cost_events),
             # #556 S5 §3.8: the per-account tuples were computed at build and
             # discarded, so idle refresh had nothing to reclock a child budget
             # from. Empty for every undecorated install, which keeps the
             # retained carrier byte-neutral there.
-            "codex_budget_cost_events_by_account": budget_events_by_account,
+            "codex_budget_cost_events_by_account": (
+                {} if projected_name is not None
+                else budget_events_by_account),
+            **({_CODEX_BUDGET_PROJECTED_KEY: {"speed": context.speed}}
+               if projected_name is not None else {}),
+            **({_CODEX_SESSION_TITLES_KEY: tuple(sorted(
+                (key, *identity)
+                for key, identity in task_titles.identities.items()))}
+               if task_titles is not None else {}),
             # #350 spec §3.3: when the tick passes this instant it must rebuild
             # Codex authoritatively instead of idle-clocking or reusing, because
             # weekly-cycle resolution can change on identical frozen evidence.

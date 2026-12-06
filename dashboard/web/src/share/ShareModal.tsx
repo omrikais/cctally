@@ -32,7 +32,7 @@ import { PreviewPane } from './PreviewPane';
 import { ActionBar } from './ActionBar';
 import { PresetDropdown } from './PresetDropdown';
 import { ManagePresetsModal } from './ManagePresetsModal';
-import { sharePanelLabel } from './panelLabels';
+import { sharePanelLabel, shareReportTitle } from './panelLabels';
 import { useKeymap } from '../hooks/useKeymap';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { useScrollLock } from '../hooks/useScrollLock';
@@ -384,7 +384,7 @@ export function ShareModal({ panel, source = 'claude', account = null, onClose, 
           to its visual top-right slot via CSS
           `.share-modal-close { position: absolute; top: 12px; right: 18px }`. */}
       <ModalHeader
-        title={`Share ${panelLabel} report`}
+        title={shareReportTitle(panel)}
         titleId={titleId}
         className="share-modal-header"
       />

@@ -30,6 +30,7 @@ import os
 import pathlib
 import re
 import stat as _stat
+import threading
 from typing import Callable, Iterable, NamedTuple, Optional, Union
 
 PLAIN = "plain"
@@ -408,6 +409,39 @@ def observe_watch_sig(logical: PathLike, *,
             else selected.fingerprint.watch_sig(selected.location))
 
 
+class DecodeMeter:
+    """Decoded bytes charged on this thread while the meter is active (#1157
+    spec §3.8 rule 3): every chunk a zstd decoder produces, whether the
+    caller keeps it, discards it in a seek or reads it to validate, plus
+    whatever plain bytes the caller charges itself."""
+    __slots__ = ("decoded",)
+
+    def __init__(self) -> None:
+        self.decoded = 0
+
+
+_DECODE_METER = threading.local()
+
+
+def begin_decode_meter() -> "tuple[DecodeMeter, DecodeMeter | None]":
+    """Activate a fresh meter on this thread; pass the returned token to
+    `end_decode_meter`, which restores the meter that was active before."""
+    meter = DecodeMeter()
+    previous = getattr(_DECODE_METER, "meter", None)
+    _DECODE_METER.meter = meter
+    return meter, previous
+
+
+def end_decode_meter(token: "tuple[DecodeMeter, DecodeMeter | None]") -> None:
+    _DECODE_METER.meter = token[1]
+
+
+def _charge_decoded(size: int) -> None:
+    meter = getattr(_DECODE_METER, "meter", None)
+    if meter is not None:
+        meter.decoded += size
+
+
 class DecodedZstdStream:
     """A binary reader over one zstd container that speaks DECODED offsets.
 
@@ -466,6 +500,7 @@ class DecodedZstdStream:
             return 0
         self._buf += chunk
         self._raw_pos += len(chunk)
+        _charge_decoded(len(chunk))
         return len(chunk)
 
     def _drop_before(self, keep_from: int) -> None:

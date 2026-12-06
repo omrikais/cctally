@@ -925,14 +925,20 @@ def test_the_share_rollup_lookup_resolves_the_persisted_window_key(
 ):
     """`five_hour_block_projects.five_hour_window_key` is derived from the
     window's reset. A lookup keyed on the block's start misses every row by
-    the block duration, so the rollup path never resolves."""
+    the block duration, so the rollup path never resolves. The guard sits
+    on the fallback the lookup falls through to, and is shown to fire once
+    the rollup rows are gone, so it cannot pass vacuously."""
+    import sys
+
     def _the_fallback_must_not_run(*_args, **_kwargs):
         raise AssertionError(
             "the rollup lookup did not resolve, so the fallback ran"
         )
 
-    monkeypatch.setitem(
-        store, "_share_all_projects_for_range", _the_fallback_must_not_run,
+    monkeypatch.setattr(
+        sys.modules["_cctally_dashboard_share"],
+        "_share_per_block_per_project_by_ownership",
+        _the_fallback_must_not_run,
     )
     iso = WINDOW_B_START.isoformat()
     out = store["_share_per_block_per_project"](
@@ -944,6 +950,16 @@ def test_the_share_rollup_lookup_resolves_the_persisted_window_key(
     assert sum(out[iso].values()) == pytest.approx(
         POST_OVERLAP_COST, abs=TOLERANCE,
     )
+    conn = store["open_db"]()
+    try:
+        conn.execute("DELETE FROM five_hour_block_projects")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AssertionError, match="the fallback ran"):
+        store["_share_per_block_per_project"](
+            [{"start_at": iso, "cost_usd": 0.0}],
+        )
 
 
 def test_the_share_fallback_prices_each_entry_in_one_window_only(store):

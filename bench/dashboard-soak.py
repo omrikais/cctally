@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import concurrent.futures
 import contextlib
 import ctypes
@@ -37,6 +38,7 @@ import platform
 import plistlib
 import pwd
 import re
+import select
 import selectors
 import secrets
 import shlex
@@ -57,6 +59,9 @@ import urllib.parse
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 BIN = REPO / "bin" / "cctally"
+# #862 I8d H2: the invoking environment, captured before any regime replaces
+# os.environ with a fixture env whose HOME is the probe's home.
+_INVOKING_ENV = dict(os.environ)
 FIXTURE_BUILDER = REPO / "bin" / "build-bench-fixtures.py"
 PROCESS_CEILING_BYTES = 1536 * 1024 * 1024
 RSS_SLOPE_CEILING_BYTES_PER_SECOND = 4 * 1024 * 1024 / 60
@@ -111,26 +116,36 @@ PRE_EPIC_BASELINE = "2eb71fe3305fa91f2936a14fa935212283d72962"
 REQUIRED_REGIMES = (
     "idle", "claudeActive", "codexActive", "bothActive",
     "missingHook", "ineffectiveHook", "mutationRace", "pricingSkew",
-    "degradedConversation", "requestOverload",
+    "degradedConversation", "requestOverload", "sustained",
 )
-FULL_SIZE_REGIMES = ("idle", "bothActive")
+# `sustained` is #862 §9.1's R22 scenario beside the unchanged bothActive.
+FULL_SIZE_REGIMES = ("idle", "bothActive", "sustained")
 SMALL_FIXTURE_REGIMES = (
     "claudeActive", "codexActive", "missingHook", "ineffectiveHook",
     "mutationRace", "pricingSkew", "degradedConversation", "requestOverload",
 )
 assert set(FULL_SIZE_REGIMES + SMALL_FIXTURE_REGIMES) == set(REQUIRED_REGIMES)
-# By operator decision (#857 Task B), the full-size ``bothActive`` gate narrows
-# to event visibility inside the unchanged probe window, RSS, retained-owner
-# bytes and API p95: at full size the product cannot meet the CPU, duty,
-# build, freshness and cadence ceilings. Those limits moved unchanged into
-# #862 Task C's acceptance. ``bothActive`` still records these fields as
-# evidence, a value or null when unmeasurable, but none carries a ceiling.
-BOTH_ACTIVE_UNGATED_FIELDS = (
-    "processCpuPercent", "combinedCpuDuty", "fullBuildP50Ms",
-    "fullBuildP95Ms", "publishP95Ms", "publishMaxMs",
-    "conversationPublishP95Ms", "conversationPublishMaxMs",
-    "mutationToRenderMs",
-)
+# By operator decision (#857 Task B) the full-size ``bothActive`` gate had
+# narrowed to event visibility, RSS, retained-owner bytes and API p95; the
+# CPU, duty, build, freshness and cadence limits moved unchanged into #862
+# Task C's acceptance. #862 §9.1 gates those nine fields again at full size,
+# each against its original constant, with formulae, fixture and settings
+# unchanged. A field the run leaves unmeasured (null) fails. The one
+# operator-decided exception (#862, 2026-11-23, option 2): process CPU is
+# gated as the nearest-rank p99 of the arm's 1 s samples
+# (processCpuPercentP99) against the same 50 %, while processCpuPercent keeps
+# the series maximum and is reported, not gated.
+BOTH_ACTIVE_GATED_FIELDS = {
+    "processCpuPercentP99": PROCESS_CPU_PERCENT_CEILING,
+    "combinedCpuDuty": COMBINED_CPU_DUTY_CEILING,
+    "fullBuildP50Ms": FULL_BUILD_P50_CEILING_MS,
+    "fullBuildP95Ms": FULL_BUILD_P95_CEILING_MS,
+    "publishP95Ms": PUBLISH_P95_CEILING_MS,
+    "publishMaxMs": PUBLICATION_GAP_CEILING_MS,
+    "conversationPublishP95Ms": CONVERSATION_P95_CEILING_MS,
+    "conversationPublishMaxMs": PUBLICATION_GAP_CEILING_MS,
+    "mutationToRenderMs": FRESHNESS_CEILING_MS,
+}
 PUBLISH_P95_TOLERANCE_PCT = 0.15
 PUBLISH_P95_TOLERANCE_FLOOR_MS = 1500.0
 CONVERSATION_P95_TOLERANCE_PCT = 0.15
@@ -168,6 +183,18 @@ def percentile(values, q: float) -> float | None:
         return None
     index = max(0, min(len(values) - 1, math.ceil(q * len(values)) - 1))
     return values[index]
+
+
+def nearest_rank_p99(values) -> float | None:
+    """The gated process-CPU value (#862, operator decision 2026-11-23): the
+    nearest-rank p99, the ceil(0.99 n)-th smallest of the n samples, with
+    the rank in exact integers so no float rounding moves it. None for no
+    samples, like `percentile`."""
+    values = sorted(float(value) for value in values)
+    if not values:
+        return None
+    rank = -(-99 * len(values) // 100)
+    return values[rank - 1]
 
 
 def linear_slope(samples: list[dict], x: str, y: str) -> float:
@@ -245,8 +272,15 @@ def sparkline(values) -> str:
 
 
 def _cpu_duty(rows) -> float | None:
+    """``sum(cpu) / sum(period)`` over the rows with a positive period.
+
+    #862 §1 F1.4: a main tick record's CPU is its own ``cpu_ns`` plus the
+    ``catch_up_cpu_ns`` the product charged to it, the read-model catch-up
+    steps that ran inside its backward period. Conversation rows carry no
+    such field and count their ``cpu_ns`` alone."""
     paired = [
-        (int(row.get("cpu_ns") or 0), int(row["period_ns"]))
+        (int(row.get("cpu_ns") or 0) + int(row.get("catch_up_cpu_ns") or 0),
+         int(row["period_ns"]))
         for row in rows or ()
         if row.get("cpu_ns") is not None
         and row.get("period_ns") is not None
@@ -403,8 +437,13 @@ def _measure_quiet_window(port: int, proc: subprocess.Popen, seconds: float) -> 
     if status != 200:
         raise RuntimeError("debug endpoint unavailable after quiet interval")
     tick = json.loads(raw).get("tick") or {}
+    # R20 protocol 3: the measured process's own maintenance ring, retained
+    # so the validator recomputes that no retention ran inside the arm.
+    ring = [row for row in tick.get("maintenance") or () if isinstance(row, dict)]
     return {
         "durationSeconds": wall_seconds,
+        "maintenanceRing": ring,
+        "retentionRingProblems": _arm_retention_ring_problems(ring),
         "sampleCount": len(readings),
         "cpuPercent": (100 * cpu_seconds / wall_seconds
                        if cpu_seconds >= 0 and wall_seconds > 0 else None),
@@ -466,13 +505,17 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         if not valid_cpu:
             problems.append("CPU samples are missing or non-finite")
         else:
+            # Gated: the nearest-rank p99 of the samples (#862, operator
+            # decision 2026-11-23); the maximum is reported beside it.
             cpu_peak = max(float(row["cpuPercent"]) for row in samples)
+            cpu_p99 = nearest_rank_p99(row["cpuPercent"] for row in samples)
             cpu_max = min(float(ceilings.get(
-                "processCpuPercent", PROCESS_CPU_PERCENT_CEILING)),
+                "processCpuPercentP99", PROCESS_CPU_PERCENT_CEILING)),
                 PROCESS_CPU_PERCENT_CEILING)
-            if cpu_peak > cpu_max:
+            if cpu_p99 > cpu_max:
                 problems.append(
-                    f"whole-process CPU {cpu_peak:.3f}% exceeds {cpu_max:.3f}%")
+                    f"whole-process CPU p99 {cpu_p99:.3f}% exceeds "
+                    f"{cpu_max:.3f}% (maximum {cpu_peak:.3f}%)")
     owners = receipt.get("owners") or {}
     if not owners:
         problems.append("no retained-memory owners were reported")
@@ -625,8 +668,9 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         problems.append("production frontier trust policy was not exercised")
     retention = receipt.get("retention") or {}
     if not (int(retention.get("days") or 0) > 0
-            and retention.get("dueAtStart") is True
-            and retention.get("ran") is True):
+            and retention.get("protocol") == RETENTION_PROTOCOL
+            and int(retention.get("dueGroups") or 0) > 0
+            and retention.get("verified") is True):
         problems.append("production retention when due was not exercised")
     upgrades = receipt.get("priorSchemaUpgrades") or []
     for required_head in ("cache-044", "conversations-009"):
@@ -787,9 +831,20 @@ def _initial_sync_native_snapshot(
     pid: int, data_dir: pathlib.Path, label: str, elapsed: float,
 ) -> dict:
     """Capture native stacks and scoped DB/lock owners on the isolated root."""
-    native_command = (["sample", str(pid), "1", "10"]
-                      if sys.platform == "darwin" else
-                      ["ps", "-L", "-p", str(pid), "-o", "pid,tid,stat,wchan,comm"])
+    # #862 I8g H8: `sample` writes its report to /tmp unless told otherwise,
+    # which is the runner's internal disk; it goes under the isolated root.
+    report = None
+    if sys.platform == "darwin":
+        report = data_dir.parent / "native-samples" / (
+            f"sample-{pid}-{re.sub(r'[^A-Za-z0-9+.-]', '_', label)}.txt")
+        try:
+            report.parent.mkdir(exist_ok=True)
+        except OSError:
+            pass
+        native_command = ["sample", str(pid), "1", "10", "-file", str(report)]
+    else:
+        native_command = ["ps", "-L", "-p", str(pid), "-o",
+                          "pid,tid,stat,wchan,comm"]
     try:
         lock_paths = sorted(
             path for path in data_dir.iterdir()
@@ -801,6 +856,7 @@ def _initial_sync_native_snapshot(
     return {
         "label": label, "elapsedSeconds": round(elapsed, 3), "pid": pid,
         "nativeThreads": _bounded_diagnostic_command(native_command),
+        "nativeReport": None if report is None else str(report),
         "lockHolders": _bounded_diagnostic_command(
             ["lsof", "-nP", "-Fpcfnl", *map(str, lock_paths)]
         ) if lock_paths else {"error": "no isolated DB or lock files"},
@@ -959,14 +1015,205 @@ def _combined_cpu_duty(diagnostic: dict) -> float | None:
     return main + conversation
 
 
-def _process_sample(pid: int) -> dict[str, float | int]:
+#: #862 §5.11 / §9.1: the RSS gate series is the CONCURRENT process tree, the
+#: dashboard plus every descendant live at the sampling instant (the product
+#: spawns the retention reclaim planner as a child). A sampled peak misses a
+#: sub-sample transient and a child born and gone between two samples, so the
+#: series is a lower bound and every sample says so.
+TREE_RSS_LABEL = "sampledLowerBound"
+
+
+def _process_table() -> "list[tuple[int, int, int, str]]":
+    """(pid, ppid, rss KiB, command) for every process `ps` can see."""
+    completed = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,rss=,comm="],
+        capture_output=True, text=True, check=True,
+    )
+    rows = []
+    for line in completed.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        rows.append((pid, ppid, rss, parts[3].strip() if len(parts) > 3 else ""))
+    return rows
+
+
+def _process_tree_rows(root_pid: int, table) -> "list[tuple[int, int, int, str]]":
+    """The root's row and every descendant's, from one process-table read
+    (one instant, so the sum is concurrent RSS, never peaks of different
+    moments added together)."""
+    children: dict[int, list] = {}
+    by_pid = {}
+    for row in table:
+        by_pid[row[0]] = row
+        children.setdefault(row[1], []).append(row)
+    if root_pid not in by_pid:
+        return []
+    tree, frontier, seen = [by_pid[root_pid]], [root_pid], {root_pid}
+    while frontier:
+        parent = frontier.pop()
+        for row in children.get(parent, ()):
+            if row[0] not in seen:
+                seen.add(row[0])
+                tree.append(row)
+                frontier.append(row[0])
+    return tree
+
+
+class _ProcessTreeTracker:
+    """The child-lifecycle log beside the tree RSS series (§5.11): each
+    descendant's first and last sample, its sampled peak RSS, its allocation
+    high-water as last read while it lived, and whether it was gone by a
+    later sample. A child that lives entirely between two samples never
+    appears, and growth after a child's last sample is unseen, so the log,
+    like the series, is a lower bound. The high-water needs no root: the
+    children run as the sampling user (`proc_pid_rusage` refuses other
+    users' processes, and such a child records null)."""
+
+    def __init__(self, root_pid: int):
+        self.root_pid = int(root_pid)
+        self.children: dict[int, dict] = {}
+        self.samples = 0
+
+    def observe(self, rows, at: float) -> None:
+        self.samples += 1
+        live = set()
+        for pid, _ppid, rss, command in rows:
+            if pid == self.root_pid:
+                continue
+            live.add(pid)
+            entry = self.children.setdefault(pid, {
+                "pid": pid, "command": command, "firstSeen": at,
+                "lastSeen": at, "peakRssBytes": 0, "exitedBy": None,
+                "allocationHighWaterBytes": None})
+            entry["lastSeen"] = at
+            entry["peakRssBytes"] = max(entry["peakRssBytes"], rss * 1024)
+            high_water = _allocation_high_water(pid)
+            if high_water is not None:
+                entry["allocationHighWaterBytes"] = max(
+                    entry["allocationHighWaterBytes"] or 0, high_water)
+        for pid, entry in self.children.items():
+            if pid not in live and entry["exitedBy"] is None:
+                entry["exitedBy"] = at
+
+    def log(self) -> list:
+        return [dict(self.children[pid]) for pid in sorted(self.children)]
+
+
+class _RusageInfoV4(ctypes.Structure):
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64) for name in (
+            "user", "sys", "idle_wk", "int_wk", "pageins", "wired",
+            "resident", "footprint", "start", "exit", "c_user", "c_sys",
+            "c_idle", "c_int", "c_pageins", "c_elapsed", "dread", "dwrite",
+            "qos_default", "qos_maintenance", "qos_background",
+            "qos_utility", "qos_legacy", "qos_user_initiated",
+            "qos_user_interactive", "billed_system", "serviced_system",
+            "logical_writes", "lifetime_max_footprint", "instructions",
+            "cycles", "billed_energy", "serviced_energy",
+            "interval_max_footprint", "runnable_time")]
+
+
+@functools.lru_cache(maxsize=1)
+def _libsystem():
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    libc.proc_pid_rusage.restype = ctypes.c_int
+    return libc
+
+
+def _allocation_high_water(pid: int) -> "int | None":
+    """A process's allocation high-water, `proc_pid_rusage` v4's
+    `ri_lifetime_max_phys_footprint` (as `bench/write-attribution/rusage.py`
+    reads it): it includes transients between samples, so it is reported
+    beside the tree series and never substituted for it. None off macOS or
+    when the read is refused."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = _libsystem()
+        info = _RusageInfoV4()
+        if libc.proc_pid_rusage(int(pid), 4, ctypes.byref(info)) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return int(info.lifetime_max_footprint)
+
+
+#: The highest samples a live regime's receipt names beside its full series.
+PROCESS_CPU_TOP_SAMPLES = 10
+
+
+def _process_cpu_summary(samples: "list[dict]") -> dict:
+    """The gated process-CPU series in brief, kept whether the arm passes or
+    fails (#862 Task B, Codex Q3): how many samples, how many exceed the
+    ceiling, the maximum, and the highest samples with the PID, poll and the
+    `ps` call's monotonic bracket each carries (absent on samples taken
+    before the bracket existed), and the nearest-rank p99. Informational: no
+    gate or validator reads it; the gated value is the receipt's
+    processCpuPercentP99 (#862, operator decision 2026-11-23)."""
+    rows = [(index, row) for index, row in enumerate(samples)
+            if _finite_nonnegative(row.get("cpuPercent"))]
+    top = sorted(rows, key=lambda item: (-float(item[1]["cpuPercent"]),
+                                         item[0]))[:PROCESS_CPU_TOP_SAMPLES]
+    return {
+        "ceiling": PROCESS_CPU_PERCENT_CEILING,
+        "clock": "time.monotonic_ns",
+        "sampleCount": len(samples),
+        "aboveCeiling": sum(float(row["cpuPercent"])
+                            > PROCESS_CPU_PERCENT_CEILING for _i, row in rows),
+        "max": max((float(row["cpuPercent"]) for _i, row in rows),
+                   default=None),
+        "p99": nearest_rank_p99(row["cpuPercent"] for _i, row in rows),
+        "top": [{"index": index, "cpuPercent": row["cpuPercent"],
+                 **{key: row[key] for key in (
+                     "pollSeq", "pid", "cpuSampleStartNs", "cpuSampleEndNs")
+                    if key in row}}
+                for index, row in top],
+    }
+
+
+def _process_sample(pid: int, tracker: "_ProcessTreeTracker | None" = None,
+                    ) -> dict[str, float | int]:
+    """One sample of the dashboard process. `rssBytes` stays the dashboard
+    process's own RSS: the direct soak's slope gate and the #901
+    write-budget legs keep that population. With a `tracker` (the live
+    regimes, #862 §5.11) the sample also carries `treeRssBytes`, the
+    dashboard plus its live descendants summed from ONE process-table read
+    (the root's row included, so every term is from the same instant), and
+    `rssBytes` is the root's row of that same read: a second `ps` of the
+    root a moment later can exceed the tree it belongs to."""
+    # #862 Task B (Codex Q3): the gated CPU reading is bracketed on the
+    # dashboard's own clock (`time.monotonic_ns`, which its tick records
+    # use), so a later diagnostic can join a sample to thread records by time
+    # with a stated uncertainty. A receipt addition only: the reading itself,
+    # its cadence and its population are unchanged.
+    cpu_started_ns = time.monotonic_ns()
     completed = subprocess.run(
         ["ps", "-o", "rss=,%cpu=,inblk=,oublk=", "-p", str(pid)],
         capture_output=True, text=True, check=True,
     )
+    cpu_ended_ns = time.monotonic_ns()
     parts = completed.stdout.split()
     if len(parts) < 2:
         raise RuntimeError(f"could not sample process {pid}")
+    tree_fields = {}
+    if tracker is not None:
+        tree = _process_tree_rows(pid, _process_table())
+        if not tree:
+            raise RuntimeError(f"process {pid} is absent from the process table")
+        tracker.observe(tree, time.monotonic())
+        tree_fields = {
+            "rssBytes": tree[0][2] * 1024,
+            # The gated tree series (§5.11), a sampled lower bound.
+            "treeRssBytes": sum(row[2] for row in tree) * 1024,
+            "treePids": sorted(row[0] for row in tree),
+            "rssLabel": TREE_RSS_LABEL,
+        }
     io_values = []
     for value in parts[2:4]:
         try:
@@ -987,7 +1234,13 @@ def _process_sample(pid: int) -> dict[str, float | int]:
         thread_count = int(thread_text or 0)
     return {
         "rssBytes": int(parts[0]) * 1024,
+        # With a tracker, the root RSS of the tree's own read replaces it.
+        **tree_fields,
+        # CPU keeps its unchanged population, the dashboard process alone.
         "cpuPercent": float(parts[1]),
+        "pid": int(pid),
+        "cpuSampleStartNs": cpu_started_ns,
+        "cpuSampleEndNs": cpu_ended_ns,
         "diskReadOps": io_values[0] if io_values else 0,
         "diskWriteOps": io_values[1] if len(io_values) > 1 else 0,
         "threadCount": thread_count,
@@ -1023,9 +1276,10 @@ def _disk_bytes(data_dir: pathlib.Path) -> int:
 
 
 def _build_fixture(root: pathlib.Path, scale: str, seed: int, *,
-                   env: "dict | None" = None) -> None:
+                   env: "dict | None" = None,
+                   builder: "pathlib.Path | None" = None) -> None:
     subprocess.run(
-        [sys.executable, str(FIXTURE_BUILDER), "--scale", scale,
+        [sys.executable, str(builder or FIXTURE_BUILDER), "--scale", scale,
          "--seed", str(seed), "--out", str(root)],
         check=True, env=env,
     )
@@ -1479,117 +1733,791 @@ def _settle_reclaim_backlog(
             "settleMaintenancePhases": [phases[key] for key in sorted(phases)]}
 
 
-def _run_retention_prepass(args, receipt: dict) -> dict:
-    """Run the one due deletion, then drain its reclaim before staging.
+# ── #862 §9.1 R20: candidate retention when due (protocols 2 and 3) ────────
+#
+# The #857 prepass waited for a `reclaim` ring phase after its first delete,
+# which the #901 product never reaches at full size: it starts reclaim only
+# above 2 GiB and 20 % free, and paces deletion at 4 MiB/min (spec §2.2). The
+# protocol below bounds the due population through the retention setting,
+# computes it with the CANDIDATE's own functions, and validates completion,
+# the product's reclaim decision and settlement from durable state.
 
-    The product's own dashboard performs the due deletion and its budgeted
-    reclaim continuation. When that continuation drains the store, as on the
-    small fixture, nothing else runs. Otherwise the remainder is compacted with
-    the product's ``db vacuum`` and a second dashboard lets the product clear
-    its now-stale durable record, because budgeted reclaim cannot finish a
-    multi-GB backlog inside a setup bound (see ``_compact_reclaim_backlog``).
-    Both phases share one setup bound, and the evidence names which mechanism
-    drained the store.
-    """
+RETENTION_PROTOCOL = "retention-when-due/2"
+#: The paced duration is each due group's deletion reservation, computed by
+#: the candidate's own `deletion_reservation` from the store's geometry
+#: (F + A x rows + B x M_cap, §5.4), at the write budget's rate. At full size
+#: that is the measured ≈ 24 min a group (M0: one every ≈ 22.8 min, #862
+#: §2.2); on a small store it is seconds, so the same rule scales.
+RETENTION_PACED_SLACK_SECONDS = 15 * 60
+#: The first deletion visit must compute (nearly) the census cutoff: no group
+#: outside the census may become due within this long after the census.
+RETENTION_CENSUS_MARGIN_SECONDS = 60 * 60
+RETENTION_MAX_DAYS = 16384
+RETENTION_THROTTLE_SECONDS = 24 * 60 * 60
+RETENTION_NOT_ELIGIBLE_LABEL = "product reclaim not eligible"
+MAINTENANCE_RING_CAPACITY = 16
+_FAR_FUTURE_CUTOFF = "9999-12-31T23:59:59Z"
+
+_RETENTION_CENSUS_BODY = r'''
+import datetime, sqlite3, urllib.parse
+retention = importlib.import_module("_lib_conversation_retention")
+path, mode, arg = sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+conn = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro",
+                       uri=True)
+PAYLOAD = {
+    ("claude", False): ("SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + "
+                        "LENGTH(blocks_json)), 0) FROM conversation_messages "
+                        "WHERE session_id = ?"),
+    ("claude", True): ("SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + "
+                       "LENGTH(blocks_json)), 0) FROM conversation_messages "
+                       "WHERE session_id IS NULL AND source_path = ?"),
+    ("codex", False): ("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0) "
+                       "FROM codex_conversation_events WHERE conversation_key = ?"),
+    ("codex", True): ("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0) "
+                      "FROM codex_conversation_events "
+                      "WHERE conversation_key IS NULL AND source_path = ?"),
+}
+def key(group):
+    return [group.provider, bool(group.by_path), group.value]
+budget = importlib.import_module("_lib_write_budget")
+def describe(groups):
+    out = []
+    geometry = retention.deletion_geometry(conn)
+    for group in groups:
+        rows, payload = conn.execute(
+            PAYLOAD[(group.provider, bool(group.by_path))],
+            (group.value,)).fetchone()
+        charged = int(retention.group_row_count(conn, group))
+        out.append({"key": key(group), "rows": int(rows),
+                    "candidateRows": charged,
+                    "payloadBytes": int(payload),
+                    "reservationBytes": int(retention.deletion_reservation(
+                        charged, page_count=geometry.page_count,
+                        usable_size=geometry.usable_size,
+                        page_size=geometry.page_size))})
+    return out
+def meta(name):
+    row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                       (name,)).fetchone()
+    return None if row is None else row[0]
+record = retention.read_reclaim_pending(conn)
+continuation = (record or {}).get("continuation_cutoff") if isinstance(
+    record, dict) else None
+applied = meta(retention.APPLIED_CUTOFF_KEY)
+all_groups = [key(g) for g in retention.expired_groups(
+    conn, "9999-12-31T23:59:59Z")]
+out = {"appliedCutoff": applied, "continuationCutoff": continuation,
+       "lastPruneAt": meta("conversation_retention_last_prune_at"),
+       "allGroups": all_groups,
+       "record": None if not isinstance(record, dict) else {
+           k: record.get(k) for k in ("eligible", "op_seq",
+                                      "unreclaimed_bytes", "policy_version",
+                                      "continuation_cutoff")}}
+if mode == "census":
+    visit = datetime.datetime.fromisoformat(arg["visitAt"])
+    # The pacing state the pass inherits (review F6): debt already on the
+    # allowance delays the first group, so the stated bound includes it.
+    state = retention.PacingState.from_record(
+        record if isinstance(record, dict) else None, visit)
+    available = int(state.available(visit))
+    episode = bool(isinstance(record, dict) and record.get("eligible") is True)
+    out["pacing"] = {
+        "policyVersion": None if not isinstance(record, dict)
+        else record.get("policy_version"),
+        "balanceBytes": int(state.balance_bytes),
+        "asOf": state.as_of.isoformat(),
+        "availableAtVisitBytes": available,
+        "debtBytes": max(0, -available),
+        "reclaimEpisodeActive": bool(retention.reclaim_episode_active(
+            retention.store_geometry(conn), episode)),
+    }
+    def cutoff_for(days):
+        return continuation or retention._cutoff_iso(
+            visit - datetime.timedelta(days=int(days)))
+    probes = {}
+    def due(days):
+        if days not in probes:
+            probes[days] = retention.expired_groups(conn, cutoff_for(days))
+        return probes[days]
+    low, high = 1, int(arg["maxDays"])
+    if not due(low):
+        out.update({"days": None, "probedDays": sorted(probes)})
+    else:
+        # The largest D with a non-empty due set: the smallest population
+        # the retention setting can bound (due sets shrink as D grows).
+        while low < high:
+            mid = (low + high + 1) // 2
+            if due(mid):
+                low = mid
+            else:
+                high = mid - 1
+        chosen = low
+        for step in range(int(arg["marginRetries"]) + 1):
+            days = chosen - step
+            if days < 1:
+                break
+            cutoff = cutoff_for(days)
+            groups = due(days)
+            later = datetime.datetime.strptime(
+                cutoff, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc) + datetime.timedelta(
+                seconds=int(arg["marginSeconds"]))
+            beyond = retention.expired_groups(
+                conn, later.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            if {tuple(key(g)) for g in beyond} == {tuple(key(g)) for g in groups}:
+                break
+        else:
+            days = None
+        if days is None or days < 1:
+            out.update({"days": None, "probedDays": sorted(probes),
+                        "marginRefused": True})
+        else:
+            cutoff = cutoff_for(days)
+            merged = (applied if isinstance(applied, str) and applied
+                      and retention._sqlite_order(cutoff)
+                      <= retention._sqlite_order(applied) else cutoff)
+            out.update({"days": days, "visitAt": arg["visitAt"],
+                        "rateBytesPerMinute": int(
+                            budget.MAINTENANCE_RATE_BYTES_PER_MINUTE),
+                        "cutoff": cutoff, "mergedAppliedCutoff": merged,
+                        "groups": describe(due(days)),
+                        "probedDays": sorted(probes)})
+elif mode == "post":
+    applied_now = arg["cutoff"] if applied is None else max(
+        (applied, arg["cutoff"]), key=retention._sqlite_order)
+    out["expiredAtApplied"] = [key(g) for g in retention.expired_groups(
+        conn, applied_now)]
+    out["appliedCutoffChecked"] = applied_now
+elif mode == "reclaim":
+    geometry = retention.store_geometry(conn)
+    episode = bool(isinstance(record, dict) and record.get("eligible") is True)
+    out["eligible"] = bool(retention.reclaim_episode_active(geometry, episode))
+    out["episodeActive"] = episode
+    out["freeBytes"] = None if geometry is None else geometry.free_bytes
+    out["pageCount"] = None if geometry is None else geometry.page_count
+    out["ratio"] = (None if geometry is None or not geometry.page_count
+                    else geometry.freelist_count / geometry.page_count)
+    out["thresholds"] = {"startBytes": retention.RECLAIM_START_BYTES,
+                         "startRatio": retention.RECLAIM_START_RATIO,
+                         "stopBytes": retention.RECLAIM_STOP_BYTES,
+                         "stopRatio": retention.RECLAIM_STOP_RATIO}
+conn.close()
+_emit(out)
+'''
+
+
+def _retention_census(checkout: pathlib.Path, env: dict, db: pathlib.Path,
+                      mode: str, arg: dict, *, run=None) -> dict:
+    """The candidate module's own population, reclaim and expiry answers,
+    read-only, in a separate interpreter bound to the candidate's bin/."""
+    out = _tree_child(checkout, _RETENTION_CENSUS_BODY,
+                      [db, mode, json.dumps(arg, sort_keys=True)], env,
+                      run=run, timeout=RECLAIM_COMPACTION_TIMEOUT_SECONDS)
+    out.pop("sysPath", None)
+    out.pop("modules", None)
+    return out
+
+
+def _retention_stated_bound(groups, rate_bytes_per_minute,
+                            debt_bytes: int = 0) -> float:
+    """Seconds to delete ``groups`` at the paced rate: the debt the
+    allowance already carries at the census, repaid first, then every
+    group's reservation, plus the slack. Reclaim chunks are excluded from
+    the stated bound: the product plans each chunk's charge inside its own
+    transaction, so it cannot be stated before launch. The duration gate
+    adds the reclaim charge the ring then records
+    (`_retention_duration_limit`)."""
+    reserved = sum(int(group["reservationBytes"]) for group in groups)
+    return ((int(debt_bytes) + reserved) / float(rate_bytes_per_minute) * 60
+            + RETENTION_PACED_SLACK_SECONDS)
+
+
+#: The measured deletion may exceed the stated bound by this much: the
+#: harness detects completion by polling durable state every 0.5 s and
+#: launches the dashboard inside the measured span (setup, not product
+#: pacing). Stated before launch like the bound.
+RETENTION_DURATION_TOLERANCE_SECONDS = 60.0
+
+
+def _retention_duration_limit(bound_seconds: float, reclaim_charged_bytes: int,
+                              rate_bytes_per_minute) -> float:
+    """The measured deletion's ceiling: the stated bound, the allowance the
+    pass's own reclaim chunks consumed (charged in the ring), and the
+    stated tolerance."""
+    return (float(bound_seconds)
+            + int(reclaim_charged_bytes) / float(rate_bytes_per_minute) * 60
+            + RETENTION_DURATION_TOLERANCE_SECONDS)
+
+
+def _retention_choice(census: dict) -> dict:
+    """The setting `D` and the paced duration stated before launch, from the
+    candidate's census. Refuses an empty due set, a census whose cutoff a
+    later visit could move into another group, and a stated bound beyond
+    the setup bound (an integer `D` can jump from no group to several, so the
+    stated bound, not a group count, is the constraint)."""
+    if census.get("days") is None:
+        raise ValueError(
+            "no retention setting bounds a non-empty due set"
+            + (" with the census margin" if census.get("marginRefused") else ""))
+    groups = census.get("groups") or []
+    if not groups:
+        raise ValueError("the chosen retention setting has an empty due set")
+    for group in groups:
+        if group["rows"] != group["candidateRows"]:
+            raise ValueError(
+                f"census row count disagrees with the candidate for {group['key']}")
+    rows = sum(group["rows"] for group in groups)
+    pacing = census.get("pacing")
+    if not isinstance(pacing, dict) or type(pacing.get("debtBytes")) is not int:
+        raise ValueError("the census did not record the allowance's pacing state")
+    bound = _retention_stated_bound(groups, census["rateBytesPerMinute"],
+                                    pacing["debtBytes"])
+    if bound > RETENTION_PREPASS_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"the paced bound {bound:.0f} s for {len(groups)} group(s) exceeds "
+            f"the {RETENTION_PREPASS_TIMEOUT_SECONDS} s setup bound")
+    return {"days": int(census["days"]), "cutoff": census["cutoff"],
+            "groupCount": len(groups), "rows": rows,
+            "payloadBytes": sum(group["payloadBytes"] for group in groups),
+            "statedBoundSeconds": bound}
+
+
+def _retention_durable_state(data_dir: pathlib.Path) -> dict:
+    """The conversation store's retention facts, read-only: the visit stamp,
+    the applied cutoff, the reclaim record and the freelist."""
+    path = data_dir / "conversations.db"
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        def meta(name):
+            row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                               (name,)).fetchone()
+            return None if row is None else row[0]
+        record = _read_reclaim_record(conn)
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        freelist = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        stamp = meta("conversation_retention_last_prune_at")
+        applied = meta("conversation_retention_applied_cutoff")
+    return {
+        "lastPruneAt": stamp, "appliedCutoff": applied,
+        "continuationCutoff": (record or {}).get("continuation_cutoff")
+        if isinstance(record, dict) else None,
+        "recordPresent": record is not None,
+        "recordEligible": (record or {}).get("eligible")
+        if isinstance(record, dict) else None,
+        "opSeq": (record or {}).get("op_seq") if isinstance(record, dict) else None,
+        "freelistBytes": freelist * page_size, "pageCount": page_count,
+        "pageSize": page_size,
+    }
+
+
+def _parse_stamp(value) -> "dt.datetime | None":
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+class _MaintenanceRingReader:
+    """Folds ONE dashboard process's `/api/debug/backend` maintenance ring
+    into one ordered log and records any read whose window could have
+    wrapped. The ring's sequence numbers are per process and start at 1
+    (`_lib_tick_stats.record_maintenance_phase`), so each dashboard gets its
+    own reader (review F5): two processes' rows share sequence numbers. The
+    ring holds 16 records and evicts only when full, so a read whose oldest
+    row is past the last seen sequence number (0 before the first read) has
+    lost records unseen."""
+
+    def __init__(self):
+        self.rows: dict[int, dict] = {}
+        self.gaps: list = []
+        self.reads = 0
+        self.last_max: "int | None" = None
+
+    def fold(self, rows) -> None:
+        rows = [row for row in rows or () if isinstance(row, dict)
+                and type(row.get("seq")) is int]
+        self.reads += 1
+        if rows:
+            low = min(row["seq"] for row in rows)
+            seen = 0 if self.last_max is None else self.last_max
+            if low > seen + 1:
+                self.gaps.append([seen, low])
+            for row in rows:
+                self.rows[row["seq"]] = row
+            high = max(row["seq"] for row in rows)
+            self.last_max = high if self.last_max is None else max(
+                self.last_max, high)
+
+    def read(self, live) -> None:
+        if live.proc.poll() is not None:
+            raise RuntimeError("retention dashboard exited")
+        status, raw, _latency = _request(live.port, "/api/debug/backend")
+        if status == 200:
+            self.fold((_strict_json(raw).get("tick") or {}).get("maintenance"))
+
+    def ordered(self) -> list:
+        return [self.rows[seq] for seq in sorted(self.rows)]
+
+
+def _retention_deletion_complete(state: dict, started: dt.datetime,
+                                 cutoff: str) -> bool:
+    stamp = _parse_stamp(state.get("lastPruneAt"))
+    applied = state.get("appliedCutoff")
+    return (stamp is not None and stamp >= started
+            and state.get("continuationCutoff") is None
+            and isinstance(applied, str) and applied >= cutoff)
+
+
+def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=False,
+                            census_run=None) -> dict:
+    """#862 §9.1 R20 protocol 2 on the isolated copy, then protocol 3's
+    configuration restore. ``stop_after_first_delete`` is the deliberately
+    unfinished control: the dashboard stops after its first deletion, and
+    the validator must reject the receipt."""
     root = pathlib.Path(args.root).expanduser().resolve()
     data_dir = root / "data"
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
     fingerprint = receipt["fixtureSourceFingerprint"]
     if _fixture_source_fingerprint(args.fixture_copy) != fingerprint:
         raise RuntimeError("operator fixture provenance changed before retention")
-    inherited = _reclaim_backlog_snapshot(data_dir)
-    _make_retention_due(data_dir, dt.datetime.now(dt.timezone.utc))
-    due = _retention_state(data_dir, dt.datetime.now(dt.timezone.utc))
-    if due.get("dueAtStart") is not True or int(due.get("days") or 0) <= 0:
-        raise ValueError("retention prepass did not start when due")
-    payload_before = _retention_payload_bytes(data_dir)
-    family_before = _conversation_family_bytes(data_dir)
-    started_at = dt.datetime.now(dt.timezone.utc)
-    started = time.monotonic()
-    maintenance = {}
-    deadline = started + RETENTION_PREPASS_TIMEOUT_SECONDS
     binary = checkout / "bin" / "cctally"
     env = _fixture_env(root, production_shaped=True)
-    final = None
-    with _live_regime_dashboard(
-        root, binary, env, args.sync_interval, admit_initial_sync=False,
-    ) as live:
-        while time.monotonic() < deadline:
-            _collect_retention_phases(live, maintenance)
-            deleted = [seq for seq, row in maintenance.items()
-                       if row.get("phase") == "delete" and row.get("outcome") == "ok"]
-            if deleted:
+    config_path = data_dir / "config.json"
+    original_config = config_path.read_bytes() if config_path.exists() else None
+    original_days = _retention_days_of(data_dir)
+    inherited = _reclaim_backlog_snapshot(data_dir)
+    before_state = _retention_durable_state(data_dir)
+    payload_before = _retention_payload_bytes(data_dir)
+    family_before = _conversation_family_bytes(data_dir)
+    # The census runs on a pre-pass snapshot (a CoW clone where available),
+    # read-only, through the candidate's own module.
+    snapshot_dir = pathlib.Path(tempfile.mkdtemp(
+        prefix="retention-census-", dir=root.parent))
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            source = pathlib.Path(f"{data_dir / 'conversations.db'}{suffix}")
+            if source.exists():
+                target = snapshot_dir / f"conversations.db{suffix}"
                 try:
-                    final = _require_no_reclaim_backlog(data_dir)
-                except (ValueError, sqlite3.Error):
-                    if any(seq > min(deleted) and row.get("phase") == "reclaim"
-                           for seq, row in maintenance.items()):
-                        break
-                else:
+                    _clonefile(source, target)
+                except (OSError, AttributeError):
+                    shutil.copy2(source, target)
+        visit_at = dt.datetime.now(dt.timezone.utc)
+        census = _retention_census(checkout, env, snapshot_dir / "conversations.db",
+                                   "census", {
+                                       "visitAt": visit_at.isoformat(),
+                                       "maxDays": RETENTION_MAX_DAYS,
+                                       "marginSeconds": RETENTION_CENSUS_MARGIN_SECONDS,
+                                       "marginRetries": 8,
+                                   }, run=census_run)
+    finally:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+    choice = _retention_choice(census)
+    census_keys = {tuple(group["key"]) for group in census["groups"]}
+    all_before = {tuple(group) for group in census["allGroups"]}
+    _set_retention_days(data_dir, choice["days"])
+    _make_retention_due(data_dir, dt.datetime.now(dt.timezone.utc))
+    started_at = dt.datetime.now(dt.timezone.utc)
+    started = time.monotonic()
+    deadline = started + RETENTION_PREPASS_TIMEOUT_SECONDS
+    ring = _MaintenanceRingReader()
+    stopped_early = False
+    deletion_seconds = None
+    reclaim_decision = None
+    try:
+        with _live_regime_dashboard(
+            root, binary, env, args.sync_interval, admit_initial_sync=False,
+        ) as live:
+            while time.monotonic() < deadline:
+                ring.read(live)
+                if stop_after_first_delete and any(
+                        row.get("phase") == "delete" and row.get("outcome") == "ok"
+                        for row in ring.rows.values()):
+                    stopped_early = True
                     break
-            time.sleep(0.5)
+                state = _retention_durable_state(data_dir)
+                if _retention_deletion_complete(state, started_at, choice["cutoff"]):
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError(
+                    "the due deletion did not complete before its setup bound")
+            deletion_seconds = time.monotonic() - started
+            ring.read(live)
+            if not stopped_early:
+                reclaim_decision = _retention_census(
+                    checkout, env, data_dir / "conversations.db", "reclaim", {},
+                    run=census_run)
+                if reclaim_decision["eligible"]:
+                    while time.monotonic() < deadline:
+                        ring.read(live)
+                        state = _retention_durable_state(data_dir)
+                        if (state.get("recordEligible") is not True and any(
+                                row.get("phase") == "reclaim"
+                                and row.get("outcome") == "ok"
+                                and int(row.get("pages_reclaimed") or 0) > 0
+                                for row in ring.rows.values())):
+                            break
+                        time.sleep(0.5)
+                    else:
+                        raise RuntimeError(
+                            "the eligible reclaim did not finish before its setup bound")
+    finally:
+        # Protocol 3: the measured arms keep the #857 configuration.
+        if original_config is None:
+            config_path.unlink(missing_ok=True)
         else:
-            raise RuntimeError(
-                "retention prepass did not run its due deletion before setup bound")
-    backlog = _reclaim_backlog_snapshot(data_dir)
-    production = {
-        "durationSeconds": round(time.monotonic() - started, 3),
-        "familyBytesAfter": _conversation_family_bytes(data_dir),
-        "backlogBytes": max(backlog["pendingBytes"] or 0, backlog["freelistBytes"]),
-    }
+            config_path.write_bytes(original_config)
+    after_delete = _retention_durable_state(data_dir)
+    post = _retention_census(checkout, env, data_dir / "conversations.db", "post",
+                             {"cutoff": choice["cutoff"]}, run=census_run)
+    all_after = {tuple(group) for group in post["allGroups"]}
+    payload_after_delete = _retention_payload_bytes(data_dir)
+    eligible_before_vacuum = after_delete.get("recordEligible") is True
     compaction = {"ran": False}
-    settle = None
-    if final is None:
-        settled = _settle_reclaim_backlog(
-            root, binary, env, args.sync_interval, deadline=deadline)
-        settle_phases = settled.pop("settleMaintenancePhases")
-        settle = {
-            "durationSeconds": settled.pop("settleSeconds"),
-            # A second due deletion happens only when the compacted record was
-            # dormant and its throttle had to be aged: setup cleanup, labelled.
-            "deletionRan": any(row.get("phase") == "delete" for row in settle_phases),
-            "phases": settle_phases,
-        }
-        compaction = settled
-        final = _require_no_reclaim_backlog(data_dir)
+    visit_flipped = None
+    settle_seconds = 0.0
+    # The settle visit is another dashboard process with its own ring.
+    settle_ring = _MaintenanceRingReader()
+    if not stopped_early:
+        compaction = _compact_reclaim_backlog(
+            binary, env, data_dir,
+            timeout_seconds=RECLAIM_COMPACTION_TIMEOUT_SECONDS)
+        settle_started = time.monotonic()
+        if eligible_before_vacuum:
+            visit_flipped = False
+            with _live_regime_dashboard(
+                root, binary, env, args.sync_interval, admit_initial_sync=False,
+            ) as live:
+                settle_deadline = time.monotonic() + RECLAIM_SETTLE_TIMEOUT_SECONDS
+                while time.monotonic() < settle_deadline:
+                    settle_ring.read(live)
+                    if _retention_durable_state(data_dir).get(
+                            "recordEligible") is not True:
+                        visit_flipped = True
+                        break
+                    time.sleep(0.5)
+        settle_seconds = time.monotonic() - settle_started
+    final = _retention_durable_state(data_dir)
     payload_after = _retention_payload_bytes(data_dir)
     family_after = _conversation_family_bytes(data_dir)
-    if payload_after > payload_before or family_after > family_before:
-        raise RuntimeError("retention prepass grew copied conversation store")
     if _fixture_source_fingerprint(args.fixture_copy) != fingerprint:
         raise RuntimeError("operator fixture provenance changed during retention")
-    duration = time.monotonic() - started
-    finished_at = dt.datetime.now(dt.timezone.utc)
+    operations = ring.ordered()
+    deletes = [row for row in operations if row.get("phase") == "delete"]
+    reclaims = [row for row in operations if row.get("phase") == "reclaim"]
+    reclaim_charged = sum(int(row.get("charged_bytes") or 0) for row in reclaims
+                          if row.get("outcome") == "ok")
+    stamp = _parse_stamp(final.get("lastPruneAt"))
+    now = dt.datetime.now(dt.timezone.utc)
     measurements = {
-        "durationSeconds": duration,
-        "deletedPayloadBytes": payload_before - payload_after,
-        "reclaimedBytes": family_before - family_after,
-        **final,
-        "dueAtStart": True, "ran": True, "complete": True,
-        "days": due["days"],
+        "protocol": RETENTION_PROTOCOL,
+        "durationSeconds": time.monotonic() - started,
+        "days": choice["days"],
+        "originalDays": original_days,
+        "configurationRestored": (
+            (config_path.read_bytes() if config_path.exists() else None)
+            == original_config),
+        "census": {
+            "visitAt": census.get("visitAt"), "cutoff": choice["cutoff"],
+            "pacing": census.get("pacing"),
+            "mergedAppliedCutoff": census.get("mergedAppliedCutoff"),
+            "appliedCutoffBefore": census.get("appliedCutoff"),
+            "continuationCutoffBefore": census.get("continuationCutoff"),
+            "lastPruneBefore": census.get("lastPruneAt"),
+            "recordBefore": census.get("record"),
+            "probedDays": census.get("probedDays"),
+            "groups": census["groups"],
+            "rateBytesPerMinute": census.get("rateBytesPerMinute"),
+            "groupCount": choice["groupCount"], "rows": choice["rows"],
+            "payloadBytes": choice["payloadBytes"],
+            "allGroupCount": len(all_before),
+            "marginSeconds": RETENTION_CENSUS_MARGIN_SECONDS,
+        },
+        "statedBoundSeconds": choice["statedBoundSeconds"],
+        "durationGate": {
+            "toleranceSeconds": RETENTION_DURATION_TOLERANCE_SECONDS,
+            "reclaimChargedBytes": reclaim_charged,
+            "limitSeconds": _retention_duration_limit(
+                choice["statedBoundSeconds"], reclaim_charged,
+                census["rateBytesPerMinute"]),
+        },
+        "deletion": {
+            "stoppedEarly": stopped_early,
+            "durationSeconds": deletion_seconds,
+            "startedAt": started_at.isoformat(),
+            "lastPruneAfter": after_delete.get("lastPruneAt"),
+            "appliedCutoffAfter": after_delete.get("appliedCutoff"),
+            "continuationCutoffAfter": after_delete.get("continuationCutoff"),
+            "expiredAtApplied": len(post["expiredAtApplied"]),
+            "censusKeysRemaining": sorted(
+                list(key) for key in census_keys & all_after),
+            "otherGroupsMissing": sorted(
+                list(key) for key in (all_before - census_keys) - all_after),
+            "unexpectedGroups": sorted(
+                list(key) for key in all_after - all_before),
+            "deletedPayloadBytes": payload_before - payload_after_delete,
+            "deleteOperations": deletes,
+            "okDeleteCount": sum(row.get("outcome") == "ok" for row in deletes),
+            "chargedBytes": sum(int(row.get("charged_bytes") or 0)
+                                for row in deletes),
+            "deletedRowsRing": sum(int(row.get("rows") or 0) for row in deletes),
+            "opSeqBefore": before_state.get("opSeq"),
+            "opSeqAfter": after_delete.get("opSeq"),
+            "ringReads": ring.reads,
+            "ringGaps": ring.gaps,
+        },
+        "reclaimDecision": None if reclaim_decision is None else {
+            **{key: reclaim_decision.get(key) for key in (
+                "eligible", "episodeActive", "freeBytes", "pageCount",
+                "ratio", "thresholds")},
+            "label": (None if reclaim_decision.get("eligible")
+                      else RETENTION_NOT_ELIGIBLE_LABEL),
+            "reclaimOperations": reclaims,
+        },
+        "compaction": compaction,
+        "settlement": {
+            "durationSeconds": settle_seconds,
+            "ringReads": settle_ring.reads,
+            "ringGaps": settle_ring.gaps,
+            "operations": settle_ring.ordered(),
+            "eligibleBeforeVacuum": eligible_before_vacuum,
+            "visitFlipped": visit_flipped,
+            "freelistBytes": final.get("freelistBytes"),
+            "recordEligible": final.get("recordEligible"),
+            "continuationCutoff": final.get("continuationCutoff"),
+            "stampAgeSeconds": (None if stamp is None
+                                else (now - stamp).total_seconds()),
+        },
         "familyBytesBefore": family_before,
         "familyBytesAfter": family_after,
+        "reclaimedBytes": family_before - family_after,
+        "deletedPayloadBytes": payload_before - payload_after,
         "inheritedPendingBytes": inherited["pendingBytes"] or 0,
         "inheritedFreelistBytes": inherited["freelistBytes"],
-        "drainMechanism": (
-            "production+compaction" if compaction["ran"] else "production"),
-        "maintenancePhases": [maintenance[key] for key in sorted(maintenance)],
-        "production": production,
-        "compaction": compaction,
-        "settle": settle,
     }
+    finished_at = dt.datetime.now(dt.timezone.utc)
     return {
         "provenance": {
             "host": receipt["measurementHost"],
             "fixtureSourceFingerprint": fingerprint,
             "startedAt": started_at.isoformat(),
             "finishedAt": finished_at.isoformat(),
-            "command": {"argv": [sys.executable, *sys.argv],
-                        "exitCode": 0},
+            "command": {"argv": [sys.executable, *sys.argv], "exitCode": 0},
         },
-        "execution": {"durationMs": duration * 1000, "stdout": "", "stderr": ""},
+        "execution": {"durationMs": measurements["durationSeconds"] * 1000,
+                      "stdout": "", "stderr": ""},
         "measurements": measurements,
     }
+
+
+def _retention_when_due_problems(metrics: dict) -> "list[str]":
+    """Validate R20 protocol 2's receipt from its durable-state observations
+    alone: the census, durable completion with the deleted key set equal to
+    the census set, the product's reclaim decision and its effect, and
+    settlement. Returns every problem; empty means verified."""
+    problems = []
+    if metrics.get("protocol") != RETENTION_PROTOCOL:
+        return [f"retention protocol is not {RETENTION_PROTOCOL}"]
+    census = metrics.get("census") or {}
+    groups = census.get("groups") or []
+    if not groups:
+        problems.append("the census due set is empty")
+    rows = sum(int(group.get("rows") or 0) for group in groups)
+    payload = sum(int(group.get("payloadBytes") or 0) for group in groups)
+    if census.get("groupCount") != len(groups) or census.get("rows") != rows \
+            or census.get("payloadBytes") != payload:
+        problems.append("the census totals do not match its groups")
+    if any(group.get("rows") != group.get("candidateRows") for group in groups):
+        problems.append("a census group's rows disagree with the candidate's count")
+    bound = metrics.get("statedBoundSeconds")
+    pacing = census.get("pacing")
+    if not (isinstance(pacing, dict) and type(pacing.get("debtBytes")) is int
+            and pacing["debtBytes"] >= 0):
+        problems.append("the census did not record the allowance's pacing state")
+    try:
+        expected_bound = _retention_stated_bound(
+            groups, census.get("rateBytesPerMinute"),
+            (pacing or {}).get("debtBytes") or 0)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        expected_bound = None
+    if not (_finite_nonnegative(bound) and expected_bound is not None
+            and math.isclose(float(bound), expected_bound)
+            and float(bound) <= RETENTION_PREPASS_TIMEOUT_SECONDS):
+        problems.append("the stated paced bound is missing, wrong or over the setup bound")
+    if not (type(metrics.get("days")) is int and metrics["days"] >= 1):
+        problems.append("the retention setting D is missing")
+    if metrics.get("configurationRestored") is not True:
+        problems.append("the original retention configuration was not restored")
+    deletion = metrics.get("deletion") or {}
+    cutoff = census.get("cutoff")
+    started = _parse_stamp(deletion.get("startedAt"))
+    stamp = _parse_stamp(deletion.get("lastPruneAfter"))
+    if deletion.get("stoppedEarly"):
+        problems.append("the deletion pass was stopped before durable completion")
+    if started is None or stamp is None or stamp < started:
+        problems.append("the visit stamp is not at or after the pass's start")
+    if deletion.get("continuationCutoffAfter") is not None:
+        problems.append("a continuation cutoff remains after the pass")
+    applied = deletion.get("appliedCutoffAfter")
+    if not (isinstance(applied, str) and isinstance(cutoff, str) and applied >= cutoff):
+        problems.append("the applied cutoff is before the census cutoff")
+    if deletion.get("expiredAtApplied") != 0:
+        problems.append("expired groups remain at the applied cutoff")
+    if deletion.get("censusKeysRemaining"):
+        problems.append(f"{len(deletion['censusKeysRemaining'])} census group(s) "
+                        "were not deleted")
+    if deletion.get("otherGroupsMissing"):
+        problems.append(f"{len(deletion['otherGroupsMissing'])} group(s) outside "
+                        "the census were deleted")
+    if deletion.get("unexpectedGroups"):
+        problems.append("groups appeared during the pass")
+    if deletion.get("deletedPayloadBytes") != payload:
+        problems.append("deleted payload bytes do not match the census")
+    if deletion.get("ringGaps"):
+        problems.append("the maintenance ring wrapped between reads")
+    operations = deletion.get("deleteOperations")
+    if not isinstance(operations, list) or not all(
+            isinstance(row, dict) for row in operations):
+        problems.append("the ring's delete operations are not retained")
+        operations = []
+    ok_deletes = [row for row in operations if row.get("outcome") == "ok"]
+    if (deletion.get("okDeleteCount") != len(ok_deletes)
+            or deletion.get("deletedRowsRing") != sum(
+                int(row.get("rows") or 0) for row in operations)):
+        problems.append("the ring's delete totals are not its retained operations")
+    if deletion.get("okDeleteCount") != len(groups):
+        problems.append("the ring's successful deletions do not match the census groups")
+    if deletion.get("deletedRowsRing") != rows:
+        problems.append("the ring's deleted rows do not match the census rows")
+    decision = metrics.get("reclaimDecision")
+    reclaim_charged = sum(
+        int(row.get("charged_bytes") or 0)
+        for row in ((decision or {}).get("reclaimOperations") or ())
+        if isinstance(row, dict) and row.get("outcome") == "ok")
+    gate = metrics.get("durationGate") or {}
+    duration = deletion.get("durationSeconds")
+    try:
+        limit = _retention_duration_limit(
+            float(bound), reclaim_charged, census.get("rateBytesPerMinute"))
+    except (TypeError, ValueError, ZeroDivisionError):
+        limit = None
+    if not (gate.get("toleranceSeconds") == RETENTION_DURATION_TOLERANCE_SECONDS
+            and gate.get("reclaimChargedBytes") == reclaim_charged
+            and limit is not None and _finite_nonnegative(gate.get("limitSeconds"))
+            and math.isclose(float(gate["limitSeconds"]), limit)):
+        problems.append("the duration gate is missing or not the stated bound's")
+    if not _finite_nonnegative(duration) or limit is None or float(duration) > limit:
+        problems.append("the measured deletion duration is unmeasured or over the "
+                        "stated bound plus its tolerance")
+    if not isinstance(decision, dict) or not isinstance(decision.get("eligible"), bool):
+        problems.append("the product's reclaim decision is missing")
+    else:
+        reclaims = decision.get("reclaimOperations") or []
+        if decision["eligible"]:
+            if not any(row.get("outcome") == "ok"
+                       and int(row.get("pages_reclaimed") or 0) > 0
+                       for row in reclaims):
+                problems.append("eligible reclaim recorded no reclaim/ok phase "
+                                "with pages reclaimed")
+        else:
+            if reclaims:
+                problems.append("a reclaim phase ran although reclaim was not eligible")
+            if decision.get("label") != RETENTION_NOT_ELIGIBLE_LABEL:
+                problems.append("an ineligible reclaim is not labelled")
+    settlement = metrics.get("settlement") or {}
+    if settlement.get("ringGaps"):
+        problems.append("the settle visit's maintenance ring wrapped between reads")
+    if settlement.get("eligibleBeforeVacuum") and not (
+            type(settlement.get("ringReads")) is int and settlement["ringReads"] > 0):
+        problems.append("the settle visit's maintenance ring was never read")
+    if any(isinstance(row, dict) and row.get("phase") == "delete"
+           for row in settlement.get("operations") or ()):
+        problems.append("the settle visit deleted rows outside the census pass")
+    if settlement.get("freelistBytes") != 0:
+        problems.append("settlement left freelist pages")
+    if settlement.get("recordEligible") is True:
+        problems.append("settlement left an eligible reclaim record")
+    if settlement.get("continuationCutoff") is not None:
+        problems.append("settlement left a continuation cutoff")
+    age = settlement.get("stampAgeSeconds")
+    if not (_finite_nonnegative(age) and float(age) < RETENTION_THROTTLE_SECONDS):
+        problems.append("the settled visit stamp is not fresh")
+    if settlement.get("eligibleBeforeVacuum") and settlement.get("visitFlipped") is not True:
+        problems.append("no dashboard visit cleared the eligible record after compaction")
+    before = metrics.get("familyBytesBefore")
+    after = metrics.get("familyBytesAfter")
+    if not (type(before) is int and type(after) is int
+            and metrics.get("reclaimedBytes") == before - after):
+        problems.append("reclaimedBytes does not equal the family-byte change")
+    if metrics.get("deletedPayloadBytes") != payload:
+        problems.append("the pass's deleted payload bytes do not match the census")
+    return problems
+
+
+def _defer_clone_retention(data_dir: pathlib.Path) -> dict:
+    """Retention off and the visit stamp now, for a staged clone's rebuild;
+    a missing config.json (the product defaults) is restored as missing."""
+    config_path = data_dir / "config.json"
+    original = config_path.read_bytes() if config_path.exists() else None
+    config = {} if original is None else _strict_json(original)
+    if not isinstance(config, dict) or not isinstance(
+            config.setdefault("conversation", {}), dict):
+        raise ValueError("the clone's retention configuration is not an object")
+    days = config["conversation"].get("retention_days")
+    config["conversation"]["retention_days"] = 0
+    _set_meta(data_dir / "conversations.db",
+              "conversation_retention_last_prune_at",
+              dt.datetime.now(dt.timezone.utc).isoformat())
+    config_path.write_text(json.dumps(config, sort_keys=True) + "\n")
+    return {"config": original, "retentionDays": days,
+            "configSha256": None if original is None
+            else hashlib.sha256(original).hexdigest()}
+
+
+def _restore_clone_configuration(data_dir: pathlib.Path, deferred: dict) -> bool:
+    config_path = data_dir / "config.json"
+    if deferred["config"] is None:
+        config_path.unlink(missing_ok=True)
+    else:
+        config_path.write_bytes(deferred["config"])
+    current = config_path.read_bytes() if config_path.exists() else None
+    return current == deferred["config"]
+
+
+def _quiet_arm_admission_problems(data_dir: pathlib.Path, arm_seconds: float, *,
+                                  now: "dt.datetime | None" = None) -> "list[str]":
+    """R20 protocol 3: before a quiet measurement arm, the staged store has
+    a completed due pass, no continuation, no eligible reclaim, an empty
+    freelist, and a visit stamp young enough that the 24 h throttle covers
+    the whole arm."""
+    state = _retention_durable_state(data_dir)
+    now = dt.datetime.now(dt.timezone.utc) if now is None else now
+    problems = []
+    if state.get("continuationCutoff") is not None:
+        problems.append("a retention continuation is pending")
+    if state.get("recordEligible") is True:
+        problems.append("reclaim is eligible")
+    if state.get("freelistBytes"):
+        problems.append(f"{state['freelistBytes']} freelist bytes remain")
+    # #862 Task B (Codex Q1): a completed due pass applied its cutoff (the
+    # product merges it as each deletion commits and again when the visit
+    # completes, `_stamp_retention_complete`). A fresh stamp alone is not
+    # one: cold preparation writes the stamp when it defers retention.
+    if _parse_stamp(state.get("appliedCutoff")) is None:
+        problems.append("no completed due retention pass applied a cutoff")
+    stamp = _parse_stamp(state.get("lastPruneAt"))
+    if stamp is None:
+        problems.append("the retention visit stamp is absent")
+    elif (now - stamp).total_seconds() + float(arm_seconds) >= RETENTION_THROTTLE_SECONDS:
+        problems.append("the visit throttle would expire inside the arm")
+    return problems
 
 
 def _frontier_expiry_from_checkout(checkout: pathlib.Path) -> float | None:
@@ -1765,9 +2693,19 @@ def _prepare_isolated_frontier_hooks(
 
     if log_path.exists():
         log_path.unlink()
+    # A changed Codex hook command must re-record its trust, as Codex itself
+    # does when the user re-trusts the edited hook: the product reads a
+    # `hooks.json` newer than its `config.toml` as `installed_unverified` and
+    # certifies nothing (#862 M1 D1). A rebind to another binary changes only
+    # the command, so `config.toml`'s bytes are the same and must be written
+    # anyway; `expected` lists each `config.toml` after its `hooks.json`.
+    rewrite = {path for path, payload in expected.items()
+               if existing.get(path) != payload}
+    rewrite |= {path.with_name("config.toml") for path in rewrite
+                if path.name == "hooks.json"}
     for path, payload in expected.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        if existing.get(path) != payload:
+        if path in rewrite:
             path.write_text(payload)
 
 
@@ -1978,18 +2916,73 @@ def _prepared_clone_matches(
     if not structure_matches:
         return False
     try:
-        if prior_root is not None and _source_tree_digest(
-            pathlib.Path(prior_root)) != prior_digest:
-            return False
+        _retained_prior_roots(root, marker)
         return bool(_prepared_source_cursor_evidence(root))
-    except (OSError, sqlite3.Error, ValueError, TypeError):
+    except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
         return False
+
+
+RETAINED_PRIOR_CHAIN_LIMIT = 8
+
+
+def _retained_prior_roots(
+    root: pathlib.Path, marker: dict, *, verify_digests: bool = True,
+) -> list[pathlib.Path]:
+    """The verified prior roots whose transcript cursors a clone may retain.
+
+    #862 I8d H5. A clone of a clone keeps the conversation cursors of every
+    root its lineage was ever re-rooted from, because only
+    `conversation_source_files` keeps rows across a re-root. Each marker
+    names one prior root, and each prior root's own marker names the next,
+    so the lineage is a chain the harness wrote. Every link must bind its
+    own root, name a distinct absolute non-symlink root, and still hold the
+    exact source bytes, names and mtimes its digest recorded; a missing,
+    malformed, looping or longer-than-RETAINED_PRIOR_CHAIN_LIMIT chain
+    refuses. What this protects is unchanged from the one-link form: a
+    retained row is only ever accepted against a still-present source whose
+    content is proven to be the one that row was ingested from.
+    ``verify_digests=False`` walks and binds the chain without rehashing the
+    sources, for a caller whose admission already hashed them."""
+    roots: list[pathlib.Path] = []
+    seen = {str(pathlib.Path(root).resolve())}
+    current = marker
+    while "retainedPriorSourceRoot" in current or "retainedPriorSourceSha256" in current:
+        prior_text = current.get("retainedPriorSourceRoot")
+        digest = current.get("retainedPriorSourceSha256")
+        if (not isinstance(prior_text, str) or not isinstance(digest, str)
+                or not _HEX64.fullmatch(digest)):
+            raise ValueError("retained prior source provenance is malformed")
+        prior = pathlib.Path(prior_text)
+        if (not prior.is_absolute() or prior.is_symlink() or not prior.is_dir()
+                or str(prior.resolve()) in seen):
+            raise ValueError("retained prior source provenance changed")
+        if len(roots) >= RETAINED_PRIOR_CHAIN_LIMIT:
+            raise ValueError("retained prior source chain is too long")
+        if verify_digests and _source_tree_digest(prior) != digest:
+            raise ValueError("retained prior source bytes changed")
+        seen.add(str(prior.resolve()))
+        roots.append(prior)
+        marker_path = prior / _NORMALIZED_MARKER
+        if marker_path.is_symlink() or not marker_path.is_file():
+            break  # the lineage starts at this root
+        current = _strict_json(marker_path.read_bytes())
+        keys = set(current) if isinstance(current, dict) else None
+        if (keys not in (_MARKER_BASE_KEYS, _MARKER_BASE_KEYS | _MARKER_RETAINED_KEYS)
+                or current.get("schemaVersion") != 1
+                or current.get("root") != prior_text):
+            raise ValueError("retained prior root's marker does not bind it")
+    return roots
 
 
 def _prepared_source_cursor_evidence(root: pathlib.Path) -> dict:
     """Require both derived stores to describe the current source generation."""
-    claude = sorted((root / "claude" / "projects").rglob("*.jsonl"))
-    codex = sorted(root.glob("codex-*/sessions/**/*.jsonl"))
+    # #862 I8g H6: a sustained regime that ran on this root left its own
+    # targets in it; they are no part of the prepared population.
+    harness = _harness_written_sources(root)
+    claude = [path for path in sorted((root / "claude" / "projects").rglob("*.jsonl"))
+              if str(path) not in harness]
+    codex = [path for path in sorted(root.glob("codex-*/sessions/**/*.jsonl"))
+             if str(path) not in harness]
     if not claude or not codex:
         raise ValueError("prepared clone lacks a provider source population")
     expected = {}
@@ -2001,14 +2994,8 @@ def _prepared_source_cursor_evidence(root: pathlib.Path) -> dict:
             entries[str(path)] = path.stat()
         expected[provider] = entries
     marker = _strict_json((root / ".cctally-soak-normalized.json").read_bytes())
-    prior_root_text = marker.get("retainedPriorSourceRoot")
     prior_expected = {}
-    if prior_root_text is not None:
-        prior_root = pathlib.Path(prior_root_text)
-        if (not prior_root.is_absolute() or prior_root.is_symlink() or
-                not prior_root.is_dir() or
-                not isinstance(marker.get("retainedPriorSourceSha256"), str)):
-            raise ValueError("retained prior source provenance changed")
+    for prior_root in _retained_prior_roots(root, marker, verify_digests=False):
         for path in claude:
             old = prior_root / path.relative_to(root)
             if old.is_symlink() or not old.is_file():
@@ -2029,7 +3016,9 @@ def _prepared_source_cursor_evidence(root: pathlib.Path) -> dict:
             columns += ",ingest_complete"
         uri = (root / "data" / db_name).resolve().as_uri() + "?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
-            rows = conn.execute(f"SELECT {columns} FROM {table}").fetchall()
+            rows = [row for row in
+                    conn.execute(f"SELECT {columns} FROM {table}").fetchall()
+                    if row[0] not in harness]
         if len(rows) < len(expected[provider]):
             raise ValueError(f"{table} source population is incomplete")
         seen = set()
@@ -2426,7 +3415,7 @@ def run_soak(args) -> dict:
             "processRssBytes": PROCESS_CEILING_BYTES,
             "rssSlopeBytesPerSecond": RSS_SLOPE_CEILING_BYTES_PER_SECOND,
             "combinedCpuDuty": COMBINED_CPU_DUTY_CEILING,
-            "processCpuPercent": PROCESS_CPU_PERCENT_CEILING,
+            "processCpuPercentP99": PROCESS_CPU_PERCENT_CEILING,
             "apiP95Ms": API_P95_CEILING_MS,
             "threadCount": THREAD_COUNT_CEILING,
             "diskIoOpsPerSecond": DISK_IO_OPS_PER_SECOND_CEILING,
@@ -2627,7 +3616,8 @@ def _evidence_execution(command: list[str], *, cwd: pathlib.Path,
 
 
 _ACTIVE_MEASUREMENT_FIELDS = (
-    "sampleCount", "processCpuPercent", "combinedCpuDuty", "rssBytes",
+    "sampleCount", "processCpuPercent", "processCpuPercentP99",
+    "combinedCpuDuty", "rssBytes",
     "retainedOwnerBytes", "fullBuildP50Ms", "fullBuildP95Ms", "apiP95Ms",
     "publishP95Ms", "conversationPublishP95Ms", "publishMaxMs",
     "conversationPublishMaxMs", "mutationToRenderMs",
@@ -2662,8 +3652,11 @@ def _validate_regime_execution_matrix(probes: dict[str, dict]) -> None:
         _evidence_number(
             metrics, "runtimeObservationCount", 1, integer=True)
         if name in ("claudeActive", "codexActive", "bothActive"):
-            # A null bothActive evidence-only field (#862 Task C) is part of
-            # the signature like any value; this check applies no ceiling.
+            # The signature compares the active regimes' values (a field the
+            # run left null is compared like any value); it applies no
+            # ceiling. Since #862 §9.1 bothActive gates its nine moved fields
+            # in `_validate_external_metrics`, and `sustained` is its own
+            # full-size regime with its own validator, outside this check.
             signature = tuple(metrics.get(field)
                               for field in _ACTIVE_MEASUREMENT_FIELDS)
             if signature in active_signatures:
@@ -2798,8 +3791,27 @@ def _live_regime_dashboard(
 def _record_regime_activity(
     namespace: dict, root: pathlib.Path, provider: str, source: pathlib.Path,
 ) -> bool:
+    """Write the activity ticket the real hook writes (#862 I8d H3).
+
+    `_record_dashboard_activity` (bin/_cctally_record.py) stamps a Codex
+    ticket with the configuration generation of the configured Codex homes;
+    an unstamped ticket makes the frontier escalate every Codex plan to a
+    full ingest (`configuration_generation_changed`), which no real hook
+    causes. The stamp is computed by the same functions, from the same
+    environment the dashboard runs under. A configuration that cannot be
+    read leaves the real hook's ticket unstamped; here it fails the append,
+    because the harness installed those hooks and an unstamped ticket would
+    measure a different workload."""
     frontier = namespace["_load_sibling"]("_lib_ingest_frontier")
-    return bool(frontier.record_activity(root / "data", provider, source))
+    generation = None
+    if provider == "codex":
+        record = namespace["_load_sibling"]("_cctally_record")
+        generation = record.codex_configuration_generation(
+            record._codex_lifecycle_roots())
+        if generation is None:
+            return False
+    return bool(frontier.record_activity(
+        root / "data", provider, source, configuration_generation=generation))
 
 
 _PROVIDER_ENTRY_TABLES = {
@@ -2894,6 +3906,72 @@ def _publication_holds_mutations(
                     else "max_codex_id"] for provider in providers))
 
 
+def _visibility_facts(debug: dict, providers: tuple[str, ...],
+                      counts: dict[str, int], elapsed_ms: float) -> dict:
+    """The facts `_publication_holds_mutations` reads, kept per poll so the
+    validator can recompute the visibility verdict (#862 review F4)."""
+    signature = (debug.get("cache_state") or {}).get("signature") or {}
+    try:
+        published = _published_provider_ids(debug, providers)
+    except RuntimeError:
+        published = None
+    return {"elapsedMs": elapsed_ms, "counts": dict(counts),
+            "finalFullSeq": _final_full_seq(debug),
+            "publishedIds": published,
+            "signatureIds": {provider: signature.get(
+                "max_entry_id" if provider == "claude" else "max_codex_id")
+                for provider in providers}}
+
+
+def _poll_holds_mutations(poll: dict, visibility: dict, initial_tick: int) -> bool:
+    """`_publication_holds_mutations` over one retained poll's facts."""
+    providers = visibility["providers"]
+    before = visibility["before"]
+    initial_ids = visibility["initialIds"]
+    counts = poll.get("counts") or {}
+    published = poll.get("publishedIds") or {}
+    signature = poll.get("signatureIds") or {}
+    final_seq = poll.get("finalFullSeq")
+    return (all(type(counts.get(p)) is int and counts[p] > before[p]
+                for p in providers)
+            and type(final_seq) is int and final_seq > initial_tick
+            and all(type(published.get(p)) is int
+                    and published[p] > initial_ids[p]
+                    and published[p] == signature.get(p) for p in providers))
+
+
+def _recompute_visibility(diagnostics: dict) -> dict:
+    """mutationToRenderMs and the observed events from the retained polls:
+    the first poll whose facts hold every mutation."""
+    visibility = diagnostics["visibility"]
+    for poll in diagnostics["polls"]:
+        if _poll_holds_mutations(poll, visibility, diagnostics["initialTickSeq"]):
+            return {"mutationToRenderMs": float(poll["elapsedMs"]),
+                    **{f"observed{p.title()}Events":
+                       poll["counts"][p] - visibility["before"][p]
+                       for p in visibility["providers"]}}
+    return {"mutationToRenderMs": None}
+
+
+def _owner_estimates(debug: dict) -> dict:
+    """One sampled diagnostic's retained-owner estimates, by owner."""
+    owners = (debug.get("memory") or {}).get("owners") or {}
+    return {name: int((owner or {}).get("estimatedBytes", 0) or 0)
+            for name, owner in owners.items()}
+
+
+def _maintenance_ring_rows(diagnostics) -> list:
+    """Every maintenance-ring row the sampled diagnostics showed, once per
+    (seq, phase), in sequence order: the arm's retained ring evidence."""
+    rows = {}
+    for diagnostic in diagnostics or ():
+        for row in ((diagnostic or {}).get("tick") or {}).get("maintenance") or ():
+            if isinstance(row, dict):
+                rows.setdefault((row.get("seq"), row.get("phase")), row)
+    return [rows[key] for key in sorted(rows, key=lambda k: (
+        k[0] if type(k[0]) is int else -1, str(k[1])))]
+
+
 def _await_published_mutations(
     port: int, providers: tuple[str, ...], before: dict[str, int],
     initial_tick: int, initial_ids: dict[str, int], started: float, name: str,
@@ -2947,15 +4025,19 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
         "claudeActive": ("claude",), "codexActive": ("codex",),
         "bothActive": ("claude", "codex"),
     }[name]
-    # Full-size bothActive gates visibility and memory only (operator
-    # decision, #857; the moved limits are #862 Task C's). A full-size
-    # activity tick takes about 7 s and the duty cap stretches the cadence
-    # past 12 s, so it neither abandons at the freshness ceiling nor
-    # restimulates for cadence samples: a batch appended near the deadline
-    # could not render in time and would read as a missed event.
+    # Full-size bothActive keeps its #857 sampling: it neither abandons at
+    # the freshness ceiling nor restimulates for cadence samples, so a batch
+    # appended near the deadline is never misread as a missed event. Since
+    # #862 Task C its nine moved fields are gated at their original ceilings
+    # (BOTH_ACTIVE_GATED_FIELDS); a field this sampling leaves unmeasured is
+    # recorded as null, and the validator fails a null.
     narrowed = name == "bothActive"
     with _live_regime_dashboard(root, binary, env, sync_interval) as live:
         _await_warm_publication(live.port, name)
+        # #862 Task B (I8l option 1): the lag the arm starts with, recorded;
+        # beyond one in-flight batch the arm is refused before it appends.
+        attribution_lag = _admit_claude_attribution_lag(
+            binary.parent.parent, env, name)
         initial, _latency = _live_debug(live.port)
         initial_tick = int((initial.get("tick") or {}).get("tick_seq", 0))
         initial_conversation = max((int(row.get("started_ns") or 0)
@@ -2963,6 +4045,7 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
             default=0)
         before = _debug_entry_counts(initial, providers)
         initial_ids = _published_provider_ids(initial, providers)
+        arm_started_ns = time.monotonic_ns()
         started = time.perf_counter()
         appended = dict.fromkeys(providers, 0)
         for provider in providers:
@@ -2979,19 +4062,35 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
         samples = []
         diagnostics = []
         api_latencies = []
+        # #857 review-F4: every poll is retained with its sequence number,
+        # so the validator recomputes API p95 from the whole population and
+        # checks its completeness separately from its percentile.
+        polls = []
+        tracker = _ProcessTreeTracker(live.proc.pid)
+        high_water = {"start": _allocation_high_water(live.proc.pid)}
         main_records: dict[int, dict] = {}
         conversation_records: dict[int, dict] = {}
         last_stimulated_seq = initial_tick
         next_process_sample = 0.0
         while time.monotonic() < deadline:
             debug, api_latency = _live_debug(live.port)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            candidate = _debug_entry_counts(debug, providers)
+            # #862 §9.1 (review F4): each poll keeps the facts the visibility
+            # verdict is computed from, so the validator recomputes
+            # mutationToRenderMs and the observed events from the series.
+            polls.append({"seq": observations, "latencyMs": api_latency,
+                          **_visibility_facts(debug, providers, candidate,
+                                              elapsed_ms)})
             observations += 1
             api_latencies.append(api_latency)
             now = time.monotonic()
             if now >= next_process_sample:
                 diagnostics.append(debug)
-                samples.append({**_process_sample(live.proc.pid),
-                                "apiLatencyMs": api_latency})
+                samples.append({**_process_sample(live.proc.pid, tracker),
+                                "apiLatencyMs": api_latency,
+                                "pollSeq": observations - 1,
+                                "ownerEstimatedBytes": _owner_estimates(debug)})
                 next_process_sample = now + min(1.0, max(0.25, sync_interval / 5))
             tick = debug.get("tick") or {}
             for row in tick.get("records") or []:
@@ -3002,7 +4101,6 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
                 started_ns = row.get("started_ns")
                 if type(started_ns) is int and started_ns > initial_conversation:
                     conversation_records[started_ns] = row
-            candidate = _debug_entry_counts(debug, providers)
             # Credit the first final full publication that holds the
             # mutation. The count rises during a tick's ingest, before that
             # tick publishes, so one poll can first see both.
@@ -3011,7 +4109,7 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
             if latency is None and _publication_holds_mutations(
                     debug, providers, candidate, before, initial_tick,
                     initial_ids):
-                latency = (time.perf_counter() - started) * 1000
+                latency = elapsed_ms
                 after = candidate
             if (not narrowed and latency is None
                     and (time.perf_counter() - started) * 1000 > (
@@ -3059,7 +4157,8 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
                         for row in conversation_records.values()
                         if _finite_positive_series([row.get("period_ns")])]
         if narrowed:
-            # sampleCount stays gated; the build and cadence series do not.
+            # sampleCount is required here; a build or cadence series the
+            # sampling leaves short is a null the validator then fails.
             if len(samples) < 4:
                 raise RuntimeError(f"{name} live dashboard process samples are incomplete")
         elif (len(samples) < 4 or len(full) < 2 or len(publish) < 4
@@ -3076,12 +4175,16 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
             raise RuntimeError(f"{name} live dashboard CPU duty is unmeasured")
         builds = [float(row["duration_ns"]) / 1_000_000 for row in full]
         # The single-provider regimes raised above unless every series is
-        # measured; only bothActive's evidence-only fields can be null here.
+        # measured; a bothActive field its sampling left unmeasured is null
+        # here, and its validator fails that null (BOTH_ACTIVE_GATED_FIELDS).
         metrics = {
             "sampleCount": len(samples),
             "processCpuPercent": max(row["cpuPercent"] for row in samples),
+            "processCpuPercentP99": nearest_rank_p99(
+                row["cpuPercent"] for row in samples),
             "combinedCpuDuty": combined_duty,
             "rssBytes": max(row["rssBytes"] for row in samples),
+            "treeRssBytes": max(row["treeRssBytes"] for row in samples),
             "retainedOwnerBytes": sum(int(owner.get("estimatedBytes", 0))
                                       for owner in owners.values()),
             # One build is measurable: without restimulation a full-size run
@@ -3095,21 +4198,1853 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
             "conversationPublishMaxMs": max(conversation, default=None),
             "mutationToRenderMs": latency,
             "liveDiagnostics": {"samples": samples,
+                                "processCpu": _process_cpu_summary(samples),
+                                "polls": polls,
+                                "pollCount": observations,
+                                "initialTickSeq": initial_tick,
+                                "visibility": {
+                                    "providers": list(providers),
+                                    "before": before,
+                                    "initialIds": initial_ids},
                                 "mainRecords": list(main_records.values()),
                                 "conversationRecords": list(conversation_records.values()),
-                                "owners": owners},
+                                "maintenanceRing": _maintenance_ring_rows(diagnostics),
+                                # Codex Q1: recorded, never avoided.
+                                "certificateExpiry": _certificate_expiry_record(
+                                    (initial.get("tick") or {}).get(
+                                        "conversation_sync"),
+                                    list(conversation_records.values()),
+                                    arm_started_ns,
+                                    _frontier_expiry_from_checkout(
+                                        binary.parent.parent)),
+                                "claudeAttributionLagAtStart": attribution_lag,
+                                "owners": owners,
+                                "rssLabel": TREE_RSS_LABEL,
+                                "childLifecycle": tracker.log(),
+                                "allocationHighWater": {
+                                    **high_water,
+                                    "end": _allocation_high_water(live.proc.pid)}},
         }
+        metrics["retentionRingProblems"] = _arm_retention_ring_problems(
+            metrics["liveDiagnostics"]["maintenanceRing"])
     for provider in providers:
         metrics[f"observed{provider.title()}Events"] = after[provider] - before[provider]
     if narrowed:
         for provider in providers:
             metrics[f"appended{provider.title()}Events"] = appended[provider]
-        metrics["ungatedFields"] = list(BOTH_ACTIVE_UNGATED_FIELDS)
+        metrics["gatedFields"] = list(BOTH_ACTIVE_GATED_FIELDS)
     metrics["runtimeObservationCount"] = (
         len(samples) + observations +
         sum(after[provider] - before[provider] for provider in providers)
     )
     return metrics
+
+
+# ── #862 §9.1 R22: the sustained regime ───────────────────────────────────
+#
+# Beside the unchanged `bothActive`: one Claude and one Codex append every
+# 5 s for at least ten minutes, each paired with uniquely renderable
+# conversation content in the same append. A real browser reports what it
+# displays; a read-only connection to the run's conversation store brackets
+# every durable conversation commit by polling every 250 ms. Every stimulus
+# is accounted for: applied, coalesced into a named later publication, or
+# missing (a failure).
+
+SUSTAINED_MIN_SECONDS = 600.0
+SUSTAINED_MAX_SECONDS = 30 * 60.0
+SUSTAINED_INTERVAL_SECONDS = 5.0
+SUSTAINED_MIN_EVENTS = 100
+SUSTAINED_MIN_CHANGED_INTERVALS = 100
+SUSTAINED_EVENT_LATENCY_CEILING_MS = 10_000.0
+SUSTAINED_COMMIT_GAP_CEILING_MS = 15_000.0
+SUSTAINED_COMMIT_P95_CEILING_MS = 10_000.0
+SUSTAINED_POLL_SECONDS = 0.25
+#: A delayed append (a slow write or a stalled loop) is evidence, not a
+#: cadence: each spacing must stay within this of the 5 s interval.
+SUSTAINED_APPEND_SLACK_SECONDS = 1.0
+#: Time after the window for the last stimuli to apply and commit.
+SUSTAINED_DRAIN_SECONDS = 30.0
+SUSTAINED_TOKEN_PATTERN = r"r22x[0-9a-f]{20}"
+#: Each event's cost must move the displayed two-decimal value by itself.
+SUSTAINED_MIN_UNIT_USD = 0.02
+_SUSTAINED_CLAUDE_MODEL = "claude-sonnet-4-5-20250929"
+_SUSTAINED_CLAUDE_USAGE = {"input_tokens": 10_000, "output_tokens": 2_000}
+_SUSTAINED_CODEX_MODEL = "gpt-5"
+_SUSTAINED_CODEX_USAGE = {"input_tokens": 16_000, "output_tokens": 2_000}
+_COST_RE = re.compile(r"^\$([0-9][0-9,]*\.[0-9]{2})$")
+
+
+def _sustained_unit_costs(pricing: dict, codex_pricing: dict) -> dict:
+    """Per-event USD from the candidate's own pricing tables (the data, not
+    a builder): no cache tokens, so the arithmetic is one line each."""
+    claude = pricing[_SUSTAINED_CLAUDE_MODEL]
+    codex = codex_pricing[_SUSTAINED_CODEX_MODEL]
+    units = {
+        "claude": (_SUSTAINED_CLAUDE_USAGE["input_tokens"] * claude["input_cost_per_token"]
+                   + _SUSTAINED_CLAUDE_USAGE["output_tokens"] * claude["output_cost_per_token"]),
+        "codex": (_SUSTAINED_CODEX_USAGE["input_tokens"] * codex["input_cost_per_token"]
+                  + _SUSTAINED_CODEX_USAGE["output_tokens"] * codex["output_cost_per_token"]),
+    }
+    for provider, unit in units.items():
+        if not unit >= SUSTAINED_MIN_UNIT_USD:
+            raise ValueError(f"{provider} event cost {unit} cannot move a displayed cent")
+    return units
+
+
+def _parse_cost_text(value) -> "float | None":
+    match = _COST_RE.match(str(value or "").strip())
+    return None if match is None else float(match.group(1).replace(",", ""))
+
+
+#: #862 I8g H6: the sources the harness itself wrote into a prepared root
+#: (the sustained regime's targets), recorded before they are created, so a
+#: later `--reuse-prepared-root` regime can set aside exactly those files.
+HARNESS_SOURCES_LEDGER = ".cctally-soak-harness-sources.json"
+_HARNESS_SOURCE_NAMES = (
+    ("claude", re.compile(r"r22-[0-9a-f]{12}\.jsonl")),
+    # #862 Task B (I8l option 1): cold preparation's one Claude append that
+    # lets the owner settle the attribution replay cursor.
+    ("claude", re.compile(r"prep-attribution-[0-9a-f]{12}\.jsonl")),
+    ("codex", re.compile(
+        r"rollout-r22-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+        r"[0-9a-f]{12}\.jsonl")),
+)
+
+
+def _read_harness_sources(root: pathlib.Path) -> list[str]:
+    path = root / HARNESS_SOURCES_LEDGER
+    if not path.exists():
+        return []
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("the harness source ledger is not a regular file")
+    ledger = _strict_json(path.read_bytes())
+    paths = ledger.get("paths") if isinstance(ledger, dict) else None
+    if (ledger.get("schemaVersion") != 1 or not isinstance(paths, list)
+            or not all(isinstance(item, str) for item in paths)):
+        raise ValueError("the harness source ledger is malformed")
+    return paths
+
+
+def _record_harness_sources(root: pathlib.Path, paths) -> None:
+    recorded = _read_harness_sources(root)
+    recorded.extend(str(path) for path in paths if str(path) not in recorded)
+    ledger = root / HARNESS_SOURCES_LEDGER
+    temporary = ledger.with_name(ledger.name + ".tmp")
+    with temporary.open("wb") as handle:
+        handle.write((json.dumps({"schemaVersion": 1, "paths": recorded},
+                                 indent=2, sort_keys=True) + "\n").encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, ledger)
+
+
+def _harness_written_sources(root: pathlib.Path) -> set[str]:
+    """The recorded harness sources admission sets aside: each must still be
+    a regular file under its provider's source tree in ``root`` with the
+    harness's own name. Anything else stays in the prepared population and
+    meets every check there."""
+    resolved = root.resolve()
+    trees = {"claude": [resolved / "claude" / "projects"],
+             "codex": [tree.resolve() for tree in root.glob("codex-*/sessions")]}
+    exempt = set()
+    for item in _read_harness_sources(root):
+        path = pathlib.Path(item)
+        if path.is_symlink() or not path.is_file():
+            continue
+        for provider, grammar in _HARNESS_SOURCE_NAMES:
+            if grammar.fullmatch(path.name) and any(
+                    path.parent.resolve().is_relative_to(tree)
+                    for tree in trees[provider]):
+                exempt.add(item)
+    return exempt
+
+
+class _SustainedTargets:
+    """A new Claude session file and a new Codex rollout, written only by
+    the harness, so the browser's rows and the poller's rows are its own."""
+
+    def __init__(self, root: pathlib.Path, run_id: str):
+        self.run_id = run_id
+        projects = sorted(path for path in (root / "claude" / "projects").iterdir()
+                          if path.is_dir())
+        if not projects:
+            raise RuntimeError("the fixture has no Claude project directory")
+        self.claude_session = f"r22-{run_id}"
+        self.claude_path = projects[0] / f"{self.claude_session}.jsonl"
+        rollouts = sorted(root.glob("codex-*/sessions/**/*.jsonl"))
+        if not rollouts:
+            raise RuntimeError("the fixture has no Codex rollout")
+        # #862 I8d H1: a production corpus starts with legacy rollouts
+        # (a bare `{id, timestamp, instructions, git}` header, 2025-08), so
+        # the template is the first rollout in path order whose first record
+        # is a current `session_meta`: deterministic, and the format the
+        # live Codex writes today.
+        template = first = None
+        for candidate in rollouts:
+            with candidate.open("rb") as handle:
+                line = handle.readline()
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("type") == "session_meta":
+                template, first = candidate, record
+                break
+        if template is None:
+            raise RuntimeError("the fixture has no Codex rollout that starts "
+                               "with session_meta")
+        payload = dict(first.get("payload") or {})
+        self.codex_session = "-".join(secrets.token_hex(n) for n in (4, 2, 2, 2, 6))
+        for key in ("id", "session_id"):
+            if key in payload:
+                payload[key] = self.codex_session
+        payload.setdefault("id", self.codex_session)
+        now = _utc_now()
+        self.codex_path = template.with_name(f"rollout-r22-{self.codex_session}.jsonl")
+        meta = {**first, "timestamp": now, "payload": payload}
+        context = {"timestamp": now, "type": "turn_context",
+                   "payload": {"model": _SUSTAINED_CODEX_MODEL}}
+        for path in (self.claude_path, self.codex_path):
+            if path.exists():
+                raise RuntimeError(f"sustained target already exists: {path}")
+        _record_harness_sources(root, (self.claude_path, self.codex_path))
+        self.claude_path.write_text("")
+        self.codex_path.write_text(
+            json.dumps(meta, separators=(",", ":")) + "\n"
+            + json.dumps(context, separators=(",", ":")) + "\n")
+        self.codex_total = 0
+
+    def append(self, provider: str, token: str) -> pathlib.Path:
+        """One append: the conversation content and the accounting record in
+        a single write."""
+        now = _utc_now()
+        if provider == "claude":
+            rows = [
+                {"type": "user", "uuid": f"{token}-u", "parentUuid": None,
+                 "sessionId": self.claude_session, "timestamp": now,
+                 "cwd": "/bench/dashboard-soak/r22", "gitBranch": "main",
+                 "message": {"role": "user", "content": token}},
+                {"type": "assistant", "uuid": f"{token}-a",
+                 "parentUuid": f"{token}-u", "sessionId": self.claude_session,
+                 "timestamp": now, "cwd": "/bench/dashboard-soak/r22",
+                 "gitBranch": "main", "requestId": f"request-{token}",
+                 "message": {"id": f"message-{token}", "role": "assistant",
+                             "model": _SUSTAINED_CLAUDE_MODEL,
+                             "content": [{"type": "text", "text": f"ack {token}"}],
+                             "usage": {**_SUSTAINED_CLAUDE_USAGE,
+                                       "cache_read_input_tokens": 0,
+                                       "cache_creation_input_tokens": 0}}},
+            ]
+            path = self.claude_path
+        elif provider == "codex":
+            usage = _SUSTAINED_CODEX_USAGE
+            total = usage["input_tokens"] + usage["output_tokens"]
+            self.codex_total += total
+            rows = [
+                {"timestamp": now, "type": "event_msg",
+                 "payload": {"type": "agent_message", "message": token}},
+                {"timestamp": now, "type": "event_msg",
+                 "payload": {"type": "token_count", "info": {
+                     "last_token_usage": {
+                         "input_tokens": usage["input_tokens"],
+                         "cached_input_tokens": 0,
+                         "output_tokens": usage["output_tokens"],
+                         "reasoning_output_tokens": 0, "total_tokens": total},
+                     "total_token_usage": {"total_tokens": self.codex_total}}}},
+            ]
+            path = self.codex_path
+        else:
+            raise ValueError(f"unknown provider {provider}")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(row, separators=(",", ":")) + "\n"
+                                 for row in rows))
+        return path
+
+
+class _ConversationCommitPoller(threading.Thread):
+    """A read-only connection to the run's own conversation store that
+    polls every 250 ms for the stimulus tokens in the harness's two files.
+    A token's commit lies after the last poll without it and at or before
+    the first poll with it. No product change: it reads committed rows."""
+
+    def __init__(self, db: pathlib.Path, claude_path: pathlib.Path,
+                 codex_path: pathlib.Path, *, interval=SUSTAINED_POLL_SECONDS,
+                 claude_messages: bool = False):
+        super().__init__(daemon=True)
+        self.db, self.interval = db, interval
+        self.claude_path, self.codex_path = str(claude_path), str(codex_path)
+        self.polls: list = []          # [{"t": ms, "tokens": [new tokens]}]
+        #: #1154 (the early-viewer diagnostic only): each committed Claude
+        #: message UUID of the harness's file, with the first poll (ms) that
+        #: held it, so the diagnostic expects messages, not only tokens.
+        self.read_claude_messages = claude_messages
+        self.claude_messages: dict = {}
+        self.codex_conversation: "str | None" = None
+        #: Set once the run's Claude conversation has a durable row, so the
+        #: observer opens its viewer on an existing conversation, as the
+        #: Codex viewer opens on a known key.
+        self.claude_committed = False
+        self.errors: list = []
+        self._stop = threading.Event()
+        self._seen: set = set()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        uri = f"file:{urllib.parse.quote(str(self.db))}?mode=ro"
+        pattern = re.compile(SUSTAINED_TOKEN_PATTERN)
+        conn = None
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                if conn is None:
+                    conn = sqlite3.connect(uri, uri=True, timeout=0.2)
+                texts = [row[0] or "" for row in conn.execute(
+                    "SELECT text FROM conversation_messages WHERE source_path = ?",
+                    (self.claude_path,))]
+                codex = conn.execute(
+                    "SELECT conversation_key, text FROM codex_conversation_messages "
+                    "WHERE source_path = ?", (self.codex_path,)).fetchall()
+                texts += [row[1] or "" for row in codex]
+                if codex and self.codex_conversation is None:
+                    self.codex_conversation = codex[0][0]
+                if pattern.search("".join(texts[:len(texts) - len(codex)])):
+                    self.claude_committed = True
+                if self.read_claude_messages:
+                    seen_at = time.time() * 1000
+                    for (uuid,) in conn.execute(
+                            "SELECT uuid FROM conversation_messages "
+                            "WHERE source_path = ? AND uuid IS NOT NULL",
+                            (self.claude_path,)):
+                        self.claude_messages.setdefault(uuid, seen_at)
+                found = set()
+                for text in texts:
+                    found.update(pattern.findall(text))
+                new = sorted(found - self._seen)
+                self._seen |= found
+                self.polls.append({"t": time.time() * 1000, "tokens": new})
+            except sqlite3.Error as exc:
+                self.errors.append({"t": time.time() * 1000, "error": str(exc)[:200]})
+                if conn is not None:
+                    conn.close()
+                    conn = None
+            self._stop.wait(max(0.0, self.interval - (time.monotonic() - started)))
+        if conn is not None:
+            conn.close()
+
+
+#: The two accounting pages observe one publication a few hundred
+#: milliseconds apart; changes closer than this are one publication.
+SUSTAINED_SAME_PUBLICATION_MS = 1000.0
+
+
+def _value_change_times(series) -> list:
+    """The instants a provider's displayed stimulus count changed."""
+    times, previous = [], 0
+    for at, index in series:
+        if index != previous and index > 0:
+            times.append(at)
+        previous = index
+    return times
+
+
+def _changed_publication_intervals(change_times) -> list:
+    """Intervals between consecutive changed-data publications, merging the
+    providers' observations of one publication."""
+    merged = []
+    for at in sorted(change_times):
+        if not merged or at - merged[-1] > SUSTAINED_SAME_PUBLICATION_MS:
+            merged.append(at)
+    return [b - a for a, b in zip(merged, merged[1:])]
+
+
+def _live_changed_interval_count(events: list, units: dict) -> int:
+    changes = []
+    for kind, provider in (("claudeCost", "claude"), ("codexCost", "codex")):
+        series = []
+        for event in list(events):
+            if event.get("kind") == kind:
+                value = _parse_cost_text(event.get("value"))
+                if value is not None:
+                    series.append((float(event["t"]), round(value / units[provider])))
+        changes += _value_change_times(sorted(series))
+    return len(_changed_publication_intervals(changes))
+
+
+def _sustained_analysis(raw: dict) -> dict:
+    """Account for every stimulus from the raw series alone: the stimuli,
+    the browser's observations and the store's poll log. Pure."""
+    stimuli = raw["stimuli"]
+    events = raw["browserEvents"]
+    polls = raw["commitPolls"]
+    units = raw["unitCostUsd"]
+    window_start, window_end = raw["windowStartMs"], raw["windowEndMs"]
+    problems: list = []
+    by_provider = {"claude": [], "codex": []}
+    for stimulus in stimuli:
+        by_provider[stimulus["provider"]].append(stimulus)
+    # Accounting: each displayed value is the cumulative count of applied
+    # events times the unit cost, so it names the newest event it holds.
+    applied = {"claude": [], "codex": []}
+    codex_keys = set()
+    for event in events:
+        kind = event.get("kind")
+        if kind not in ("claudeCost", "codexCost"):
+            continue
+        provider = "claude" if kind == "claudeCost" else "codex"
+        value = _parse_cost_text(event.get("value"))
+        if value is None:
+            continue
+        if provider == "codex":
+            codex_keys.add(event.get("key"))
+        index = round(value / units[provider])
+        if abs(value - index * units[provider]) > 0.0051 + 1e-9:
+            problems.append(f"{provider} displayed {event.get('value')} is not a "
+                            "whole number of stimuli")
+            continue
+        applied[provider].append((float(event["t"]), index))
+    if len({key for key in codex_keys if key is not None}) > 1:
+        problems.append("the harness's Codex session row changed identity")
+    if any(event.get("kind") == "codexAmbiguous" for event in events):
+        problems.append("more than one new Codex session row appeared")
+    events_out = []
+    latencies = []
+    changes = []
+    for provider in ("claude", "codex"):
+        series = sorted(applied[provider])
+        if any(b[1] < a[1] for a, b in zip(series, series[1:])):
+            problems.append(f"{provider} displayed value went backwards")
+        changes += _value_change_times(series)
+        for stimulus in sorted(by_provider[provider], key=lambda s: s["index"]):
+            hit = next(((t, index) for t, index in series
+                        if index >= stimulus["index"]), None)
+            if hit is None:
+                outcome, latency, at = "missing", None, None
+                problems.append(f"{provider} stimulus {stimulus['index']} was never applied")
+            else:
+                at, index = hit
+                outcome = "applied" if index == stimulus["index"] else "coalesced"
+                latency = at - stimulus["appendedAtMs"]
+                if latency < 0:
+                    problems.append(f"{provider} stimulus {stimulus['index']} "
+                                    "displayed before it was appended")
+                latencies.append(latency)
+            events_out.append({
+                "provider": provider, "index": stimulus["index"],
+                "surface": "accounting", "outcome": outcome,
+                "publication": None if at is None else {"atMs": at, "holdsIndex": hit[1]},
+                "latencyMs": latency})
+    # The conversation viewers: each token's first display.
+    first_seen = {}
+    for event in sorted(events, key=lambda e: e.get("t", 0)):
+        if event.get("kind") in ("claudeTokens", "codexTokens"):
+            for token in event.get("tokens") or ():
+                first_seen.setdefault(token, float(event["t"]))
+    for stimulus in stimuli:
+        seen = first_seen.get(stimulus["token"])
+        latency = None if seen is None else seen - stimulus["appendedAtMs"]
+        if latency is None:
+            problems.append(f"{stimulus['provider']} conversation stimulus "
+                            f"{stimulus['index']} was never displayed")
+        else:
+            latencies.append(latency)
+        events_out.append({
+            "provider": stimulus["provider"], "index": stimulus["index"],
+            "surface": "conversation", "outcome": "missing" if seen is None else "applied",
+            "latencyMs": latency})
+    # Durable commits: the bracket of each token.
+    brackets = {}
+    previous = None
+    for poll in polls:
+        for token in poll.get("tokens") or ():
+            brackets.setdefault(token, (previous, float(poll["t"])))
+        previous = float(poll["t"])
+    # Each provider's commits are gated on their own (review F3): merging
+    # both providers' brackets halves every interval and hides a stall in
+    # one provider while the other keeps committing.
+    commits: dict = {"claude": {}, "codex": {}}
+    for stimulus in stimuli:
+        bracket = brackets.get(stimulus["token"])
+        if bracket is None or bracket[0] is None:
+            problems.append(f"{stimulus['provider']} conversation stimulus "
+                            f"{stimulus['index']} has no committed publication")
+            continue
+        commits[stimulus["provider"]].setdefault(bracket, []).append(
+            stimulus["token"])
+    per_provider = {}
+    for provider in ("claude", "codex"):
+        ordered = sorted(commits[provider])
+        gaps = []
+        if ordered:
+            gaps.append(ordered[0][1] - window_start)
+            intervals = [b[1] - a[0] for a, b in zip(ordered, ordered[1:])]
+            gaps += intervals
+            gaps.append(window_end - ordered[-1][0])
+        else:
+            intervals = []
+            problems.append(f"no {provider} conversation commit was observed")
+        if any(gap > SUSTAINED_COMMIT_GAP_CEILING_MS for gap in gaps):
+            problems.append(f"a {provider} conversation commit gap "
+                            f"{max(gaps):.0f} ms exceeds "
+                            f"{SUSTAINED_COMMIT_GAP_CEILING_MS:.0f} ms")
+        commit_p95 = percentile(intervals, 0.95) if intervals else None
+        if commit_p95 is None or commit_p95 > SUSTAINED_COMMIT_P95_CEILING_MS:
+            problems.append(f"{provider} conversation commit interval p95 is "
+                            "unmeasured or over "
+                            f"{SUSTAINED_COMMIT_P95_CEILING_MS:.0f} ms")
+        per_provider[provider] = {
+            "commitCount": len(ordered), "commitGapsMs": gaps,
+            "maxCommitGapMs": max(gaps) if gaps else None,
+            "commitIntervalP95Ms": commit_p95}
+    changed_intervals = _changed_publication_intervals(changes)
+    if latencies and max(latencies) > SUSTAINED_EVENT_LATENCY_CEILING_MS:
+        problems.append(f"maximum per-event applied latency {max(latencies):.0f} ms "
+                        f"exceeds {SUSTAINED_EVENT_LATENCY_CEILING_MS:.0f} ms")
+    if len(changed_intervals) < SUSTAINED_MIN_CHANGED_INTERVALS:
+        problems.append(f"{len(changed_intervals)} changed-data final intervals, "
+                        f"fewer than {SUSTAINED_MIN_CHANGED_INTERVALS}")
+    return {
+        "events": events_out,
+        "maxEventLatencyMs": max(latencies) if latencies else None,
+        "p95EventLatencyMs": percentile(latencies, 0.95) if latencies else None,
+        "changedIntervalCount": len(changed_intervals),
+        "commits": per_provider,
+        "maxCommitGapMs": max((entry["maxCommitGapMs"] for entry in
+                               per_provider.values()
+                               if entry["maxCommitGapMs"] is not None),
+                              default=None),
+        "coalescedCount": sum(e["outcome"] == "coalesced" for e in events_out),
+        "missingCount": sum(e["outcome"] == "missing" for e in events_out),
+        "problems": problems,
+    }
+
+
+def _sustained_problems(metrics: dict, *, gate: bool = True) -> "list[str]":
+    """Validate the sustained receipt from its raw series: the window and
+    the stimulus cadence, every stimulus accounted for, the commit gaps, and
+    the nine fields recomputed over the sustained series and, unless
+    ``gate`` is false, compared with their full-size ceilings. A protocol
+    proof on the small fixture passes ``gate=False``: the ceilings are
+    full-size product limits, which it reports apart (`_sustained_gate_problems`)
+    rather than letting them decide whether the protocol works."""
+    raw = metrics.get("raw")
+    if not isinstance(raw, dict):
+        return ["the sustained raw series is missing"]
+    problems = []
+    stimuli = raw.get("stimuli") or []
+    window = (float(raw.get("windowEndMs") or 0) - float(raw.get("windowStartMs") or 0)) / 1000
+    if window < SUSTAINED_MIN_SECONDS:
+        problems.append(f"the stimulus window {window:.0f} s is shorter than "
+                        f"{SUSTAINED_MIN_SECONDS:.0f} s")
+    for provider in ("claude", "codex"):
+        own = sorted((s for s in stimuli if s.get("provider") == provider),
+                     key=lambda s: s["index"])
+        if [s["index"] for s in own] != list(range(1, len(own) + 1)):
+            problems.append(f"{provider} stimulus sequence is incomplete")
+        if len(own) < SUSTAINED_MIN_EVENTS:
+            problems.append(f"{len(own)} {provider} stimuli, fewer than "
+                            f"{SUSTAINED_MIN_EVENTS}")
+        spacing = [(b["appendedAtMs"] - a["appendedAtMs"]) / 1000
+                   for a, b in zip(own, own[1:])]
+        if any(abs(gap - SUSTAINED_INTERVAL_SECONDS) > SUSTAINED_APPEND_SLACK_SECONDS
+               for gap in spacing):
+            problems.append(f"{provider} appends drifted from the 5 s cadence")
+    tokens = [s.get("token") for s in stimuli]
+    if len(set(tokens)) != len(tokens):
+        problems.append("stimulus tokens are not unique")
+    try:
+        analysis = _sustained_analysis(raw)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        return problems + [f"the sustained series cannot be analysed: {exc}"]
+    problems += analysis["problems"]
+    for field in BOTH_ACTIVE_GATED_FIELDS:
+        if not _finite_nonnegative(metrics.get(field)):
+            problems.append(f"sustained {field} is unmeasured")
+    if gate:
+        problems += _sustained_gate_problems(metrics)
+    if not (_finite_nonnegative(metrics.get("mutationToRenderMs"))
+            and analysis["maxEventLatencyMs"] is not None
+            and math.isclose(float(metrics["mutationToRenderMs"]),
+                             analysis["maxEventLatencyMs"], abs_tol=1e-6)):
+        problems.append("sustained mutationToRenderMs is not the maximum "
+                        "per-event applied latency")
+    problems += _live_series_problems(metrics)
+    problems += _ring_evidence_problems(
+        (metrics.get("liveDiagnostics") or {}).get("maintenanceRing"),
+        metrics.get("retentionRingProblems"))
+    return problems
+
+
+def _sustained_gate_problems(metrics: dict) -> "list[str]":
+    """The nine fields against their full-size ceilings."""
+    return [f"sustained {field} {float(metrics[field]):.3f} exceeds {limit}"
+            for field, limit in BOTH_ACTIVE_GATED_FIELDS.items()
+            if _finite_nonnegative(metrics.get(field))
+            and float(metrics[field]) > limit]
+
+
+def _sustained_observer_env(env: dict) -> dict:
+    """The browser observer's environment (#862 I8d H2).
+
+    The observer runs under the regime's environment, whose HOME is the
+    probe's home, so Playwright's default lookup (``$HOME``'s browser cache)
+    finds no Chromium there. The browser is resolved independently of that
+    HOME: an explicit ``PLAYWRIGHT_BROWSERS_PATH`` in the regime env or in the
+    environment the harness was invoked with wins, otherwise Playwright's
+    per-platform default under the invoking user's real home (the password
+    database, never ``$HOME``)."""
+    observer = dict(env)
+    chosen = env.get("PLAYWRIGHT_BROWSERS_PATH") or _INVOKING_ENV.get(
+        "PLAYWRIGHT_BROWSERS_PATH")
+    if not chosen:
+        home = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+        chosen = str(home / ("Library/Caches" if sys.platform == "darwin"
+                             else ".cache") / "ms-playwright")
+    observer["PLAYWRIGHT_BROWSERS_PATH"] = chosen
+    return observer
+
+
+def _measure_sustained_regime(root: pathlib.Path, binary: pathlib.Path,
+                              env: dict, namespace: dict, sync_interval: float,
+                              *, seconds: float = SUSTAINED_MIN_SECONDS,
+                              browser: bool = True,
+                              stop_early_seconds: "float | None" = None,
+                              early_claude_viewer: bool = False,
+                              diagnostic: bool = False,
+                              shots_dir: "pathlib.Path | None" = None) -> dict:
+    """Run the sustained regime on ``root``. The window runs at least
+    ``seconds`` and extends (to SUSTAINED_MAX_SECONDS) until each provider
+    has its 100 events. ``stop_early_seconds`` is the deliberately
+    unfinished control: the observers stop that long into the window, while
+    the stimuli continue, so the final stimuli go unaccounted.
+    ``early_claude_viewer`` and ``diagnostic`` serve the early-open
+    reproduction only (`run_early_viewer_diagnostic`): the Claude viewer
+    opens before its transcript exists, and the window ends at ``seconds``
+    whatever the event counts. The gated regime never sets either. With
+    ``diagnostic`` (#1154 §6.5) the observer runs its gated per-viewport
+    mode: the appender and the measurement clock start only once both early
+    Claude viewers show their absent shell, the first append comes one
+    interval after that release, and after the drain the observer walks
+    every viewer and captures references into ``shots_dir``."""
+    run_id = secrets.token_hex(6)
+    targets = _SustainedTargets(root, run_id)
+    pricing = namespace["_load_sibling"]("_lib_pricing")
+    units = _sustained_unit_costs(pricing.CLAUDE_MODEL_PRICING,
+                                  pricing.CODEX_MODEL_PRICING)
+    stimuli, browser_events, observer_errors = [], [], []
+    with _live_regime_dashboard(root, binary, env, sync_interval) as live:
+        _await_warm_publication(live.port, "sustained")
+        attribution_lag = _admit_claude_attribution_lag(
+            binary.parent.parent, env, "sustained")
+        initial, _latency = _live_debug(live.port)
+        initial_tick = int((initial.get("tick") or {}).get("tick_seq", 0))
+        initial_conversation = max((int(row.get("started_ns") or 0)
+            for row in (initial.get("tick") or {}).get("conversation_sync") or []),
+            default=0)
+        poller = _ConversationCommitPoller(
+            root / "data" / "conversations.db", targets.claude_path,
+            targets.codex_path,
+            **({"claude_messages": True} if diagnostic else {}))
+        observer = None
+        reader = None
+        observer_log_path = root / f"sustained-browser-{run_id}.log"
+        observer_log = observer_log_path.open("w", encoding="utf-8")
+        if browser:
+            observer_env = _sustained_observer_env(dict(os.environ))
+            if diagnostic and shots_dir is not None:
+                observer_env[EARLY_VIEWER_SHOTS_ENV] = str(shots_dir)
+            observer = subprocess.Popen(
+                ["node", str(REPO / "bench" / "dashboard-soak-browser.mjs"),
+                 f"http://127.0.0.1:{live.port}", targets.claude_session,
+                 SUSTAINED_TOKEN_PATTERN, "100",
+                 *(("diagnostic",) if diagnostic else ())],
+                cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=observer_log, text=True, bufsize=1,
+                env=observer_env)
+
+            def read_observer():
+                for line in observer.stdout:
+                    try:
+                        browser_events.append(json.loads(line))
+                    except ValueError:
+                        observer_errors.append(line[:200])
+            reader = threading.Thread(target=read_observer, daemon=True)
+            reader.start()
+            ready_deadline = time.monotonic() + 300
+            while not any(e.get("kind") == "ready" for e in browser_events):
+                if observer.poll() is not None or time.monotonic() > ready_deadline:
+                    if observer.poll() is None:
+                        observer.kill()
+                    observer.wait()
+                    observer_log.close()
+                    stages = [e.get("stage") for e in browser_events
+                              if e.get("kind") == "stage"]
+                    raise RuntimeError(
+                        f"the sustained browser observer did not start (stages "
+                        f"{stages}): " + observer_log_path.read_text()[-1500:])
+                time.sleep(0.1)
+        gate = None
+        early_viewer: dict = {}
+        try:
+            poller.start()
+            if diagnostic and observer is not None:
+                # #1154 §6.5: nothing is appended until both early Claude
+                # viewers show their absent shell; an unmet gate ends the
+                # run (invalid) without a single append.
+                gate = _await_early_viewer_gate(browser_events, observer)
+            gate_failed = gate is not None and not gate["met"]
+            tracker = _ProcessTreeTracker(live.proc.pid)
+            high_water = {"start": _allocation_high_water(live.proc.pid)}
+            samples, diagnostics, polls = [], [], []
+            main_records: dict[int, dict] = {}
+            conversation_records: dict[int, dict] = {}
+            window_start_ms = time.time() * 1000
+            window_start = time.monotonic()
+            next_sample = 0.0
+            counts = {"claude": 0, "codex": 0}
+            appending = threading.Event()
+            appending.set()
+            append_errors: list = []
+
+            def append_rounds():
+                # Its own thread, so a slow debug read never delays the cadence.
+                due = window_start
+                try:
+                    if diagnostic:
+                        # #1154 §6.5: the cadence starts at the gate's
+                        # release; the first append is one interval later,
+                        # so no deadline is already in the past.
+                        due += SUSTAINED_INTERVAL_SECONDS
+                        while appending.is_set() and time.monotonic() < due:
+                            time.sleep(min(0.05, max(0.0, due - time.monotonic())))
+                    while appending.is_set():
+                        for provider in ("claude", "codex"):
+                            token = f"r22x{secrets.token_hex(10)}"
+                            appended_ms = time.time() * 1000
+                            source = targets.append(provider, token)
+                            if not _record_regime_activity(
+                                    namespace, root, provider, source):
+                                raise RuntimeError(
+                                    f"sustained could not publish {provider} "
+                                    "activity evidence")
+                            stimuli.append({"provider": provider,
+                                            "index": counts[provider] + 1,
+                                            "token": token, "appendedAtMs": appended_ms})
+                            counts[provider] += 1
+                        due += SUSTAINED_INTERVAL_SECONDS
+                        while appending.is_set() and time.monotonic() < due:
+                            time.sleep(min(0.05, max(0.0, due - time.monotonic())))
+                except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                    append_errors.append(str(exc)[:500])
+
+            appender = threading.Thread(target=append_rounds, daemon=True)
+            if not gate_failed:
+                appender.start()
+
+            def tell_observer(command):
+                if observer is None or observer.poll() is not None:
+                    return
+                try:
+                    observer.stdin.write(json.dumps(command) + "\n")
+                    observer.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+
+            told_codex = told_claude = False
+            if early_claude_viewer:
+                tell_observer({"claudeConversation": True})
+                told_claude = True
+            stopped_early = False
+            window_end_ms = None
+            drain_deadline = None
+            while True:
+                now = time.monotonic()
+                elapsed = now - window_start
+                if append_errors:
+                    appending.clear()
+                    raise RuntimeError("a sustained append failed: " + append_errors[0])
+                enough = elapsed >= seconds and (diagnostic or (
+                    min(counts.values()) >= SUSTAINED_MIN_EVENTS
+                    and (not browser or stop_early_seconds is not None
+                         or _live_changed_interval_count(
+                             browser_events, units) >= SUSTAINED_MIN_CHANGED_INTERVALS)))
+                if window_end_ms is None and (
+                        gate_failed or enough or elapsed >= SUSTAINED_MAX_SECONDS):
+                    appending.clear()
+                    if appender.ident is not None:
+                        appender.join(timeout=30)
+                    window_end_ms = time.time() * 1000
+                    drain_deadline = time.monotonic() + (
+                        0.0 if gate_failed else SUSTAINED_DRAIN_SECONDS)
+                if (stop_early_seconds is not None and not stopped_early
+                        and elapsed >= stop_early_seconds):
+                    stopped_early = True
+                    poller.stop()
+                    tell_observer({"stop": True})
+                if drain_deadline is not None and now >= drain_deadline:
+                    break
+                if observer is not None and not told_codex and poller.codex_conversation:
+                    tell_observer({"codexConversation": poller.codex_conversation})
+                    told_codex = True
+                if observer is not None and not told_claude and poller.claude_committed:
+                    tell_observer({"claudeConversation": True})
+                    told_claude = True
+                debug, api_latency = _live_debug(live.port)
+                polls.append({"seq": len(polls), "latencyMs": api_latency})
+                if now >= next_sample:
+                    diagnostics.append(debug)
+                    samples.append({**_process_sample(live.proc.pid, tracker),
+                                    "apiLatencyMs": api_latency,
+                                    "pollSeq": len(polls) - 1,
+                                    "ownerEstimatedBytes": _owner_estimates(debug)})
+                    next_sample = now + min(1.0, max(0.25, sync_interval / 5))
+                tick = debug.get("tick") or {}
+                for row in tick.get("records") or []:
+                    seq = row.get("seq")
+                    if type(seq) is int and seq > initial_tick:
+                        main_records[seq] = row
+                for row in tick.get("conversation_sync") or []:
+                    started_ns = row.get("started_ns")
+                    if type(started_ns) is int and started_ns > initial_conversation:
+                        conversation_records[started_ns] = row
+                time.sleep(0.05)
+            appending.clear()
+            poller.stop()
+            poller.join(timeout=5)
+            if observer is not None and gate is not None and gate["met"]:
+                early_viewer = _finalize_early_viewers(
+                    stimuli, poller.claude_messages, browser_events, observer,
+                    tell_observer)
+            if observer is not None:
+                tell_observer({"stop": True})
+                try:
+                    observer.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    observer.kill()
+                    observer.wait()
+                reader.join(timeout=5)
+                early_viewer["observerExitCode"] = observer.returncode
+        finally:
+            # Never leave the appender, the poller or the browser running.
+            if 'appending' in locals():
+                appending.clear()
+            poller.stop()
+            if observer is not None and observer.poll() is None:
+                observer.kill()
+                observer.wait()
+            observer_log.close()
+        owners = _peak_memory_owners(diagnostics)
+        end_high_water = _allocation_high_water(live.proc.pid)
+    diagnostics_out = {
+        "samples": samples, "processCpu": _process_cpu_summary(samples),
+        "polls": polls, "pollCount": len(polls),
+        "initialTickSeq": initial_tick,
+        "mainRecords": [main_records[seq] for seq in sorted(main_records)],
+        "conversationRecords": [conversation_records[key]
+                                for key in sorted(conversation_records)],
+        "maintenanceRing": _maintenance_ring_rows(diagnostics),
+        "claudeAttributionLagAtStart": attribution_lag,
+        "owners": owners, "rssLabel": TREE_RSS_LABEL,
+        "childLifecycle": tracker.log(),
+        "allocationHighWater": {**high_water, "end": end_high_water},
+    }
+    raw = {"stimuli": stimuli, "browserEvents": browser_events,
+           "commitPolls": poller.polls, "commitPollErrors": poller.errors,
+           "observerErrors": observer_errors,
+           "unitCostUsd": units, "windowStartMs": window_start_ms,
+           "windowEndMs": window_end_ms, "stoppedEarly": stopped_early,
+           "claudeSession": targets.claude_session,
+           "codexSession": targets.codex_session,
+           "codexConversation": poller.codex_conversation}
+    if diagnostic:
+        raw["earlyViewer"] = {**early_viewer, "gate": gate,
+                              "commitMessages": dict(poller.claude_messages)}
+    analysis = _sustained_analysis(raw)
+    metrics = {**_recompute_live_series(diagnostics_out),
+               "mutationToRenderMs": analysis["maxEventLatencyMs"],
+               "liveDiagnostics": diagnostics_out,
+               "raw": raw,
+               "summary": {k: v for k, v in analysis.items()
+                           if k != "events"},
+               "gatedFields": list(BOTH_ACTIVE_GATED_FIELDS),
+               "retentionRingProblems": _arm_retention_ring_problems(
+                   diagnostics_out["maintenanceRing"]),
+               "runtimeObservationCount": len(samples) + len(polls) + len(stimuli)}
+    return metrics
+
+
+# ── #862 §9.1 R22: the real TUI under a pseudo-terminal ───────────────────
+#
+# `cctally tui` runs unmodified on a pseudo-terminal; a minimal terminal
+# emulator turns its output into the cells a person would see, and those
+# cells are compared with values computed independently by the CLI kernels
+# (the TUI and the dashboard share builders, so agreeing with the dashboard
+# alone proves nothing).
+
+TUI_COLUMNS = 140
+TUI_ROWS = 48
+TUI_SETTLE_SECONDS = 120.0
+TUI_REFUSAL_SECONDS = 120.0
+_TUI_SPENT_RE = re.compile(r"Spent\s+\$([0-9][0-9,]*\.[0-9]{2})")
+
+
+class _VtScreen:
+    """The subset of a VT100/xterm screen that a full-screen `rich` Live
+    redraw uses: cursor motion and positioning, erase in display and line,
+    insert/delete characters and lines, the alternate screen, scrolling at
+    the bottom margin, wide characters. Attributes are ignored."""
+
+    def __init__(self, columns: int, rows: int):
+        self.columns, self.rows = columns, rows
+        self.clear()
+        self._pending = ""
+
+    def clear(self) -> None:
+        self.cells = [[" "] * self.columns for _ in range(self.rows)]
+        self.row = self.col = 0
+        self.saved = (0, 0)
+
+    def _scroll(self) -> None:
+        self.cells.pop(0)
+        self.cells.append([" "] * self.columns)
+
+    def _linefeed(self) -> None:
+        if self.row == self.rows - 1:
+            self._scroll()
+        else:
+            self.row += 1
+
+    def _put(self, char: str) -> None:
+        import unicodedata
+        width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if unicodedata.combining(char):
+            return
+        if self.col + width > self.columns:
+            self.col = 0
+            self._linefeed()
+        self.cells[self.row][self.col] = char
+        if width == 2 and self.col + 1 < self.columns:
+            self.cells[self.row][self.col + 1] = ""
+        self.col += width
+
+    def _csi(self, params: str, final: str) -> None:
+        private = params.startswith("?")
+        values = [int(p) if p.isdigit() else 0
+                  for p in params.lstrip("?").split(";")] if params.lstrip("?") else []
+        first = values[0] if values else 0
+        count = max(1, first)
+        if private:
+            if final in "hl" and ({47, 1047, 1049} & set(values)):
+                self.clear()
+            return
+        if final == "A":
+            self.row = max(0, self.row - count)
+        elif final == "B":
+            self.row = min(self.rows - 1, self.row + count)
+        elif final == "C":
+            self.col = min(self.columns - 1, self.col + count)
+        elif final == "D":
+            self.col = max(0, self.col - count)
+        elif final == "E":
+            self.row, self.col = min(self.rows - 1, self.row + count), 0
+        elif final == "F":
+            self.row, self.col = max(0, self.row - count), 0
+        elif final == "G":
+            self.col = min(self.columns - 1, count - 1)
+        elif final == "d":
+            self.row = min(self.rows - 1, count - 1)
+        elif final in "Hf":
+            row = values[0] if values else 1
+            col = values[1] if len(values) > 1 else 1
+            self.row = min(self.rows - 1, max(1, row) - 1)
+            self.col = min(self.columns - 1, max(1, col) - 1)
+        elif final == "J":
+            if first == 0:
+                self.cells[self.row][self.col:] = [" "] * (self.columns - self.col)
+                for row in range(self.row + 1, self.rows):
+                    self.cells[row] = [" "] * self.columns
+            elif first == 1:
+                for row in range(self.row):
+                    self.cells[row] = [" "] * self.columns
+                self.cells[self.row][:self.col + 1] = [" "] * (self.col + 1)
+            else:
+                self.cells = [[" "] * self.columns for _ in range(self.rows)]
+        elif final == "K":
+            line = self.cells[self.row]
+            if first == 0:
+                line[self.col:] = [" "] * (self.columns - self.col)
+            elif first == 1:
+                line[:self.col + 1] = [" "] * (self.col + 1)
+            else:
+                self.cells[self.row] = [" "] * self.columns
+        elif final == "X":
+            end = min(self.columns, self.col + count)
+            self.cells[self.row][self.col:end] = [" "] * (end - self.col)
+        elif final == "P":
+            line = self.cells[self.row]
+            del line[self.col:self.col + count]
+            line.extend([" "] * (self.columns - len(line)))
+        elif final == "@":
+            line = self.cells[self.row]
+            line[self.col:self.col] = [" "] * count
+            del line[self.columns:]
+        elif final == "L":
+            for _ in range(count):
+                self.cells.insert(self.row, [" "] * self.columns)
+                self.cells.pop()
+        elif final == "M":
+            for _ in range(count):
+                self.cells.pop(self.row)
+                self.cells.append([" "] * self.columns)
+        elif final == "S":
+            for _ in range(count):
+                self._scroll()
+        # "m" (attributes) and anything else change no cell.
+
+    def feed(self, data: str) -> None:
+        data = self._pending + data
+        self._pending = ""
+        index = 0
+        length = len(data)
+        while index < length:
+            char = data[index]
+            if char == "\x1b":
+                if index + 1 >= length:
+                    self._pending = data[index:]
+                    return
+                kind = data[index + 1]
+                if kind == "[":
+                    end = index + 2
+                    while end < length and not ("@" <= data[end] <= "~"):
+                        end += 1
+                    if end >= length:
+                        self._pending = data[index:]
+                        return
+                    self._csi(data[index + 2:end], data[end])
+                    index = end + 1
+                    continue
+                if kind == "]":
+                    bel = data.find("\x07", index)
+                    st = data.find("\x1b\\", index)
+                    ends = [pos for pos in (bel, st) if pos >= 0]
+                    if not ends:
+                        self._pending = data[index:]
+                        return
+                    stop = min(ends)
+                    index = stop + (1 if stop == bel else 2)
+                    continue
+                if kind in "()*+":
+                    index += 3
+                    continue
+                if kind == "7":
+                    self.saved = (self.row, self.col)
+                elif kind == "8":
+                    self.row, self.col = self.saved
+                elif kind == "c":
+                    self.clear()
+                index += 2
+                continue
+            if char == "\r":
+                self.col = 0
+            elif char == "\n":
+                self._linefeed()
+            elif char == "\b":
+                self.col = max(0, self.col - 1)
+            elif char == "\t":
+                self.col = min(self.columns - 1, (self.col // 8 + 1) * 8)
+            elif char >= " " and char != "\x7f":
+                self._put(char)
+            index += 1
+
+    def text(self) -> "list[str]":
+        return ["".join(row).rstrip() for row in self.cells]
+
+
+# The Current Week panel's bar row, not the header's "Used 37.0%" summary.
+_TUI_USED_RE = re.compile(r"Used\s+[█░▏▎▍▌▋▊▉]+\s+([0-9]+\.[0-9])%")
+TUI_QUIT_SECONDS = 60.0
+_TUI_RESET_RE = re.compile(r"Reset\s+([A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2})")
+
+
+def _tui_cells(lines) -> dict:
+    """The cells this protocol compares: the Current Week panel's Used and
+    Spent, and its Reset instant (UTC, minute precision)."""
+    joined = "\n".join(lines)
+    spent = _TUI_SPENT_RE.search(joined)
+    used = _TUI_USED_RE.search(joined)
+    reset = _TUI_RESET_RE.search(joined)
+    return {"spentUsd": None if spent is None
+            else float(spent.group(1).replace(",", "")),
+            "usedPercent": None if used is None else float(used.group(1)),
+            "reset": None if reset is None else reset.group(1)}
+
+
+class _TuiSession:
+    """One `cctally tui` process on its own pseudo-terminal."""
+
+    def __init__(self, binary: pathlib.Path, env: dict, *, extra=(),
+                 columns=TUI_COLUMNS, rows=TUI_ROWS):
+        import pty
+        import struct
+        import termios
+        self.screen = _VtScreen(columns, rows)
+        self.raw = bytearray()
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, columns, 0, 0))
+        child_env = {**env, "TERM": "xterm-256color", "COLUMNS": str(columns),
+                     "LINES": str(rows),
+                     # A TUI that does not quit is diagnosed, not just killed:
+                     # SIGABRT then writes every thread's stack to the pty.
+                     "PYTHONFAULTHANDLER": "1"}
+        self.quitTimedOut = False
+        child_env.pop("NO_COLOR", None)
+        self.proc = subprocess.Popen(
+            [sys.executable, str(binary), "tui", *extra],
+            stdin=slave, stdout=slave, stderr=slave, env=child_env,
+            start_new_session=True, close_fds=True)
+        os.close(slave)
+        self.master = master
+        os.set_blocking(master, False)
+        self._decoder = __import__("codecs").getincrementaldecoder("utf-8")(
+            errors="replace")
+
+    def pump(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            ready, _w, _x = select.select([self.master], [], [], min(remaining, 0.1))
+            if not ready:
+                if self.proc.poll() is not None:
+                    return
+                continue
+            try:
+                chunk = os.read(self.master, 65536)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.raw.extend(chunk)
+            self.screen.feed(self._decoder.decode(chunk))
+
+    def wait_for(self, predicate, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.pump(0.5)
+            if predicate(self.screen.text()):
+                return True
+            if self.proc.poll() is not None:
+                self.pump(0.2)
+                return predicate(self.screen.text())
+        return False
+
+    def close(self) -> "int | None":
+        if self.proc.poll() is None:
+            try:
+                os.write(self.master, b"q")
+            except OSError:
+                pass
+            # Keep draining the terminal: a TUI blocked on a full pty buffer
+            # cannot read the key that quits it.
+            deadline = time.monotonic() + TUI_QUIT_SECONDS
+            while self.proc.poll() is None and time.monotonic() < deadline:
+                self.pump(0.2)
+            try:
+                self.proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                self.quitTimedOut = True
+                os.kill(self.proc.pid, signal.SIGABRT)
+                abort_deadline = time.monotonic() + 10
+                while self.proc.poll() is None and time.monotonic() < abort_deadline:
+                    self.pump(0.2)
+            if self.proc.poll() is None:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    self.proc.wait()
+        self.pump(0.2)
+        os.close(self.master)
+        return self.proc.returncode
+
+
+#: Every TUI append (and the seed before the cold start) is one Claude
+#: assistant record of this usage, without cache tokens, so its cost is one
+#: line of the candidate's pricing table (review F7).
+_TUI_APPEND_USAGE = {"input_tokens": 100_000, "output_tokens": 20_000}
+
+
+def _tui_unit_cost(pricing: dict) -> float:
+    """One TUI append's USD from the candidate's own pricing data (not a
+    builder), required to be a whole number of cents so the expected cell
+    is exact at the displayed precision."""
+    model = pricing[_SUSTAINED_CLAUDE_MODEL]
+    unit = (_TUI_APPEND_USAGE["input_tokens"] * model["input_cost_per_token"]
+            + _TUI_APPEND_USAGE["output_tokens"] * model["output_cost_per_token"])
+    if not (unit >= 0.01 and abs(unit * 100 - round(unit * 100)) < 1e-6):
+        raise ValueError(f"the TUI append cost {unit} is not a whole number of cents")
+    return round(unit, 2)
+
+
+def _tui_append(root: pathlib.Path, marker: str) -> pathlib.Path:
+    """One Claude append of `_TUI_APPEND_USAGE` to the corpus's first file."""
+    target, row = _provider_event_row(root, "claude", marker)
+    row["message"]["model"] = _SUSTAINED_CLAUDE_MODEL
+    row["message"]["usage"] = {**_TUI_APPEND_USAGE,
+                               "cache_read_input_tokens": 0,
+                               "cache_creation_input_tokens": 0}
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+    return target
+
+
+def _tui_snapshot_spent(binary: pathlib.Path, env: dict, data_dir: pathlib.Path,
+                        start: dt.datetime, scratch_parent: pathlib.Path) -> float:
+    """The `range-cost` kernel's total since ``start``, run against a
+    SNAPSHOT copy of the cache store (review F7): range-cost ingests, and on
+    the measured store that ingest would serve the TUI's later pickup, so
+    the TUI's own ingest path would never run. Taken once, before any TUI
+    process starts, while nothing writes the store."""
+    snapshot = pathlib.Path(tempfile.mkdtemp(prefix="tui-expected-",
+                                             dir=scratch_parent))
+    try:
+        snapshot_data = snapshot / "data"
+        snapshot_data.mkdir()
+        for name in ("cache.db", "cache.db-wal", "cache.db-shm", "config.json"):
+            source = data_dir / name
+            if source.exists():
+                try:
+                    _clonefile(source, snapshot_data / name)
+                except (OSError, AttributeError):
+                    shutil.copy2(source, snapshot_data / name)
+        done = subprocess.run(
+            [str(binary), "range-cost", "-s", start.isoformat(), "--total-only"],
+            env={**env, "CCTALLY_DATA_DIR": str(snapshot_data)},
+            capture_output=True, text=True, timeout=3600)
+        if done.returncode != 0:
+            raise RuntimeError(f"range-cost failed: {done.stderr[-1500:]}")
+        return float(done.stdout.strip())
+    finally:
+        shutil.rmtree(snapshot, ignore_errors=True)
+
+
+def _tui_expected_cells(base_spent: float, unit: float, appended: int,
+                        week_end: dt.datetime, used_percent: float) -> dict:
+    """The cells' expected values, independent of the TUI and dashboard
+    builders: Used is the reading the harness recorded, Reset its reset
+    instant, Spent the snapshot's `range-cost` total plus the harness's own
+    appends at their known cost."""
+    return {"spentUsd": round(float(base_spent) + appended * unit, 2),
+            "usedPercent": round(float(used_percent), 1),
+            "reset": week_end.astimezone(dt.timezone.utc).strftime("%b %d %H:%M")}
+
+
+def _tui_record_reading(binary: pathlib.Path, env: dict, week_end: dt.datetime,
+                        used_percent: float) -> None:
+    """One status-line reading through the product's own `record-usage`, so
+    the Current Week card has a current week whatever the corpus's age."""
+    done = subprocess.run(
+        [str(binary), "record-usage", "--percent", str(used_percent),
+         "--resets-at", str(int(week_end.timestamp()))],
+        env=env, capture_output=True, text=True, timeout=600)
+    if done.returncode != 0:
+        raise RuntimeError(f"record-usage failed: {done.stderr[-1500:]}")
+
+
+def _tui_compare(observed: dict, expected: dict) -> "list[str]":
+    problems = []
+    for field, value in expected.items():
+        if value is None:
+            problems.append(f"expected {field} is unavailable")
+        elif observed.get(field) is None:
+            problems.append(f"the TUI shows no {field}")
+        elif isinstance(value, str):
+            if observed[field] != value:
+                problems.append(f"the TUI shows {field} {observed[field]} where "
+                                f"the reading names {value}")
+        elif abs(float(observed[field]) - float(value)) > 0.005 + 1e-9:
+            problems.append(f"the TUI shows {field} {observed[field]} where the "
+                            f"harness expects {value}")
+    return problems
+
+
+def _run_tui_protocol(root: pathlib.Path, binary: pathlib.Path, env: dict, *,
+                      appends: int = 3, unfinished: bool = False,
+                      settle_seconds: float = None) -> dict:
+    """The real TUI on ``root``: a seed append, the cold start, ``appends``
+    Claude appends the TUI must pick up, a restart, and a refused store (the
+    cache maintenance lock held), each step's cells against values computed
+    before the step and outside the TUI. ``unfinished`` is the control: its
+    last append step takes the screen from before that append, as a harness
+    that stopped watching too early would, and compares it with the
+    post-append expectation."""
+    settle = TUI_SETTLE_SECONDS if settle_seconds is None else float(settle_seconds)
+    steps = []
+    data_dir = root / "data"
+    now = dt.datetime.now(dt.timezone.utc)
+    week_end = (now + dt.timedelta(days=3)).replace(minute=0, second=0, microsecond=0)
+    used = 37.0
+    checkout = binary.resolve().parent.parent
+    unit = _tui_unit_cost(_candidate_module(checkout, "_lib_pricing").CLAUDE_MODEL_PRICING)
+    _tui_record_reading(binary, env, week_end, used)
+    base = _tui_snapshot_spent(binary, env, data_dir, week_end - dt.timedelta(days=7),
+                               root.parent)
+    # The seed: the cold start's expected Spent is never the vacuous $0.00 a
+    # corpus older than the week would give (review F2).
+    _tui_append(root, f"tui-seed-{secrets.token_hex(8)}")
+    appended = 1
+
+    def expected_now():
+        return _tui_expected_cells(base, unit, appended, week_end, used)
+
+    def capture(label: str, session: _TuiSession, expected: dict, *, screen=None,
+                seconds=settle):
+        def matches(lines):
+            return not _tui_compare(_tui_cells(lines), expected)
+        waited = time.monotonic()
+        if screen is None:
+            session.wait_for(matches, seconds)
+            lines = session.screen.text()
+        else:
+            lines = screen
+        observed = _tui_cells(lines)
+        step = {"step": label, "observed": observed, "expected": expected,
+                "problems": _tui_compare(observed, expected),
+                "waitedSeconds": round(time.monotonic() - waited, 3),
+                "screen": lines}
+        steps.append(step)
+        return step
+
+    session = _TuiSession(binary, env)
+    try:
+        capture("coldStart", session, expected_now())
+        for index in range(appends):
+            session.pump(0.2)
+            before = session.screen.text()
+            _tui_append(root, f"tui-{secrets.token_hex(8)}")
+            appended += 1
+            # The control reads the screen as it was before this append.
+            capture(f"append{index + 1}", session, expected_now(),
+                    screen=before if unfinished and index == appends - 1 else None)
+        tui_exit = session.close()
+    finally:
+        if session.proc.poll() is None:
+            session.close()
+    session = _TuiSession(binary, env)
+    try:
+        capture("restart", session, expected_now())
+    finally:
+        restart_exit = session.close()
+    lock_path = data_dir / "cache.db.maintenance.lock"
+    refusal = {"lockPath": str(lock_path), "lockExisted": lock_path.exists()}
+    if lock_path.exists():
+        # The refused store's expected cells are fixed before the lock is
+        # taken (review F1): the store cannot change under it, and the TUI's
+        # named fallback must still show the same Spent, Used and Reset.
+        expected = expected_now()
+        with open(lock_path, "r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            session = _TuiSession(binary, env)
+            try:
+                step = capture("refusedStore", session, expected,
+                               seconds=max(settle, TUI_REFUSAL_SECONDS))
+            finally:
+                refusal_exit = session.close()
+        text = "\n".join(step["screen"]) + session.raw.decode("utf-8", "replace")
+        refusal.update({"exitCode": refusal_exit,
+                        "quitTimedOut": session.quitTimedOut,
+                        # The thread stacks SIGABRT printed, when it had to.
+                        "stuckTail": (session.raw.decode("utf-8", "replace")[-12000:]
+                                      if session.quitTimedOut else None),
+                        "namesMaintenance": "maintenance" in text,
+                        "traceback": "Traceback (most recent call last)" in text})
+    return {"steps": steps, "tuiExitCode": tui_exit,
+            "restartExitCode": restart_exit, "refusal": refusal,
+            "unitCostUsd": unit, "baseSpentUsd": base, "appendCount": appended,
+            "columns": TUI_COLUMNS, "rows": TUI_ROWS, "startedAt": now.isoformat(),
+            "weekEnd": week_end.isoformat(), "usedPercent": used}
+
+
+def _tui_protocol_problems(receipt: dict) -> "list[str]":
+    problems = []
+    steps = receipt.get("steps") or []
+    labels = [step.get("step") for step in steps]
+    if not labels or labels[0] != "coldStart" or "restart" not in labels or not any(
+            str(label).startswith("append") for label in labels):
+        problems.append("the TUI protocol is missing a cold start, an append or a restart")
+    if "refusedStore" not in labels:
+        problems.append("the refused-store step compared no cells")
+    for step in steps:
+        for problem in step.get("problems") or ():
+            problems.append(f"{step.get('step')}: {problem}")
+        recomputed = _tui_compare(step.get("observed") or {}, step.get("expected") or {})
+        if recomputed != (step.get("problems") or []):
+            problems.append(f"{step.get('step')}: recorded problems disagree with the cells")
+    # Each expectation is the harness's own arithmetic: the snapshot base
+    # plus every append so far at its known cost.
+    unit, base = receipt.get("unitCostUsd"), receipt.get("baseSpentUsd")
+    if not (_finite_nonnegative(unit) and float(unit) > 0
+            and _finite_nonnegative(base)):
+        problems.append("the TUI expectation's unit cost or base is missing")
+    else:
+        count = 1
+        for step in steps:
+            if str(step.get("step")).startswith("append"):
+                count += 1
+            want = round(float(base) + count * float(unit), 2)
+            got = (step.get("expected") or {}).get("spentUsd")
+            if not (_finite_nonnegative(got) and abs(float(got) - want) < 1e-9):
+                problems.append(f"{step.get('step')}: expected Spent is not the "
+                                "base plus the appends so far")
+        if receipt.get("appendCount") != count:
+            problems.append("the TUI append count does not match its steps")
+    appended = [step for step in steps if str(step.get("step")).startswith("append")]
+    values = [(step.get("expected") or {}).get("spentUsd") for step in appended]
+    first = (steps[0].get("expected") or {}).get("spentUsd") if steps else None
+    if not (_finite_nonnegative(first) and float(first) > 0):
+        problems.append("the cold start's expected Spent is not positive")
+    if first is None or any(v is None for v in values) or not all(
+            later > earlier for earlier, later in zip([first] + values, values)):
+        problems.append("the appends did not move the expected Spent cell")
+    for label in ("tuiExitCode", "restartExitCode"):
+        if receipt.get(label) != 0:
+            problems.append(f"{label} is {receipt.get(label)}")
+    refusal = receipt.get("refusal") or {}
+    if not refusal.get("lockExisted"):
+        problems.append("the refused-store step did not run (no maintenance lock file)")
+    else:
+        if refusal.get("traceback") or not refusal.get("namesMaintenance"):
+            problems.append("the refused store did not produce a named refusal")
+        if refusal.get("exitCode") != 0:
+            problems.append(f"the refused-store TUI exit code is {refusal.get('exitCode')}")
+    return problems
+
+
+PROTOCOL_PROOFS = ("retention", "sustained", "tui")
+
+
+def run_protocol_proof(args) -> dict:
+    """#862 §9.1: one protocol on a freshly built small fixture under
+    --root, finished or (with --unfinished-control) deliberately unfinished.
+    Never certifies full size. The verdict is the protocol's own validator:
+    `verified` with no problems, or the problems that reject it."""
+    root_dir = pathlib.Path(args.root).expanduser().resolve()
+    root_dir.mkdir(parents=True, exist_ok=False)
+    proof_args = argparse.Namespace(**vars(args))
+    proof_args.output = root_dir / "proof.json"
+    source, root, fingerprint = _prepare_small_fixture(proof_args)
+    checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+    binary = checkout / "bin" / "cctally"
+    env = _fixture_env(root, production_shaped=True)
+    kind = args.protocol_proof
+    unfinished = bool(args.unfinished_control)
+    started = time.time()
+    gate_problems = None
+    if kind == "retention":
+        proof_args.root = str(root)
+        proof_args.fixture_copy = source
+        probe = _run_retention_when_due(proof_args, {
+            "fixtureSourceFingerprint": fingerprint,
+            "measurementHost": socket.gethostname()},
+            stop_after_first_delete=unfinished)
+        receipt = probe["measurements"]
+        problems = _retention_when_due_problems(receipt)
+    elif kind == "sustained":
+        namespace = _load_candidate_namespace(checkout, env)
+        receipt = _measure_sustained_regime(
+            root, binary, env, namespace, args.sync_interval,
+            stop_early_seconds=(SUSTAINED_MIN_SECONDS / 2 if unfinished else None))
+        problems = _sustained_problems(receipt, gate=False)
+        gate_problems = _sustained_gate_problems(receipt)
+    else:
+        receipt = _run_tui_protocol(root, binary, env, unfinished=unfinished)
+        problems = _tui_protocol_problems(receipt)
+    result = {"schemaVersion": 1, "kind": "protocolProof", "protocol": kind,
+              "scale": "small", "unfinishedControl": unfinished,
+              "fixtureSourceFingerprint": fingerprint,
+              "durationSeconds": time.time() - started,
+              "verified": not problems, "problems": problems,
+              # The full-size ceilings, measured on the small fixture: product
+              # evidence, not a verdict on the protocol.
+              "fullSizeGateProblems": gate_problems,
+              "receipt": receipt}
+    proof_args.output.write_text(json.dumps(result, indent=1, sort_keys=True,
+                                            default=str, allow_nan=False) + "\n")
+    return result
+
+
+#: #1154 §6.5: the two early Claude viewers (gated before the first append)
+#: and the post-commit Codex control, by the name the observer reports.
+EARLY_CLAUDE_VIEWERS = ("claude-1440", "claude-390")
+EARLY_VIEWERS = EARLY_CLAUDE_VIEWERS + ("codex",)
+EARLY_REFERENCE_VIEWPORTS = ("1440x900", "390x844")
+#: The gate's budget: both early pages show their 404 and the absent shell.
+EARLY_VIEWER_GATE_SECONDS = 60.0
+EARLY_VIEWER_MIN_STIMULI = 3
+_EARLY_TOKEN_RE = re.compile(SUSTAINED_TOKEN_PATTERN)
+
+
+def _early_viewer_missing(viewer: str, expected: dict, final_messages) -> list:
+    """The committed messages a viewer's final set lacks. A Claude message
+    matches only on one element carrying its UUID AND its expected text (a
+    rail title, an outline label or an empty card cannot match); a Codex
+    stimulus matches when its token is in a reader element's text."""
+    pairs = [(str(pair[0]), str(pair[1] or "")) for pair in final_messages or ()
+             if isinstance(pair, (list, tuple)) and len(pair) == 2]
+    if viewer == "codex":
+        shown = set()
+        for _uuid, text in pairs:
+            shown.update(_EARLY_TOKEN_RE.findall(text))
+        return [token for token in expected.get("codex") or () if token not in shown]
+    texts: dict = {}
+    for uuid, text in pairs:
+        texts.setdefault(uuid, []).append(text)
+
+    def shows(uuid: str, needle: str, text: str) -> bool:
+        # A user message's needle is its bare token, which the assistant's
+        # `ack <token>` also contains: a user element showing that text does
+        # not show the prompt.
+        if uuid.endswith("-u") and f"ack {needle}" in text:
+            return False
+        return needle in text
+
+    return [uuid for uuid, needle in expected.get("claude") or ()
+            if not any(shows(uuid, needle, text) for text in texts.get(uuid, ()))]
+
+
+def _early_viewer_verdict(receipt: dict) -> dict:
+    """#1154 §6.5: the early-viewer diagnostic's verdict, a pure function of
+    the receipt. ``valid`` needs a complete observation; ``reproduced`` is
+    None on an invalid run and otherwise true when either early Claude
+    viewer's final set misses a committed message; ``passed`` is a valid run
+    whose three final sets hold every committed message. Every count is the
+    run's own."""
+    problems: list = []
+    observer = receipt.get("observer") or {}
+    if observer.get("exitCode") != 0:
+        problems.append(f"the observer exited {observer.get('exitCode')}")
+    if observer.get("errors"):
+        problems.append(f"the observer wrote {len(observer['errors'])} "
+                        "unparseable line(s)")
+    if not observer.get("done"):
+        problems.append("the observer never reported observerDone")
+    gate = receipt.get("gate") or {}
+    if not gate.get("met"):
+        problems.append("the early-viewer gate was not met within "
+                        f"{EARLY_VIEWER_GATE_SECONDS:.0f} s")
+    providers = receipt.get("providers") or {}
+    for provider in ("claude", "codex"):
+        counts = providers.get(provider) or {}
+        appended, committed = counts.get("appended", 0), counts.get("committed", 0)
+        if committed < EARLY_VIEWER_MIN_STIMULI:
+            problems.append(f"{provider} committed {committed} stimuli "
+                            f"(at least {EARLY_VIEWER_MIN_STIMULI} needed)")
+        if committed != appended:
+            problems.append(f"{provider} committed {committed} of {appended} "
+                            "appended stimuli after the drain")
+    expected = receipt.get("expected") or {}
+    claude_committed = (providers.get("claude") or {}).get("committed", 0)
+    if len(expected.get("claude") or ()) != 2 * claude_committed:
+        problems.append(f"the store holds {len(expected.get('claude') or ())} "
+                        f"committed Claude messages for {claude_committed} "
+                        "committed stimuli (two each expected)")
+    if receipt.get("codexDetailStatus") != 200:
+        problems.append("the Codex reader's detail answered "
+                        f"{receipt.get('codexDetailStatus')}, not 200")
+    viewers_in = receipt.get("viewers") or {}
+    viewers: dict = {}
+    for name in EARLY_VIEWERS:
+        viewer = viewers_in.get(name)
+        if not isinstance(viewer, dict):
+            problems.append(f"no viewerFinal for {name}")
+            continue
+        outcome = viewer.get("outcome")
+        allowed = (("traversed",) if name == "codex"
+                   else ("traversed", "absentVerified"))
+        if outcome not in allowed:
+            problems.append(f"{name} outcome is {outcome}")
+        if viewer.get("documentStable") is not True:
+            problems.append(f"{name} changed document (or was not checked)")
+        if viewer.get("routeChanges"):
+            problems.append(f"{name} recorded {len(viewer['routeChanges'])} "
+                            "route or selection change(s)")
+        repair = viewer.get("walkRepair") or {}
+        if repair.get("repaired"):
+            problems.append(f"{name}'s walk was repaired by a traversal-time "
+                            "response or a before= request")
+        missing = _early_viewer_missing(name, expected, viewer.get("finalMessages"))
+        viewers[name] = {"outcome": outcome,
+                         "finalCount": len(viewer.get("finalMessages") or ()),
+                         "finalMissing": missing}
+    references = {ref.get("viewport"): ref for ref in observer.get("references") or ()
+                  if isinstance(ref, dict)}
+    for viewport in EARLY_REFERENCE_VIEWPORTS:
+        if not (references.get(viewport) or {}).get("verified"):
+            problems.append(f"the {viewport} reference capture is not verified")
+    valid = not problems
+    reproduced = (any(viewers[name]["finalMissing"] for name in EARLY_CLAUDE_VIEWERS)
+                  if valid else None)
+    passed = valid and not any(viewers[name]["finalMissing"] for name in EARLY_VIEWERS)
+    return {"valid": valid, "reproduced": reproduced, "passed": passed,
+            "problems": problems, "viewers": viewers}
+
+
+#: The observer's screenshot directory (diagnostic mode only); an
+#: environment variable, so the observer's argv keeps its one new element.
+EARLY_VIEWER_SHOTS_ENV = "CCTALLY_EARLY_VIEWER_SHOTS"
+#: The parent's wait for the observer's own 60 s gate verdicts to arrive.
+EARLY_VIEWER_GATE_GRACE_SECONDS = 15.0
+#: The final traversals and the reference captures, after the drain.
+EARLY_VIEWER_FINALIZE_SECONDS = 600.0
+
+
+def _await_early_viewer_gate(browser_events: list, observer) -> dict:
+    """Wait for one ``viewerGate`` per early Claude viewer. The observer
+    bounds each page's gate at EARLY_VIEWER_GATE_SECONDS from navigation;
+    the parent allows a short grace for the events to arrive. The gate's
+    release is the measurement clock's start."""
+    started = time.monotonic()
+    gates: dict = {}
+    while True:
+        for event in list(browser_events):
+            if (event.get("kind") == "viewerGate"
+                    and event.get("viewer") in EARLY_CLAUDE_VIEWERS):
+                gates.setdefault(event["viewer"], event)
+        waited = time.monotonic() - started
+        if (len(gates) == len(EARLY_CLAUDE_VIEWERS) or observer.poll() is not None
+                or waited > EARLY_VIEWER_GATE_SECONDS + EARLY_VIEWER_GATE_GRACE_SECONDS):
+            break
+        time.sleep(0.05)
+    met = (len(gates) == len(EARLY_CLAUDE_VIEWERS)
+           and all(gate.get("ok") is True for gate in gates.values()))
+    return {"met": met, "waitedSeconds": round(waited, 3),
+            "releasedAtMs": time.time() * 1000,
+            "viewers": {name: {key: gate.get(key) for key in (
+                "ok", "documentId", "status", "seconds", "t")}
+                for name, gate in gates.items()}}
+
+
+def _finalize_early_viewers(stimuli: list, committed_messages: dict,
+                            browser_events: list, observer, tell) -> dict:
+    """After the drain: send ``finalize`` with the last committed Claude
+    message UUID and wait for ``observerDone`` (or the observer's exit)."""
+    last = ""
+    for stimulus in reversed(stimuli):
+        if stimulus["provider"] != "claude":
+            continue
+        for suffix in ("-a", "-u"):
+            if f"{stimulus['token']}{suffix}" in committed_messages:
+                last = f"{stimulus['token']}{suffix}"
+                break
+        if last:
+            break
+    sent = time.time() * 1000
+    tell({"finalize": {"lastClaudeUuid": last}})
+    deadline = time.monotonic() + EARLY_VIEWER_FINALIZE_SECONDS
+    while not any(event.get("kind") == "observerDone"
+                  for event in list(browser_events)):
+        if observer.poll() is not None or time.monotonic() > deadline:
+            break
+        time.sleep(0.1)
+    return {"lastClaudeUuid": last, "finalizeSentMs": sent,
+            "finalizeSeconds": round((time.time() * 1000 - sent) / 1000, 3)}
+
+
+def _early_viewer_receipt(raw: dict, providers: dict) -> dict:
+    """The verdict's input, from one diagnostic run's raw receipt: the gate,
+    the observer's completion, the store's committed message set and each
+    viewer's final traversal, plus its arrival history (uuid, or Codex
+    token, to first-seen seconds after the gate's release)."""
+    early = raw.get("earlyViewer") or {}
+    events = list(raw.get("browserEvents") or ())
+    committed_tokens = set()
+    for poll in raw.get("commitPolls") or ():
+        committed_tokens.update(poll.get("tokens") or ())
+    messages = early.get("commitMessages") or {}
+    expected_claude = []
+    for stimulus in raw.get("stimuli") or ():
+        if stimulus["provider"] != "claude":
+            continue
+        token = stimulus["token"]
+        for suffix, needle in (("-u", token), ("-a", f"ack {token}")):
+            if f"{token}{suffix}" in messages:
+                expected_claude.append([f"{token}{suffix}", needle])
+    expected_codex = [stimulus["token"] for stimulus in raw.get("stimuli") or ()
+                      if stimulus["provider"] == "codex"
+                      and stimulus["token"] in committed_tokens]
+    expected = {"claude": expected_claude, "codex": expected_codex}
+    needles = dict((uuid, needle) for uuid, needle in expected_claude)
+    start = raw.get("windowStartMs") or 0
+    arrivals: dict = {name: {} for name in EARLY_VIEWERS}
+    for event in events:
+        if event.get("kind") != "readerEvidence" or event.get("viewer") not in arrivals:
+            continue
+        seen = arrivals[event["viewer"]]
+        at = round((float(event.get("t") or 0) - start) / 1000, 3)
+        for pair in event.get("pairs") or ():
+            uuid, text = str(pair[0]), str(pair[1] or "")
+            if event["viewer"] == "codex":
+                for token in _EARLY_TOKEN_RE.findall(text):
+                    seen.setdefault(token, at)
+            elif uuid in needles and needles[uuid] in text:
+                seen.setdefault(uuid, at)
+    finals = {event.get("viewer"): event for event in events
+              if event.get("kind") == "viewerFinal"}
+    done = next((event for event in events if event.get("kind") == "observerDone"),
+                None)
+    viewers = {}
+    for name in EARLY_VIEWERS:
+        final = finals.get(name)
+        if final is None:
+            continue
+        viewers[name] = {
+            "outcome": final.get("outcome"),
+            "finalMessages": final.get("finalMessages") or [],
+            "walkRepair": final.get("walkRepair") or {},
+            "documentStable": final.get("documentStable"),
+            "routeChanges": final.get("routeChanges") or [],
+            "readerArrivals": arrivals[name],
+            "screenshot": final.get("screenshot"),
+            "error": final.get("error")}
+    codex_final = finals.get("codex") or {}
+    return {
+        "observer": {"exitCode": early.get("observerExitCode"),
+                     "errors": raw.get("observerErrors") or [],
+                     "done": done is not None,
+                     "references": (done or {}).get("references") or []},
+        "gate": early.get("gate") or {"met": False},
+        "providers": providers,
+        "codexDetailStatus": codex_final.get("detailStatus"),
+        "expected": expected,
+        "lastClaudeUuid": early.get("lastClaudeUuid"),
+        "viewers": viewers}
+
+
+def run_early_viewer_diagnostic(args) -> dict:
+    """#862 review F9, diagnostic only (never a certification): on a new
+    small fixture, the sustained appends run for ``--diagnostic-seconds``
+    with the Claude conversation viewer opened BEFORE its transcript exists,
+    against ``--checkout`` (any commit's tree). It reports, per provider,
+    how many stimuli were appended, durably committed (the poller) and
+    displayed by the viewer, so a viewer that stops following a new
+    conversation shows as committed tokens it never displayed.
+
+    #1154 §6.5: the per-message instrument. Two early Claude viewers
+    (1440x900 and a 390x844 touch page) are gated on their absent shell
+    before the first append; after the drain each viewer's reader is walked
+    and its final (uuid, text) set compared with the store's committed
+    messages, beside verified post-commit references. The verdict
+    (`_early_viewer_verdict`) is ``valid``/``reproduced``/``passed``; the
+    page-wide token counts under ``providers`` keep their old meaning."""
+    root_dir = pathlib.Path(args.root).expanduser().resolve()
+    root_dir.mkdir(parents=True, exist_ok=False)
+    proof_args = argparse.Namespace(**vars(args))
+    proof_args.output = root_dir / "early-viewer.json"
+    checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+    # The checkout's own builder: an older binary refuses stores written by a
+    # newer pricing table (the conversation cost fingerprint).
+    _source, root, fingerprint = _prepare_small_fixture(
+        proof_args, builder=checkout / "bin" / "build-bench-fixtures.py")
+    env = _fixture_env(root, production_shaped=True)
+    binary = checkout / "bin" / "cctally"
+    # The same offline config and isolated frontier hooks every other
+    # sustained leg sets up; without them the leg cannot publish Codex
+    # activity evidence and the diagnostic fails on its own (#862 I8ac).
+    _set_offline_config(env, binary)
+    _prepare_isolated_frontier_hooks(binary, root)
+    namespace = _load_candidate_namespace(checkout, env)
+    shots = root_dir / "shots"
+    shots.mkdir()
+    receipt = _measure_sustained_regime(
+        root, binary, env, namespace, args.sync_interval,
+        seconds=args.diagnostic_seconds, early_claude_viewer=True,
+        diagnostic=True, shots_dir=shots)
+    raw = receipt["raw"]
+    displayed = {"claude": set(), "codex": set()}
+    for event in raw["browserEvents"]:
+        kind = event.get("kind")
+        if kind in ("claudeTokens", "codexTokens"):
+            displayed[kind[:-6]].update(event.get("tokens") or ())
+    committed = set()
+    for poll in raw["commitPolls"]:
+        committed.update(poll.get("tokens") or ())
+    providers = {}
+    for provider in ("claude", "codex"):
+        tokens = [s["token"] for s in raw["stimuli"] if s["provider"] == provider]
+        providers[provider] = {
+            "appended": len(tokens),
+            "committed": sum(token in committed for token in tokens),
+            "displayed": sum(token in displayed[provider] for token in tokens),
+            "committedNotDisplayed": sum(
+                token in committed and token not in displayed[provider]
+                for token in tokens)}
+    observation = _early_viewer_receipt(raw, providers)
+    verdict = _early_viewer_verdict(observation)
+    viewers = {name: {**viewer,
+                      "finalMissing": verdict["viewers"][name]["finalMissing"]}
+               for name, viewer in observation["viewers"].items()}
+    result = {"schemaVersion": 1, "kind": "earlyViewerDiagnostic",
+              "checkout": str(checkout), "fixtureSourceFingerprint": fingerprint,
+              "diagnosticSeconds": args.diagnostic_seconds,
+              "providers": providers,
+              "viewerOpened": [e for e in raw["browserEvents"]
+                               if e.get("kind") in ("claudeViewerOpened",
+                                                    "codexViewerOpened")],
+              "observerErrors": raw.get("observerErrors"),
+              # The F9 symptom (#1154 §6.5): on a valid run, an early-opened
+              # Claude viewer's final set misses a committed message; None
+              # when the observation is invalid.
+              "reproduced": verdict["reproduced"],
+              "valid": verdict["valid"], "passed": verdict["passed"],
+              "problems": verdict["problems"],
+              "gate": observation["gate"],
+              "observer": observation["observer"],
+              "references": observation["observer"]["references"],
+              "expected": observation["expected"],
+              "lastClaudeUuid": observation["lastClaudeUuid"],
+              "codexDetailStatus": observation["codexDetailStatus"],
+              "viewers": viewers,
+              "receipt": receipt}
+    proof_args.output.write_text(json.dumps(
+        result, indent=1, sort_keys=True, default=str, allow_nan=False) + "\n")
+    return result
+
+
+def run_tui_leg(args) -> dict:
+    """#862 §9.1 / §9.2: the real TUI against an existing corpus root (the
+    #786 current-size corpus, or the full-size pipeline's probe root), on
+    an APFS clone of it under --root so the corpus itself never changes
+    (#857 rule: nothing retained is moved or overwritten). The receipt is
+    `<--root>/tui-leg.json`; the verdict is `_tui_protocol_problems`."""
+    corpus = pathlib.Path(args.tui_leg).expanduser().resolve()
+    for part in ("data", "claude"):
+        if not (corpus / part).is_dir():
+            raise ValueError(f"the TUI corpus root has no {part}/: {corpus}")
+    out_dir = pathlib.Path(args.root).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=False)
+    root = out_dir / "corpus-clone"
+    _clone_tree(corpus, root)
+    checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+    binary = checkout / "bin" / "cctally"
+    env = _fixture_env(root, production_shaped=True)
+    started = time.time()
+    receipt = _run_tui_protocol(root, binary, env,
+                                settle_seconds=args.tui_settle_seconds)
+    problems = _tui_protocol_problems(receipt)
+    result = {"schemaVersion": 1, "kind": "tuiLeg", "corpusRoot": str(corpus),
+              "cloneRoot": str(root), "checkout": str(checkout),
+              "durationSeconds": time.time() - started,
+              "verified": not problems, "problems": problems,
+              "receipt": receipt}
+    (out_dir / "tui-leg.json").write_text(json.dumps(
+        result, indent=1, sort_keys=True, default=str, allow_nan=False) + "\n")
+    return result
 
 
 def _measure_frontier_regime(name: str, receipt: dict, root: pathlib.Path,
@@ -3412,6 +6347,92 @@ def _idle_reclaim_is_dormant(data_dir: pathlib.Path) -> bool:
     )
 
 
+class _IdleReadiness:
+    """The idle readiness state machine of ONE dashboard process (#862 T15).
+
+    The scheduled exhaustive revalidation is per rail: each provider's
+    120-second certificate expires on its own clock, so the two rails can
+    re-certify on one pass or on consecutive passes (M5 W5 #2: Claude on
+    passes 25 and 49, Codex on 26 and 50, so no pass was ``full`` on both
+    and the wait never completed). Ready means, in order: maintenance
+    settled and an ``ok`` pass with both rails ``caught_up``; then a later
+    successful ``full`` for EACH rail, on one pass or two; then two distinct
+    consecutive ``ok`` both-``caught_up`` passes at the same stable
+    maintenance sequence as those fulls.
+
+    Every ring record is judged once, by its pass ``seq``, in order, so a
+    record polled again counts once and a pass between two polls is never
+    skipped. Evidence is discarded across active maintenance (everything),
+    a maintenance-sequence step (the revalidation), a process restart (the
+    ring's seq going back) and a sequence discontinuity (records that left
+    the ring unseen could have been anything), and the next observation
+    starts from the ring's latest record only."""
+
+    RAILS = frozenset({"claude", "codex"})
+
+    def __init__(self) -> None:
+        self.last_seq: "int | None" = None
+        self._reset()
+
+    def _reset(self) -> None:
+        self.settled = False
+        self.fulls: set = set()
+        self.fulls_maintenance: "int | None" = None
+        self.candidate: "int | None" = None
+
+    def observe(self, records, *, maintenance_settled: bool,
+                maintenance_seq: int) -> bool:
+        records = sorted(
+            (row for row in records if isinstance(row, dict)),
+            key=lambda row: int(row.get("seq") or 0))
+        latest = int(records[-1].get("seq") or 0) if records else None
+        if not maintenance_settled:
+            self._reset()
+            if latest is not None:
+                self.last_seq = latest
+            return False
+        if latest is None:
+            return False
+        if self.last_seq is not None and latest < self.last_seq:
+            self._reset()  # a fresh process: its ring starts again
+            self.last_seq = None
+        if self.last_seq is None:
+            fresh = records[-1:]
+        else:
+            fresh = [row for row in records
+                     if int(row.get("seq") or 0) > self.last_seq]
+            if fresh and int(fresh[0].get("seq") or 0) != self.last_seq + 1:
+                self._reset()  # passes left the ring unseen
+                fresh = fresh[-1:]
+        for row in fresh:
+            self.last_seq = int(row.get("seq") or 0)
+            if self._pass(row, maintenance_seq):
+                return True
+        return False
+
+    def _pass(self, row: dict, maintenance_seq: int) -> bool:
+        ok = row.get("status") == "ok"
+        modes = {rail: row.get(f"{rail}_mode") for rail in self.RAILS}
+        if self.fulls and self.fulls_maintenance != maintenance_seq:
+            self.fulls, self.candidate = set(), None
+        if ok and all(mode == "caught_up" for mode in modes.values()):
+            if not self.settled:
+                self.settled, self.candidate = True, None
+            elif self.fulls == self.RAILS:
+                if self.candidate is not None:
+                    return True
+                self.candidate = self.last_seq
+            else:
+                self.candidate = None
+            return False
+        self.candidate = None
+        full = {rail for rail, mode in modes.items() if mode == "full"}
+        if ok and full and self.settled:
+            self.fulls |= full
+            self.fulls_maintenance = maintenance_seq
+        return False
+
+
 def _wait_for_idle_conversation_ready(
     port: int, *, data_dir: pathlib.Path,
     timeout: float = IDLE_READINESS_TIMEOUT_SECONDS,
@@ -3425,36 +6446,23 @@ def _wait_for_idle_conversation_ready(
     certificate window.  A pending maintenance tail is settled only when its
     durable reclaim record is the production policy's dormant state: positive,
     progress-making, deadline-limited, and below the threshold that would keep
-    it running every cycle.  Observe one later exhaustive revalidation, then
-    require two maintenance-stable caught-up passes.  This keeps startup
-    convergence and active production reclaim outside the interval called
-    idle, while the 180-second interval still crosses the next unchanged
-    120-second frontier expiry.  The three-hour setup bound covers the measured
-    production-clone deletion, reclaim-to-dormancy, and subsequent revalidation
-    sequence; it changes no measured duration or ceiling.
+    it running every cycle.  Observe one later exhaustive revalidation of each
+    rail, then require two maintenance-stable caught-up passes
+    (`_IdleReadiness`).  This keeps startup convergence and active production
+    reclaim outside the interval called idle, while the 180-second interval
+    still crosses the next unchanged 120-second frontier expiry.  The
+    three-hour setup bound covers the measured production-clone deletion,
+    reclaim-to-dormancy, and subsequent revalidation sequence; it changes no
+    measured duration or ceiling.
     """
     deadline = time.monotonic() + timeout
     last: dict = {}
-    candidate: tuple[int, int] | None = None
-    settled_caught_up = False
-    revalidated_maintenance_seq: int | None = None
+    readiness = _IdleReadiness()
     while time.monotonic() < deadline:
         status, raw, _latency = _request(port, "/api/debug/backend")
         if status == 200:
             last = _strict_json(raw)
             tick = last.get("tick") or {}
-            records = tick.get("conversation_sync") or ()
-            latest = records[-1] if records else {}
-            caught_up = (
-                latest.get("status") == "ok"
-                and latest.get("claude_mode") == "caught_up"
-                and latest.get("codex_mode") == "caught_up"
-            )
-            full = (
-                latest.get("status") == "ok"
-                and latest.get("claude_mode") == "full"
-                and latest.get("codex_mode") == "full"
-            )
             maintenance = tick.get("maintenance") or ()
             latest_maintenance_by_phase = {
                 str(row.get("phase") or ""): row for row in maintenance
@@ -3465,32 +6473,12 @@ def _wait_for_idle_conversation_ready(
                 bool(row.get("pending"))
                 for row in latest_maintenance_by_phase.values()
             ) or _idle_reclaim_is_dormant(data_dir)
-            if not maintenance_settled:
-                candidate = None
-                settled_caught_up = False
-                revalidated_maintenance_seq = None
-            elif full and settled_caught_up:
-                candidate = None
-                revalidated_maintenance_seq = maintenance_seq
-            elif caught_up:
-                if not settled_caught_up:
-                    settled_caught_up = True
-                    candidate = None
-                elif revalidated_maintenance_seq != maintenance_seq:
-                    candidate = None
-                    revalidated_maintenance_seq = None
-                else:
-                    current = (int(latest.get("seq") or 0), maintenance_seq)
-                    if (
-                        candidate is not None
-                        and current[0] > candidate[0]
-                        and current[1] == candidate[1]
-                    ):
-                        return last
-                    if candidate is None or current[0] > candidate[0]:
-                        candidate = current
-            else:
-                candidate = None
+            if readiness.observe(
+                tick.get("conversation_sync") or (),
+                maintenance_settled=maintenance_settled,
+                maintenance_seq=maintenance_seq,
+            ):
+                return last
         time.sleep(0.5)
     records = (last.get("tick") or {}).get("conversation_sync") or ()
     raise RuntimeError(
@@ -3525,12 +6513,42 @@ def _measure_idle_regime(args) -> dict:
         return _measure_quiet_window(live.port, live.proc, args.quiet_seconds)
 
 
+class RegimeRejected(ValueError):
+    """A regime whose measurements the validator rejected; ``metrics`` keeps
+    them (non-finite numbers as their ``repr``) for the failure record."""
+
+    def __init__(self, message: str, metrics: dict):
+        super().__init__(message)
+        self.metrics = metrics
+
+
+def _diagnostic_value(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, (type(None), bool, int, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _diagnostic_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_diagnostic_value(item) for item in value]
+    return repr(value)
+
+
 def _execute_regime(args, name: str) -> dict:
     namespace = None
     root = pathlib.Path(args.root).expanduser().resolve()
     if name == "idle":
         metrics = _measure_idle_regime(args)
         metrics["runtimeObservationCount"] = int(metrics.get("sampleCount", 0))
+    elif name == "sustained":
+        checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+        env = _fixture_env(root, production_shaped=True)
+        namespace = _load_candidate_namespace(checkout, env)
+        metrics = _measure_sustained_regime(
+            root, checkout / "bin" / "cctally", env, namespace,
+            args.sync_interval,
+            seconds=getattr(args, "sustained_seconds", None) or SUSTAINED_MIN_SECONDS,
+            stop_early_seconds=getattr(args, "sustained_stop_early", None))
     else:
         checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
         binary = checkout / "bin" / "cctally"
@@ -3572,21 +6590,10 @@ def _execute_regime(args, name: str) -> dict:
         _validate_external_metrics("regime", name, metrics)
     except ValueError as exc:
         if name != "idle":
-            raise
-
-        def diagnostic_value(value):
-            if isinstance(value, float):
-                return value if math.isfinite(value) else repr(value)
-            if isinstance(value, (type(None), bool, int, str)):
-                return value
-            if isinstance(value, dict):
-                return {
-                    str(key): diagnostic_value(item)
-                    for key, item in value.items()
-                }
-            if isinstance(value, (list, tuple)):
-                return [diagnostic_value(item) for item in value]
-            return repr(value)
+            # #862 I8g H7: the rejection stands, with what was measured.
+            raise RegimeRejected(str(exc), {
+                str(key): _diagnostic_value(item)
+                for key, item in metrics.items()}) from exc
 
         diagnostic = {}
         for field in (
@@ -3594,7 +6601,7 @@ def _execute_regime(args, name: str) -> dict:
             "tickCount", "conversationPassCount", "sampleCount", "profile",
             "readings",
         ):
-            diagnostic[field] = diagnostic_value(metrics.get(field))
+            diagnostic[field] = _diagnostic_value(metrics.get(field))
         raise ValueError(
             f"{exc}; rejected idle measurements="
             f"{json.dumps(diagnostic, sort_keys=True, allow_nan=False)}"
@@ -3719,8 +6726,13 @@ def _stage_regime_template_from_direct(
     args._prepared_regime_candidate_sha = candidate_sha
 
 
-def _prepare_small_fixture(args, label: str = "small") -> tuple[pathlib.Path, pathlib.Path, str]:
-    """Build and normalize a retained small source, separate from the operator copy."""
+def _prepare_small_fixture(args, label: str = "small", *,
+                           builder: "pathlib.Path | None" = None,
+                           ) -> tuple[pathlib.Path, pathlib.Path, str]:
+    """Build and normalize a retained small source, separate from the operator
+    copy. ``builder`` (the early-viewer diagnostic only) builds it with
+    another checkout's own fixture builder, whose stores that checkout's
+    binary accepts."""
     base = pathlib.Path(args.output).expanduser().resolve().parent
     source = base / f"{label}-fixture-source"
     root = base / f"{label}-fixture-root"
@@ -3732,7 +6744,7 @@ def _prepare_small_fixture(args, label: str = "small") -> tuple[pathlib.Path, pa
     # generated hook documents. The soak installs current-root hooks later.
     with tempfile.TemporaryDirectory(prefix="cctally-small-corpus-build-") as scratch:
         staging = pathlib.Path(scratch) / "corpus"
-        _build_fixture(staging, "small", args.seed)
+        _build_fixture(staging, "small", args.seed, builder=builder)
         marker = _strict_json((staging / "data" / ".bench-fixture.json").read_bytes())
         if marker.get("scale") != "small" or marker.get("seed") != args.seed:
             raise ValueError("small fixture builder marker mismatch")
@@ -3769,12 +6781,17 @@ def _prepare_small_fixture(args, label: str = "small") -> tuple[pathlib.Path, pa
     return source, root, fingerprint
 
 
-def _source_tree_digest(root: pathlib.Path) -> str:
-    """Prove source bytes, names and metadata across a copied generation."""
+def _source_tree_digest(root: pathlib.Path, *, exclude=frozenset()) -> str:
+    """Prove source bytes, names and metadata across a copied generation.
+
+    ``exclude`` names harness-written sources (`_harness_written_sources`)
+    a caller proves separately; every other source is hashed."""
     digest = hashlib.sha256()
     paths = sorted([
-        *(root / "claude" / "projects").rglob("*.jsonl"),
-        *root.glob("codex-*/sessions/**/*.jsonl"),
+        path for path in (
+            *(root / "claude" / "projects").rglob("*.jsonl"),
+            *root.glob("codex-*/sessions/**/*.jsonl"))
+        if str(path) not in exclude
     ], key=lambda path: path.relative_to(root).as_posix())
     if not paths:
         raise ValueError("source tree is empty")
@@ -3796,6 +6813,354 @@ def _source_tree_digest(root: pathlib.Path) -> str:
         ):
             raise RuntimeError(f"source changed while hashing: {relative!r}")
     return digest.hexdigest()
+
+
+#: #862 Task B (Codex Q1): the setup bound of cold preparation's read-model
+#: settle, in which the product's own bounded feed-prune and collection
+#: transactions run back to back until neither moves a row (I8i's hand
+#: drain moved 576,415 feed and 1,020,962 retired-generation rows). A setup
+#: bound, never a measured setting.
+READ_MODEL_SETTLE_TIMEOUT_SECONDS = 60 * 60
+
+#: The providers whose read models a #862 clone must have applied.
+READ_MODEL_PROVIDERS = ("claude", "codex")
+
+
+def _read_model_readiness(data_dir: pathlib.Path) -> dict:
+    """Read-only: each provider's accounting feed (epoch, head, floor and
+    retained rows), its live consumers' acknowledgements and the read-model
+    generations; ``ready`` when, for both providers, an ``active``
+    generation of the feed's own epoch has applied through the feed head and
+    none is still building. A store without the read-model tables (a tree
+    before #862, such as the baseline arm's) is not applicable."""
+    path = data_dir / "cache.db"
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"accounting_feed_state", "read_model_generations"} <= tables:
+            return {"applicable": False, "ready": True, "problems": []}
+        feeds = {
+            provider: {"epoch": epoch, "head": int(head), "floor": int(floor)}
+            for provider, epoch, head, floor in conn.execute(
+                "SELECT provider, feed_epoch, head_seq, floor_seq"
+                " FROM accounting_feed_state ORDER BY provider")}
+        generations = [
+            {"generation": int(gen), "provider": provider, "state": state,
+             "feedEpoch": epoch, "targetSeq": int(target),
+             "appliedSeq": int(applied)}
+            for gen, provider, state, epoch, target, applied in conn.execute(
+                "SELECT generation, provider, state, feed_epoch, target_seq,"
+                " applied_seq FROM read_model_generations ORDER BY generation")]
+        feed_rows = {}
+        if "accounting_change_feed" in tables:
+            feed_rows = {provider: int(count) for provider, count in conn.execute(
+                "SELECT provider, COUNT(*) FROM accounting_change_feed"
+                " GROUP BY provider ORDER BY provider")}
+        consumers = []
+        if "accounting_feed_consumers" in tables:
+            consumers = [
+                {"name": name, "provider": provider, "state": state,
+                 "acknowledgedSeq": int(ack), "leaseUntil": lease}
+                for name, provider, state, ack, lease in conn.execute(
+                    "SELECT name, provider, state, acknowledged_seq,"
+                    " lease_until FROM accounting_feed_consumers ORDER BY name")]
+    problems = []
+    for provider in READ_MODEL_PROVIDERS:
+        feed = feeds.get(provider)
+        if feed is None:
+            problems.append(f"the {provider} accounting feed is not armed")
+            continue
+        own = [g for g in generations if g["provider"] == provider]
+        if any(g["state"] in ("building", "bootstrap_pending") for g in own):
+            problems.append(
+                f"a {provider} read-model generation is still building")
+        if not any(g["state"] == "active" and g["feedEpoch"] == feed["epoch"]
+                   and g["appliedSeq"] >= feed["head"] for g in own):
+            problems.append(f"no active {provider} generation applied through "
+                            f"feed head {feed['head']}")
+    return {"applicable": True, "ready": not problems, "problems": problems,
+            "feeds": feeds, "feedRows": feed_rows, "consumers": consumers,
+            "generations": generations}
+
+
+_READ_MODEL_SETTLE_BODY = r'''
+import time
+bound = float(sys.argv[2])
+c = _tree()
+try:
+    owner = importlib.import_module("_cctally_read_model_owner")
+    apply = importlib.import_module("_cctally_read_model_apply")
+except ImportError:
+    _emit({"applicable": False})
+    raise SystemExit(0)
+if owner.DEFAULT_APPLIER is None:
+    apply.register()
+cpu0, wall0 = time.process_time(), time.monotonic()
+deadline = wall0 + bound
+pruned = dict.fromkeys(owner.PROVIDERS, 0)
+collected = rounds = 0
+complete = False
+conn = c.open_cache_db()
+try:
+    while time.monotonic() < deadline:
+        moved = 0
+        for provider in owner.PROVIDERS:
+            count = owner.prune_feed(conn, provider, budget=owner.TxBudget())
+            pruned[provider] += count
+            moved += count
+        count = owner.collect_step(conn, budget=owner.TxBudget(),
+                                   deadline=deadline)
+        collected += count
+        moved += count
+        rounds += 1
+        if not moved:
+            complete = True
+            break
+    moment = time.time()
+    due = {provider: bool(owner._prune_due(conn, provider, moment))
+           for provider in owner.PROVIDERS}
+    retiring = [int(row[0]) for row in conn.execute(
+        "SELECT generation FROM read_model_generations WHERE state = 'retiring'"
+        " ORDER BY generation")]
+    collectible = [gen for gen in retiring
+                   if not owner._live_leases(conn, gen, owner._iso(moment))]
+finally:
+    conn.close()
+_emit({"applicable": True, "complete": complete, "rounds": rounds,
+       "prunedRows": pruned, "collectedRows": collected, "pruneDue": due,
+       "retiringGenerations": retiring,
+       "collectibleGenerations": collectible,
+       "cpuSeconds": time.process_time() - cpu0,
+       "wallSeconds": time.monotonic() - wall0})
+'''
+
+
+def _settle_read_model_backlog(checkout: pathlib.Path, env: dict,
+                               bound_seconds: float, *, run=None) -> dict:
+    """Let the normal owner finish what re-rooting made eligible on the
+    stopped clone: the candidate tree's own `prune_feed` per provider and
+    `collect_step`, each one bounded transaction (`TxBudget`) exactly as an
+    owner tick runs them, back to back until neither moves a row, in a
+    separate interpreter bound to the checkout's bin/. Rows a live consumer's
+    acknowledgement or a live lease bounds stay, as the product keeps them
+    (`pruneDue` and `collectibleGenerations` are the product's own
+    answers). A tree without read models reports ``applicable`` false."""
+    out = _tree_child(checkout, _READ_MODEL_SETTLE_BODY, [bound_seconds], env,
+                      run=run, timeout=bound_seconds + 300)
+    out.pop("sysPath", None)
+    out.pop("modules", None)
+    return out
+
+
+def _read_model_settlement_problems(settle: dict, before: dict,
+                                    after: dict) -> "list[str]":
+    """Why a clone's read models are not settled for a measured arm: the
+    owner work left unfinished, a provider not applied through its head, or
+    a head that moved although nothing was appended."""
+    if not before.get("applicable") and not after.get("applicable") \
+            and not settle.get("applicable"):
+        return []
+    if not (before.get("applicable") and after.get("applicable")
+            and settle.get("applicable")):
+        return ["the read-model readiness and settle disagree on applicability"]
+    problems = list(after.get("problems") or ())
+    if settle.get("complete") is not True:
+        problems.append(
+            "the read-model settle did not finish within its setup bound")
+    for provider, due in sorted((settle.get("pruneDue") or {}).items()):
+        if due:
+            problems.append(f"the {provider} change feed still has prunable rows")
+    if settle.get("collectibleGenerations"):
+        problems.append("retired read-model generations remain collectible: "
+                        f"{settle['collectibleGenerations']}")
+    heads = {provider: feed.get("head")
+             for provider, feed in (before.get("feeds") or {}).items()}
+    if heads != {provider: feed.get("head")
+                 for provider, feed in (after.get("feeds") or {}).items()}:
+        problems.append("the feed head moved during settlement")
+    return problems
+
+
+def _certificate_expiry_record(before_rows, arm_rows, start_ns: int,
+                               max_age_seconds) -> dict:
+    """Codex Q1: an expiring frontier certificate is ordinary measured work.
+    Per provider, from the conversation-sync ring: the age at the arm's
+    start of the certificate the newest retained ``full`` pass minted, and
+    whether (and when) a ``full`` pass ran inside the arm. Without a full
+    pass in the retained ring the age is unknown and bounded below by the
+    oldest retained pass. The ingest frontier's own certificate is not on
+    the wire, so only the conversation rails are recorded."""
+    def started(row):
+        value = row.get("started_ns") if isinstance(row, dict) else None
+        return value if type(value) is int else None
+
+    record = {"maxAgeSeconds": max_age_seconds, "scope": "conversation rails"}
+    prior = [row for row in before_rows or () if started(row) is not None
+             and started(row) <= start_ns]
+    oldest = min((started(row) for row in prior), default=None)
+    for provider in READ_MODEL_PROVIDERS:
+        key = f"{provider}_mode"
+        full = [started(row) for row in prior if row.get(key) == "full"]
+        fired = sorted(started(row) for row in arm_rows or ()
+                       if started(row) is not None and row.get(key) == "full")
+        entry = {
+            "ageAtStartSeconds": (start_ns - max(full)) / 1e9 if full else None,
+            "firedInArm": bool(fired), "firedCount": len(fired),
+            "firstFiredAfterSeconds": ((fired[0] - start_ns) / 1e9
+                                       if fired else None),
+        }
+        if not full:
+            entry["ageAtLeastSeconds"] = (None if oldest is None
+                                          else (start_ns - oldest) / 1e9)
+        record[provider] = entry
+    return record
+
+
+#: #862 Task B (I8l option 1, Codex Q1): the Claude attribution replay
+#: cursor's lag behind the journal's safe high-water that a clone or an arm
+#: may start with: one in-flight record group the owner appended after its
+#: last replay, bounded by the journal's 64 KiB tail window (the largest
+#: line `append_records` writes). Anything more is preparation work the
+#: arm's first Claude-changing tick would replay (I8l: 375,565 lines,
+#: 356 MB, 0.355 s CPU after re-rooting's Codex catch-up).
+CLAUDE_ATTRIBUTION_LAG_SLACK_BYTES = 64 * 1024
+
+_CLAUDE_ATTRIBUTION_LAG_BODY = r"""
+import contextlib, sqlite3, urllib.parse
+c = _tree()
+core = importlib.import_module("_cctally_core")
+try:
+    G = importlib.import_module("_cctally_claude_attribution")
+except ImportError:
+    _emit({"applicable": False})
+    raise SystemExit(0)
+jr = importlib.import_module("_cctally_journal")
+uri = "file:" + urllib.parse.quote(str(core.CACHE_DB_PATH)) + "?mode=ro"
+with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+    if not G.schema_present(conn):
+        _emit({"applicable": False})
+        raise SystemExit(0)
+    # The order the replay itself takes (`rehydrate_claude_attribution`):
+    # the safe high-water, its admission boundary, then the cursor stored
+    # under that boundary's fingerprint (an absent or stale one is None).
+    hw = jr.journal_safe_high_water()
+    boundary = None if hw is None else jr.find_account_bound_cutover()
+    cursor = G._stored_cursor(conn, G._admission_fingerprint(boundary))
+lag = {"lines": 0, "bytes": 0}
+if hw is not None:
+    def extent(_segment, size):
+        lag["bytes"] += size
+    for _row in jr._iter_range_with_segments(
+            cursor, hw, jr.list_segments(), on_segment=extent):
+        lag["lines"] += 1
+_emit({"applicable": True, "cursor": cursor, "cursorValid": cursor is not None,
+       "highWater": hw, "lagLines": lag["lines"], "lagBytes": lag["bytes"]})
+"""
+
+
+def _claude_attribution_lag(checkout: pathlib.Path, env: dict, *,
+                            run=None) -> dict:
+    """Read-only, in a separate interpreter bound to the checkout's bin/:
+    how far the Claude attribution replay cursor trails the journal's safe
+    high-water, in lines and bytes (the suffix the next Claude-changing sync
+    replays). A tree without write-time attribution is not applicable."""
+    out = _tree_child(checkout, _CLAUDE_ATTRIBUTION_LAG_BODY, [], env,
+                      run=run, timeout=READ_MODEL_SETTLE_TIMEOUT_SECONDS)
+    out.pop("sysPath", None)
+    out.pop("modules", None)
+    return out
+
+
+def _claude_attribution_lag_problems(lag: dict) -> "list[str]":
+    """Why a Claude attribution cursor is not settled for a measured arm."""
+    if not lag.get("applicable"):
+        return []
+    problems = []
+    if lag.get("cursorValid") is not True and lag.get("highWater") is not None:
+        problems.append("the Claude attribution cursor is absent or stale, so "
+                        "the next Claude change replays the whole journal")
+    if not (type(lag.get("lagBytes")) is int
+            and lag["lagBytes"] <= CLAUDE_ATTRIBUTION_LAG_SLACK_BYTES):
+        problems.append(
+            f"the Claude attribution cursor trails the journal high-water by "
+            f"{lag.get('lagLines')} lines ({lag.get('lagBytes')} bytes), "
+            f"beyond one in-flight batch "
+            f"({CLAUDE_ATTRIBUTION_LAG_SLACK_BYTES} bytes)")
+    return problems
+
+
+def _admit_claude_attribution_lag(checkout: pathlib.Path, env: dict,
+                                  name: str) -> dict:
+    """An arm's start: record the Claude attribution lag, refusing one beyond
+    a single in-flight batch before anything is appended."""
+    lag = _claude_attribution_lag(checkout, env)
+    problems = _claude_attribution_lag_problems(lag)
+    if problems:
+        raise RuntimeError(f"{name} arm admission refused: " + "; ".join(problems))
+    return lag
+
+
+_PREPARATION_ACTIVITY_BODY = r"""
+import pathlib
+c = _tree()
+frontier = importlib.import_module("_lib_ingest_frontier")
+_emit({"recorded": bool(frontier.record_activity(
+    pathlib.Path(sys.argv[2]), "claude", sys.argv[3]))})
+"""
+
+
+def _record_preparation_activity(checkout: pathlib.Path, env: dict,
+                                 data_dir: pathlib.Path,
+                                 source: pathlib.Path) -> bool:
+    """The activity ticket the real Claude hook writes for ``source``,
+    written by the candidate tree's own frontier (as the arms'
+    `_record_regime_activity` does)."""
+    return bool(_tree_child(checkout, _PREPARATION_ACTIVITY_BODY,
+                            [data_dir, source], env, timeout=300)
+                .get("recorded"))
+
+
+def _preparation_source_ingested(root: pathlib.Path,
+                                 source: pathlib.Path) -> bool:
+    """Both Claude rails hold ``source`` at its full size."""
+    size = source.stat().st_size
+    for db_name, table in (("cache.db", "session_files"),
+                           ("conversations.db", "conversation_source_files")):
+        uri = (root / "data" / db_name).resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            row = conn.execute(
+                f"SELECT size_bytes, last_byte_offset FROM {table}"
+                " WHERE path = ?", (str(source),)).fetchone()
+        if row is None or tuple(row) != (size, size):
+            return False
+    return True
+
+
+def _write_preparation_source(root: pathlib.Path) -> dict:
+    """Cold preparation's one Claude append (#862 Task B, I8l option 1): the
+    product replays the attribution suffix only when a Claude source
+    changes, so a clone whose re-rooting catch-up journaled past the Claude
+    cursor gets one small, new, harness-recorded session file (recorded in
+    the ledger before it exists, so admission sets it aside). Its exact
+    bytes are retained so the source digest can still prove every original
+    source unchanged."""
+    first = sorted((root / "claude" / "projects").rglob("*.jsonl"))
+    if not first:
+        raise RuntimeError("production clone has no Claude source")
+    marker = secrets.token_hex(6)
+    path = first[0].parent / f"prep-attribution-{marker}.jsonl"
+    _record_harness_sources(root, (path,))
+    _target, row = _provider_event_row(root, "claude",
+                                       f"prep-attribution-{marker}",
+                                       target=path)
+    data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+    with path.open("xb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return {"path": str(path), "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(), "marker": marker}
 
 
 def _prepare_regime_clone(
@@ -3851,67 +7216,40 @@ def _prepare_regime_clone(
         marker["retainedPriorSourceRoot"] = prior_root
         marker["retainedPriorSourceSha256"] = source_digest
         marker_path.write_text(json.dumps(marker, sort_keys=True) + "\n")
-        # The dashboard's size-only Claude transcript fast path skips a copied
-        # JSONL whose bytes and size are unchanged, leaving its stored inode
-        # stale. Rebuild that rail before waiting for the Codex replacement
-        # ingest and a caught-up dashboard tick.
-        rebuild_started = time.monotonic()
-        rebuild_command = [str(binary), "cache-sync", "--source", "claude",
-                           "--rebuild"]
-        rebuild = subprocess.run(
-            rebuild_command, cwd=checkout, env=env, capture_output=True,
-            text=True, errors="replace",
-        )
-        record["claudeConversationRebuildSeconds"] = round(
-            time.monotonic() - rebuild_started, 3)
-        record["claudeConversationRebuildExitCode"] = rebuild.returncode
-        if rebuild.returncode != 0:
-            raise RuntimeError(
-                "cold preparation Claude conversation rebuild failed: "
-                + rebuild.stderr[-2000:])
-        last = None
-        deadline = time.monotonic() + IDLE_READINESS_TIMEOUT_SECONDS
-        with _live_regime_dashboard(
-            root, binary, env, args.sync_interval, admit_initial_sync=False,
-        ) as live:
-            while time.monotonic() < deadline:
-                if live.proc.poll() is not None:
-                    raise RuntimeError("cold preparation dashboard exited")
-                status, raw, _latency = _request(
-                    live.port, "/api/debug/backend")
-                if status == 200:
-                    last = _strict_json(raw)
-                    tick = last.get("tick") or {}
-                    records = tick.get("conversation_sync") or ()
-                    latest = records[-1] if records else {}
-                    if (int(tick.get("tick_seq") or 0) > 0
-                            and latest.get("status") == "ok"
-                            and latest.get("claude_mode") == "caught_up"
-                            and latest.get("codex_mode") == "caught_up"):
-                        try:
-                            cursors = _prepared_source_cursor_evidence(root)
-                        except (OSError, sqlite3.Error, ValueError, TypeError):
-                            pass
-                        else:
-                            record["sourceCursorCounts"] = cursors
-                            record["caughtUpConversationSeq"] = latest.get("seq")
-                            record["caughtUpTickSeq"] = tick["tick_seq"]
-                            break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError(
-                    "cold preparation did not restore both source rails: "
-                    f"latest={(last or {}).get('tick', {}).get('conversation_sync', [])[-1:]!r}")
-        # The from-zero Claude replay and the rails' re-ingest restore rows
-        # older than retention and prune them again. On a full-size clone that
-        # leaves a backlog the budgeted reclaim cannot drain before the
-        # measured regime, so drain it on the stopped clone once both rails
-        # have caught up.
+        # #862 §9.1 R20 protocol 3: cold preparation keeps deferring
+        # retention, so the from-zero replay's forced prune cannot change the
+        # verified population. The original configuration comes back byte
+        # for byte; the visit stamp stays at the deferral instant, so the
+        # 24 h throttle covers the arm that follows (its admission checks).
+        deferred = _defer_clone_retention(root / "data")
+        record["retentionDeferred"] = {
+            key: deferred[key] for key in ("retentionDays", "configSha256")}
+        try:
+            _prepare_regime_clone_rails(record, root, binary, env, checkout, args)
+        finally:
+            record["configurationRestored"] = _restore_clone_configuration(
+                root / "data", deferred)
+        # The settle step drains what the replay freed on the stopped clone,
+        # then the durable-state validator the arms use admits the clone.
         record["reclaimSettle"] = _settle_reclaim_backlog(
             root, binary, env, args.sync_interval,
             deadline=time.monotonic() + RECLAIM_COMPACTION_TIMEOUT_SECONDS
             + RECLAIM_SETTLE_TIMEOUT_SECONDS)
-        if (_source_tree_digest(root) != source_digest or
+        settled = _quiet_arm_admission_problems(root / "data", 0)
+        record["settlementProblems"] = settled
+        if settled:
+            raise RuntimeError(
+                "cold preparation did not settle: " + "; ".join(settled))
+        # The preparation append (if any) is proven byte for byte; every
+        # original source is still hashed against the template.
+        prepared = (record.get("claudeAttributionSettle") or {}).get("append")
+        exclude = frozenset()
+        if prepared is not None:
+            if hashlib.sha256(pathlib.Path(prepared["path"]).read_bytes()
+                              ).hexdigest() != prepared["sha256"]:
+                raise RuntimeError("the preparation append changed during preparation")
+            exclude = frozenset({prepared["path"]})
+        if (_source_tree_digest(root, exclude=exclude) != source_digest or
                 _fixture_source_fingerprint(args.fixture_copy) != fingerprint):
             raise RuntimeError("source bytes or operator provenance changed during preparation")
         _prepared_source_cursor_evidence(root)
@@ -3925,6 +7263,146 @@ def _prepare_regime_clone(
         _write_raw_artifact(path, record)
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "durationSeconds": record["durationSeconds"]}
+
+
+def _prepare_regime_clone_rails(record: dict, root: pathlib.Path,
+                                binary: pathlib.Path, env: dict,
+                                checkout: pathlib.Path, args) -> None:
+    """Rebuild the copied Claude conversation rail, wait for both source
+    rails to catch up on the clone's own files and both providers' read
+    models to apply through the pre-stimulus feed head, then let the owner
+    finish the feed prune and retired-generation collection re-rooting made
+    eligible (the part of cold preparation run with retention deferred).
+    The heads, acknowledgements, remaining rows and the settle's cost are
+    recorded; unfinished owner work refuses the clone (#862 Task B, Codex
+    Q1).
+
+    The same principle settles the Claude attribution replay cursor (I8l
+    option 1): the Claude rebuild sets it at the journal's high-water, then
+    the Codex catch-up journals past it, and only a Claude change replays
+    that suffix. A clone whose cursor lags beyond one in-flight batch gets
+    one preparation-only Claude append (`_write_preparation_source`) that
+    the live owner ingests, replaying the suffix outside every arm; the lag
+    before and after is recorded, and a cursor still lagging refuses the
+    clone."""
+    attribution = record["claudeAttributionSettle"] = {
+        "slackBytes": CLAUDE_ATTRIBUTION_LAG_SLACK_BYTES,
+        "before": None, "append": None, "afterAppend": None, "after": None}
+    attribution_state = ["probe"]
+
+    def attribution_settled() -> bool:
+        """One step per caught-up reading: probe; append once and wait for
+        both Claude rails to hold it; then, on a reading taken after that,
+        verify the cursor caught up."""
+        if attribution_state[0] == "probe":
+            attribution["before"] = _claude_attribution_lag(checkout, env)
+            if not _claude_attribution_lag_problems(attribution["before"]):
+                return True
+            append = attribution["append"] = _write_preparation_source(root)
+            append["ticketRecorded"] = _record_preparation_activity(
+                checkout, env, root / "data", pathlib.Path(append["path"]))
+            attribution_state[0] = "ingest"
+            return False
+        if attribution_state[0] == "ingest":
+            if _preparation_source_ingested(
+                    root, pathlib.Path(attribution["append"]["path"])):
+                attribution_state[0] = "verify"
+            return False
+        attribution["afterAppend"] = _claude_attribution_lag(checkout, env)
+        problems = _claude_attribution_lag_problems(attribution["afterAppend"])
+        if problems:
+            raise RuntimeError(
+                "cold preparation did not settle the Claude attribution "
+                "cursor after its preparation append: " + "; ".join(problems))
+        return True
+
+    # The dashboard's size-only Claude transcript fast path skips a copied
+    # JSONL whose bytes and size are unchanged, leaving its stored inode
+    # stale. Rebuild that rail before waiting for the Codex replacement
+    # ingest and a caught-up dashboard tick.
+    rebuild_started = time.monotonic()
+    rebuild_command = [str(binary), "cache-sync", "--source", "claude",
+                       "--rebuild"]
+    rebuild = subprocess.run(
+        rebuild_command, cwd=checkout, env=env, capture_output=True,
+        text=True, errors="replace",
+    )
+    record["claudeConversationRebuildSeconds"] = round(
+        time.monotonic() - rebuild_started, 3)
+    record["claudeConversationRebuildExitCode"] = rebuild.returncode
+    if rebuild.returncode != 0:
+        raise RuntimeError(
+            "cold preparation Claude conversation rebuild failed: "
+            + rebuild.stderr[-2000:])
+    last = None
+    deadline = time.monotonic() + IDLE_READINESS_TIMEOUT_SECONDS
+    with _live_regime_dashboard(
+        root, binary, env, args.sync_interval, admit_initial_sync=False,
+    ) as live:
+        while time.monotonic() < deadline:
+            if live.proc.poll() is not None:
+                raise RuntimeError("cold preparation dashboard exited")
+            status, raw, _latency = _request(
+                live.port, "/api/debug/backend")
+            if status == 200:
+                last = _strict_json(raw)
+                tick = last.get("tick") or {}
+                records = tick.get("conversation_sync") or ()
+                latest = records[-1] if records else {}
+                if (int(tick.get("tick_seq") or 0) > 0
+                        and latest.get("status") == "ok"
+                        and latest.get("claude_mode") == "caught_up"
+                        and latest.get("codex_mode") == "caught_up"):
+                    try:
+                        cursors = _prepared_source_cursor_evidence(root)
+                        models = _read_model_readiness(root / "data")
+                    except (OSError, sqlite3.Error, ValueError, TypeError):
+                        pass
+                    else:
+                        record["readModelCaughtUp"] = models
+                        if models["ready"] and attribution_settled():
+                            record["sourceCursorCounts"] = cursors
+                            record["caughtUpConversationSeq"] = latest.get("seq")
+                            record["caughtUpTickSeq"] = tick["tick_seq"]
+                            break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(
+                "cold preparation did not restore both source rails and "
+                "read models: latest="
+                f"{(last or {}).get('tick', {}).get('conversation_sync', [])[-1:]!r}"
+                f"; read models={(record.get('readModelCaughtUp') or {}).get('problems')!r}")
+    # The dashboard has stopped: the owner's remaining prune and collection
+    # run on the quiet clone, never inside the measured arm.
+    settle_started = time.monotonic()
+    before = record["readModelCaughtUp"]
+    settle = _settle_read_model_backlog(
+        checkout, env, READ_MODEL_SETTLE_TIMEOUT_SECONDS)
+    after = _read_model_readiness(root / "data")
+    record["readModelSettle"] = {
+        "seconds": round(time.monotonic() - settle_started, 3),
+        "settle": settle, "after": after}
+    problems = _read_model_settlement_problems(settle, before, after)
+    record["readModelSettlementProblems"] = problems
+    if problems:
+        raise RuntimeError("cold preparation did not settle the read models: "
+                           + "; ".join(problems))
+    # The settle writes no journal line; the clone the arm takes must still
+    # hold a settled cursor.
+    attribution["after"] = _claude_attribution_lag(checkout, env)
+    problems = _claude_attribution_lag_problems(attribution["after"])
+    if problems:
+        raise RuntimeError("cold preparation did not settle the Claude "
+                           "attribution cursor: " + "; ".join(problems))
+
+
+#: R20 protocol 3: each full-size quiet arm's longest span, against which the
+#: 24 h visit throttle must hold (setup bounds, not measured settings).
+QUIET_ARM_SECONDS = {
+    "idle": 2 * IDLE_READINESS_TIMEOUT_SECONDS,
+    "bothActive": 60 * 60,
+    "sustained": 2 * 60 * 60,
+}
 
 
 def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
@@ -3959,6 +7437,13 @@ def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
         args, name, probe_root, template, checkout,
         receipt["fixtureSourceFingerprint"],
     )
+    arm_seconds = QUIET_ARM_SECONDS.get(name)
+    arm_before = None
+    if arm_seconds is not None:
+        problems = _quiet_arm_admission_problems(probe_root / "data", arm_seconds)
+        if problems:
+            raise RuntimeError(f"{name} arm admission refused: " + "; ".join(problems))
+        arm_before = _retention_durable_state(probe_root / "data")
     command = [
         sys.executable, str(checkout / "bench" / "dashboard-soak.py"),
         "--root", str(probe_root),
@@ -3993,6 +7478,15 @@ def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
                if diagnostic_path and diagnostic_path.exists() else ""))
     metrics = _strict_json(result["execution"]["stdout"].encode())
     metrics["coldPreparation"] = preparation
+    if arm_before is not None:
+        # A retention operation during the arm moves the durable stamp or the
+        # reclaim record's op_seq; either invalidates the arm (protocol 3).
+        arm_after = _retention_durable_state(probe_root / "data")
+        metrics["armRetention"] = {
+            "armSeconds": arm_seconds, "before": arm_before, "after": arm_after}
+        if (arm_after.get("lastPruneAt") != arm_before.get("lastPruneAt")
+                or arm_after.get("opSeq") != arm_before.get("opSeq")):
+            raise RuntimeError(f"{name} arm ran retention maintenance; invalid")
     result["provenance"] = {
         "host": receipt["measurementHost"],
         "fixtureSourceFingerprint": receipt["fixtureSourceFingerprint"],
@@ -4026,7 +7520,148 @@ def _sqlite_upgrade_state(path: pathlib.Path) -> tuple[int, int, bool]:
     return version, applied, integrity
 
 
-def _run_upgrade_probe(args, name: str) -> dict:
+def _retained_population(path: pathlib.Path) -> dict:
+    """Every row of every ordinary table, as a multiset of value tuples per
+    table with its column names (#857 review-F3). Virtual tables and their
+    shadow tables are an index over other rows, never retained data; SQLite
+    itself names both kinds (`PRAGMA table_list` types `virtual` and
+    `shadow`), so an ordinary table whose name merely shares a virtual
+    table's prefix is still counted (review F21)."""
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        # An unknown pragma returns no rows, which would count nothing.
+        raise RuntimeError("PRAGMA table_list needs SQLite 3.37 or newer, "
+                           f"not {sqlite3.sqlite_version}")
+    with contextlib.closing(sqlite3.connect(
+            f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)) as conn:
+        names = [row[1] for row in conn.execute("PRAGMA main.table_list")
+                 if row[2] == "table" and not row[1].startswith("sqlite_")]
+        population = {}
+        for name in names:
+            quoted = '"' + name.replace('"', '""') + '"'
+            columns = [row[1] for row in conn.execute(
+                f"PRAGMA table_info({quoted})")]
+            rows = collections.Counter(
+                tuple(row) for row in conn.execute(f"SELECT * FROM {quoted}"))
+            population[name] = {"columns": columns, "rows": rows}
+    return population
+
+
+#: Tables an upgrade legitimately empties because the candidate re-derives
+#: their rows elsewhere. Each is named with its reason, recorded in the
+#: receipt with its pre-upgrade row count, and never chosen at run time.
+UPGRADE_REDERIVED_TABLES = {
+    "cache-044": {
+        "conversation_sessions": (
+            "cache.db's conversation tables are permanently empty shells "
+            "since the conversations.db split; sessions re-derive there"),
+    },
+    "conversations-009": {},
+}
+#: Where each declared table's rows re-derive (review F20): the probe gives
+#: every pre-upgrade row a Claude source naming its key, and after the
+#: upgrade each key must be present in the destination table, or the
+#: declaration would hide a loss rather than name a re-derivation.
+UPGRADE_REDERIVED_DESTINATIONS = {
+    "cache-044": {
+        "conversation_sessions": ("conversations.db", "conversation_sessions",
+                                  "session_id"),
+    },
+}
+
+
+def _write_rederived_sources(root: pathlib.Path, rows, columns) -> list:
+    """One Claude transcript per pre-upgrade session row (a user message and
+    its reply at the row's start), so the upgraded install can re-derive it."""
+    project = root / "claude" / "projects" / "-bench-upgrade-rederived"
+    project.mkdir(parents=True, exist_ok=True)
+    keys = []
+    for row in rows:
+        values = dict(zip(columns, row))
+        session = values["session_id"]
+        stamp = values.get("started_utc") or "2026-08-01T00:00:00Z"
+        lines = [
+            {"type": "user", "uuid": f"{session}-u", "parentUuid": None,
+             "sessionId": session, "timestamp": stamp, "cwd": "/bench/upgrade",
+             "message": {"role": "user", "content": f"rederive {session}"}},
+            {"type": "assistant", "uuid": f"{session}-a",
+             "parentUuid": f"{session}-u", "sessionId": session,
+             "timestamp": stamp, "cwd": "/bench/upgrade",
+             "requestId": f"request-{session}",
+             "message": {"id": f"message-{session}", "role": "assistant",
+                         "model": "claude-sonnet-4-5-20250929",
+                         "content": [{"type": "text", "text": "ok"}],
+                         "usage": {"input_tokens": 1, "output_tokens": 1,
+                                   "cache_read_input_tokens": 0,
+                                   "cache_creation_input_tokens": 0}}},
+        ]
+        (project / f"{session}.jsonl").write_text(
+            "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines))
+        keys.append(session)
+    return sorted(keys)
+
+
+def _rederived_presence(data_dir: pathlib.Path, destinations: dict,
+                        expected: dict) -> dict:
+    """For each declared table, which expected keys its destination holds."""
+    out = {}
+    for table, (database, destination, column) in destinations.items():
+        keys = expected.get(table) or []
+        path = data_dir / database
+        found = set()
+        if path.exists():
+            with contextlib.closing(sqlite3.connect(
+                    f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)) as conn:
+                found = {row[0] for row in conn.execute(
+                    f'SELECT "{column}" FROM "{destination}"')}
+        out[table] = {"destination": f"{database}:{destination}",
+                      "expected": list(keys),
+                      "missing": sorted(set(keys) - found)}
+    return out
+
+
+def _upgrade_regressions(before: dict, after_path: pathlib.Path, *,
+                         rederived=None) -> dict:
+    """Retained rows the upgrade lost or changed: each pre-upgrade row,
+    projected onto its columns that survive the upgrade, must still be in the
+    upgraded table. A dropped table loses every row; a value change counts
+    once, as the old row missing. The count is computed from the stores, so
+    an upgrade that loses data cannot report zero (#857 review-F3)."""
+    after = _retained_population(after_path)
+    rederived = dict(rederived or {})
+    lost: dict[str, int] = {}
+    excluded: dict[str, int] = {}
+    for table, entry in sorted(before.items()):
+        old_rows = entry["rows"]
+        if not old_rows:
+            continue
+        if table in rederived:
+            excluded[table] = sum(old_rows.values())
+            continue
+        upgraded = after.get(table)
+        if upgraded is None:
+            lost[table] = sum(old_rows.values())
+            continue
+        kept = [index for index, column in enumerate(upgraded["columns"])
+                if column in entry["columns"]]
+        positions = [entry["columns"].index(upgraded["columns"][index])
+                     for index in kept]
+        projected_old = collections.Counter()
+        for row, count in old_rows.items():
+            projected_old[tuple(row[position] for position in positions)] += count
+        projected_new = collections.Counter()
+        for row, count in upgraded["rows"].items():
+            projected_new[tuple(row[index] for index in kept)] += count
+        missing = sum((projected_old - projected_new).values())
+        if missing:
+            lost[table] = missing
+    return {"regressionCount": sum(lost.values()), "lostRowsByTable": lost,
+            "rederivedTables": excluded,
+            "retainedRows": sum(sum(entry["rows"].values())
+                                for table, entry in before.items()
+                                if table not in rederived)}
+
+
+def _run_upgrade_probe(args, name: str, *, after_upgrade=None) -> dict:
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
     fixture_name, database_name = {
         "cache-044": ("045_conversation_render_revision_columns", "cache.db"),
@@ -4052,11 +7687,25 @@ def _run_upgrade_probe(args, name: str) -> dict:
         target = data_dir / database_name
         _copy_sqlite_fixture(source, target)
         before_version, before_applied, before_ok = _sqlite_upgrade_state(target)
+        retained = _retained_population(target)
+        destinations = UPGRADE_REDERIVED_DESTINATIONS.get(name, {})
+        expected_keys = {
+            table: _write_rederived_sources(
+                root, retained[table]["rows"], retained[table]["columns"])
+            for table in destinations if retained.get(table, {}).get("rows")}
         env = _fixture_env(root, production_shaped=True)
         command = [sys.executable, str(checkout / "bin" / "cctally"),
                    "cache-sync", "--source", "all"]
         result = _evidence_execution(command, cwd=checkout, env=env)
+        if after_upgrade is not None:
+            # Test controls inject retained-row or value loss here.
+            after_upgrade(target)
         after_version, after_applied, after_ok = _sqlite_upgrade_state(target)
+        regressions = (_upgrade_regressions(
+            retained, target, rederived=UPGRADE_REDERIVED_TABLES[name])
+            if result["command"]["exitCode"] == 0 else None)
+        rederived_presence = _rederived_presence(
+            data_dir, destinations, expected_keys)
     if result["command"]["exitCode"] != 0:
         raise RuntimeError(
             f"{name} upgrade probe failed: {result['execution']['stderr'][-2000:]}")
@@ -4073,7 +7722,11 @@ def _run_upgrade_probe(args, name: str) -> dict:
         "schemaAfter": after_version,
         "migrationAppliedCount": after_applied - before_applied,
         "integrityCheckOk": before_ok and after_ok,
-        "regressionCount": 0,
+        "regressionCount": regressions["regressionCount"],
+        "lostRowsByTable": regressions["lostRowsByTable"],
+        "rederivedTables": regressions["rederivedTables"],
+        "rederivedPresence": rederived_presence,
+        "retainedRows": regressions["retainedRows"],
         "durationMs": result["execution"]["durationMs"],
     }
     return result
@@ -4164,7 +7817,7 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
              "conversations.db").stat().st_size < MIN_PRODUCTION_CONVERSATION_BYTES):
         raise ValueError("full-size evidence requires a multi-GB conversation copy")
     _prepare_retention_prepass_root(args, fingerprint)
-    retention_probe = _run_retention_prepass(args, {
+    retention_probe = _run_retention_when_due(args, {
         "measurementHost": socket.gethostname(),
         "fixtureSourceFingerprint": fingerprint,
     })
@@ -4198,10 +7851,12 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
         raise RuntimeError("direct soak fixture fingerprint is missing or changed")
     if direct.get("measurementHost") != socket.gethostname():
         raise RuntimeError("direct soak host provenance is inconsistent")
+    # The observed protocol-2 values, never the #857 prepass's literals.
     direct["retention"] = {
+        "protocol": retention_metrics["protocol"],
         "days": retention_metrics["days"],
-        "dueAtStart": retention_metrics["dueAtStart"],
-        "ran": retention_metrics["ran"],
+        "dueGroups": retention_metrics["census"]["groupCount"],
+        "verified": not _retention_when_due_problems(retention_metrics),
     }
 
     regimes = {}
@@ -4295,83 +7950,209 @@ def _validate_tier_fingerprints(tiers: dict, full_fingerprint: str) -> str:
     return small
 
 
-def _validate_retention_stages(name: str, metrics: dict) -> None:
-    """Fail closed unless each retention stage is evidenced and consistent.
+def _ordered_int_sequence_problem(label: str, seqs, *, after=None) -> "str | None":
+    """A ring's sequence numbers must be distinct, contiguous and, when
+    ``after`` is given, start right after it (nothing evicted unseen)."""
+    if not seqs:
+        return f"{label} is empty"
+    if any(type(seq) is not int for seq in seqs):
+        return f"{label} has a non-integer sequence number"
+    ordered = sorted(seqs)
+    if len(set(ordered)) != len(ordered):
+        return f"{label} repeats a sequence number"
+    if ordered != list(range(ordered[0], ordered[0] + len(ordered))):
+        return f"{label} has a sequence gap"
+    if after is not None and ordered[0] != after + 1:
+        return f"{label} does not start right after {after}"
+    return None
 
-    The due deletion and its budgeted reclaim are the product behaviour being
-    certified; a compaction and the settle that clears its stale record are
-    setup, so each carries its own duration and bytes and must agree with the
-    mechanism the evidence names.
-    """
-    before = _evidence_number(metrics, "familyBytesBefore", 0, integer=True)
-    after = _evidence_number(metrics, "familyBytesAfter", 0, integer=True)
-    if metrics.get("reclaimedBytes") != before - after:
-        raise ValueError(f"{name} reclaimedBytes does not equal the family-byte change")
-    phases = metrics.get("maintenancePhases")
-    if not isinstance(phases, list):
-        raise ValueError(f"{name} maintenancePhases is missing")
-    deletes = [row["seq"] for row in phases
-               if isinstance(row, dict) and row.get("phase") == "delete"
-               and row.get("outcome") == "ok" and isinstance(row.get("seq"), int)]
-    if not deletes:
-        raise ValueError(f"{name} records no successful due deletion")
-    if not any(isinstance(row, dict) and row.get("phase") == "reclaim"
-               and isinstance(row.get("seq"), int) and row["seq"] > min(deletes)
-               for row in phases):
-        raise ValueError(f"{name} records no budgeted reclaim after its due deletion")
-    mechanism = metrics.get("drainMechanism")
-    if mechanism not in ("production", "production+compaction"):
-        raise ValueError(f"{name} drainMechanism is not a known mechanism")
-    compacted = mechanism == "production+compaction"
-    production = metrics.get("production")
-    if not isinstance(production, dict):
-        raise ValueError(f"{name} production stage is missing")
-    production_seconds = _evidence_number(production, "durationSeconds", 0.001)
-    production_after = _evidence_number(
-        production, "familyBytesAfter", 0, integer=True)
-    backlog = _evidence_number(production, "backlogBytes", 0, integer=True)
-    if (backlog > 0) is not compacted:
-        raise ValueError(f"{name} production backlog does not match its drainMechanism")
-    compaction = metrics.get("compaction")
-    if not isinstance(compaction, dict) or compaction.get("ran") is not compacted:
-        raise ValueError(f"{name} compaction does not match its drainMechanism")
-    settle = metrics.get("settle")
-    if not compacted:
-        if settle is not None:
-            raise ValueError(f"{name} settle ran without a compaction")
-        if production_after != after:
-            raise ValueError(f"{name} familyBytesAfter does not end the production stage")
-        return
-    compaction_seconds = _evidence_number(compaction, "durationSeconds", 0.001)
-    compaction_before = _evidence_number(
-        compaction, "familyBytesBefore", 0, integer=True)
-    compaction_after = _evidence_number(
-        compaction, "familyBytesAfter", 0, integer=True)
-    if compaction_before != production_after:
-        raise ValueError(
-            f"{name} compaction familyBytesBefore does not continue the production stage")
-    if compaction.get("reclaimedBytes") != compaction_before - compaction_after:
-        raise ValueError(
-            f"{name} compaction reclaimedBytes does not equal its family-byte change")
-    made_due = compaction.get("retentionMadeDue")
-    if not isinstance(made_due, bool):
-        raise ValueError(f"{name} compaction retentionMadeDue is missing")
-    if not isinstance(settle, dict):
-        raise ValueError(f"{name} settle stage is missing")
-    settle_seconds = _evidence_number(settle, "durationSeconds", 0)
-    settle_phases = settle.get("phases")
-    if not isinstance(settle_phases, list) or not any(
-            isinstance(row, dict) and row.get("phase") == "reclaim"
-            for row in settle_phases):
-        raise ValueError(f"{name} settle has no clearing reclaim pass")
-    deleted = any(isinstance(row, dict) and row.get("phase") == "delete"
-                  for row in settle_phases)
-    if settle.get("deletionRan") is not deleted or (deleted and not made_due):
-        raise ValueError(f"{name} settle deletionRan is not the labelled dormant cleanup")
-    # Stage durations are rounded to milliseconds; the total is not.
-    if metrics["durationSeconds"] + 0.01 < (
-            production_seconds + compaction_seconds + settle_seconds):
-        raise ValueError(f"{name} durationSeconds is shorter than its stages")
+
+def _recompute_live_series(diagnostics: dict) -> dict:
+    """The gated values from the retained raw series alone, by the
+    producer's own formulae (`_measure_active_regime`): every sampled and
+    polled field, the retained-owner total from each sample's owner
+    estimates, and, where the regime kept visibility facts (the active
+    regimes), mutationToRenderMs and the observed events."""
+    samples = diagnostics["samples"]
+    polls = diagnostics["polls"]
+    main = diagnostics["mainRecords"]
+    conversation = diagnostics["conversationRecords"]
+    full = [row for row in main
+            if row.get("dispatch") == "full"
+            and row.get("publication") == "final"
+            and _finite_positive_series([row.get("duration_ns")])]
+    builds = [float(row["duration_ns"]) / 1_000_000 for row in full]
+    publish = [float(row["period_ns"]) / 1_000_000 for row in main
+               if _finite_positive_series([row.get("period_ns")])]
+    conversation_ms = [float(row["period_ns"]) / 1_000_000
+                       for row in conversation
+                       if _finite_positive_series([row.get("period_ns")])]
+    main_duty = _cpu_duty(main)
+    conversation_duty = _cpu_duty(conversation)
+    owner_peaks: dict[str, int] = {}
+    for row in samples:
+        for owner, value in row["ownerEstimatedBytes"].items():
+            owner_peaks[owner] = max(owner_peaks.get(owner, 0), int(value))
+    recomputed = {
+        "sampleCount": len(samples),
+        "processCpuPercent": max(row["cpuPercent"] for row in samples),
+        "processCpuPercentP99": nearest_rank_p99(
+            row["cpuPercent"] for row in samples),
+        "rssBytes": max(row["rssBytes"] for row in samples),
+        "treeRssBytes": max(row["treeRssBytes"] for row in samples),
+        "retainedOwnerBytes": sum(owner_peaks.values()),
+        "apiP95Ms": percentile([row["latencyMs"] for row in polls], 0.95),
+        "combinedCpuDuty": (None if main_duty is None
+                            or conversation_duty is None
+                            else main_duty + conversation_duty),
+        "fullBuildP50Ms": percentile(builds, 0.50),
+        "fullBuildP95Ms": percentile(builds, 0.95),
+        "publishP95Ms": percentile(publish, 0.95),
+        "publishMaxMs": max(publish, default=None),
+        "conversationPublishP95Ms": percentile(conversation_ms, 0.95),
+        "conversationPublishMaxMs": max(conversation_ms, default=None),
+    }
+    if diagnostics.get("visibility") is not None:
+        recomputed.update(_recompute_visibility(diagnostics))
+    return recomputed
+
+
+def _live_series_problems(metrics: dict) -> "list[str]":
+    """#857 review-F4: recompute every gated value from the retained raw
+    samples and reject a corrupted series independently of a green summary.
+
+    Completeness and denominators are checked on their own, before any
+    percentile: an edited or dropped poll can leave a p95 unchanged, so the
+    poll sequence must be whole (0..n-1, n = the recorded poll count) and
+    every sample must point at the poll it was taken with and carry that
+    poll's latency; each tick ring must be contiguous (the main ring from
+    the first tick after the stimulus); every period is a positive
+    denominator. Only then are the values recomputed and compared."""
+    diagnostics = metrics.get("liveDiagnostics")
+    if not isinstance(diagnostics, dict):
+        return ["liveDiagnostics is missing"]
+    problems = []
+    samples = diagnostics.get("samples")
+    polls = diagnostics.get("polls")
+    main = diagnostics.get("mainRecords")
+    conversation = diagnostics.get("conversationRecords")
+    for label, value in (("samples", samples), ("polls", polls),
+                         ("mainRecords", main),
+                         ("conversationRecords", conversation)):
+        if not isinstance(value, list) or not all(
+                isinstance(row, dict) for row in value):
+            problems.append(f"{label} is missing or malformed")
+    if problems:
+        return problems
+    poll_count = diagnostics.get("pollCount")
+    if type(poll_count) is not int or poll_count != len(polls):
+        problems.append("poll count does not match the retained polls")
+    if [row.get("seq") for row in polls] != list(range(len(polls))):
+        problems.append("poll sequence is incomplete or reordered")
+    if not _finite_positive_series([row.get("latencyMs") for row in polls]):
+        problems.append("a poll latency is missing or non-finite")
+    for index, row in enumerate(samples):
+        if not (_finite_nonnegative(row.get("rssBytes"))
+                and _finite_nonnegative(row.get("treeRssBytes"))
+                and float(row["treeRssBytes"]) >= float(row["rssBytes"])
+                and _finite_nonnegative(row.get("cpuPercent"))):
+            problems.append(f"sample {index} is missing RSS, tree RSS or CPU")
+            continue
+        owners = row.get("ownerEstimatedBytes")
+        if not (isinstance(owners, dict) and owners and all(
+                type(value) is int and value >= 0 for value in owners.values())):
+            problems.append(f"sample {index} is missing its owner estimates")
+            continue
+        seq = row.get("pollSeq")
+        if (type(seq) is not int or not 0 <= seq < len(polls)
+                or polls[seq].get("latencyMs") != row.get("apiLatencyMs")):
+            problems.append(f"sample {index} does not match its poll")
+    initial = diagnostics.get("initialTickSeq")
+    gap = _ordered_int_sequence_problem(
+        "main tick ring", [row.get("seq") for row in main],
+        after=initial if type(initial) is int else None)
+    if gap:
+        problems.append(gap)
+    gap = _ordered_int_sequence_problem(
+        "conversation ring", [row.get("seq") for row in conversation])
+    if gap:
+        problems.append(gap)
+    visibility = diagnostics.get("visibility")
+    if visibility is not None:
+        if not (isinstance(visibility, dict)
+                and isinstance(visibility.get("providers"), list)
+                and visibility["providers"]
+                and all(type((visibility.get(key) or {}).get(p)) is int
+                        for key in ("before", "initialIds")
+                        for p in visibility["providers"])):
+            problems.append("the visibility facts are malformed")
+        else:
+            elapsed = [row.get("elapsedMs") for row in polls]
+            if not all(_finite_nonnegative(value) for value in elapsed) or any(
+                    b < a for a, b in zip(elapsed, elapsed[1:])):
+                problems.append("poll elapsed times are missing or go backwards")
+    for label, rows in (("main", main), ("conversation", conversation)):
+        for row in rows:
+            period = row.get("period_ns")
+            if period is not None and not (type(period) is int and period > 0):
+                problems.append(f"a {label} record has a non-positive period")
+                break
+            cpu = row.get("cpu_ns")
+            if cpu is not None and not (type(cpu) is int and cpu >= 0):
+                problems.append(f"a {label} record has a negative CPU time")
+                break
+            # #862 F1.4: the catch-up charge enters the main duty numerator.
+            catch_up = row.get("catch_up_cpu_ns")
+            if catch_up is not None and not (
+                    type(catch_up) is int and catch_up >= 0):
+                problems.append(
+                    f"a {label} record has a malformed catch-up CPU time")
+                break
+    if problems:
+        return problems
+    try:
+        recomputed = _recompute_live_series(diagnostics)
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"the raw series cannot be recomputed: {exc}"]
+    for field, value in recomputed.items():
+        reported = metrics.get(field)
+        if value is None or reported is None:
+            if value != reported:
+                problems.append(f"{field} {reported!r} is not the recomputed {value!r}")
+        elif not math.isclose(float(reported), float(value),
+                              rel_tol=1e-12, abs_tol=1e-9):
+            problems.append(f"{field} {reported!r} is not the recomputed {value!r}")
+    return problems
+
+
+def _arm_retention_ring_problems(ring_rows) -> "list[str]":
+    """#862 §9.1 R20 protocol 3: a quiet measurement arm is invalid if its
+    retained maintenance ring shows any retention delete or reclaim phase.
+    The validator recomputes this from the retained rows, never trusting the
+    producer's list."""
+    seen = set()
+    problems = []
+    for row in ring_rows or ():
+        if not isinstance(row, dict):
+            continue
+        key = (row.get("seq"), row.get("phase"))
+        if row.get("phase") in ("delete", "reclaim") and key not in seen:
+            seen.add(key)
+            problems.append(
+                f"the arm's maintenance ring shows a retention "
+                f"{row.get('phase')} phase (seq {row.get('seq')})")
+    return problems
+
+
+def _ring_evidence_problems(ring_rows, reported) -> "list[str]":
+    """The arm's ring verdict recomputed from its retained rows; a missing
+    ring, or a reported list that is not the recomputed one, fails."""
+    if not isinstance(ring_rows, list):
+        return ["the arm's maintenance ring is not retained"]
+    recomputed = _arm_retention_ring_problems(ring_rows)
+    if list(reported or ()) != recomputed:
+        return ["the reported ring problems are not the retained ring's"] + recomputed
+    return recomputed
 
 
 @functools.lru_cache(maxsize=1)
@@ -4409,18 +8190,11 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
         number("runtimeObservationCount", 1, integer=True)
 
     if kind == "retention":
-        number("durationSeconds", 0.001)
-        number("deletedPayloadBytes", 1, integer=True)
-        number("reclaimedBytes", 0, integer=True)
-        number("pendingBytes", 0, 0, integer=True)
-        number("freelistBytes", 0, 0, integer=True)
-        number("days", 1, integer=True)
-        true("dueAtStart")
-        true("ran")
-        true("complete")
-        number("inheritedPendingBytes", 0, integer=True)
-        number("inheritedFreelistBytes", 0, integer=True)
-        _validate_retention_stages(name, metrics)
+        # #862 §9.1 R20 protocol 2: verified from durable-state observations
+        # (the #857 prepass's literal dueAtStart/ran/complete are gone).
+        problems = _retention_when_due_problems(metrics)
+        if problems:
+            raise ValueError(f"{name}: " + "; ".join(problems))
         return
 
     if kind == "upgrade":
@@ -4430,7 +8204,23 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
         number(
             "migrationAppliedCount", current - before, current - before,
             integer=True)
+        # Computed from the stores' retained rows (#857 review-F3); a probe
+        # that compared nothing proves nothing.
+        number("retainedRows", 1, integer=True)
         number("regressionCount", 0, 0, integer=True)
+        undeclared = set(metrics.get("rederivedTables") or {}) - set(
+            UPGRADE_REDERIVED_TABLES.get(name, {}))
+        if undeclared:
+            raise ValueError(f"{name} measurement rederivedTables names "
+                             f"undeclared tables {sorted(undeclared)}")
+        # A declared table that held rows must show them re-derived.
+        presence = metrics.get("rederivedPresence") or {}
+        for table, count in (metrics.get("rederivedTables") or {}).items():
+            entry = presence.get(table)
+            if count and not (isinstance(entry, dict) and entry.get("expected")
+                              and entry.get("missing") == []):
+                raise ValueError(f"{name} measurement rederivedPresence does not "
+                                 f"show {table} re-derived")
         number("durationMs", 0.001)
         true("integrityCheckOk")
     elif name == "idle":
@@ -4440,14 +8230,20 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
         number("tickCount", 4, integer=True)
         number("conversationPassCount", 4, integer=True)
         true("quiet")
+        problems = _ring_evidence_problems(
+            metrics.get("maintenanceRing"), metrics.get("retentionRingProblems"))
+        if problems:
+            raise ValueError(f"{name}: " + "; ".join(problems))
     elif name == "bothActive":
-        # Operator decision (#857): full size gates that no appended event was
-        # missed inside the unchanged probe window, plus RSS, retained owners
-        # and API p95. The moved limits are #862 Task C's acceptance; here
-        # each moved field is evidence, null or finite and non-negative.
+        # #857 keeps event visibility, RSS (now the concurrent tree series),
+        # retained owners and API p95; #862 §9.1 gates the nine moved fields
+        # again at their original ceilings, and a missing one fails. Every
+        # gated value is then recomputed from the retained raw series, which
+        # must be complete (#857 review-F4): the summary is never trusted.
         number("sampleCount", 4, integer=True)
         for field, limit in (
             ("rssBytes", PROCESS_CEILING_BYTES),
+            ("treeRssBytes", PROCESS_CEILING_BYTES),
             ("retainedOwnerBytes", OWNER_TOTAL_CEILING_BYTES),
             ("apiP95Ms", API_P95_CEILING_MS),
         ):
@@ -4455,23 +8251,33 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
         for provider in ("Claude", "Codex"):
             appended = number(f"appended{provider}Events", 1, integer=True)
             number(f"observed{provider}Events", appended, integer=True)
-        if metrics.get("ungatedFields") != list(BOTH_ACTIVE_UNGATED_FIELDS):
+        if metrics.get("gatedFields") != list(BOTH_ACTIVE_GATED_FIELDS):
             raise ValueError(
-                f"{name} measurement ungatedFields is not the moved field list")
-        for field in BOTH_ACTIVE_UNGATED_FIELDS:
-            if field not in metrics:
-                raise ValueError(f"{name} measurement {field} is missing")
-            if metrics[field] is not None:
-                number(field, 0)
-        # Ungated, but never null: the producer raises instead of recording a
-        # missing visibility latency, so a null here was not measured.
-        number("mutationToRenderMs", 0)
+                f"{name} measurement gatedFields is not the moved field list")
+        for field, limit in BOTH_ACTIVE_GATED_FIELDS.items():
+            if metrics.get(field) is None:
+                raise ValueError(f"{name} gated measurement {field} is missing")
+            number(field, 0, limit)
+        problems = _live_series_problems(metrics)
+        problems += _ring_evidence_problems(
+            (metrics.get("liveDiagnostics") or {}).get("maintenanceRing"),
+            metrics.get("retentionRingProblems"))
+        if problems:
+            raise ValueError(f"{name} raw series: " + "; ".join(problems))
+    elif name == "sustained":
+        problems = _sustained_problems(metrics)
+        if problems:
+            raise ValueError(f"{name}: " + "; ".join(problems))
     elif name in ("claudeActive", "codexActive"):
         number("sampleCount", 4, integer=True)
+        # The maximum is reported, the nearest-rank p99 gated (#862,
+        # operator decision 2026-11-23).
+        number("processCpuPercent", 0)
         for field, limit in (
-            ("processCpuPercent", PROCESS_CPU_PERCENT_CEILING),
+            ("processCpuPercentP99", PROCESS_CPU_PERCENT_CEILING),
             ("combinedCpuDuty", COMBINED_CPU_DUTY_CEILING),
             ("rssBytes", PROCESS_CEILING_BYTES),
+            ("treeRssBytes", PROCESS_CEILING_BYTES),
             ("retainedOwnerBytes", OWNER_TOTAL_CEILING_BYTES),
             ("fullBuildP50Ms", FULL_BUILD_P50_CEILING_MS),
             ("fullBuildP95Ms", FULL_BUILD_P95_CEILING_MS),
@@ -4684,9 +8490,13 @@ def _merge_gate_evidence(receipt: dict, bundle: dict, candidate_sha: str,
         "passed": True, "evidence": verified_retention["evidence"],
         "measurements": verified_retention["measurements"],
     }
+    retention_measurements = verified_retention["measurements"]
     merged["retention"] = {
-        "days": verified_retention["measurements"]["days"],
-        "dueAtStart": True, "ran": True,
+        "protocol": retention_measurements.get("protocol"),
+        "days": retention_measurements["days"],
+        "dueGroups": (retention_measurements.get("census") or {}).get("groupCount"),
+        # `_verified_artifact` validated it; recorded from that verdict.
+        "verified": not _retention_when_due_problems(retention_measurements),
     }
     merged["fixtureTiers"] = dict(bundle["fixtureTiers"])
     merged["pipelineMode"] = mode
@@ -9488,6 +13298,31 @@ def main(argv=None) -> int:
         "--diagnostic-output", type=pathlib.Path, help=argparse.SUPPRESS)
     parser.add_argument("--summary-only", action="store_true")
     parser.add_argument(
+        "--protocol-proof", choices=PROTOCOL_PROOFS,
+        help="#862 §9.1: prove one protocol on a new small fixture under "
+             "--root (writes --root/proof.json); exit 0 verified, 1 rejected")
+    parser.add_argument(
+        "--early-viewer-diagnostic", action="store_true",
+        help="#862 review F9 diagnostic: open the Claude conversation viewer "
+             "before its transcript exists on a new small fixture under --root "
+             "and report what it displays (writes --root/early-viewer.json)")
+    parser.add_argument(
+        "--diagnostic-seconds", type=float, default=90.0,
+        help="with --early-viewer-diagnostic: the append window")
+    parser.add_argument(
+        "--tui-leg", metavar="CORPUS_ROOT",
+        help="#862 §9.1: run the real-TUI protocol on a clone (under --root) "
+             "of an existing corpus root such as the #786 current-size corpus; "
+             "writes --root/tui-leg.json; exit 0 verified, 1 rejected")
+    parser.add_argument(
+        "--tui-settle-seconds", type=float, default=TUI_SETTLE_SECONDS,
+        help="with --tui-leg: how long each step may take to show its cells "
+             "(setup, not a measured bound; a full-size cold start needs more)")
+    parser.add_argument(
+        "--unfinished-control", action="store_true",
+        help="with --protocol-proof: run the deliberately unfinished control, "
+             "which the validator must reject")
+    parser.add_argument(
         "--write-budget-leg", action="store_true",
         help="#901 §6.4: run the full-size write-budget leg on --fixture-copy")
     parser.add_argument(
@@ -9579,6 +13414,62 @@ def main(argv=None) -> int:
             return 2
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return 0 if result.get("passed") else 2
+    if args.unfinished_control and not args.protocol_proof:
+        parser.error("--unfinished-control applies only to --protocol-proof")
+    if args.early_viewer_diagnostic:
+        try:
+            result = run_early_viewer_diagnostic(args)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as exc:
+            print(json.dumps({"schemaVersion": 1, "kind": "earlyViewerDiagnostic",
+                              "status": "failed", "error": str(exc)},
+                             sort_keys=True))
+            return 2
+        summary = {key: result[key] for key in (
+            "checkout", "providers", "reproduced", "viewerOpened",
+            "valid", "passed", "problems", "gate", "references")}
+        summary["viewers"] = {name: {
+            "outcome": viewer.get("outcome"),
+            "finalMessages": len(viewer.get("finalMessages") or ()),
+            "finalMissing": viewer.get("finalMissing"),
+            "readerArrivals": len(viewer.get("readerArrivals") or ()),
+            "walkRepair": viewer.get("walkRepair"),
+            "documentStable": viewer.get("documentStable"),
+            "routeChanges": viewer.get("routeChanges"),
+            "screenshot": viewer.get("screenshot")}
+            for name, viewer in (result.get("viewers") or {}).items()}
+        print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+        return 0
+    if args.tui_leg:
+        try:
+            result = run_tui_leg(args)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as exc:
+            print(json.dumps({"schemaVersion": 1, "kind": "tuiLeg",
+                              "status": "failed", "error": str(exc)},
+                             sort_keys=True))
+            return 2
+        print(json.dumps({key: result[key] for key in (
+            "verified", "problems", "durationSeconds", "cloneRoot")},
+            indent=2, sort_keys=True, default=str))
+        return 0 if result["verified"] else 1
+    if args.protocol_proof:
+        try:
+            result = run_protocol_proof(args)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as exc:
+            print(json.dumps({"schemaVersion": 1, "kind": "protocolProof",
+                              "protocol": args.protocol_proof,
+                              "status": "failed", "error": str(exc)},
+                             sort_keys=True))
+            return 2
+        summary = {key: result[key] for key in (
+            "protocol", "unfinishedControl", "verified", "problems",
+            "durationSeconds")}
+        receipt = result["receipt"]
+        summary["summary"] = receipt.get("summary") if isinstance(receipt, dict) else None
+        print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+        return 0 if result["verified"] else 1
     if args.small_pipeline and not args.produce_evidence:
         parser.error("--small-pipeline requires --produce-evidence")
     if args.duration_seconds < 20 or args.sample_seconds <= 0:
@@ -9641,6 +13532,12 @@ def main(argv=None) -> int:
     if args.execute_regime:
         try:
             metrics = _execute_regime(args, args.execute_regime)
+        except RegimeRejected as exc:
+            print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
+            print(json.dumps({"schemaVersion": 1, "rejected": True,
+                              "error": str(exc), "metrics": exc.metrics},
+                             sort_keys=True, allow_nan=False))
+            return 2
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
             return 2

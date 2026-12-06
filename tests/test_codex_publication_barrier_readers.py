@@ -2604,3 +2604,46 @@ def test_due_pass_file_work_is_fixed_by_the_closure(env, monkeypatch, unrelated)
     assert frontier.conversation_sync_certifiable(
         "targeted", stats, expected_paths=len(plan.paths)), (
         stats.barrier_retry, sorted(stats.barrier_retry_causes))
+
+
+def test_a_slice_never_splits_a_publication_unit(env):
+    """#1157 spec §3.8 rule 3: a sliced pass whose budget is already spent
+    still finishes the publication unit it starts (a multi-file
+    conversation publishes whole at its certified revision, never as a
+    prefix), and then stops at the next unit boundary instead of starting
+    another. Detects a reader seeing a conversation published from part of
+    its files, or a slice that never stops between units."""
+    ns, provider, day, _ = env
+    cc = _cache()
+    a, b = day / _name(11, 1), day / _name(12, 2)
+    c, d = day / _name(13, 3), day / _name(14, 4)
+    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
+    _compress(a)
+    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
+    write_rollout(c, conversation_records(2, session_id=OTHER_SESSION,
+                                          label="c"))
+    _compress(c)
+    write_rollout(d, conversation_records(1, session_id=OTHER_SESSION,
+                                          label="d"))
+    _sync(ns)
+    _conv(ns)
+    keys = (_key(ns, a), _key(ns, c))
+    published = {key: _publication(ns, key)[0] for key in keys}
+    _append(b, conversation_records(2, session_id=SESSION, label="b")[-4:])
+    _append(d, conversation_records(2, session_id=OTHER_SESSION,
+                                    label="d")[-4:])
+    _sync(ns)
+    certified = {key: _certificate(ns, key)["revision"] for key in keys}
+    assert all(certified[key] > published[key] for key in keys)
+    budget = cc.CodexConversationSliceBudget(bytes_limit=0,
+                                             rss_limit=1 << 62)
+    stats = _conv(ns, slice_budget=budget)
+    assert stats.slice_stopped and stats.committed_units == 1, stats
+    revisions = {key: _publication(ns, key)[0] for key in keys}
+    advanced = [key for key in keys if revisions[key] == certified[key]]
+    assert len(advanced) == 1, (revisions, certified)
+    [held] = [key for key in keys if key not in advanced]
+    assert revisions[held] == published[held]
+    stats = _conv(ns, slice_budget=budget)
+    assert not stats.slice_stopped, stats
+    assert {key: _publication(ns, key)[0] for key in keys} == certified

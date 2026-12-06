@@ -1049,8 +1049,12 @@ def _codex_bucket_to_json(
     list_key: str,          # "daily" or "monthly"
     date_key: str,          # "date" or "month"
     display_fn: Callable[[str], str],  # maps bucket key → human display
+    extra: "dict[str, Any] | None" = None,
 ) -> str:
     """Serialize Codex bucket aggregates to JSON matching upstream exactly.
+
+    ``extra`` keys (``codex weekly --current-window``'s ``window``) follow
+    ``totals``; ``None`` leaves the payload unchanged.
 
     Per-entry shape:
       {<date_key>, inputTokens, cachedInputTokens, outputTokens,
@@ -1089,7 +1093,10 @@ def _codex_bucket_to_json(
         "totalTokens": tot_tokens,
         "costUSD": tot_cost,
     }
-    payload = stamp_schema_version({list_key: bucket_list, "totals": totals})
+    body: dict[str, Any] = {list_key: bucket_list, "totals": totals}
+    if extra:
+        body.update(extra)
+    payload = stamp_schema_version(body)
     return json.dumps(payload, indent=2)
 
 
@@ -1948,8 +1955,12 @@ def _render_codex_bucket_table(
     bucket_display_fn: Callable[[str], str],
     breakdown: bool = False,
     force_compact: bool = False,
+    banner_note: "str | None" = None,
 ) -> str:
     """Render Codex bucket aggregates matching upstream ccusage-codex daily/monthly tables.
+
+    ``banner_note`` (``codex weekly --current-window``) is printed on its own
+    line directly after the banner; ``None`` leaves the output unchanged.
 
     Byte-parity-targeted against upstream `ccusage-codex daily|monthly`:
       - banner indented by 1 space; 2-space padding around title text
@@ -2175,6 +2186,8 @@ def _render_codex_bucket_table(
     # Assemble
     out: list[str] = []
     out.extend(banner_lines)
+    if banner_note is not None:
+        out.append(indent + banner_note)
     out.append("")  # blank line between banner and table (matches upstream)
     out.append(_border_row(TL, T_DOWN, TR))
 

@@ -37,10 +37,11 @@ import _lib_quarantine  # noqa: E402
 
 # Entries may name mirror-private tests; a tree without a file skips its entry.
 # The public-dependency guard reads a whole repo-relative path literal as a
-# run-time reference, so the one whole-file private entry is named through its
+# run-time reference, so each whole-file private entry is named through its
 # own small waived assignment, keeping the waiver off every other entry of the
 # tuple (#1116).
 _QUOTA_MUTATION_COVERAGE = 'tests/test_quota_mutation_coverage.py'  # mirror-private-ok: a mirror-private test; pytest_legs keeps only entries whose file exists
+_CENSUS_INVARIANCE_PROBE = 'tests/test_census_invariance_probe.py'  # mirror-private-ok: a mirror-private test; pytest_legs keeps only entries whose file exists
 SERIAL: tuple[str, ...] = (
     'tests/test_rebuild_benchmark.py',
     'tests/test_bench_corpus_discriminators.py::test_the_session_fingerprint_backstop_fails_a_run_it_should_fail',
@@ -68,6 +69,19 @@ SERIAL: tuple[str, ...] = (
     # bin/cctally-update-test under an 85 s wait took 76-86 s at lan@21, where
     # 13 of 19 bulk legs failed it; it takes 26.6 s idle (#1082).
     'tests/test_test_temp_kernel.py::test_an_update_test_cleanup_failure_fails_the_harness_and_spares_hard_links',
+    # It runs the census row's targets four times in nested pytest sessions,
+    # about 90 s each (#1117 spec 6 test 6).
+    _CENSUS_INVARIANCE_PROBE,
+    # A real supervisor run against a 90 s wall-clock deadline whose arms
+    # differ by the 45 s execute keeps before the supervisor's TERM; a loaded
+    # bulk leg could delay the browser stub past its cut (#1160 T2).
+    'tests/test_runner_host.py::test_local_broad_run_deadline_stop_is_orderly',
+    # Its writer-lock hold assertions are wall-clock bounds of 40-50 ms. Under
+    # the release bulk leg (10 workers on lan) a different one or more of them
+    # exceeded its bound in each of three full-suite runs on 2026-12-05 (52.7
+    # to 188.7 ms; Actions run 47558724326 attempts 1 and 3, run 47542860563);
+    # the whole file passed 3 of 3 serial runs at about 110 s each (#1176).
+    'tests/test_read_model_feed_protocol.py',
 )
 
 COMMON: tuple[str, ...] = ('-q', '-rfE', '-p', 'no:cacheprovider')

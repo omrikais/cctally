@@ -1196,6 +1196,39 @@ def request_quota_index_rebuild() -> bool:
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("LAUNCH", entry="request_quota_index_rebuild")
+    # #862 §1 F2.4(d): a dashboard whose first full build attempt has not
+    # exited drops the request before its admission and its marker stamp,
+    # like every Codex maintenance requester. Nothing is lost: an invalid
+    # index is its own durable debt, which the next unbudgeted sync repairs
+    # before its producer locks and every budgeted append re-requests.
+    # Process-local (only a dashboard defers), so the cache module is read
+    # only when already loaded.
+    cache_module = sys.modules.get("_cctally_cache")
+    if (cache_module is not None
+            and cache_module._codex_maintenance_spawn_deferred()):
+        return True
+    import _lib_bulk_pass
+    if _lib_bulk_pass.capture_active():
+        # #1157 §3.3: a `_bulk-pass` child records the launch, before the
+        # admission flock and the marker, for the parent to replay.
+        _lib_bulk_pass.capture_launch("quota-index-rebuild", {})
+        return True
+    import _lib_child_admission
+    # #1157 §3.5: one high-memory child at a time in a dashboard. A request
+    # that cannot be admitted now is dropped unstamped, like the startup
+    # deferral above; the invalid index re-requests.
+    with _lib_child_admission.launch_slot(
+            "quota-index-rebuild",
+            coalesce_key=QUOTA_INDEX_REBUILD_COMMAND) as slot:
+        if slot is None:
+            return True
+        return _request_quota_index_rebuild_admitted()
+
+
+def _request_quota_index_rebuild_admitted() -> bool:
+    """`request_quota_index_rebuild` past its deferrals: the admission
+    flock, the throttle, the running-worker probe, the marker and the
+    spawn."""
     try:
         pathlib.Path(_cctally_core.APP_DIR).mkdir(parents=True, exist_ok=True)
         admission_fd = os.open(

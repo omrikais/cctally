@@ -192,3 +192,35 @@ def test_period_end_uses_week_end_when_now_past_reset(monkeypatch, tmp_path):
     out = build({"windowWeeks": 1}, snap)
     cw_start = dt.datetime(2026, 5, 18, tzinfo=dt.timezone.utc)
     assert out["period_end"] == cw_start + dt.timedelta(days=7)
+
+
+def test_multi_week_total_is_the_exact_sum_of_its_rows_on_an_exact_route():
+    """#862 F4 (spec §4.2 item 1, §5.3a): the multi-week projects total was
+    a left fold over the per-project costs. On the share routes (exact
+    money, #862 F10) it is the correctly rounded exact sum of those rows,
+    as every other dashboard money node is; outside one (a CLI caller) it
+    keeps the fold. Detects: a share artifact whose period total disagrees
+    with its own rows in the last place."""
+    from fractions import Fraction
+    import _lib_exact_sum
+    ns = load_script()
+    env = _envelope_with_n_trend_weeks(4)
+    costs = (1.0, 1e-16, 1e-16)
+    env["trend"]["projects"] = [
+        {**env["trend"]["projects"][0], "key": f"p{i}",
+         "bucket_path": f"/repos/p{i}", "weekly_cost": [c, 0.0, 0.0, 0.0]}
+        for i, c in enumerate(costs)]
+    snap = _make_snap(ns, env)
+    fold = 0.0
+    for c in costs:
+        fold += c
+    exact = float(sum(map(Fraction, costs)))
+    assert fold != exact, "non-vacuity: the fold and the exact sum differ"
+    build = ns["_build_projects_share_panel_data"]
+    assert build({"windowWeeks": 4}, snap)["total_cost_usd"] == fold
+    token = _lib_exact_sum.set_exact_money(True)
+    try:
+        got = build({"windowWeeks": 4}, snap)["total_cost_usd"]
+    finally:
+        _lib_exact_sum.reset_exact_money(token)
+    assert got == exact, (got, exact)

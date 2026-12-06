@@ -13,6 +13,8 @@ from __future__ import annotations
 import datetime as dt
 import sys
 
+import pytest
+
 from conftest import load_script, redirect_paths  # type: ignore
 
 
@@ -91,15 +93,23 @@ def _spy_doctor_gather(monkeypatch):
     return calls
 
 
-def test_precompute_doctor_once_across_warm_rebuilds(monkeypatch, tmp_path):
+@pytest.mark.parametrize("prior_arithmetic", ["none", "cli"])
+def test_precompute_doctor_once_across_warm_rebuilds(monkeypatch, tmp_path,
+                                                     prior_arithmetic):
     """Two back-to-back dashboard rebuilds within the doctor TTL gather doctor
     ONCE total — the `security` keychain subprocess is not re-forked per tick
-    (spec §6, the whole point of the TTL memo)."""
+    (spec §6, the whole point of the TTL memo). ``cli``: a CLI-arithmetic
+    caller (a left fold) filled the accelerators in this process first, so
+    the build's money-arithmetic switch discards them, after the Doctor
+    precompute (#862 §5.5 amendment 5a moved it before the cut handle);
+    the Doctor block carries no money and must survive the switch."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     import _lib_snapshot_cache as sc
 
     sc.reset_doctor_memo()
+    if prior_arithmetic == "cli":
+        monkeypatch.setitem(sc._ACCELERATOR_MONEY, "exact", False)
     calls = _spy_doctor_gather(monkeypatch)
     ns["_tui_build_snapshot"](
         now_utc=NOW_UTC, skip_sync=False,

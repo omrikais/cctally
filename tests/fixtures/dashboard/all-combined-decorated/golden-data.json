@@ -4084,7 +4084,7 @@
                 "total_tokens": 117100
               }
             ],
-            "total_cost_usd": 0.940875,
+            "total_cost_usd": 0.9408750000000001,
             "total_tokens": 624900
           },
           "monthly": {
@@ -4116,13 +4116,13 @@
               },
               {
                 "cached_input_tokens": 209000,
-                "cost_usd": 0.9033750000000002,
+                "cost_usd": 0.903375,
                 "input_tokens": 558000,
                 "label": "2026-04",
                 "model_breakdowns": [
                   {
                     "cachedInputTokens": 209000,
-                    "cost": 0.9033750000000002,
+                    "cost": 0.903375,
                     "inputTokens": 558000,
                     "isFallback": false,
                     "modelName": "gpt-5",
@@ -4139,7 +4139,7 @@
                 "total_tokens": 602100
               }
             ],
-            "total_cost_usd": 0.9408750000000001,
+            "total_cost_usd": 0.940875,
             "total_tokens": 624900
           },
           "weekly": {

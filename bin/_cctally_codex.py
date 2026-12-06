@@ -34,13 +34,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field
 from datetime import timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from _cctally_core import WEEKDAY_MAP, _command_as_of, eprint, get_week_start_name
-from _lib_display_tz import _resolve_tz, resolve_display_tz_name
+from _lib_display_tz import _resolve_tz, format_display_dt, resolve_display_tz_name
 
 
 UTC = timezone.utc
@@ -284,10 +286,79 @@ def _resolve_codex_speed(requested: str) -> str:
     return requested
 
 
+def _codex_floored_percent(used_percent: float) -> int:
+    """The integer percent a person reads (snap up by 1e-9 before floor)."""
+    return math.floor(used_percent + 1e-9)
+
+
+def _build_codex_current_window_share_snapshot(lib, view, rows):
+    """`codex weekly --current-window` artifact (spec §5.8).
+
+    One concrete zone serves the label and every time: the effective tz name
+    verbatim, else the host zone's resolved name. The period is the real
+    instant range window start → ``as_of``; the ``Window`` cell is the start
+    date recomputed in that zone; no root, logical-key or account identifier
+    enters the artifact."""
+    c = _cctally()
+    facts = view.current_window
+    share_zone_name = facts.zone_name or resolve_display_tz_name(None)
+    share_zone = ZoneInfo(share_zone_name)
+
+    def when(value):
+        return format_display_dt(
+            value, share_zone, fmt="%b %d, %Y %H:%M", suffix=False)
+
+    start, end = facts.start_at, facts.as_of
+    note = (
+        f"Window: {when(start)} → now ({when(end)}), {share_zone_name}"
+        f" · resets {when(facts.resets_at)}"
+        f" · {_codex_floored_percent(facts.used_percent)}% used"
+    )
+    cell = start.astimezone(share_zone).date().isoformat()
+    period_label = (
+        f"{cell} → {end.astimezone(share_zone).date().isoformat()}"
+        f" ({share_zone_name})"
+    )
+    columns = (
+        lib.ColumnSpec(key="bucket", label="Window"),
+        lib.ColumnSpec(key="tokens", label="Tokens", align="right"),
+        lib.ColumnSpec(key="cost", label="$ Cost", align="right"),
+    )
+    table_rows = tuple(
+        lib.Row(cells={
+            "bucket": lib.TextCell(cell),
+            "tokens": lib.TextCell(f"{int(getattr(row, 'total_tokens', 0)):,}"),
+            "cost": lib.MoneyCell(float(getattr(row, "cost_usd", 0.0))),
+        })
+        for row in rows
+    )
+    return lib.ShareSnapshot(
+        cmd="codex-weekly",
+        title="Codex Token Usage — Current Reset Window",
+        subtitle=None,
+        period=lib.PeriodSpec(
+            start=start, end=end, display_tz=share_zone_name, label=period_label),
+        columns=columns,
+        rows=table_rows,
+        chart=None,
+        totals=(
+            lib.Totalled(label="Total", value=f"${float(getattr(view, 'total_cost_usd', 0.0)):,.2f}"),
+        ),
+        notes=(note,),
+        generated_at=end,
+        version=c._share_resolve_version(),
+        source="codex",
+        source_label="Codex",
+        availability="empty" if not rows else "ok",
+    )
+
+
 def _build_codex_share_snapshot(command: str, view, rows):
     """Build the four established Codex report artifacts without path fields."""
     c = _cctally()
     lib = c._share_load_lib()
+    if getattr(view, "current_window", None) is not None:
+        return _build_codex_current_window_share_snapshot(lib, view, rows)
     end = getattr(view, "period_end", None) or _command_as_of()
     view_start = getattr(view, "period_start", None)
     start = view_start or end
@@ -526,16 +597,145 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
     return 0
 
 
+_CODEX_WEEKLY_SELECTORS_NEED_WINDOW = (
+    "cctally codex weekly: --root-key, --limit-key and --account work only "
+    "with --current-window."
+)
+_CODEX_WEEKLY_WINDOW_NO_DATES = (
+    "cctally codex weekly: --current-window reports the whole current quota "
+    "window, so it can't be combined with --since or --until."
+)
+
+
+def _codex_weekly_bucket_display(bucket: str) -> str:
+    """`MMM DD, YYYY` for a `YYYY-MM-DD` week key (the JSON `week` field)."""
+    c = _cctally()
+    y, m, d = bucket.split("-")
+    return f"{c._CODEX_MONTHS[int(m) - 1]} {int(d):02d}, {y}"
+
+
+def _codex_weekly_table_display(bucket: str) -> str:
+    """Two-line `Apr 13,\n2026` table cell for a `YYYY-MM-DD` week key."""
+    c = _cctally()
+    y, m, d = bucket.split("-")
+    return f"{c._CODEX_MONTHS[int(m) - 1]} {int(d):02d},\n{y}"
+
+
+def _cmd_codex_weekly_current_window(
+    args: argparse.Namespace, *, tz_name: "str | None", as_of,
+) -> int:
+    """`codex weekly --current-window` (spec 2026-12-04 §5.2 step 6–§5.9)."""
+    c = _cctally()
+    if tz_name:
+        try:
+            zone = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            eprint(f"Error: --timezone must be a valid IANA zone, got {tz_name!r}")
+            return 1
+    else:
+        zone = None
+    quota = c._load_sibling("_cctally_quota")
+    speed = _resolve_codex_speed(args.speed)
+    try:
+        report = quota.load_codex_current_window_report(
+            args, as_of=as_of, speed=speed)
+    except (quota.CodexNoCurrentWindow, quota.CodexAmbiguousCurrentWindow) as exc:
+        eprint(str(exc))
+        return 2
+    except quota.QuotaCLIError as exc:
+        eprint(f"cctally codex weekly: {exc}")
+        return 2
+    except quota.CodexCurrentWindowReadError as exc:
+        eprint(f"cctally codex weekly: Codex data could not be read: {exc.reason}")
+        return 3
+    if isinstance(report, int):
+        return report  # `--account` resolution failed (already printed)
+    entries = list(report.entries)
+    _emit_codex_debug_samples_if_set(
+        args, entries, command_label="codex-weekly", speed=speed)
+    window = report.window
+    view = c.build_codex_current_window_view(
+        entries, window=window, as_of=as_of, zone_name=tz_name, speed=speed)
+    rows = list(view.rows)
+
+    if getattr(args, "format", None):
+        c._share_render_and_emit(
+            _build_codex_share_snapshot("codex-weekly", view, rows), args,
+        )
+        return 0
+
+    if args.json:
+        identity = quota._identity_wire(window.baseline.identity)
+        if quota._codex_accounts_decorated():
+            identity["accountKey"] = window.identity.account_key
+        window_payload = {
+            "startAt": quota.codex_exact_iso_z(window.block.nominal_start_at),
+            "resetsAt": quota.codex_exact_iso_z(window.block.resets_at),
+            "asOf": quota.codex_exact_iso_z(as_of),
+            "usedPercent": window.baseline.used_percent,
+            "capturedAt": quota.codex_exact_iso_z(window.baseline.captured_at),
+            "freshness": window.freshness,
+            "identity": identity,
+        }
+        print(c._codex_bucket_to_json(
+            rows, list_key="weekly", date_key="week",
+            display_fn=_codex_weekly_bucket_display,
+            extra={"window": window_payload},
+        ))
+        return 0
+
+    def when(value) -> str:
+        return format_display_dt(value, zone, fmt="%b %d %H:%M", suffix=False)
+
+    facts = view.current_window
+    note = (
+        f"Window: {when(facts.start_at)} → {when(facts.resets_at)}"
+        f" · {_codex_floored_percent(facts.used_percent)}% used"
+    )
+    if facts.stale:
+        note += f" (as of {when(facts.captured_at)})"
+    title = (
+        "Codex Token Usage Report - Current Reset Window "
+        f"(Timezone: {view.display_tz_label})"
+    )
+    print(c._render_codex_bucket_table(
+        rows,
+        first_col_name="Window",
+        title=title,
+        compact_split_fn=c._daily_compact_split,
+        bucket_display_fn=_codex_weekly_table_display,
+        breakdown=args.breakdown,
+        force_compact=bool(getattr(args, "compact", False)),
+        banner_note=note,
+    ))
+    return 0
+
+
 def cmd_codex_weekly(args: argparse.Namespace) -> int:
     """Show Codex usage grouped by week (display tz, --tz, or --timezone)."""
     c = _cctally()
     now_utc = _command_as_of()
     c._share_validate_args(args)
+    # `--current-window` (spec 2026-12-04 §5.2): both refusals run before any
+    # config load, sync or read. Namespaces built elsewhere may lack these.
+    current_window = bool(getattr(args, "current_window", False))
+    if not current_window and any(
+            getattr(args, name, None) is not None
+            for name in ("root_key", "limit_key", "account")):
+        eprint(_CODEX_WEEKLY_SELECTORS_NEED_WINDOW)
+        return 2
+    if current_window and (getattr(args, "since", None) is not None
+                           or getattr(args, "until", None) is not None):
+        eprint(_CODEX_WEEKLY_WINDOW_NO_DATES)
+        return 2
     config = c.load_config(getattr(args, "config", None))
     tz_obj = c.resolve_display_tz(args, config)
     args._resolved_tz = tz_obj
     # F2 fix: see cmd_codex_daily.
     tz_name = _resolve_codex_tz_name(args, config)
+    if current_window:
+        return _cmd_codex_weekly_current_window(
+            args, tz_name=tz_name, as_of=now_utc)
     force_compact = bool(getattr(args, "compact", False))
     range = c._parse_cli_date_range(args, tz_name=tz_name, now_utc=now_utc)
     if isinstance(range, int):

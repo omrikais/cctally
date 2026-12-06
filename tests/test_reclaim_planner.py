@@ -408,6 +408,43 @@ def _chunk_with_helper(retention, db_path, command, **kw):
         rc.close()
 
 
+_PEAK_CHILD = r"""
+import json, sys
+sys.stdin.read()
+ballast = bytearray(48 * 1024 * 1024)
+for i in range(0, len(ballast), 4096):
+    ballast[i] = 1
+sys.stdout.write(json.dumps({"ok": False, "reason": sys.argv[1],
+                             "inspectedBytes": 0, "inspectionMs": 0}))
+"""
+
+
+def test_a_planner_child_between_two_samples_is_logged_with_its_peak(
+        tmp_path, monkeypatch):
+    """#862 §5.11: a reclaim planner child lives for a fraction of a second,
+    between two of the harness's tree-RSS samples, so the product logs its
+    lifecycle (spawn, exit, return code, peak RSS read at reap) for the
+    debug endpoint. Detects: a short-lived child's memory never reaching the
+    process-tree evidence."""
+    retention = importlib.import_module("_lib_conversation_retention")
+    memory = importlib.import_module("_lib_process_memory")
+    memory.reset_child_lifecycle()
+    reason = sorted(_planner().REFUSAL_REASONS)[0]
+    script = tmp_path / "child.py"
+    script.write_text(_PEAK_CHILD)
+    monkeypatch.setattr(retention, "_PLANNER_COMMAND",
+                        [sys.executable, str(script), reason])
+    with pytest.raises(retention._ChunkRefused):
+        retention._request_plan(tmp_path / "x.db", page_size=4096,
+                                page_count=10, freelist_count=1, max_steps=1,
+                                deadline_s=30)
+    (record,) = memory.child_lifecycle()
+    assert record["kind"] == "reclaimPlanner"
+    assert record["returnCode"] == 0
+    assert record["exitedMonoNs"] >= record["spawnedMonoNs"] > 0
+    assert record["peakRssBytes"] >= 48 * 1024 * 1024
+
+
 @pytest.mark.parametrize("script, reason", [
     ("import sys; sys.exit(3)", "helper_failed"),
     ("import sys; print('not json')", "helper_failed"),

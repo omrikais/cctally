@@ -208,7 +208,7 @@ export function ForecastPanel() {
           <div className="panel-header-actions">
             <ShareIcon
               panel="forecast"
-              panelLabel="Forecast"
+              placement="panel"
               triggerId="forecast-panel"
               onClick={() => dispatch(openShareModal('forecast', 'forecast-panel'))}
             />
@@ -296,7 +296,7 @@ export function ForecastPanel() {
         <div className="panel-header-actions">
           <ShareIcon
             panel="forecast"
-            panelLabel="Forecast"
+            placement="panel"
             triggerId="forecast-panel"
             onClick={() => dispatch(openShareModal('forecast', 'forecast-panel'))}
           />

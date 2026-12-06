@@ -42,6 +42,20 @@ import type { Envelope, SessionRow } from '../types/envelope';
 // nothing in JSDOM (zero layout). This passthrough mounts every item so the
 // reader's rows, jump flash, and cost footer assertions stay valid. The handle
 // surfaces the imperative scrollToIndex spy + startReached load trigger.
+// #1154 — a passthrough spy on the outline hook: records the growth nonce the
+// view hands the outline for each ref, then runs the real hook unchanged.
+const outlineSpy = vi.hoisted(() => ({ calls: [] as { ref: unknown; growthNonce: number | undefined; recoverAbsent: boolean | undefined }[] }));
+vi.mock('../hooks/useConversationOutline', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../hooks/useConversationOutline')>();
+  return {
+    ...mod,
+    useConversationOutline: (...args: Parameters<typeof mod.useConversationOutline>) => {
+      outlineSpy.calls.push({ ref: args[0], growthNonce: args[1]?.growthNonce, recoverAbsent: args[1]?.recoverAbsent });
+      return mod.useConversationOutline(...args);
+    },
+  };
+});
+
 const virtuosoTestHandle: {
   scrollToIndex: ReturnType<typeof vi.fn>;
   startReached: (() => void) | null;
@@ -1285,5 +1299,237 @@ describe('#304 S2 compact comparison pick flow', () => {
     });   // pick survives
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(getState().comparePick).toBeNull();
+  });
+});
+
+// #1154 — the real parent wiring for a conversation opened before its
+// transcript exists: the live-tail subscription follows the mounted reader,
+// presence flows from the reader to the live tail, and account-scoped
+// reconciliation reaches the outline. A bare browser case cannot see a
+// disconnected wire here.
+describe('#1154 early-opened viewer wiring', () => {
+  class MockEventSource {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    static instances: MockEventSource[] = [];
+    url: string;
+    readyState = MockEventSource.CONNECTING;
+    closed = false;
+    listeners: Record<string, ((ev: MessageEvent) => void)[]> = {};
+    constructor(url: string) { this.url = url; MockEventSource.instances.push(this); }
+    addEventListener(name: string, fn: (ev: MessageEvent) => void): void { (this.listeners[name] ||= []).push(fn); }
+    removeEventListener(): void {}
+    close(): void { this.closed = true; this.readyState = MockEventSource.CLOSED; }
+    emit(name: string): void {
+      if (name === 'ready') this.readyState = MockEventSource.OPEN;
+      (this.listeners[name] || []).forEach((fn) => fn({ data: '{}' } as MessageEvent));
+    }
+    fail(state: number): void { this.readyState = state; this.emit('error'); }
+  }
+  const streams = () => MockEventSource.instances.filter((e) => e.url.includes('/api/conversation/') && e.url.includes('/events'));
+  const openStreams = () => streams().filter((e) => !e.closed);
+
+  type Msg = { key: string; kind: 'human' | 'assistant'; text: string };
+  // A store that commits messages over time: detail and outline answer 404
+  // until the first message exists.
+  function installEarlyServer(convKey: string) {
+    const server = { messages: [] as Msg[] };
+    const fn = vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      const respond = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body } as Response);
+      const base = `/api/conversation/${convKey}`;
+      if (u.includes('/api/conversation/search')) return respond(searchResult);
+      if (u.includes('/api/conversations')) return respond(conversationsPage);
+      if (u.startsWith(`${base}/prompts`)) {
+        return respond({ prompts: server.messages.filter((m) => m.kind === 'human').map((m) => ({ item_key: m.key, text: m.text })) });
+      }
+      if (u.startsWith(`${base}/outline`)) {
+        if (server.messages.length === 0) return respond({}, 404);
+        return respond({
+          status: 'ok', conversation_key: convKey, files: [], children: [],
+          turns: server.messages.map((m) => ({
+            item_key: m.key, kind: m.kind, label: m.text, timestamp_utc: '2026-12-03T00:00:00Z',
+            kinds: { [m.kind === 'human' ? 'user' : 'assistant']: 1 }, segment_item_keys: [m.key],
+          })),
+          stats: { items: server.messages.length, kinds: {}, cost_usd: 0, tokens: { source: 'claude', input: 0, output: 0, cache_create: 0, cache_read: 0 } },
+        });
+      }
+      if (u.startsWith(base)) {
+        if (server.messages.length === 0) return respond({}, 404);
+        return respond({
+          status: 'ok', conversation_key: convKey, title: 'early',
+          items: server.messages.map((m) => ({
+            item_key: m.key, kind: m.kind, timestamp_utc: '2026-12-03T00:00:00Z',
+            model: m.kind === 'assistant' ? 'claude-opus-4' : null,
+            blocks: [{ kind: 'text', text: m.text }], cost_usd: null, tokens: null,
+          })),
+          page: { total: server.messages.length, returned: server.messages.length, before: null, after: null, has_before: false, has_after: false },
+          children: [], parent: null, total_cost_usd: 0,
+        });
+      }
+      // Any other conversation (a comparison's other side) is the static fixture.
+      if (u.includes('/outline')) return respond(outlinePayload());
+      if (u.includes('/api/conversation/')) return respond(detail());
+      return respond({});
+    });
+    globalThis.fetch = fn as unknown as typeof fetch;
+    return { server, urls: () => fn.mock.calls.map((c) => String(c[0])) };
+  }
+  const settle = async () => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
+  const promptChip = (n: number) => screen.queryByRole('button', { name: new RegExp(`Latest prompt, ${n} total`) });
+
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    vi.stubGlobal('EventSource', MockEventSource);
+    localStorage.setItem('cctally.conv.outlineOpen', 'true');
+  });
+  afterEach(() => { localStorage.removeItem('cctally.conv.outlineOpen'); });
+
+  function openWide(ref: { source: 'claude'; key: string; account_key?: string }, generatedAt = '2026-05-13T10:00:00Z') {
+    stubResponsiveMedia(bandResolver('wide'));
+    updateSnapshot(baseEnvelope(true, generatedAt));
+    dispatch({ type: 'OPEN_CONVERSATION', conversationRef: ref });
+    render(<App />);
+  }
+
+  // Detects: a qualified stream refused before headers (absent conversation)
+  // never being replaced once the reader recovers, so the message committed
+  // during the replacement's connect ingest never reaches reader or outline.
+  it('replaces a refused qualified stream once the reader is present', async () => {
+    const ref = { source: 'claude' as const, key: 'v1.early' };
+    const { server } = installEarlyServer(ref.key);
+    openWide(ref);
+    await waitFor(() => expect(streams()).toHaveLength(1));
+    await waitFor(() => expect(document.body.textContent).toContain('Conversation not found.'));
+    await act(async () => { streams()[0].fail(MockEventSource.CLOSED); });
+    expect(streams()).toHaveLength(1);
+    server.messages.push({ key: 'u1', kind: 'human', text: 'first prompt' }, { key: 'a1', kind: 'assistant', text: 'first reply' });
+    await act(async () => { updateSnapshot(baseEnvelope(true, '2026-05-13T10:00:05Z')); });
+    await waitFor(() => expect(document.querySelector('[data-uuid="a1"]')).not.toBeNull());
+    await waitFor(() => expect(streams()).toHaveLength(2));
+    const replacement = streams()[1];
+    expect(replacement.url).toBe(streams()[0].url);
+    await act(async () => { replacement.emit('ready'); });
+    await settle();
+    server.messages.push({ key: 'u2', kind: 'human', text: 'final prompt' });
+    await act(async () => { replacement.emit('baselined'); });
+    await waitFor(() => expect(document.querySelector('[data-uuid="u2"]')).not.toBeNull());
+    await waitFor(() => expect(promptChip(2)).not.toBeNull());
+    expect(streams()).toHaveLength(2);
+  });
+
+  // Detects: a native reconnect's connect ingest committing a message with no
+  // `tail`, which nothing later delivers.
+  it('catches up after a native reconnect', async () => {
+    const ref = { source: 'claude' as const, key: 'v1.reconnect' };
+    const { server } = installEarlyServer(ref.key);
+    server.messages.push({ key: 'u1', kind: 'human', text: 'first prompt' }, { key: 'a1', kind: 'assistant', text: 'first reply' });
+    openWide(ref);
+    await waitFor(() => expect(document.querySelector('[data-uuid="a1"]')).not.toBeNull());
+    await waitFor(() => expect(promptChip(1)).not.toBeNull());
+    const source = streams()[0];
+    await act(async () => { source.emit('ready'); });
+    await act(async () => { source.emit('baselined'); });
+    await settle();
+    await act(async () => { source.fail(MockEventSource.CONNECTING); });
+    await act(async () => { source.emit('ready'); });
+    await settle();
+    server.messages.push({ key: 'u2', kind: 'human', text: 'final prompt' });
+    await act(async () => { source.emit('baselined'); });
+    await waitFor(() => expect(document.querySelector('[data-uuid="u2"]')).not.toBeNull());
+    await waitFor(() => expect(promptChip(2)).not.toBeNull());
+    expect(streams()).toHaveLength(1);
+  });
+
+  // Detects: an account-scoped live viewer whose stream suppressed the `tail`
+  // for a message another writer committed first never reading it, in the
+  // reader or in the outline, even across repeated envelopes.
+  it('reconciles a scoped live viewer into reader and outline on a repeated envelope', async () => {
+    const ref = { source: 'claude' as const, key: 'v1.scoped', account_key: 'unattributed' };
+    const { server } = installEarlyServer(ref.key);
+    server.messages.push({ key: 'u1', kind: 'human', text: 'first prompt' }, { key: 'a1', kind: 'assistant', text: 'first reply' });
+    openWide(ref);
+    await waitFor(() => expect(document.querySelector('[data-uuid="a1"]')).not.toBeNull());
+    await waitFor(() => expect(promptChip(1)).not.toBeNull());
+    const source = streams()[0];
+    expect(source.url).toContain('account=unattributed');
+    await act(async () => { source.emit('ready'); });
+    await act(async () => { source.emit('baselined'); });
+    await settle();
+    server.messages.push({ key: 'u2', kind: 'human', text: 'final prompt' });
+    // Same generated_at, no data_version: only the envelope's identity changes.
+    await act(async () => { updateSnapshot(baseEnvelope(true, '2026-05-13T10:00:00Z')); });
+    await waitFor(() => expect(document.querySelector('[data-uuid="u2"]')).not.toBeNull());
+    await waitFor(() => expect(promptChip(2)).not.toBeNull());
+  });
+
+  // Detects: a reconciled-growth count surviving a ref change, so returning to
+  // a conversation (A→B→A) hands its outline the old count again and bumps its
+  // growth path with no new message.
+  it('resets reconciled growth on every ref change', async () => {
+    const ref = { source: 'claude' as const, key: 'v1.scoped-reset', account_key: 'unattributed' };
+    const other = { source: 'claude' as const, key: 'sess-2' };
+    const { server } = installEarlyServer(ref.key);
+    server.messages.push({ key: 'u1', kind: 'human', text: 'first prompt' }, { key: 'a1', kind: 'assistant', text: 'first reply' });
+    openWide(ref);
+    await waitFor(() => expect(document.querySelector('[data-uuid="a1"]')).not.toBeNull());
+    const source = streams()[0];
+    await act(async () => { source.emit('ready'); });
+    await act(async () => { source.emit('baselined'); });
+    await settle();
+    server.messages.push({ key: 'u2', kind: 'human', text: 'final prompt' });
+    await act(async () => { updateSnapshot(baseEnvelope(true, '2026-05-13T10:00:00Z')); });
+    await waitFor(() => expect(promptChip(2)).not.toBeNull());
+    const viewCalls = () => outlineSpy.calls.filter((c) => c.recoverAbsent !== undefined);
+    const keyOf = (c: { ref: unknown }) => (c.ref as { key?: string } | null)?.key;
+    act(() => { dispatch({ type: 'OPEN_CONVERSATION', conversationRef: other }); });
+    await settle();
+    const onB = viewCalls().filter((c) => keyOf(c) === other.key).at(-1);
+    expect(onB).toBeDefined();
+    outlineSpy.calls.length = 0;
+    act(() => { dispatch({ type: 'OPEN_CONVERSATION', conversationRef: ref }); });
+    await settle();
+    const backOnA = viewCalls().find((c) => keyOf(c) === ref.key);
+    expect(backOnA?.growthNonce).toBe(onB!.growthNonce);
+  });
+
+  // Detects: the subscription outliving the mounted reader (a compact compare
+  // pick, a comparison), carrying a spent or stale stream back, or the absent
+  // outline retrying for a reader nobody can see.
+  it('closes the stream and stops outline retries while the reader is unmounted', async () => {
+    const ref = { source: 'claude' as const, key: 'v1.unmounted' };
+    const { urls } = installEarlyServer(ref.key);
+    stubResponsiveMedia(bandResolver('compact'));
+    updateSnapshot(baseEnvelope(true));
+    dispatch({ type: 'SET_VIEW', view: 'conversations' });
+    render(<App />);
+    act(() => { dispatch({ type: 'OPEN_CONVERSATION', conversationRef: ref }); });
+    await waitFor(() => expect(document.body.textContent).toContain('Conversation not found.'));
+    await waitFor(() => expect(openStreams()).toHaveLength(1));
+    const first = openStreams()[0];
+
+    act(() => { dispatch({ type: 'START_COMPARE_PICK', anchorRef: ref }); });
+    await waitFor(() => expect(document.querySelector('.conv-rail-pickbanner')).not.toBeNull());
+    expect(first.closed).toBe(true);
+    expect(openStreams()).toHaveLength(0);
+    const outlineGets = () => urls().filter((u) => u.includes(`/api/conversation/${ref.key}/outline`)).length;
+    const before = outlineGets();
+    await act(async () => { updateSnapshot(baseEnvelope(true, '2026-05-13T10:00:07Z')); });
+    await settle();
+    expect(outlineGets()).toBe(before);
+
+    act(() => { dispatch({ type: 'CANCEL_COMPARE_PICK' }); });
+    await waitFor(() => expect(document.querySelector('.conv-reader')).not.toBeNull());
+    await waitFor(() => expect(openStreams()).toHaveLength(1));
+    expect(openStreams()[0]).not.toBe(first);
+
+    const reopened = openStreams()[0];
+    act(() => { dispatch({ type: 'OPEN_COMPARE', aRef: ref, bRef: { source: 'claude', key: 'sess-2' } }); });
+    await waitFor(() => expect(reopened.closed).toBe(true));
+    act(() => { dispatch({ type: 'CLOSE_COMPARE' }); });
+    await waitFor(() => expect(document.querySelector('.conv-reader')).not.toBeNull());
+    await waitFor(() => expect(openStreams()).toHaveLength(1));
+    expect(openStreams()[0]).not.toBe(reopened);
   });
 });

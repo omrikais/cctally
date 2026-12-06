@@ -1848,6 +1848,43 @@ def _calculate_codex_entry_cost(
     return base
 
 
+def codex_cache_saved_usd(
+    model: str, input_tokens: int, cached_input_tokens: int, speed: str,
+) -> float:
+    """The dashboard cache report's saving for one Codex event (#862 T10).
+
+    Codex input is cache-inclusive, so the cached part is clamped to the
+    input, and OpenAI charges no cache-write premium: the saving is the
+    uncached-versus-cached input price difference of the cached tokens, on the
+    whole request's (long-context) tier, times the fast multiplier at the
+    fast speed. The one implementation the cold report and the read-model
+    projector's per-entry kernel share; ``model`` is the report's spelling
+    (``"unknown"`` for an empty model).
+    """
+    cached_tokens = min(input_tokens, cached_input_tokens)
+    long_context = input_tokens > int(CODEX_TIERED_THRESHOLD)
+    pricing, _is_fallback = _resolve_codex_pricing(model)
+    pricing = pricing or {}
+
+    def _tiered(tokens: int, base: str, above: str) -> float:
+        if tokens <= 0:
+            return 0.0
+        base_rate = float(pricing.get(base, 0.0) or 0.0)
+        above_rate = pricing.get(above)
+        rate = (float(above_rate) if long_context and above_rate is not None
+                else base_rate)
+        return tokens * rate
+
+    uncached_counterfactual = _tiered(
+        cached_tokens, "input_cost_per_token",
+        "input_cost_per_token_above_272k_tokens")
+    cached_actual = _tiered(
+        cached_tokens, "cache_read_input_token_cost",
+        "cache_read_input_token_cost_above_272k_tokens")
+    multiplier = _codex_fast_multiplier(model) if speed == "fast" else 1.0
+    return max(0.0, uncached_counterfactual - cached_actual) * multiplier
+
+
 def _short_model_name(model: str) -> str:
     """Shorten model name for display: 'claude-opus-4-6' -> 'opus-4-6'."""
     name = model

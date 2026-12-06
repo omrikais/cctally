@@ -1262,3 +1262,377 @@ def test_a_failing_search_index_check_never_fails_cache_sync(env, capsys):
                               prune_orphans=False, prune_conversations=False)
     assert ns["cmd_cache_sync"](args) == 0
     assert "file is not a database" in capsys.readouterr().err
+
+
+# ── #862 T4: the writer side of the 054 protocol ────────────────────────────
+#
+# Each case arms a store the real migrations built, in SQL only (exactly the
+# rows the owner phase leaves), and observes readiness from a SECOND
+# connection, at every commit the sync makes: what a reader could have seen.
+
+_RM_VERDICTS = ("claude_ingest_walk_complete",
+                "claude_ingest_walk_orphan_residual")
+_RM_CODEX_COMPLETE = "dashboard_codex_full_walk_complete"
+_RM_COUNTS = {
+    "session_entries": ("claude", "SELECT COUNT(*) FROM session_entries"),
+    "session_files": ("claude", "SELECT COUNT(*) FROM session_files"),
+    "codex_session_entries": (
+        "codex", "SELECT COUNT(*) FROM codex_session_entries"),
+    "codex_session_files": ("codex", "SELECT COUNT(*) FROM codex_session_files"),
+    "codex_source_roots": ("codex", "SELECT COUNT(*) FROM codex_source_roots"),
+    "quota_window_snapshots:codex": (
+        "codex",
+        "SELECT COUNT(*) FROM quota_window_snapshots WHERE source = 'codex'"),
+}
+
+
+def _rm_arm(conn) -> None:
+    for provider, keys in (("claude", _RM_VERDICTS),
+                           ("codex", (_RM_CODEX_COMPLETE,))):
+        marks = ", ".join("?" for _ in keys)
+        ready = conn.execute(
+            f"SELECT 1 FROM cache_meta WHERE key IN ({marks})", keys
+        ).fetchone() is not None
+        conn.execute(
+            "INSERT INTO accounting_provider_state (provider, state,"
+            " rebuild_token, rebuild_origin, changed_at)"
+            " VALUES (?, ?, 'tok0', NULL, 'fixture')",
+            (provider, "ready" if ready else "rebuilding"))
+        conn.execute(
+            "INSERT INTO accounting_feed_state (provider, format, feed_epoch)"
+            " VALUES (?, 1, ?)", (provider, f"epoch-{provider}"))
+        # A live consumer at the start of the feed (a dashboard's projector)
+        # keeps the events the writers append from being pruned at the end of
+        # each sync, so the test can read them.
+        conn.execute(
+            "INSERT INTO accounting_feed_consumers (name, provider, format,"
+            " kernel_version, store_incarnation, feed_epoch, acknowledged_seq,"
+            " staged_through_seq, page_seq, lease_owner, lease_token,"
+            " lease_until, state) VALUES (?, ?, 1, 1, 'i', 'e', 0, 0, 0, 'x',"
+            " 'tok', '2999-01-01T00:00:00.000Z', 'live')",
+            (f"fixture:{provider}", provider))
+    for count_key, (provider, sql) in _RM_COUNTS.items():
+        conn.execute(
+            "INSERT INTO read_model_counts (count_key, provider, n, seeded)"
+            " VALUES (?, ?, ?, 1)",
+            (count_key, provider, conn.execute(sql).fetchone()[0]))
+    conn.execute("INSERT INTO cache_meta (key, value)"
+                 " VALUES ('accounting_feed_armed', '1')")
+    conn.commit()
+
+
+def _rm_state(probe, provider):
+    return probe.execute(
+        "SELECT p.state, p.rebuild_token, p.rebuild_origin, f.feed_epoch,"
+        " f.head_seq, f.retraction_seq FROM accounting_provider_state AS p"
+        " JOIN accounting_feed_state AS f USING (provider)"
+        " WHERE provider = ?", (provider,)).fetchone()
+
+
+def _rm_sample_commits(conn, probe, provider):
+    """Readiness as a second connection sees it after each COMMIT."""
+    samples: list = []
+    after = {"commit": False}
+
+    def trace(sql):
+        if after["commit"]:
+            after["commit"] = False
+            samples.append(_rm_state(probe, provider))
+        if sql.lstrip().upper().startswith("COMMIT"):
+            after["commit"] = True
+
+    conn.set_trace_callback(trace)
+    return samples
+
+
+def _rm_line(n: int) -> str:
+    return json.dumps({
+        "type": "assistant", "timestamp": "2026-07-01T00:00:00Z",
+        "requestId": f"r{n}", "sessionId": "S1", "uuid": f"u{n}",
+        "message": {"id": f"m{n}", "model": "claude-opus-4-7", "usage": {
+            "input_tokens": n, "output_tokens": 5,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0}},
+    }) + "\n"
+
+
+def _rm_open(env):
+    ns, tmp_path, _monkeypatch = env
+    conn = ns["open_cache_db"]()
+    probe = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH))
+    return ns, tmp_path, conn, probe
+
+
+def _rm_feed_ops(probe, provider, after_seq):
+    return probe.execute(
+        "SELECT source_table, op FROM accounting_change_feed"
+        " WHERE provider = ? AND seq > ? ORDER BY seq",
+        (provider, after_seq)).fetchall()
+
+
+def test_862_rebuild_wipe_fences_claude_until_its_own_walk_completes(env):
+    """Detects a wipe that leaves Claude `ready` while the walk refills it
+    (or relies on the older writer's conservative fence, which feeds one
+    delete per row): a reader would publish partial values, and the projector
+    would replay O(history) retractions instead of one `full` event. Also
+    detects a full, non-targeted rebuild walk that does not complete the
+    rebuild it started (P3-8): Claude would stay frozen until the next
+    sync."""
+    ns, tmp_path, conn, probe = _rm_open(env)
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "s.jsonl").write_text(_rm_line(1) + _rm_line(2))
+    try:
+        ns["_cctally_cache"].sync_cache(conn)
+        _rm_arm(conn)
+        before = _rm_state(probe, "claude")
+        assert before[0] == "ready"
+        samples = []
+        after_commit = {"flag": False}
+
+        def trace(sql):
+            if after_commit["flag"]:
+                after_commit["flag"] = False
+                samples.append((_rm_state(probe, "claude"), probe.execute(
+                    "SELECT COUNT(*) FROM session_entries").fetchone()[0]))
+            if sql.lstrip().upper().startswith("COMMIT"):
+                after_commit["flag"] = True
+
+        conn.set_trace_callback(trace)
+        try:
+            ns["_cctally_cache"].sync_cache(conn, rebuild=True)
+        finally:
+            conn.set_trace_callback(None)
+        after = _rm_state(probe, "claude")
+        assert (after[0], after[2]) == ("ready", "writer")
+        assert after[1] != before[1] and after[3] != before[3]
+        assert after[5] == before[5] + 1
+        assert samples, "non-vacuity: the rebuild made no commit"
+        states = [state[0] for state, _rows in samples]
+        assert "rebuilding" in states, samples
+        for state, rows in samples[states.index("rebuilding"):]:
+            if state[0] == "ready":
+                assert rows == 2, samples   # never ready while partial
+        ops = _rm_feed_ops(probe, "claude", before[4])
+        assert ops.count(("cache_meta", "full")) == 1
+        assert ("session_entries", "delete") not in ops
+        ns["_cctally_cache"].sync_cache(conn)
+        assert _rm_state(probe, "claude")[:2] == ("ready", after[1])
+    finally:
+        probe.close()
+        conn.close()
+
+
+def test_862_truncation_escalation_completes_on_the_next_no_op_walk(env):
+    """Detects an escalation wipe that is fed row by row with Claude still
+    `ready` (partial values served mid-walk), and a completion that needs the
+    verdict write to change a row (the escalation walk already wrote it, so
+    Claude would stay `rebuilding` for good)."""
+    ns, tmp_path, conn, probe = _rm_open(env)
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir(parents=True, exist_ok=True)
+    jsonl = pdir / "s.jsonl"
+    jsonl.write_text(_rm_line(1) + _rm_line(2))
+    try:
+        ns["_cctally_cache"].sync_cache(conn)
+        _rm_arm(conn)
+        before = _rm_state(probe, "claude")
+        jsonl.write_text(_rm_line(3))
+        ns["_cctally_cache"].sync_cache(conn)
+        after = _rm_state(probe, "claude")
+        assert (after[0], after[2]) == ("rebuilding", "writer")
+        assert ("session_entries", "delete") not in _rm_feed_ops(
+            probe, "claude", before[4])
+        assert probe.execute(
+            "SELECT 1 FROM cache_meta WHERE key = ?",
+            (_RM_VERDICTS[0],)).fetchone() is not None
+        ns["_cctally_cache"].sync_cache(conn)
+        assert _rm_state(probe, "claude")[:2] == ("ready", after[1])
+    finally:
+        probe.close()
+        conn.close()
+
+
+def test_862_orphan_verdict_deletion_does_not_trip_the_fence(env):
+    """Detects a 054 writer's verdict deletion without the transaction-local
+    writer marker: the conservative fence (meant for older writers) would
+    re-mint the epoch and force every projector to rebuild whenever a
+    worktree is deleted."""
+    ns, tmp_path, conn, probe = _rm_open(env)
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "a.jsonl").write_text(_rm_line(1))
+    (pdir / "b.jsonl").write_text(_rm_line(2))
+    try:
+        ns["_cctally_cache"].sync_cache(conn)
+        _rm_arm(conn)
+        before = _rm_state(probe, "claude")
+        (pdir / "b.jsonl").unlink()
+        samples = _rm_sample_commits(conn, probe, "claude")
+        try:
+            ns["_cctally_cache"].sync_cache(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert samples, "non-vacuity: the orphan walk made no commit"
+        assert probe.execute(
+            "SELECT 1 FROM cache_meta WHERE key = ?",
+            (_RM_VERDICTS[0],)).fetchone() is None
+        assert all(sample[0] == "ready" for sample in samples), samples
+        now = _rm_state(probe, "claude")
+        assert now[:4] + now[5:] == before[:4] + before[5:]
+    finally:
+        probe.close()
+        conn.close()
+
+
+def test_862_rows_changed_ignores_trigger_writes(env, capsys):
+    """Detects `rows_changed` counted from `total_changes`, which also counts
+    the armed feed's trigger writes: the `cache-sync` progress line ("N rows
+    changed") would change once the feed is armed."""
+    ns, tmp_path, conn, probe = _rm_open(env)
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir(parents=True, exist_ok=True)
+    jsonl = pdir / "s.jsonl"
+    jsonl.write_text(_rm_line(1))
+    try:
+        ns["_cctally_cache"].sync_cache(conn)
+        with jsonl.open("a") as fh:
+            fh.write(_rm_line(2))
+        unarmed = ns["_cctally_cache"].sync_cache(conn).rows_changed
+        _rm_arm(conn)
+        head = _rm_state(probe, "claude")[4]
+        with jsonl.open("a") as fh:
+            fh.write(_rm_line(3))
+        armed = ns["_cctally_cache"].sync_cache(conn).rows_changed
+        assert ("session_entries", "insert") in _rm_feed_ops(
+            probe, "claude", head), "non-vacuity: the feed must be armed"
+        assert unarmed == armed == 1
+    finally:
+        probe.close()
+        conn.close()
+
+
+def test_862_codex_withdrawal_reverts_this_walks_readiness(env, monkeypatch):
+    """Detects a Codex completion withdrawn after its finalization committed
+    `ready` (an exception in a later stage) that leaves Codex `ready` with no
+    completion key: readers would serve a Codex walk that never certified."""
+    ns, tmp_path, conn, probe = _rm_open(env)
+    codex_home = tmp_path / ".codex"
+    rollout = (codex_home / "sessions" / "2026" / "07" / "20"
+               / "rollout-modern-full.jsonl")
+    rollout.parent.mkdir(parents=True)
+    shutil.copyfile(
+        pathlib.Path(__file__).resolve().parent / "fixtures" / "codex-parity"
+        / "v1" / "rollouts" / "modern-full.jsonl", rollout)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    cache = ns["_cctally_cache"]
+    real = cache._record_codex_container_status
+    seen = []
+
+    def fail_after_completion(c, *args, **kwargs):
+        seen.append(c.execute("SELECT 1 FROM cache_meta WHERE key = ?",
+                              (_RM_CODEX_COMPLETE,)).fetchone() is not None)
+        raise RuntimeError("injected failure after the completion stage")
+
+    try:
+        _rm_arm(conn)
+        assert _rm_state(probe, "codex")[0] == "rebuilding"
+        monkeypatch.setattr(cache, "_record_codex_container_status",
+                            fail_after_completion)
+        with pytest.raises(RuntimeError):
+            cache.sync_codex_cache(conn)
+        assert seen == [True], "non-vacuity: the walk must certify first"
+        assert probe.execute("SELECT 1 FROM cache_meta WHERE key = ?",
+                             (_RM_CODEX_COMPLETE,)).fetchone() is None
+        state = _rm_state(probe, "codex")
+        assert state[:2] == ("rebuilding", "tok0")
+        monkeypatch.setattr(cache, "_record_codex_container_status", real)
+        cache.sync_codex_cache(conn)
+        assert _rm_state(probe, "codex")[:2] == ("ready", "tok0")
+        # An ordinary later deletion of the key (a walk that is not
+        # full-complete) never reverts.
+        conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                     (_RM_CODEX_COMPLETE,))
+        conn.commit()
+        assert _rm_state(probe, "codex")[0] == "ready"
+    finally:
+        probe.close()
+        conn.close()
+
+
+def _rm_args(*, rebuild=False):
+    return argparse.Namespace(rebuild=rebuild, source="claude",
+                              prune_orphans=False, prune_conversations=False)
+
+
+def test_862_cache_sync_drains_the_projector_through_its_head(env, capsys):
+    """Detects an explicit `cache-sync` that never registers the real
+    applier, so it neither drains the projector through the head its walks
+    committed (P3-10) nor, after `--rebuild`, serves the rebuilt provider
+    (P3-8)."""
+    ns, tmp_path, monkeypatch = env
+    import _cctally_read_model_owner as owner
+    owner.register_applier(None)
+    owner._FENCES.clear()
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "s.jsonl").write_text(_rm_line(1) + _rm_line(2))
+    probe = None
+    try:
+        assert ns["cmd_cache_sync"](_rm_args()) == 0
+        probe = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH))
+        token = _rm_state(probe, "claude")[1]
+
+        def served():
+            state = _rm_state(probe, "claude")
+            assert state[0] == "ready", state
+            row = probe.execute(
+                "SELECT generation, applied_seq, feed_epoch"
+                " FROM read_model_generations WHERE provider = 'claude'"
+                " AND state = 'active'").fetchone()
+            assert row is not None, "no active Claude generation"
+            assert (row[1], row[2]) == (state[4], state[3]), (row, state)
+            return row[0]
+
+        generation = served()
+        assert ns["cmd_cache_sync"](_rm_args(rebuild=True)) == 0
+        capsys.readouterr()
+        assert _rm_state(probe, "claude")[1] != token
+        assert served() != generation
+        with (pdir / "s.jsonl").open("a") as fh:
+            fh.write(_rm_line(3))
+        assert ns["cmd_cache_sync"](_rm_args()) == 0
+        served()
+    finally:
+        if probe is not None:
+            probe.close()
+        owner.register_applier(None)
+        owner._FENCES.clear()
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("locked"),
+                                   ValueError("bad")])
+def test_862_cache_sync_logs_an_arming_failure_silently(env, capsys, error):
+    """Detects an owner phase whose failure `cache-sync` swallows without a
+    trace (P3-9), crashes on (a non-SQLite error), or prints (its output
+    must stay byte-identical)."""
+    ns, _tmp_path, monkeypatch = env
+    import _cctally_read_model_owner as owner
+
+    def boom(conn, **kw):
+        raise error
+
+    monkeypatch.setattr(owner, "arm_owner_phase", boom)
+    conn = ns["open_cache_db"]()
+    capsys.readouterr()          # the store's own first-open notices
+    try:
+        ns["_cctally_cache"]._cache_sync_read_model_owner_phase(conn)
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "")
+    log = ns["_cctally_core"].HOOK_TICK_LOG_PATH
+    text = log.read_text() if log.exists() else ""
+    assert "op=read-model-arm result=" in text
+    assert type(error).__name__ in text

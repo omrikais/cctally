@@ -10,6 +10,10 @@
   },
   "bytesPerMinute": 6041600,
   "bytesWritten": 30208000,
+  "children": {
+    "bytesWritten": 0,
+    "recent": []
+  },
   "coldStartup": {
     "accountingCaughtUp": false,
     "admitted": true,

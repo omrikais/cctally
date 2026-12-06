@@ -5,6 +5,7 @@ import datetime as dt
 import fcntl
 import importlib
 import json
+import math
 from pathlib import Path
 import shutil
 import sqlite3
@@ -1041,6 +1042,332 @@ def test_breakdown_correlates_root_qualified_physical_tuples_and_reprices_at_rea
     assert standard[-1].cost_usd > 0
     assert fast[-1].cost_usd != standard[-1].cost_usd
     assert automatic[-1].cost_usd == fast[-1].cost_usd
+
+
+
+#: The distinct-timestamp layout: one entry per crossing for the first three
+#: crossings, and the fourth crossing's three entries at three instants.
+DISTINCT_TIMESTAMP_ROWS = (
+    (11, _iso(10, 10), 1), (21, _iso(11, 10), 2), (31, _iso(12, 10), 3),
+    (41, _iso(13, 10), 4), (42, _iso(13, 20), 5), (43, _iso(13, 30), 6))
+#: #862 §7.1 / §7.2: the same crossings with equal timestamps on both sides of
+#: a crossing tuple. The 13% and 14% observations sit at offsets 13 and 14 of
+#: the same rollout, so the physical tuple ``(timestamp, path, offset)``
+#: decides: at 13:00 offset 3 belongs to the 13% crossing and offset 41 to the
+#: 14% one; at 14:00 offsets 4 and 5 belong to the 14% crossing and offset 44
+#: (cost 0.5) to none. The marginals and the fourth crossing's fold order are
+#: the distinct layout's, so the expected values are the same.
+EQUAL_TIMESTAMP_ROWS = (
+    (11, _iso(10, 10), 1), (21, _iso(11, 10), 2), (3, _iso(13), 3),
+    (41, _iso(13), 4), (4, _iso(14), 5), (5, _iso(14), 6), (44, _iso(14), 7))
+
+
+def _seed_rounding_sensitive_crossings(ns, quota, monkeypatch,
+                                       window_minutes=300,
+                                       rows=DISTINCT_TIMESTAMP_ROWS):
+    """Four crossings whose per-entry costs round differently under the
+    builtin ``sum`` and float prefix than as exact sums: the first three
+    marginals are single entries (0.1, 0.2, 0.3) whose float prefix is
+    0.6000000000000001 at the third crossing, and the fourth marginal sums
+    (1e16, 1.0, 2**-53), where the builtin sum (left fold or Neumaier)
+    answers 1e16 and the exact sum 1.0000000000000002e16."""
+    _seed_quota(
+        ns, root_key="root-a", source_path="/codex/root-a/rollout.jsonl",
+        observations=[(_iso(hour), hour, float(hour))
+                      for hour in (10, 11, 12, 13, 14)],
+        window_minutes=window_minutes,
+    )
+    cache = ns["open_cache_db"]()
+    try:
+        cache.executemany(
+            """INSERT INTO codex_session_entries
+               (source_path, line_offset, timestamp_utc, session_id, model,
+                input_tokens, cached_input_tokens, output_tokens,
+                reasoning_output_tokens, total_tokens, source_root_key)
+               VALUES ('/codex/root-a/rollout.jsonl', ?, ?, 'session',
+                       'gpt-5', ?, 0, 0, 0, ?, 'root-a')""",
+            [(offset, stamp, tokens, tokens) for offset, stamp, tokens in rows],
+        )
+        cache.commit()
+    finally:
+        cache.close()
+    quota.reconcile_codex_quota_projection(
+        source_root_keys={"root-a"},
+        now=dt.datetime(2026, 7, 15, 14, 30, tzinfo=UTC))
+    monkeypatch.setattr(
+        sys.modules["cctally"], "_calculate_codex_entry_cost",
+        lambda model, input_tokens, *_a, **_k: ROUNDING_COSTS[input_tokens])
+    return quota.QuotaWindowIdentity(
+        source="codex", source_root_key="root-a",
+        logical_limit_key="limit-primary", observed_slot="primary",
+        window_minutes=window_minutes,
+    )
+
+
+ROUNDING_COSTS = {1: 0.1, 2: 0.2, 3: 0.3, 4: 1e16, 5: 1.0, 6: 2.0 ** -53,
+                  7: 0.5}
+TIMESTAMP_LAYOUTS = pytest.mark.parametrize(
+    "rows", (DISTINCT_TIMESTAMP_ROWS, EQUAL_TIMESTAMP_ROWS),
+    ids=("distinct-timestamps", "equal-timestamps"))
+ROUNDING_CROSSINGS = ((0.1,), (0.2,), (0.3,), (1e16, 1.0, 2.0 ** -53))
+
+
+def _expected_crossings(policy):
+    marginals, cumulatives, prior = [], [], 0.0
+    for costs in ROUNDING_CROSSINGS:
+        marginal = math.fsum(costs) if policy == "exact" else sum(costs)
+        marginals.append(marginal)
+        prior = (math.fsum(marginals) if policy == "exact"
+                 else prior + marginal)
+        cumulatives.append(prior)
+    return marginals, cumulatives
+
+
+def test_breakdown_arithmetic_policy_cli_keeps_the_fold_exact_rounds_once(
+    tmp_path, monkeypatch
+):
+    """#862 §4.2 item 1, §5.8: the crossing marginal is a builtin-``sum``
+    node and its cumulative a float prefix. ``arithmetic="cli"`` (the
+    default every CLI caller keeps) must stay today's bytes; ``"exact"``
+    rounds each marginal's exact sum once and makes each cumulative the
+    exact prefix over the rounded marginals. Detects: the CLI default
+    drifting off its fold (a CLI golden change), or an exact policy that
+    still folds (card and detail disagreeing with the exact card), or a
+    cumulative accumulated in floats."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    identity = _seed_rounding_sensitive_crossings(ns, quota, monkeypatch)
+    default = quota.codex_quota_breakdown(identity, RESET, speed="standard")
+    cli = quota.codex_quota_breakdown(
+        identity, RESET, speed="standard", arithmetic="cli")
+    exact = quota.codex_quota_breakdown(
+        identity, RESET, speed="standard", arithmetic="exact")
+    assert default == cli
+    assert [row.percent for row in cli] == [11, 12, 13, 14]
+    for rows, policy in ((cli, "cli"), (exact, "exact")):
+        marginals, cumulatives = _expected_crossings(policy)
+        assert [row.marginal_cost_usd for row in rows] == marginals, policy
+        assert [row.cost_usd for row in rows] == cumulatives, policy
+    assert cli[2].cost_usd != exact[2].cost_usd, (
+        "non-vacuity: the float prefix is rounding-sensitive")
+    assert cli[3].marginal_cost_usd != exact[3].marginal_cost_usd, (
+        "non-vacuity: the builtin sum is rounding-sensitive")
+    # Tokens are integer sums under both policies.
+    assert [row.total_tokens for row in exact] == [
+        row.total_tokens for row in cli] == [1, 3, 6, 21]
+    with pytest.raises(ValueError):
+        quota.codex_quota_breakdown(
+            identity, RESET, speed="standard", arithmetic="fold")
+
+
+@TIMESTAMP_LAYOUTS
+@pytest.mark.parametrize("policy", ("cli", "exact"))
+def test_card_detail_and_cli_agree_on_a_rounding_sensitive_crossing(
+    tmp_path, monkeypatch, policy, rows
+):
+    """#862 §5.8 / §8.2 *Codex quota crossings*: the dashboard card's
+    canonical rows and the cycle-detail route read one arithmetic policy
+    (``DASHBOARD_CROSSING_ARITHMETIC``), so a card and its detail publish
+    identical money for a rounding-sensitive crossing whichever policy is
+    installed, while the CLI keeps its own fold. Detects: a card or a detail
+    route that hard-codes its policy (they would disagree once the dashboard
+    switches to exact sums) or a CLI caller dragged along by the switch.
+    The equal-timestamp layout (§7.1) also detects a surface that orders or
+    bounds same-instant entries by timestamp alone, filing an entry on the
+    wrong side of a crossing tuple."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    identity = _seed_rounding_sensitive_crossings(
+        ns, quota, monkeypatch, window_minutes=10_080, rows=rows)
+    monkeypatch.setattr(quota, "DASHBOARD_CROSSING_ARITHMETIC", policy)
+    sources = sys.modules["_cctally_dashboard_sources"]
+    history = sys.modules["_cctally_milestone_history"]
+    now = dt.datetime(2026, 7, 15, 14, 30, tzinfo=UTC)
+    cache, stats = ns["open_cache_db"](), ns["open_db"]()
+    try:
+        observations = quota.load_codex_quota_observations(
+            source_root_keys={"root-a"}, cache_conn=cache)
+        context = sources.DashboardReadContext(
+            cache_conn=cache, stats_conn=stats,
+            range_start=now - dt.timedelta(days=30), now_utc=now,
+            display_tz_name="UTC", speed="standard")
+        captured = sources._capture_quota_breakdown_evidence(
+            context, observations)
+        cards = [rows for key, (rows, _five) in captured.items()
+                 if key[0] is None]
+        assert len(cards) == 1, captured
+        card = cards[0]
+        reset = dt.datetime.fromisoformat(RESET)
+        block_identity = next(
+            block.identity for block in quota.build_blocks(observations)
+            if block.identity.window_minutes == 10_080)
+        detail = history._codex_breakdown_rows(
+            block_identity, reset, "standard", cache, stats)
+        cli = quota.codex_quota_breakdown(
+            identity, RESET, speed="standard", cache_conn=cache,
+            stats_conn=stats)
+        expected = quota.codex_quota_breakdown(
+            identity, RESET, speed="standard", cache_conn=cache,
+            stats_conn=stats, arithmetic=policy)
+    finally:
+        cache.close()
+        stats.close()
+    assert [row.percent for row in card] == [11, 12, 13, 14]
+    assert tuple(card) == tuple(detail) == expected
+    assert ([row.cost_usd for row in cli], [
+        row.marginal_cost_usd for row in cli]) == _expected_crossings(
+            "cli")[::-1], "the CLI keeps its own fold"
+
+def _arm_read_models(ns, monkeypatch, costs=None):
+    """Arm the 054 feed over the seeded store and bootstrap the Codex
+    projection with the real applier, its per-entry Codex price pinned to
+    ``costs`` (by input tokens) as the cold path's is."""
+    import dataclasses
+    import _lib_read_models as rm
+    import _cctally_read_model_apply as apply
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_query as query
+    kernels = rm.default_pricing()
+    if costs is not None:
+        kernels = dataclasses.replace(
+            kernels, codex_cost=lambda model, input_tokens, *_a: costs[
+                input_tokens])
+    monkeypatch.setattr(apply, "_PRICING", kernels)
+    monkeypatch.setattr(query, "_PRICING", [kernels])
+    monkeypatch.setattr(owner, "DEFAULT_APPLIER", apply.APPLIER)
+    owner._FENCES.clear()
+    owner._CROSSING_DEMANDS.clear()
+    conn = ns["open_cache_db"]()
+    conn.isolation_level = None
+    conn.execute(
+        "INSERT INTO cache_meta (key, value) VALUES"
+        " ('claude_ingest_walk_complete', 't'),"
+        " ('dashboard_codex_full_walk_complete', 't')"
+        " ON CONFLICT(key) DO NOTHING")
+    assert owner.arm_owner_phase(conn).armed
+    drain_codex_projector(owner, conn)
+    return conn
+
+
+def drain_codex_projector(owner, conn):
+    import time
+    for _ in range(200):
+        progress = owner.run_projector(
+            conn, "codex", tick_deadline=time.monotonic() + 30)
+        if progress.state != "working":
+            break
+    # ``now`` inside the seeded block (a wall-clock ``now`` expires it).
+    now = dt.datetime(2026, 7, 15, 14, 30, tzinfo=UTC).timestamp()
+    while owner.sync_crossing_ladders(
+            conn, deadline=time.monotonic() + 30, current_at=now):
+        pass
+
+
+def _codex_cut(conn):
+    import _cctally_read_model_query as query
+    conn.execute("BEGIN")
+    try:
+        return query.capture_cut(conn, ("codex",))
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@TIMESTAMP_LAYOUTS
+@pytest.mark.parametrize("ladder", ("computed", "stored"))
+def test_warm_card_and_detail_read_the_crossing_projection(
+    tmp_path, monkeypatch, ladder, rows
+):
+    """#862 §5.4 H9 / §8.2 *Codex quota crossings*, ruling 1: under a
+    matching cut the card's canonical crossings and the cycle-detail route
+    read the crossing projection, never ``codex_quota_breakdown``, and
+    publish exact sums: equal bit for bit to the exact breakdown, whether
+    the ladder was still computed from slots and edges (the first build) or
+    served from its maintained marginals (after the owner stored the
+    demanded ladder). Publication oracle against the cold path, which keeps
+    the dashboard policy (``"exact"`` since the T11 switch): every field of
+    every crossing bit for bit, the marginal and cumulative USD included (the
+    H9 node, §4.2 item 1); the CLI keeps its own fold. Detects a warm path that still
+    rescans the block, a warm value that is not the exact sum, a stored
+    ladder that drifts from the computed one, and a card and its detail that
+    disagree. The equal-timestamp layout (§7.2) also detects a projected
+    crossing that files a same-instant entry on the wrong side of a crossing
+    tuple."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    identity = _seed_rounding_sensitive_crossings(
+        ns, quota, monkeypatch, window_minutes=10_080, rows=rows)
+    conn = _arm_read_models(ns, monkeypatch, costs=ROUNDING_COSTS)
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_query as query
+    sources = sys.modules["_cctally_dashboard_sources"]
+    history = sys.modules["_cctally_milestone_history"]
+    now = dt.datetime(2026, 7, 15, 14, 30, tzinfo=UTC)
+    reset = dt.datetime.fromisoformat(RESET)
+    cache, stats = ns["open_cache_db"](), ns["open_db"]()
+    try:
+        observations = quota.load_codex_quota_observations(
+            source_root_keys={"root-a"}, cache_conn=cache)
+        context = sources.DashboardReadContext(
+            cache_conn=cache, stats_conn=stats,
+            range_start=now - dt.timedelta(days=30), now_utc=now,
+            display_tz_name="UTC", speed="standard")
+        block_identity = next(
+            block.identity for block in quota.build_blocks(observations)
+            if block.identity.window_minutes == 10_080)
+        cold = sources._capture_quota_breakdown_evidence(context, observations)
+        cold_detail = history._codex_breakdown_rows(
+            block_identity, reset, "standard", cache, stats)
+        if ladder == "stored":
+            with query.using_cut(_codex_cut(conn)):
+                sources._capture_quota_breakdown_evidence(
+                    context, observations)
+            assert any(owner._CROSSING_DEMANDS.values()), (
+                "the computed ladder is demanded")
+            drain_codex_projector(owner, conn)
+            assert not any(owner._CROSSING_DEMANDS.values())
+            assert conn.execute(
+                "SELECT COUNT(*) FROM codex_crossing_marginals").fetchone()[0]
+        calls = []
+        real = quota.codex_quota_breakdown
+
+        def counted(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(sources, "codex_quota_breakdown", counted)
+        monkeypatch.setattr(history, "codex_quota_breakdown", counted)
+        cut = _codex_cut(conn)
+        assert cut is not None
+        with query.using_cut(cut):
+            warm = sources._capture_quota_breakdown_evidence(
+                context, observations)
+        cache.execute("BEGIN")
+        try:
+            detail = history._codex_breakdown_rows(
+                block_identity, reset, "standard", cache, stats)
+        finally:
+            cache.execute("ROLLBACK")
+        assert calls == [], "the warm card and detail rescanned the block"
+        monkeypatch.setattr(sources, "codex_quota_breakdown", real)
+        monkeypatch.setattr(history, "codex_quota_breakdown", real)
+        exact = quota.codex_quota_breakdown(
+            identity, RESET, speed="standard", cache_conn=cache,
+            stats_conn=stats, arithmetic="exact")
+        cli = quota.codex_quota_breakdown(
+            identity, RESET, speed="standard", cache_conn=cache,
+            stats_conn=stats)
+    finally:
+        cache.close()
+        stats.close()
+        conn.close()
+    assert list(warm) == list(cold)
+    card = next(rows for key, (rows, _five) in warm.items() if key[0] is None)
+    assert tuple(card) == tuple(detail) == exact
+    assert [row.percent for row in card] == [11, 12, 13, 14]
+    assert card[2].cost_usd != cli[2].cost_usd, "non-vacuity: rounding moves"
+    for key, (rows, five) in warm.items():
+        cold_rows, cold_five = cold[key]
+        assert five == cold_five
+        assert len(rows) == len(cold_rows)
+        assert tuple(rows) == tuple(cold_rows), key
+    assert tuple(cold_detail) == exact, "the cold detail keeps the policy"
 
 
 # ── #980 D6: quota projection requires established model resolution ─────────

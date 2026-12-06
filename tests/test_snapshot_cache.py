@@ -792,6 +792,103 @@ def test_reconcile_weekref_idempotent_within_tick(tmp_cache):
 
 
 # ===========================================================================
+# #1124 — the per-test reset leaves no accelerator or money arithmetic behind
+# ===========================================================================
+_LEAKED_KEY = ("#1124", "leaked")
+
+
+def _stamp_exact_money_watermark(sc):
+    """Leave the accelerator watermark at ``True`` through the real guard, as
+    an exact-money (dashboard-build) test does, with the arithmetic restored."""
+    import _lib_exact_sum
+
+    token = _lib_exact_sum.set_exact_money(True)
+    try:
+        sc.money_arithmetic_guard()
+    finally:
+        _lib_exact_sum.reset_exact_money(token)
+    assert sc._ACCELERATOR_MONEY["exact"] is True  # precondition
+
+
+@pytest.mark.parametrize("owner", ["unarmed", "armed-on-an-exited-thread"])
+def test_per_test_reset_leaves_no_accelerator_or_arithmetic_behind(tmp_cache, owner):
+    """A correct change must not fail the merge gate by test order alone
+    (#1124, broad run #1123): an exact-money test leaves the watermark at
+    ``True`` and accelerator entries behind, and the next non-exact test's
+    first guard call clears that test's own seeds, so a snapshot-cache
+    accuracy test can fail, or pass without exercising the reconcile it
+    names, by order alone. The armed case detects the reset silently skipping
+    every owner-asserted clear when an earlier test armed the owner tripwire
+    on a thread that has since exited."""
+    import threading
+
+    import _lib_snapshot_cache as sc
+    import conftest
+
+    _stamp_exact_money_watermark(sc)
+    sentinel = object()
+    roots = sc._snapshot_accelerator_roots()
+    for root in roots:
+        if root is sc._PROJECTS_ENV_CURRENT:
+            # Its reset reassigns only this key and keeps the slot's shape.
+            root["state"] = sentinel
+        else:
+            root[_LEAKED_KEY] = sentinel
+    if owner == "armed-on-an-exited-thread":
+        armer = threading.Thread(target=sc.mark_owner_thread)
+        armer.start()
+        armer.join()
+
+    conftest.reset_snapshot_cache_test_state()
+
+    # Before any guard can re-stamp it: back to "no accelerator filled yet".
+    assert sc._ACCELERATOR_MONEY["exact"] is None
+    assert sc._PROJECTS_ENV_CURRENT == {"state": None}
+    survivors = [i for i, root in enumerate(roots)
+                 if _LEAKED_KEY in root or any(v is sentinel for v in root.values())]
+    assert survivors == []
+
+    # The victim: test_reconcile_weekref_cold_records_last_seen's cold call.
+    sc._WEEKREF_COST_CACHE[("s", "e")] = 5.0
+    sc.reconcile_weekref_cache(tmp_cache, max_entry_id=7, max_mutation_seq=7, reset_sig=(3, 4))
+    assert sc._WEEKREF_COST_CACHE == {("s", "e"): 5.0}
+
+
+class _ClearFailed(Exception):
+    """Raised by the replaced weekref reset in the ``raises`` case."""
+
+
+@pytest.mark.parametrize("how", ["raises", "missing"])
+def test_per_test_reset_keeps_the_watermark_when_a_clear_cannot_run(monkeypatch, how):
+    """A clear that is swallowed or skipped while the watermark is reset would
+    let the guard serve leftover entries under the wrong arithmetic (#1124).
+    The reset must fail instead, before it touches the watermark, and with
+    the clear's own error rather than an earlier reset's."""
+    import _lib_snapshot_cache as sc
+    import conftest
+
+    _stamp_exact_money_watermark(sc)
+    sc._WEEKREF_COST_CACHE[_LEAKED_KEY] = object()
+    if how == "raises":
+        def _raising_reset():
+            raise _ClearFailed("weekref clear failed")
+
+        monkeypatch.setattr(sc, "reset_weekref_cost_state", _raising_reset)
+        with pytest.raises(_ClearFailed):
+            conftest.reset_snapshot_cache_test_state()
+    else:
+        monkeypatch.delattr(sc, "reset_weekref_cost_state")
+        with pytest.raises(AttributeError, match="reset_weekref_cost_state"):
+            conftest.reset_snapshot_cache_test_state()
+    assert sc._ACCELERATOR_MONEY["exact"] is True
+    # The failed clear left its entry, and the kept watermark is what makes
+    # the next non-exact guard call discard it instead of serving it.
+    assert _LEAKED_KEY in sc._WEEKREF_COST_CACHE
+    sc.money_arithmetic_guard()
+    assert _LEAKED_KEY not in sc._WEEKREF_COST_CACHE
+
+
+# ===========================================================================
 # #269 M4.2 — projects-envelope per-(project, week) cache infra
 # (spec §14 Win 2). Mirrors the M0 weekref shape: bare module dicts (no lock —
 # only the sync thread mutates), a per-builder last-seen, a `>=` watermark

@@ -429,6 +429,73 @@ def test_gather_counts_only_null_codex_reset_anchors(monkeypatch, tmp_path):
     assert state.accounts_state["codex_null_reset_anchors"] == 1
 
 
+def test_null_reset_anchor_count_is_reused_until_its_inputs_move(
+    monkeypatch, tmp_path,
+):
+    # #862 Task B: the count scans every Codex quota observation (~80 ms at
+    # full size) on each 30 s Doctor refresh of an idle dashboard. It is
+    # reused while the change ledger, the attribution revision and the file
+    # are unchanged, and equals the cold count after each kind of mutation.
+    import sqlite3
+    load_script()
+    import _cctally_db
+    import _cctally_doctor as doctor
+
+    path = tmp_path / "cache.db"
+    conn = sqlite3.connect(str(path))
+    _cctally_db._apply_cache_schema(conn)
+
+    def row(offset, source, anchor):
+        conn.execute(
+            "INSERT INTO quota_window_snapshots "
+            "(source, source_root_key, source_path, line_offset, "
+            " captured_at_utc, observed_slot, logical_limit_key, limit_id, "
+            " window_minutes, used_percent, resets_at_utc, "
+            " canonical_resets_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (source, "root", "/rollout.jsonl", offset,
+             "2026-07-29T00:00:00Z", "primary", '{"limitId":"codex"}',
+             "codex", 10080, 10.0, "2026-08-01T00:00:00Z", anchor))
+
+    row(1, "codex", None)
+    row(2, "codex", "2026-08-01T00:00:00Z")
+    conn.commit()
+    monkeypatch.setattr(doctor, "_CODEX_NULL_RESET_ANCHOR_MEMO", {})
+    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    statements: list[str] = []
+    reader.set_trace_callback(statements.append)
+
+    def scans():
+        return sum("CANONICAL_RESETS_AT_UTC IS NULL" in s.upper()
+                   for s in statements)
+
+    try:
+        assert doctor._count_codex_null_reset_anchors(reader) == 1
+        assert doctor._count_codex_null_reset_anchors(reader) == 1
+        assert scans() == 1
+        served = []
+        for mutate in (
+            lambda: row(3, "codex", None),
+            lambda: conn.execute(
+                "UPDATE quota_window_snapshots "
+                "SET canonical_resets_at_utc = NULL WHERE line_offset = 2"),
+            lambda: conn.execute(
+                "UPDATE quota_window_snapshots SET source = 'claude' "
+                "WHERE line_offset = 1"),
+            lambda: conn.execute(
+                "DELETE FROM quota_window_snapshots WHERE line_offset = 3"),
+        ):
+            mutate()
+            conn.commit()
+            got = doctor._count_codex_null_reset_anchors(reader)
+            assert got == doctor._count_codex_null_reset_anchors(
+                reader, force_cold=True)
+            served.append(got)
+        assert served == [2, 3, 2, 1]
+    finally:
+        reader.close()
+        conn.close()
+
+
 def test_gather_reads_conversation_page_and_freelist_counts(monkeypatch, tmp_path):
     ns = load_script()
     import _cctally_core

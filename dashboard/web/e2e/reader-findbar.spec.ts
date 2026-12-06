@@ -155,6 +155,52 @@ test.describe('compact occurrence find', () => {
     expect(browser.errors).toEqual([]);
     expect(browser.failedRequests).toEqual([]);
   });
+
+  // #1123: the conversation's live-tail stream sends `ready`, which triggers a
+  // catch-up tail poll. When that poll finds nothing new it must not move the
+  // reader's corpus revision; if it does, the find bar aborts its in-flight
+  // /find and sends it again, which broad run 44505873415 recorded as an
+  // ERR_ABORTED failed request. This forces the order: the stream is held
+  // until the first /find starts, and that /find is held until the catch-up
+  // poll has answered and the find bar's 200 ms revision debounce has passed.
+  test('an unchanged live-tail catch-up during the first find leaves it running', async ({ page }) => {
+    let releaseStream!: () => void;
+    const firstFindStarted = new Promise<void>((resolve) => { releaseStream = resolve; });
+    let requery!: () => void;
+    const requeried = new Promise<void>((resolve) => { requery = resolve; });
+    let finds = 0;
+    await page.route(/\/api\/conversation\/[^/?]+\/events(\?|$)/, async (route) => {
+      await firstFindStarted;
+      await route.continue().catch(() => {});
+    });
+    await page.route(/\/api\/conversation\/[^/?]+\/find\?/, async (route) => {
+      finds += 1;
+      if (finds === 1) {
+        // The catch-up poll is a detail read without `tail`; the first load used `tail=1`.
+        const catchUp = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return /^\/api\/conversation\/[^/]+$/.test(url.pathname) && !url.searchParams.has('tail');
+        }, { timeout: 10_000 });
+        releaseStream();
+        await catchUp;
+        await Promise.race([requeried, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      } else {
+        requery();
+      }
+      await route.continue().catch(() => {});
+    });
+    await page.goto('/#/conversations');
+    await page.locator('.conv-rail-source').getByRole('button', { name: 'Codex', exact: true }).click();
+    await page.locator('.conv-rail-row').filter({ hasText: m.occurrence_find_title }).click();
+    await expect(page.locator('.conv-reader-item').first()).toContainText(m.occurrence_find_needle);
+    const browser = captureBrowserErrors(page);
+    await page.getByRole('button', { name: 'Find in conversation' }).click();
+    await page.locator('.conv-findbar-input').fill(m.occurrence_find_needle);
+    await expect(page.locator('.conv-findbar-count')).toHaveText(`1 / ${m.occurrence_find_total} matches`);
+    expect(finds).toBe(1);
+    expect(browser.errors).toEqual([]);
+    expect(browser.failedRequests).toEqual([]);
+  });
 });
 
 test('opens only the exact disclosure and reconciles append and removal', async ({ page }) => {

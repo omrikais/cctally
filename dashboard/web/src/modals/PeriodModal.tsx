@@ -166,7 +166,7 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
   const headerExtras = (
     <ShareIcon
       panel={sharePanel}
-      panelLabel={panelLabel}
+      placement="modal"
       triggerId={triggerId}
       onClick={() => dispatch(openShareModal(sharePanel, triggerId))}
     />

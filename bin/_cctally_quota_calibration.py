@@ -29,12 +29,12 @@ import _lib_quota_lineage as ql
 from _lib_quota_lineage import BatchFact, CorrectionFacts, CorrectionRow
 from _lib_quota_calibration import (  # re-exported for callers and tests
     AppliedQuota, ApplyRejection, RegimeRejection, ValidatedRegime,
-    apply_regime, validate_regime,
+    apply_regime, apply_regime_lanes, validate_regime,
 )
 
 __all__ = [
     "AppliedQuota", "ApplyRejection", "CalibrationRead", "RegimeRejection",
-    "ValidatedRegime", "apply_regime", "assess_regime",
+    "ValidatedRegime", "apply_regime", "apply_regime_lanes", "assess_regime",
     "read_calibration_file", "read_correction_facts", "refusal_status",
     "validate_regime", "Supersession", "SupersessionState",
     "assess_active_rate_change", "clean_active_rate_change", "marker_regimes",

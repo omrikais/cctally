@@ -310,6 +310,20 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
                 "at most that many rows"),
     ),
     TempStructureRule(
+        rule_id="quota-recent-closed-rows-tie-run",
+        call_site="_cctally_quota.load_codex_quota_observations",
+        sql_pattern=(r"FROM quota_window_snapshots INDEXED BY "
+                     r"idx_qws_codex_capture_epoch\b.* ORDER BY .* LIMIT \?$"),
+        # SQLite 3.45 words this partial sorter "RIGHT PART OF ORDER BY";
+        # later versions name the term count, which must stay three.
+        detail_pattern=r"USE TEMP B-TREE FOR (LAST 3 TERMS|RIGHT PART) OF ORDER BY",
+        reason=("top-N: LIMIT max_rows ends the walk; the index serves the "
+                "first two terms (the capture and reset seconds), so the "
+                "partial sorter holds only one run of rows captured in the "
+                "same second with the same reset second, bounded by one "
+                "second's write rate rather than by retained history"),
+    ),
+    TempStructureRule(
         rule_id="quota-first-block-physical-tuple",
         call_site="_cctally_quota._first_block_physical_tuple",
         sql_pattern=(r"FROM quota_window_snapshots WHERE source='codex' AND "
@@ -340,6 +354,34 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
         reason=("top-1: the GROUP BY streams from idx_usage_week_date_group "
                 "and only the ORDER BY over its groups sorts, under LIMIT 1, "
                 "so the sorter keeps one group"),
+    ),
+    *(
+        TempStructureRule(
+            rule_id=f"codex-identity-seek-{which}-limit-1",
+            call_site="_cctally_read_model_apply._identity_seek",
+            sql_pattern=(rf"^SELECT {which}_ts, {which}_id FROM "
+                         r"accounting_contrib WHERE generation = \? AND "
+                         r"provider = 'codex' .* LIMIT 1$"),
+            detail_pattern=r"USE TEMP B-TREE FOR ORDER BY",
+            reason="top-1: LIMIT 1, so the sorter keeps one row",
+        )
+        for which in ("first", "last")
+    ),
+    TempStructureRule(
+        # #862 §1 F3.9 Q8: a direct bootstrap page's ordered seek of a page
+        # table (an identity's first/last witness, say), merged with the
+        # page's pending map. Its LIMIT is the caller's (1 at every call)
+        # plus the snapshot rows the page itself wrote under the same key,
+        # which it skips.
+        rule_id="direct-page-seek-limit",
+        call_site="_cctally_read_model_owner.PageRows.select",
+        sql_pattern=r" ORDER BY .* LIMIT \?$",
+        detail_pattern=(r"USE TEMP B-TREE FOR "
+                        r"((LAST (TERM|\d+ TERMS)|RIGHT PART) OF )?ORDER BY"),
+        reason=("top-N: LIMIT is the caller's top-1 plus the rows the page "
+                "wrote under the seek's key, at most the page's own written "
+                "rows, which D4's dependent-write bound and PAGE_IDS cap; the "
+                "sorter keeps at most that many rows"),
     ),
     TempStructureRule(
         rule_id="week-latest-row-limit-1",

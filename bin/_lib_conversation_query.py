@@ -1238,6 +1238,20 @@ def _session_latest_meta_map(conn, session_ids):
     return meta
 
 
+def _session_latest_cwd_map(conn, session_ids):
+    """{session_id: cwd}: the ``cwd`` half of `_session_latest_meta_map`, for a
+    caller that never reads the branch (the qualified Claude browse, #862
+    I8g). The same seek on the same partial index, so the same value."""
+    out = {}
+    for sid in dict.fromkeys(session_ids):
+        cwd = conn.execute(
+            "SELECT cwd FROM conversation_messages "
+            "WHERE session_id = ? AND cwd IS NOT NULL "
+            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
+        out[sid] = cwd[0] if cwd is not None else None
+    return out
+
+
 def session_source_paths(conn, session_id):
     """Distinct JSONL source files backing one session — the file-set the
     live-tail watch loop polls (spec §2.3). Reads ``conversation_messages``,

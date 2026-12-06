@@ -1,6 +1,7 @@
 """Unit tests for /api/sync refresh-usage integration + lock split."""
 import importlib
 import queue as _queue
+import sys
 import threading
 
 import pytest
@@ -935,3 +936,291 @@ def test_authenticated_machine_nudge_queues(monkeypatch, tmp_path):
     assert status == 202
     assert json.loads(body)["status"] == "queued"
     assert ref.activity()["requested_id"] == 1
+
+
+@pytest.mark.parametrize("skip_sync", [False, True])
+def test_the_owner_tick_advances_the_projector_after_ingest(
+        monkeypatch, tmp_path, skip_sync):
+    """#862 T7: the dashboard's owner tick advances the read-model projector
+    after the ingest and before the build, and a no-ingest build does not.
+
+    Detects a projector left unattached (the feed would grow until a cutoff
+    sends every consumer to rebuild) or one run from the build's query scope.
+    """
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    import _cctally_read_model_owner as owner
+    order = []
+    monkeypatch.setitem(ns, "sync_cache",
+                        lambda conn, *, progress=None, **kw: order.append(
+                            "ingest"))
+    monkeypatch.setitem(ns, "sync_codex_cache",
+                        lambda conn, *a, **kw: order.append("ingest"))
+
+    def build(**kwargs):
+        order.append("build")
+        return ns["_empty_dashboard_snapshot"]()
+
+    monkeypatch.setitem(ns, "_tui_build_snapshot", build)
+    monkeypatch.setattr(owner, "owner_tick",
+                        lambda **kw: order.append("project"))
+    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
+    locked = ns["_make_run_sync_now_locked"](
+        ref=ref, hub=ns["SSEHub"](), pinned_now=None,
+        display_tz_pref_override=None)
+    try:
+        with threading.Lock():
+            locked(skip_sync=skip_sync)
+    finally:
+        _snapshot_cache.reset_owner_thread()
+    if skip_sync:
+        assert "project" not in order
+    else:
+        assert order.count("project") == 1
+        assert order.index("project") > max(
+            i for i, step in enumerate(order) if step == "ingest")
+        assert order.index("project") < order.index("build")
+
+
+@pytest.mark.parametrize("skip_sync", [False, True])
+def test_the_tui_build_projects_after_its_ingest_and_before_its_cut(
+        monkeypatch, tmp_path, skip_sync):
+    """#862 T9 (spec 5.5): the TUI build, whose ingest is its own, runs the
+    owner tick once after that ingest and before it captures its cut, at
+    the owner's `process` authority; a build without ingest (`--no-sync`)
+    only captures; and the TUI sync thread runs no tick after the build.
+    Detects a projector left unattached (the feed would grow until a cutoff
+    sends every consumer to rebuild), one run from the build's query scope,
+    and a build that captures before projecting its own ingest (every warm
+    build would then publish one tick stale or fall back cold)."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    import _cctally_core as core
+    import _cctally_read_model_owner as owner
+    import _cctally_tui as tui
+    order = []
+    monkeypatch.setitem(ns, "sync_cache",
+                        lambda conn, *, progress=None, **kw: order.append(
+                            "ingest"))
+    monkeypatch.setitem(ns, "sync_codex_cache",
+                        lambda conn, *a, **kw: order.append("ingest"))
+    monkeypatch.setattr(owner, "owner_tick", lambda **kw: order.append(
+        ("project", core.current_authority().kind)))
+    real_capture = owner.open_build_cut
+    monkeypatch.setattr(owner, "open_build_cut", lambda *a, **kw: (
+        order.append("capture"), real_capture(*a, **kw))[1])
+    with core.establish_authority("process"):
+        ns["_tui_build_snapshot"](now_utc=None, skip_sync=skip_sync)
+    projects = [step for step in order if step not in ("ingest", "capture")]
+    if skip_sync:
+        assert projects == [] and order.count("capture") == 1, order
+    else:
+        assert projects == [("project", "process")], order
+        assert order.index(projects[0]) > max(
+            i for i, step in enumerate(order) if step == "ingest")
+        assert order.index(projects[0]) < order.index("capture")
+
+    ticks = []
+    monkeypatch.setattr(owner, "owner_tick",
+                        lambda **kw: ticks.append("project"))
+    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
+    thread = tui._TuiSyncThread(ref, 60.0, skip_sync=skip_sync, now_utc=None)
+    monkeypatch.setattr(thread, "_rebuild_once", thread._stop.set)
+    thread._run_owned()
+    assert ticks == [], "the sync thread ticks after its build"
+
+
+def _raising_projector(monkeypatch, order):
+    """A real owner tick whose projector raises a non-SQLite error, as an
+    applier does on a row it cannot apply (#862 P1-2)."""
+    import _cctally_read_model_owner as owner
+
+    def boom(conn, provider, **kw):
+        order.append("project")
+        raise ValueError("timestamp_utc must be ISO datetime")
+
+    monkeypatch.setattr(owner, "run_projector", boom)
+    owner._FENCES.clear()
+
+
+def test_a_failing_projector_never_stops_the_dashboard_publication(
+        monkeypatch, tmp_path, capsys):
+    """#862 P1-2: an owner tick whose projector raises still lets the tick
+    build and publish (the dashboard would otherwise report "sync crashed"
+    on every tick), and prints nothing."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    ns["open_cache_db"]().close()
+    capsys.readouterr()          # the store's own first-open notices
+    order = []
+    monkeypatch.setitem(ns, "sync_cache",
+                        lambda conn, *, progress=None, **kw: order.append(
+                            "ingest"))
+    monkeypatch.setitem(ns, "sync_codex_cache",
+                        lambda conn, *a, **kw: order.append("ingest"))
+    import _cctally_tui as tui
+
+    def build(**kwargs):
+        order.append("build")
+        return ns["_empty_dashboard_snapshot"]()
+
+    monkeypatch.setitem(ns, "_tui_build_snapshot", build)
+    real_publish = tui._tui_publish_final
+
+    def publish(*args, **kwargs):
+        order.append("publish")
+        return real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(tui, "_tui_publish_final", publish)
+    _raising_projector(monkeypatch, order)
+    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
+    locked = ns["_make_run_sync_now_locked"](
+        ref=ref, hub=ns["SSEHub"](), pinned_now=None,
+        display_tz_pref_override=None)
+    try:
+        with threading.Lock():
+            locked(skip_sync=False)
+    finally:
+        _snapshot_cache.reset_owner_thread()
+    assert "project" in order
+    assert order.index("project") < order.index("build") < order.index(
+        "publish")
+    assert capsys.readouterr().err == ""
+
+
+def test_a_failing_projector_never_kills_the_tui_sync_thread(
+        monkeypatch, tmp_path, capsys):
+    """#862 P1-2: the TUI build runs the owner tick (T9: after its ingest,
+    inside the build); a projector that raises must neither end the sync
+    thread nor fail the build (the terminal would freeze on its last frame
+    or show "sync crashed" every tick), and must print nothing over the
+    TUI."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    ns["open_cache_db"]().close()
+    capsys.readouterr()          # the store's own first-open notices
+    import _cctally_core as core
+    import _cctally_tui as tui
+    order = []
+    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
+    thread = tui._TuiSyncThread(ref, 60.0, skip_sync=False, now_utc=None)
+    cctally = sys.modules["cctally"]
+    real_build = cctally._tui_build_snapshot
+    snaps = []
+
+    def build(**kwargs):
+        order.append("build")
+        snaps.append(real_build(**kwargs))
+        if len(snaps) == 2:
+            thread._stop.set()
+        return snaps[-1]
+
+    monkeypatch.setattr(cctally, "_tui_build_snapshot", build)
+    monkeypatch.setattr(thread._ref, "take_sync_request", lambda: True)
+    _raising_projector(monkeypatch, order)
+    with core.establish_authority("process"):
+        thread._run_owned()
+    assert order.count("build") == 2, order
+    second = order.index("build", 1)
+    assert "project" in order[1:second] and "project" in order[second:], (
+        "non-vacuity: each build reached the raising projector", order)
+    assert all(snap.last_sync_error is None for snap in snaps), [
+        snap.last_sync_error for snap in snaps]
+    assert capsys.readouterr().err == ""
+
+
+# ----------------------------------------------------------------------
+# #1157 spec §3.2: a request-thread refresh that meets a bulk pass hands it
+# to the periodic owner instead of starting a child.
+# ----------------------------------------------------------------------
+
+def _bulk_pending(ns, monkeypatch):
+    """Install a coordinator whose launcher refuses (any spawn fails the
+    test), make every pass bulk, and wire the rebuild to dispatch one Codex
+    accounting pass, as the tick's `_codex_operation` does."""
+    import _lib_bulk_pass as bp
+    import _lib_bulk_predicate
+    import _lib_bulk_operations
+    import _lib_child_admission as ca
+
+    spawned = []
+
+    def refuse(argv, **kwargs):
+        spawned.append(argv)
+        raise OSError("a request thread must not spawn")
+    adm = ca.ChildAdmission(enabled=True, claim_s=0.2, ticket_ttl_s=5.0)
+    monkeypatch.setattr(ca, "_ADMISSION", adm)
+    coord = bp.BulkCoordinator(admission=adm, launcher=refuse,
+                               build=bp.build_identity(bp.BIN_DIR),
+                               bin_dir=bp.BIN_DIR)
+    monkeypatch.setattr(bp, "_COORDINATOR", coord)
+    monkeypatch.setattr(_lib_bulk_predicate, "is_bulk_pass",
+                        lambda *a, **k: (True, "estimate"))
+    rebuilt = []
+
+    def _locked():
+        rebuilt.append(_lib_bulk_operations.dispatch(None, "codex-accounting"))
+    ns["DashboardHTTPHandler"].run_sync_now_locked = staticmethod(_locked)
+    ns["DashboardHTTPHandler"].run_sync_now = staticmethod(_locked)
+    return spawned, rebuilt, adm
+
+
+@pytest.mark.parametrize("refresh, warnings", [
+    ("ok", None), ("rate_limited", [{"code": "rate_limited"}])])
+def test_post_sync_meeting_a_bulk_pass_queues_it_without_a_child(
+        monkeypatch, tmp_path, refresh, warnings):
+    """Detects a request thread doing owner work (#787): a bulk pass met by
+    `POST /api/sync` is enqueued for the periodic owner (one owner request,
+    owner woken), the provider is reported contended, no child is spawned,
+    and the answer is the existing 202 queued shape. A refresh warning
+    gathered before the hand-off (a rate-limited OAuth refresh) is still
+    reported in that answer, never dropped."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _wire(ns)
+    spawned, rebuilt, adm = _bulk_pending(ns, monkeypatch)
+    dash = sys.modules["_cctally_dashboard"]
+    dash._OWNER_ATTENTION_EVENT.clear()
+    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", refresh)
+    srv, t, port = serve_dashboard(ns)
+    try:
+        status, body = _post_sync(port)
+    finally:
+        stop(srv, t)
+        adm.close()
+    assert status == 202, body
+    payload = json.loads(body)
+    assert payload.get("warnings") == warnings, payload
+    ref = ns["DashboardHTTPHandler"].snapshot_ref
+    assert payload["status"] == "queued"
+    assert payload["server_epoch"] == ref.server_epoch
+    assert isinstance(payload["request_id"], int)
+    assert spawned == []
+    [routed] = rebuilt
+    assert routed.handed_off and routed.stats.lock_contended
+    assert dash._OWNER_ATTENTION_EVENT.is_set(), "the owner was not woken"
+
+
+def test_post_settings_meeting_a_bulk_pass_answers_unchanged(
+        monkeypatch, tmp_path):
+    """Detects `POST /api/settings` blocking on, or spawning, a bulk pass:
+    its broadcast rebuild hands the pass to the owner and the settings
+    answer stays the ordinary 200."""
+    from tests._support_http import post_json
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _wire(ns)
+    spawned, rebuilt, adm = _bulk_pending(ns, monkeypatch)
+    srv, t, port = serve_dashboard(ns)
+    try:
+        status, body = post_json(
+            port, "/api/settings",
+            {"dashboard": {"cache_failure_markers": False}})
+    finally:
+        stop(srv, t)
+        adm.close()
+    assert status == 200, body
+    assert body["dashboard"]["cache_failure_markers"] is False
+    assert spawned == []
+    [routed] = rebuilt
+    assert routed.handed_off

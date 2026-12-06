@@ -169,6 +169,7 @@ import sys
 import threading
 import urllib.parse
 from http.client import HTTPConnection
+from types import SimpleNamespace
 
 
 def _start_dashboard_server(ns, tmp_path, monkeypatch):
@@ -941,9 +942,41 @@ def test_blocks_panel_serves_a_frozen_block_the_facts_the_modal_serves(
             )
         finally:
             conn.close()
+        # #1153: the row's issued key, minted by the production envelope ->
+        # source-bundle path, serves the same retained facts through the
+        # qualified Claude block detail.
+        snap = ns["_empty_dashboard_snapshot"]()
+        snap.blocks_panel = list(view.rows)
+        snap.generated_at = dt.datetime(2026, 4, 22, 20, 0, tzinfo=dt.timezone.utc)
+        claude_data = sys.modules["_cctally_tui"]._tui_project_claude_source_data(
+            ns["snapshot_to_envelope"](snap, now_utc=snap.generated_at),
+        )
+        issued = next(
+            r for r in claude_data["quota"]["blocks"]
+            if r["start_at"] == _FROZEN_START
+        )
+        snap.source_bundle = SimpleNamespace(sources={
+            "claude": SimpleNamespace(availability="ok", data=claude_data),
+        })
+        ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
+        c = HTTPConnection("127.0.0.1", srv.server_address[1],
+                           timeout=PRESENCE_BACKSTOP_SECONDS)
+        c.request("GET", "/api/source/claude/block/"
+                  + urllib.parse.quote(issued["key"], safe=""))
+        r = c.getresponse()
+        assert r.status == 200, r.status
+        qualified = json.loads(r.read())["data"]
     finally:
         stop(srv, srv._test_thread)
 
+    assert qualified["detail_kind"] == "claude_block"
+    assert qualified["facts_source"] == "retained"
+    assert abs(qualified["cost_usd"] - _FROZEN_COST) < 1e-9, qualified["cost_usd"]
+    assert qualified["entries_count"] == 6, qualified["entries_count"]
+    assert qualified["total_tokens"] == sum(_FROZEN_TOKENS.values())
+    assert sorted(m["model"] for m in qualified["models"]) == sorted(
+        m["model"] for m in body["models"]
+    )
     assert body["facts_source"] == "retained", body.get("facts_source")
     row = next(r for r in view.rows if r.start_at == _FROZEN_START)
     assert abs(row.cost_usd - _FROZEN_COST) < 1e-9, row.cost_usd

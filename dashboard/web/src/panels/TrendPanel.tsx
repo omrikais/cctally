@@ -199,7 +199,7 @@ export function TrendPanel() {
         <div className="panel-header-actions">
           <ShareIcon
             panel="trend"
-            panelLabel="Trend"
+            placement="panel"
             triggerId="trend-panel"
             onClick={() => dispatch(openShareModal('trend', 'trend-panel'))}
           />

@@ -2196,3 +2196,56 @@ def test_the_incarnation_insert_tolerates_a_constraint_violation(ns, cache_conn)
     import _cctally_journal as jr
     cache_conn.execute(jr._FILE_INCARNATION_INSERT, (None, 1, "2026-07-20T00:00:00Z"))
     cache_conn.rollback()
+
+
+def test_one_pass_canonicalizes_each_directory_once_with_the_same_identities(
+        ns, tmp_path, monkeypatch):
+    """Detects a Codex discovery pass resolving every path component of every
+    rollout again (#862 I8h: 42,075 lstat calls for 3,422 rollouts, ~70 ms of
+    each doctor run and ~100 ms of each certificate-expiry conversation pass
+    at full size), and, the accuracy half, an identity that differs from a
+    full resolution: a symlinked day directory, a symlinked rollout and a
+    symlinked archive directory each keep their resolved identity."""
+    import _cctally_cache as cc
+    import _lib_codex_rollout_container as rc
+    real = tmp_path / "real"
+    walk = tmp_path / "sessions"
+    day = walk / "2026" / "11" / "20"
+    day.mkdir(parents=True)
+    for i in range(6):
+        (day / f"rollout-2026-11-20T00-00-0{i}-{i:032d}.jsonl").write_text("{}\n")
+    other = real / "19"
+    other.mkdir(parents=True)
+    (other / ("rollout-2026-11-19T00-00-00-" + "9" * 32 + ".jsonl")).write_text("{}\n")
+    (walk / "2026" / "11" / "19").symlink_to(other, target_is_directory=True)
+    target = real / ("rollout-2026-11-20T01-00-00-" + "8" * 32 + ".jsonl")
+    target.write_text("{}\n")
+    (day / target.name).symlink_to(target)
+    archive_real = real / "archive"
+    archive_real.mkdir()
+    (archive_real / ("rollout-2026-11-18T00-00-00-" + "7" * 32 + ".jsonl")
+     ).write_text("{}\n")
+    archive = tmp_path / "archived_sessions"
+    archive.symlink_to(archive_real, target_is_directory=True)
+    location = rc.CodexLocations(walk, archive)
+    containers = list(cc._iter_codex_logical_containers([location]))
+    expected = sorted(
+        str(cc._codex_identity_path(selected, location))
+        for selected in containers)
+    calls = []
+    real_canonical = cc._canonical_codex_path
+
+    def counting(path):
+        calls.append(path)
+        return real_canonical(path)
+
+    monkeypatch.setattr(cc, "_canonical_codex_path", counting)
+    memo: dict = {}
+    got = sorted(
+        str(cc._codex_identity_path(selected, location, memo=memo))
+        for selected in containers)
+    assert got == expected and len(got) > 6
+    # The root locations, each container directory once and the one
+    # symlinked rollout; never one full resolution per rollout.
+    resolved_files = [p for p in calls if str(p).endswith(".jsonl")]
+    assert len(resolved_files) <= 1, resolved_files

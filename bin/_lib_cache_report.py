@@ -1493,6 +1493,19 @@ def build_cached_days(
     partials = aggregate_by_day_project(
         raw_entries, display_tz=display_tz, pricing=pricing, skip_synthetic=True,
     )
+    return freeze_cached_days(rows, partials)
+
+
+def freeze_cached_days(
+    rows: "Iterable[CacheRow]",
+    partials: "dict[str, dict[str, _ProjectPartial]]",
+) -> "dict[str, CachedCacheReportDay]":
+    """Zip day rows (``_aggregate_cache_by_day``'s shape) with their
+    per-(day, project) partials into frozen ``CachedCacheReportDay`` units.
+
+    ``build_cached_days``' second half, shared with the dashboard's
+    read-model path (#862 T9), which builds the same rows and partials from
+    the projections instead of from entries."""
     out: dict[str, CachedCacheReportDay] = {}
     for r in rows:
         mbs = tuple(

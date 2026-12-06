@@ -3,6 +3,7 @@
 #   <scenario>/input.env
 #   <scenario>/.local/share/cctally/stats.db
 #   <scenario>/.local/share/cctally/cache.db
+#   <scenario>/.local/share/cctally/conversations.db (scenarios with titles)
 # Anything else SQLite or the CLI writes during a run is ignored so the
 # working tree stays clean after `build-dashboard-fixtures.py` and any
 # subsequent harness invocation.

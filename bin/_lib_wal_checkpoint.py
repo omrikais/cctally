@@ -766,20 +766,38 @@ def _timer_round(stop: "threading.Event | None" = None) -> None:
                 _yield_locked(key, fence)
         for key in sorted(_SUSPENDED):
             _resume_from_timer_locked(key)
-        for key, keeper in list(_KEEPERS.items()):
+        for key in list(_KEEPERS):
             policy = policy_for_path(key)
             if not policy.timer_due():
                 continue
-            if _identity(key) != keeper.identity:
-                # The store was replaced underneath this process; the next arm
-                # opens a keeper on the new file.
-                del _KEEPERS[key]
-                _close_quietly(keeper.conn)
-                continue
-            try:
-                policy.attempt(keeper.conn)
-            except sqlite3.Error:
-                pass
+            _keeper_attempt_locked(key, policy, fenced=False)
+
+
+def _keeper_attempt_locked(key: str, policy: "WalCheckpointPolicy", *,
+                           fenced: bool = True) -> None:
+    """One attempt through the store's keeper, as the keeper's own path
+    makes it. Caller holds the lock. ``fenced``: the fence check runs first
+    (a timer round has already made it for every kept store); on a live
+    fence the keeper yields with no PASSIVE. A keeper on a replaced file is
+    dropped (the next arm opens one on the new file)."""
+    keeper = _KEEPERS.get(key)
+    if keeper is None:
+        return
+    if fenced:
+        fence = live_fence(key)
+        if fence is not None:
+            _yield_locked(key, fence)
+            return
+    if _identity(key) != keeper.identity:
+        # The store was replaced underneath this process; the next arm
+        # opens a keeper on the new file.
+        del _KEEPERS[key]
+        _close_quietly(keeper.conn)
+        return
+    try:
+        policy.attempt(keeper.conn)
+    except sqlite3.Error:
+        pass
 
 
 def finalize() -> None:
@@ -1081,6 +1099,51 @@ def after_commit(conn: sqlite3.Connection, *,
         policy.record_frames(frames)
         if policy.size_due():
             policy.attempt(conn)
+    except sqlite3.Error:
+        pass  # checkpoint policy must never fail a sync
+
+
+def record_commit(conn: sqlite3.Connection, *,
+                  policy: "WalCheckpointPolicy | None" = None,
+                  ) -> "str | None":
+    """``after_commit``'s accounting without its attempt (#862 §1 F2.2):
+    record this connection's new frames now and return the store's path,
+    whose size-due checkpoint the caller runs later
+    (``checkpoint_if_size_due``), once no live query handle of its own pins
+    the WAL; None when nothing was recorded."""
+    try:
+        if not armed(conn):
+            return None
+        path = _main_path(conn)
+        if policy is None and path:
+            policy = policy_for_path(path)
+        frames = take_frames(conn)
+        if policy is None or frames is None or not path:
+            return None
+        policy.record_frames(frames)
+        return path
+    except sqlite3.Error:
+        return None
+
+
+def checkpoint_if_size_due(db_path) -> None:
+    """The size-triggered attempt ``record_commit`` left to its caller: one
+    ``attempt`` on this process's keeper connection for ``db_path`` when
+    the policy is size-due (the keeper the timer uses, under its lock).
+    Nothing when not due, disabled or without a keeper for the file: the
+    frames stay recorded for the timer. The attempt takes the keeper's own
+    path (``_keeper_attempt_locked``): a keeper-yield request, a repair
+    marker or a pending quarantine published while the caller's handle was
+    live makes the keeper yield with no PASSIVE (#862 §1 F2.2 with W9 Q15)."""
+    if disabled():
+        return
+    try:
+        key = _key(db_path)
+        policy = policy_for_path(key)
+        if not policy.size_due():
+            return
+        with _KEEPER_LOCK:
+            _keeper_attempt_locked(key, policy)
     except sqlite3.Error:
         pass  # checkpoint policy must never fail a sync
 

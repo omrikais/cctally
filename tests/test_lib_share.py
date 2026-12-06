@@ -2957,6 +2957,11 @@ _S2R_PERIOD_SITE_KINDS = {
     ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
         {"civil-bucket-view": (_S2R_GROUNDED, _S2R_INSTANT),
          "instant-view": (_S2R_INSTANT, _S2R_INSTANT)},
+    # `codex weekly --current-window` (spec §5.8): the period runs from the
+    # window's real start instant to `as_of`, and only the `Window` cell
+    # and the civil label are read in the zone the artifact names.
+    ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
+        {"": (_S2R_INSTANT, _S2R_INSTANT)},
 }
 
 
@@ -3044,6 +3049,8 @@ _SHARE_SNAPSHOT_BYPASS_WAIVERS = {
         "source analytics snapshots carry no project cell",
     ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
         "Codex command snapshots carry no project cell",
+    ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
+        "Codex current-window snapshots carry no project cell",
 }
 
 
@@ -3280,6 +3287,38 @@ def _s2r_drive_codex_share(_tmp_path):
     return cases
 
 
+def _s2r_codex_current_window_view(zone: str, start, as_of, rows=()):
+    """A `codex weekly --current-window` view over one window, as
+    `build_codex_current_window_view` shapes it, naming `zone`."""
+    vm = _s2r_load_sibling("_lib_view_models")
+    return vm.CodexCurrentWindowView(
+        rows=tuple(rows), total_cost_usd=1.0, period_start=start,
+        period_end=as_of, display_tz_label=zone,
+        current_window=vm.CodexCurrentWindowFacts(
+            start_at=start, resets_at=start + _dt2.timedelta(days=7),
+            as_of=as_of, used_percent=41.6, captured_at=as_of,
+            stale=False, zone_name=zone))
+
+
+def _s2r_drive_codex_current_window_share(_tmp_path):
+    """The current-window artifact names the effective zone it was given;
+    driving it in three zones over one window proves both boundaries stay
+    the window's real instants while only their civil reading moves."""
+    module = _cctally._load_sibling("_cctally_codex")
+    lib = _cctally._share_load_lib()
+    start = _dt2.datetime(2026, 7, 13, 12, 0, tzinfo=_dt2.timezone.utc)
+    as_of = _dt2.datetime(2026, 7, 15, 12, 0, tzinfo=_dt2.timezone.utc)
+    facts = {}
+    for zone in _S2R_BOUNDARY_ZONES:
+        # Called directly, as its dispatcher `_build_codex_share_snapshot`
+        # does when the view carries `current_window`.
+        snap = module._build_codex_current_window_share_snapshot(
+            lib, _s2r_codex_current_window_view(zone, start, as_of), ())
+        assert snap.period.display_tz == zone, snap.period
+        facts[zone] = _s2r_facts_from_period(snap.period)
+    return {"": facts}
+
+
 def _s2r_budget_args(zone: str):
     import types as _types
     return _types.SimpleNamespace(_resolved_tz=_ZoneInfo(zone),
@@ -3457,6 +3496,8 @@ _S2R_PERIOD_DRIVERS = {
         _s2r_drive_source_analytics,
     ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
         _s2r_drive_codex_share,
+    ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
+        _s2r_drive_codex_current_window_share,
 }
 
 
@@ -4286,6 +4327,15 @@ def test_the_projects_subtitle_keeps_only_its_count():
     assert _T2._projects_subtitle(1) == "1 project"
 
 
+# `(module, literal)` pairs that render something OTHER than a share
+# artifact and may keep a yearless date; each entry is an explicit
+# decision. The terminal window line of `codex weekly --current-window`
+# (spec U3) is one; its share artifact states full dates (spec W3).
+_S2_ALLOWED_YEARLESS_FORMATS = {
+    ("_cctally_codex.py", 'fmt="%b %d %H:%M"'),
+}
+
+
 def test_no_share_snapshot_builder_still_formats_a_yearless_date():
     """Structural tripwire over the four builder modules. The literal is
     hardcoded, not imported, so it keeps guarding after a rename."""
@@ -4300,7 +4350,12 @@ def test_no_share_snapshot_builder_still_formats_a_yearless_date():
             # not matched: it is not a share artifact. Comments are
             # stripped so a note ABOUT the retired format does not count
             # as a use of it.
-            if "%b %d" not in code:
+            # A `%b %d` followed by `%Y` within the same literal states
+            # its year (`%b %d, %Y %H:%M`), so only a yearless use counts.
+            if not _re.search(r"%b %d(?![^\"']*%Y)", code):
+                continue
+            if any(name == module and literal in code
+                   for module, literal in _S2_ALLOWED_YEARLESS_FORMATS):
                 continue
             offenders.append(f"{name}:{lineno}: {line.strip()}")
     assert offenders == [], offenders
@@ -5181,6 +5236,20 @@ def _s2t_builder_sites():
         total_cost_usd=1.0)
     yield ("codex:_build_codex_share_snapshot",
            codex._build_codex_share_snapshot("codex-daily", view, ()))
+
+    # The current-window Window cell is the start date read in the named
+    # zone; Asia/Tokyo moves it from 07-13 (UTC) to 07-14, so a cell read
+    # in another zone falls outside the stated period.
+    window_row = _types.SimpleNamespace(total_tokens=1_234, cost_usd=1.0)
+    yield ("codex:_build_codex_current_window_share_snapshot",
+           codex._build_codex_share_snapshot(
+               "codex-weekly",
+               _s2r_codex_current_window_view(
+                   "Asia/Tokyo",
+                   _dt2.datetime(2026, 7, 13, 20, 0, tzinfo=_dt2.timezone.utc),
+                   _dt2.datetime(2026, 7, 15, 12, 0, tzinfo=_dt2.timezone.utc),
+                   rows=(window_row,)),
+               (window_row,)))
 
 
 _S2T_CLI_SITES = (

@@ -1843,6 +1843,8 @@ def stats_open_guarded(
                 # deadlock while upgrading; recheck under exclusive because a
                 # live owner may have completed it in the gap.
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                # #1157: a bulk child never resumes; its parent does.
+                _cctally_core.refuse_recovery("stats", "a pending quarantine")
                 if _DIAGNOSTIC_ALLOWANCE.get() is not None:
                     # #1005 C3: a diagnostic (Doctor) open never resumes a
                     # pending quarantine — handle discovery and the family
@@ -1868,6 +1870,10 @@ def stats_open_guarded(
                 and recover_interruptions
                 and _INTERRUPTED_RECOVERY_SUPPRESSED.get() == 0
             ):
+                if _cctally_core.RECOVERY_DISABLED:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                    _cctally_core.refuse_recovery(
+                        "stats", "an interrupted rebuild")
                 # A live rebuild owns maintenance EXCLUSIVE, so reaching this
                 # shared hold proves the owner is gone. Upgrade without holding
                 # shared, then re-check every fact under exclusive before any
@@ -2419,6 +2425,20 @@ def _stats_heal_hook(
     hw = _cctally_journal.journal_high_water()
     if hw is None or hw[1] == 0:
         return False
+    import _lib_bulk_pass
+    if _lib_bulk_pass.capture_active():
+        # #1157 §3.3: a `_bulk-pass` child records the structured request
+        # for the parent, before the private reservation election (the
+        # parent's replay elects and launches, `replay_captured_stats_heal`).
+        request = _build_stats_heal_request(
+            exc, None, post_query=post_query, high_water=hw,
+        )
+        _lib_bulk_pass.capture_launch("stats-corruption-heal", {
+            "request": request,
+            "probe": "post_query" if post_query else "open",
+        })
+        raise _cctally_db.StatsHealDeferred(
+            "captured", heal_id=str(request["healId"]), forensics_path=None)
     _HEAL_ACTIVE = True
     try:
         # #530: admission is the FIRST contended operation. The detector never
@@ -2429,35 +2449,13 @@ def _stats_heal_hook(
         request = _build_stats_heal_request(
             exc, None, post_query=post_query, high_water=hw,
         )
-        admission_event = {
-            **build_stats_heal_event(request, "pending-classification"),
-            "outcome": "admitted",
-            "coalescedDetections": 0,
-        }
-        reservation, elected_request = _reserve_stats_corruption_heal(
-            request, admission_event=admission_event,
-        )
-        if reservation == "reserved":
-            active_request = elected_request or request
-        elif reservation in ("pending", "retry-elected"):
-            # The elected request and coalesced count were read and updated
-            # while admission was still held. Never reconstruct identity from
-            # a marker that the worker may not have written yet or may already
-            # have removed. `retry-elected` (#1012) keeps that request too: it
-            # only adds a same-request contender.
-            active_request = elected_request or request
-        else:
-            active_request = request
-
-        # Spawn under no lock. A worker is launched only for the elected
-        # request; pending callers coalesce and failed admission stays retryable.
-        outcome = complete_stats_corruption_heal(reservation)
+        outcome, active_request = _elect_and_launch_stats_heal(request)
         # F15 (#496 S3 §7). Detachment supplies the timing for free: report at
         # admission, naming the elected heal id. Forensics now belongs to the
         # detached owner so it can capture evidence only after maintenance has
         # drained and before any publication mutation.
         bundle = active_request.get("forensicsPath")
-        if outcome == "failed":
+        if outcome in ("failed", "deferred"):
             print(
                 f"[heal] stats.db is corrupt ({exc}); nothing was replaced by "
                 "this command. Recovery could not be durably admitted; a "
@@ -2517,6 +2515,71 @@ def _stats_heal_hook(
 
 
 HEAL_HOOK = _stats_heal_hook
+
+
+def _elect_and_launch_stats_heal(request: dict) -> "tuple[str, dict]":
+    """Elect (or coalesce onto) one detached heal for ``request`` and launch
+    it under no lock: ``(outcome, active_request)``. Shared by the hook and
+    the parent's replay of a `_bulk-pass` child's captured heal (#1157).
+
+    #1157 §3.5: in a dashboard the heal worker takes the high-memory
+    admission slot first; while another such child is live the request is
+    ``deferred`` with nothing filed, and the next detection asks again."""
+    import _lib_child_admission
+    with _lib_child_admission.launch_slot(
+            "stats-corruption-heal",
+            coalesce_key=STATS_CORRUPTION_HEAL_COMMAND) as slot:
+        if slot is None:
+            return "deferred", request
+        return _elect_and_launch_admitted_stats_heal(request)
+
+
+def _elect_and_launch_admitted_stats_heal(
+        request: dict) -> "tuple[str, dict]":
+    admission_event = {
+        **build_stats_heal_event(request, "pending-classification"),
+        "outcome": "admitted",
+        "coalescedDetections": 0,
+    }
+    reservation, elected_request = _reserve_stats_corruption_heal(
+        request, admission_event=admission_event,
+    )
+    if reservation == "reserved":
+        active_request = elected_request or request
+    elif reservation in ("pending", "retry-elected"):
+        # The elected request and coalesced count were read and updated
+        # while admission was still held. Never reconstruct identity from
+        # a marker that the worker may not have written yet or may already
+        # have removed. `retry-elected` (#1012) keeps that request too: it
+        # only adds a same-request contender.
+        active_request = elected_request or request
+    else:
+        active_request = request
+    # Spawn under no lock. A worker is launched only for the elected
+    # request; pending callers coalesce and failed admission stays retryable.
+    return complete_stats_corruption_heal(reservation), active_request
+
+
+def replay_captured_stats_heal(payload: dict) -> str:
+    """#1157 §3.3: the parent's launch of a heal a `_bulk-pass` child
+    captured: the same eligibility, election and launch as the hook, from
+    the child's structured request. Returns the launch outcome."""
+    global _HEAL_ACTIVE
+    _cctally_core.require_capability(
+        "MAINTENANCE", entry="replay_captured_stats_heal")
+    request = dict(payload.get("request") or {})
+    if not request.get("healId"):
+        return "failed"
+    if _cctally_db._would_block_prod_stats(_cctally_core.DB_PATH):
+        return "refused"
+    if _HEAL_ACTIVE:
+        return "pending"
+    _HEAL_ACTIVE = True
+    try:
+        outcome, _active = _elect_and_launch_stats_heal(request)
+        return outcome
+    finally:
+        _HEAL_ACTIVE = False
 
 
 # --------------------------------------------------------------------------
@@ -4691,6 +4754,27 @@ def defer_stats_epoch_rebuild() -> str:
     """Schedule one retryable detached epoch worker without blocking callers."""
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("LAUNCH", entry="defer_stats_epoch_rebuild")
+    import _lib_bulk_pass
+    if _lib_bulk_pass.capture_active():
+        # #1157 §3.3: a `_bulk-pass` child records the launch (before the
+        # admission flock and the marker); the caller raises its
+        # `StatsEpochRebuildDeferred` as for any pending request.
+        _lib_bulk_pass.capture_launch("stats-epoch-rebuild", {})
+        return "pending"
+    import _lib_child_admission
+    # #1157 §3.5: one high-memory child at a time in a dashboard; a request
+    # that cannot be admitted now stays pending, unstamped (the epoch gate
+    # asks again at the next open).
+    with _lib_child_admission.launch_slot(
+            "stats-epoch-rebuild",
+            coalesce_key=STATS_EPOCH_REBUILD_COMMAND) as slot:
+        if slot is None:
+            return "pending"
+        return _defer_admitted_stats_epoch_rebuild()
+
+
+def _defer_admitted_stats_epoch_rebuild() -> str:
+    """`defer_stats_epoch_rebuild` once its admission slot is held."""
     try:
         pathlib.Path(_cctally_core.APP_DIR).mkdir(parents=True, exist_ok=True)
         admission_fd = os.open(

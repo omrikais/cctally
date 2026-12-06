@@ -1059,3 +1059,144 @@ def test_archive_directory_joins_directory_evidence(estate):
         assert (plan.mode, plan.reason) == ("full", "filesystem_changed")
     finally:
         conn.close()
+
+
+# ── #862 Task B: the expiry walk's outcome is the glob enumeration's ─────────
+
+def _glob_enumeration(top, *, recursive):
+    """The enumeration before #862 Task B (6a7f852cb): one glob per spelling."""
+    patterns = (("**/*.jsonl", "**/*.jsonl.zst") if recursive
+                else ("*.jsonl", "*.jsonl.zst"))
+    return [c for p in patterns for c in pathlib.Path(top).glob(p)]
+
+
+def _expiry_walk_outcomes(root, *, reference):
+    """One estate through the six oracle mutations. After each, the tick that
+    owes the 120 s certificate walk (expired certificate, full sync, then the
+    seed) and its outcome with every estate-specific value (paths, devices,
+    inodes, clocks) normalized away."""
+    import dataclasses
+    import shutil
+    outcomes = []
+    with pytest.MonkeyPatch.context() as m:
+        ns = load_script()
+        redirect_paths(ns, m, root / "data")
+        provider = root / "codex"
+        day = provider / "sessions" / "2026" / "07" / "20"
+        day.mkdir(parents=True)
+        m.setenv("CODEX_HOME", str(provider))
+        m.setattr(sys.modules["_cctally_update"], "_spawn_detached",
+                  lambda command: True)
+        cache_mod = sys.modules["_cctally_cache"]
+        if reference:
+            m.setattr(cache_mod, "_codex_tree_containers", _glob_enumeration)
+        spellings = sorted({str(root), str(root.resolve())}, key=len,
+                           reverse=True)
+
+        def norm(value):
+            if isinstance(value, str):
+                for spelling in spellings:
+                    value = value.replace(spelling, "<R>")
+                return value
+            if isinstance(value, (tuple, list)):
+                return type(value)(norm(v) for v in value)
+            return value
+
+        a, b = day / _name(1), day / _name(2)
+        write_rollout(a, conversation_records(3, session_id=_sid(1)))
+        write_rollout(b, conversation_records(2, session_id=_sid(2)))
+        state = frontier.DashboardIngestFrontier(root / "frontier")
+
+        def append():
+            with open(a, "ab") as fh:
+                fh.write(b"".join(
+                    json.dumps(r, separators=(",", ":")).encode() + b"\n"
+                    for r in conversation_records(
+                        5, session_id=_sid(1))[-3:]))
+
+        def replace():          # same pathname, a new inode
+            fresh = b.with_name("fresh.tmp")
+            write_rollout(fresh, conversation_records(4, session_id=_sid(2)))
+            os.replace(fresh, b)
+
+        def truncate():
+            write_rollout(a, conversation_records(1, session_id=_sid(1)))
+
+        c = day / _name(3)
+
+        def new_rollout():
+            write_rollout(c, conversation_records(2, session_id=_sid(3)))
+
+        def compress():
+            compress_in_place(c)
+
+        def archive_move():
+            archive = provider / "archived_sessions"
+            archive.mkdir(exist_ok=True)
+            shutil.move(str(b), str(archive / b.name))
+
+        for label, mutate in (("initial", lambda: None), ("append", append),
+                              ("replace", replace), ("truncate", truncate),
+                              ("new", new_rollout), ("compress", compress),
+                              ("archive", archive_move)):
+            mutate()
+            seeded = state._states.get("codex")
+            if seeded is not None:
+                seeded.seeded_at = (frontier._now()
+                                    - frontier.FRONTIER_CERTIFICATE_MAX_AGE_SECONDS
+                                    - 1)
+            roots = _live_roots(ns)
+            conn = ns["open_cache_db"]()
+            try:
+                plan = state.plan_provider("codex", conn, roots=roots)
+                stats = ns["sync_codex_cache"](conn)
+                certifiable = frontier.provider_sync_certifiable("full", stats)
+                seed = (state.seed_provider("codex", conn, roots=roots)
+                        if certifiable else None)
+                cursors = [norm(tuple(row)) for row in conn.execute(
+                    "SELECT path, size_bytes, last_byte_offset, container_kind,"
+                    " container_path, container_state, ingest_complete "
+                    "FROM codex_session_files ORDER BY path")]
+                entries = [norm(tuple(row)) for row in conn.execute(
+                    "SELECT source_path, COUNT(*), SUM(total_tokens) "
+                    "FROM codex_session_entries GROUP BY source_path "
+                    "ORDER BY source_path")]
+            finally:
+                conn.close()
+            counters = {k: v for k, v in dataclasses.asdict(stats).items()
+                        if isinstance(v, (bool, int)) or v is None}
+            held = state._states.get("codex")
+            outcomes.append({
+                "step": label, "plan": (plan.mode, plan.reason),
+                "certifiable": certifiable, "seeded": seed,
+                "counters": counters,
+                # (path, root key): the key hashes the estate's own root.
+                "discovered": sorted(
+                    norm(str(path)) for path, _key in stats.whole_walk_discovered),
+                "rootKeys": len({key for _p, key in stats.whole_walk_discovered}),
+                "cursors": cursors, "entries": entries,
+                "certificate": None if held is None else {
+                    "directories": sorted(norm(list(held.directory_identity))),
+                    "markerOffset": held.marker_offset,
+                    "ack": held.ack_sequence,
+                    "roots": norm(held.root_membership)},
+            })
+    return outcomes
+
+
+def test_the_expiry_walk_outcome_equals_the_glob_enumeration(tmp_path):
+    """Detects: a cheaper enumeration that changes what the tick owing the
+    120 s certificate walk certifies or seeds: after an append, a
+    replacement with a new inode, a truncation, a new rollout, a newly
+    compressed rollout and an archive move, the plan, the walk's counters
+    and discovered set, the cursors and entries it leaves, the certifiable
+    verdict and the seeded certificate must all equal the glob
+    enumeration's (#862 Task B, Codex Q1)."""
+    candidate = _expiry_walk_outcomes(tmp_path / "candidate", reference=False)
+    reference = _expiry_walk_outcomes(tmp_path / "reference", reference=True)
+    for got, want in zip(candidate, reference):
+        assert got == want, got["step"]
+    assert len(candidate) == len(reference) == 7
+    assert [o["plan"] for o in candidate[1:]] == [
+        ("full", "certificate_expired")] * 6
+    assert all(o["certificate"] for o in candidate if o["certifiable"])

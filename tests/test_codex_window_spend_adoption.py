@@ -1244,3 +1244,214 @@ def test_failed_model_resolution_holds_dependent_units(ns, monkeypatch, path):
         assert _control_accounts(ns, cache) == settled
     finally:
         cache.close()
+
+
+# --------------------------------------------------------------------------
+# #862 I8t: the unit's quota read seeks its canonical-reset range
+# --------------------------------------------------------------------------
+#
+# The adoption unit loads the windows whose canonical reset falls in
+# [first candidate, last candidate + 7 days]. That read used to walk the root's
+# whole retained quota history through `idx_qws_codex_load_order`, filtering
+# every entry by the reset range. It now bounds the same walk by the capture
+# span of the rows the range admits (found through cache migration 057's
+# `idx_qws_codex_anchor_capture`). These tests hold the bounded read to the
+# whole-root walk (reached by hiding the 057 index from the loader) on every
+# shape the range has an edge for: the observations it returns, their order,
+# and the account stamps the units write from them.
+
+ANCHOR_LOW = dt.datetime(2026, 9, 1, 12, tzinfo=UTC)
+ANCHOR_HIGH = ANCHOR_LOW + dt.timedelta(days=7)
+TIE_KEY = WEEK_KEY.replace('"limitId":"codex"', '"limitId":"codex-tie"')
+
+
+def _anchor_row(cache, *, root=ROOT, key=WEEK_KEY, captured, reset,
+                canonical, account_key, path, offset, percent=1.0):
+    """One quota row with every reset member spelled exactly as given."""
+    cache.execute(
+        "INSERT INTO quota_window_snapshots "
+        "(source, source_root_key, source_path, line_offset, captured_at_utc,"
+        " observed_slot, logical_limit_key, limit_id, window_minutes,"
+        " used_percent, resets_at_utc, account_key, canonical_resets_at_utc) "
+        "VALUES ('codex',?,?,?,?,'primary',?,'codex',?,?,?,?,?)",
+        (root, path, offset, captured, key, WEEK, percent, reset, account_key,
+         canonical))
+
+
+def _seed_anchor_edges(cache, *, history=0):
+    """Every edge of the canonical-reset range, on two roots."""
+    offset = 0
+
+    def window(reset_at, *, canonical, raw=None, accounts, root=ROOT,
+               captures=3, path=None):
+        nonlocal offset
+        for index in range(captures):
+            offset += 1
+            captured = reset_at - dt.timedelta(days=6, hours=-index * 7)
+            _anchor_row(
+                cache, root=root, captured=_z(captured),
+                reset=raw or _z(reset_at), canonical=canonical,
+                account_key=accounts[index % len(accounts)],
+                path=path or f"/s/{root}/q{offset % 3}.jsonl", offset=offset,
+                percent=float(10 + index))
+
+    # Mixed spellings: a NULL canonical anchor (the raw reset decides), the
+    # offset spelling, and a fractional raw reset.
+    window(ANCHOR_LOW, canonical=None, accounts=(ACCT_A,))
+    window(ANCHOR_LOW + dt.timedelta(days=2),
+           canonical=ANCHOR_LOW.replace(day=3).isoformat(),
+           accounts=(ACCT_A,))
+    window(ANCHOR_LOW + dt.timedelta(days=4), canonical=None,
+           raw=_z(ANCHOR_LOW + dt.timedelta(days=4)).replace("Z", ".500000Z"),
+           accounts=(ACCT_B, None))
+    # The inclusive high edge, with raw resets jittered past it: the canonical
+    # anchor keeps the whole physical window inside.
+    window(ANCHOR_HIGH, canonical=_z(ANCHOR_HIGH),
+           raw=_z(ANCHOR_HIGH + dt.timedelta(seconds=3)), accounts=(ACCT_B,))
+    # One second outside each edge by the canonical anchor, inside by the raw
+    # reset: the window straddles the edge and stays out, whole.
+    window(ANCHOR_LOW - dt.timedelta(seconds=1),
+           canonical=_z(ANCHOR_LOW - dt.timedelta(seconds=1)),
+           raw=_z(ANCHOR_LOW + dt.timedelta(seconds=2)), accounts=(ACCT_B,))
+    window(ANCHOR_HIGH + dt.timedelta(seconds=1),
+           canonical=_z(ANCHOR_HIGH + dt.timedelta(seconds=1)),
+           raw=_z(ANCHOR_HIGH - dt.timedelta(seconds=2)), accounts=(ACCT_A,))
+    # Conflicting account evidence on one physical window.
+    window(ANCHOR_LOW + dt.timedelta(days=3),
+           canonical=_z(ANCHOR_LOW + dt.timedelta(days=3)),
+           accounts=(ACCT_A, ACCT_B, None), captures=6)
+    # One line carrying two limits at the same instants: tied on every column
+    # the loader orders by, so only the index's own order separates them.
+    tie_reset = ANCHOR_LOW + dt.timedelta(days=5)
+    for key in (TIE_KEY, WEEK_KEY):
+        _anchor_row(cache, key=key, captured=_z(tie_reset - dt.timedelta(
+            days=1)), reset=_z(tie_reset), canonical=_z(tie_reset),
+            account_key=ACCT_A, path="/s/tie.jsonl", offset=1)
+    # The second root, inside the same range.
+    window(ANCHOR_LOW + dt.timedelta(days=1), canonical=None,
+           accounts=(ACCT_B,), root=OTHER_ROOT)
+    window(ANCHOR_HIGH, canonical=_z(ANCHOR_HIGH), accounts=(ACCT_A, None),
+           root=OTHER_ROOT)
+    # Retained history no range here admits.
+    for index in range(history):
+        window(ANCHOR_LOW - dt.timedelta(days=30 + index), canonical=None,
+               accounts=(ACCT_A,), captures=1, path="/s/history.jsonl")
+    # Unattributed spend across the range on both roots.
+    entry = 0
+    for root in (ROOT, OTHER_ROOT):
+        for hours in range(-7 * 24, 9 * 24, 13):
+            entry += 1
+            _seed_entry(cache, root=root,
+                        timestamp=ANCHOR_LOW + dt.timedelta(hours=hours),
+                        account_key=None, source_path=f"/s/{root}/a.jsonl",
+                        line_offset=entry)
+    cache.commit()
+
+
+def _hide_anchor_index(quota, patch):
+    real = quota._codex_quota_read_objects
+    patch.setattr(quota, "_codex_quota_read_objects", lambda conn: (
+        real(conn) - {"idx_qws_codex_anchor_capture"}))
+
+
+ANCHOR_RANGES = (
+    (ANCHOR_LOW, ANCHOR_HIGH),
+    (ANCHOR_LOW - dt.timedelta(seconds=1), ANCHOR_HIGH + dt.timedelta(seconds=1)),
+    (ANCHOR_LOW + dt.timedelta(seconds=1), ANCHOR_HIGH - dt.timedelta(seconds=1)),
+    (ANCHOR_LOW + dt.timedelta(days=3), ANCHOR_LOW + dt.timedelta(days=3)),
+    (ANCHOR_LOW + dt.timedelta(days=40), ANCHOR_LOW + dt.timedelta(days=47)),
+)
+
+
+def test_the_anchor_range_read_equals_the_whole_root_walk(ns, monkeypatch):
+    """Detects: the adoption unit deciding from a different window population,
+    or the same windows in a different order, than the whole-root walk gave it
+    (a window dropped at a range edge or a spelling the bound reads differently
+    would stamp, or refuse to stamp, spend the old read did not)."""
+    import _cctally_quota as quota
+
+    cache = ns["open_cache_db"]()
+    statements: list = []
+    try:
+        _seed_anchor_edges(cache, history=5)
+        cache.set_trace_callback(statements.append)
+        selected = set()
+        for low, high in ANCHOR_RANGES:
+            for roots in ({ROOT}, {OTHER_ROOT}, {ROOT, OTHER_ROOT}):
+                kwargs = {"source_root_keys": roots, "cache_conn": cache,
+                          "canonical_resets_between": (low, high)}
+                statements.clear()
+                got = quota.load_codex_quota_observations(**kwargs)
+                assert any("MIN(captured_at_utc)" in sql for sql in statements), (
+                    "non-vacuity: the bounded read ran")
+                with monkeypatch.context() as patch:
+                    _hide_anchor_index(quota, patch)
+                    statements.clear()
+                    want = quota.load_codex_quota_observations(**kwargs)
+                    assert not any("MIN(captured_at_utc)" in sql
+                                   for sql in statements)
+                assert got == want, (low, high, roots)
+                selected.update((o.identity.source_root_key, o.source_path,
+                                 o.line_offset) for o in got)
+        cache.set_trace_callback(None)
+        # Non-vacuity: rows of both roots with no stored anchor (the raw reset
+        # decided), with a stored one, and the tied line were all selected.
+        stored = {}
+        for root, path, offset, canonical in cache.execute(
+                "SELECT source_root_key, source_path, line_offset,"
+                " canonical_resets_at_utc FROM quota_window_snapshots"):
+            stored[(root, path, offset)] = canonical is None
+        for root in (ROOT, OTHER_ROOT):
+            assert {stored[key] for key in selected if key[0] == root} == {
+                True, False}, root
+        assert (ROOT, "/s/tie.jsonl", 1) in selected
+    finally:
+        cache.set_trace_callback(None)
+        cache.close()
+
+
+def test_the_anchor_range_units_stamp_what_the_whole_root_walk_stamped(
+        ns, monkeypatch, tmp_path):
+    """Detects: Codex spend attributed to a different account, or left
+    unattributed where the whole-root walk attributed it, because the unit's
+    bounded quota read saw a different window set (stored-data accuracy)."""
+    import shutil
+
+    import _cctally_cache as cc
+    import _cctally_core
+    import _cctally_quota as quota
+
+    cache = ns["open_cache_db"]()
+    try:
+        _seed_anchor_edges(cache, history=5)
+        cache.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        cache.close()
+    stamps = {}
+    for arm in ("bounded", "walk"):
+        path = tmp_path / f"{arm}.db"
+        shutil.copyfile(_cctally_core.CACHE_DB_PATH, path)
+        conn = sqlite3.connect(path)
+        try:
+            with monkeypatch.context() as patch:
+                if arm == "walk":
+                    _hide_anchor_index(quota, patch)
+                for root in (ROOT, OTHER_ROOT):
+                    cursor = None
+                    while True:
+                        _stamped, cursor = (
+                            cc.apply_codex_window_spend_adoption_unit(
+                                conn, root_key=root,
+                                candidate_range=(
+                                    ANCHOR_LOW - dt.timedelta(days=8),
+                                    ANCHOR_HIGH + dt.timedelta(days=2)),
+                                cursor=cursor, cap=4))
+                        if cursor is None:
+                            break
+                conn.commit()
+            stamps[arm] = _accounts(conn)
+        finally:
+            conn.close()
+    assert stamps["bounded"] == stamps["walk"]
+    # Non-vacuity: both accounts adopted somewhere, and spend left alone.
+    assert {ACCT_A, ACCT_B, None} <= set(stamps["bounded"].values())

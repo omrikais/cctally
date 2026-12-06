@@ -2355,8 +2355,24 @@ def complete_artifact_retention(reservation: str) -> str:
 
 
 def defer_artifact_retention(mode: str = RETENTION_MODE_NEW_PLAN) -> str:
-    """Schedule one detached retention sweep without blocking the caller."""
-    return complete_artifact_retention(reserve_artifact_retention(mode))
+    """Schedule one detached retention sweep without blocking the caller.
+
+    #1157: inside a `_bulk-pass` child the launch is captured for the parent
+    (before the request marker); in a dashboard the sweep takes the
+    high-memory admission slot, and a request that cannot be admitted now
+    returns ``deferred`` with no marker written (its scheduling decision
+    asks again)."""
+    import _lib_bulk_pass
+    if _lib_bulk_pass.capture_active():
+        _lib_bulk_pass.capture_launch("artifact-retention", {"mode": mode})
+        return "deferred"
+    import _lib_child_admission
+    with _lib_child_admission.launch_slot(
+            "artifact-retention",
+            coalesce_key=ARTIFACT_RETENTION_COMMAND) as slot:
+        if slot is None:
+            return "deferred"
+        return complete_artifact_retention(reserve_artifact_retention(mode))
 
 
 def _log_retention(outcome: str, detail: str = "") -> None:

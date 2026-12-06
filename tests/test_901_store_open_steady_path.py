@@ -221,3 +221,54 @@ def test_a_a_failing_marker_lookup_propagates_and_admits_nothing(
         assert len(opened) == 1, "non-vacuity: the probe opened a connection"
         with pytest.raises(sqlite3.ProgrammingError):
             opened[0].execute("SELECT 1")
+
+
+def test_a_steady_conversations_open_rewrites_no_mode_and_still_hardens(opener):
+    """#862 I8h: the conversations opener re-applied the data directory's
+    0700 and conversations.db's and its sidecars' 0600 on every open, so the
+    dashboard's conversation pass rewrote the store's change time every 5 s
+    (43 of 57 samples on the full-size probe) and every identity reader of
+    the main file (the full-open header probe) saw a changed file. The
+    hardening itself must hold: a loosened store or sidecar is hardened
+    again on the next open."""
+    cache, core, calls = opener
+    cache.open_conversations_db().close()
+    holder = cache.open_conversations_db()
+    try:
+        base = os.fspath(core.CONVERSATIONS_DB_PATH)
+        family = [p for p in (base, base + "-wal", base + "-shm")
+                  if os.path.exists(p)]
+        assert all(_mode(p) == 0o600 for p in family)
+        before = [os.stat(p).st_ctime_ns for p in [core.APP_DIR, *family]]
+        calls.clear()
+        cache.open_conversations_db().close()
+        after = [os.stat(p).st_ctime_ns for p in [core.APP_DIR, *family]]
+        assert [args for name, args in calls if name == "chmod"] == []
+        assert after == before, "a steady open rewrote inode metadata"
+        os.chmod(core.APP_DIR, 0o755)
+        for p in family:
+            os.chmod(p, 0o644)
+        cache.open_conversations_db().close()
+        assert _mode(core.APP_DIR) == 0o700
+        assert all(_mode(p) == 0o600 for p in family)
+    finally:
+        holder.close()
+
+
+def test_the_cache_sidecar_hardening_rewrites_no_unchanged_mode(opener):
+    """#862 I8h: the same rule for the sidecar hardening at the end of a
+    Claude sync's write transaction."""
+    cache, core, calls = opener
+    conn = cache.open_cache_db()
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS i8h_probe (x)")
+        conn.commit()
+        cache._harden_cache_sidecars()
+        calls.clear()
+        cache._harden_cache_sidecars()
+        assert [args for name, args in calls if name == "chmod"] == []
+        os.chmod(core.CACHE_DB_PATH, 0o644)
+        cache._harden_cache_sidecars()
+        assert _mode(core.CACHE_DB_PATH) == 0o600
+    finally:
+        conn.close()

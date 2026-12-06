@@ -98,6 +98,77 @@ from _cctally_dashboard_cache_report import _cache_report_snapshot_to_dict
 _ensure_sibling_loaded("_lib_json_envelope")
 from _lib_json_envelope import _iso_z
 from _lib_five_hour import latest_five_hour_reading
+from _lib_dashboard_json import (
+    INT_BOUND_CHARS,
+    DeliverySlot,
+    FrozenTreeWire,
+    OptionalMember,
+    VisibleOverlay,
+    dashboard_wire_bound,
+    delivery_checkpoint,
+    encode_dashboard_json,
+)
+
+
+def _checked(items):
+    """``items`` with a delivery handoff check every 64 (#862 §1 F3.2)."""
+    for index, item in enumerate(items):
+        if index and not index & 63:
+            delivery_checkpoint()
+        yield item
+
+
+class _ClockSlot(DeliverySlot):
+    """A clock-derived integer of the envelope, filled per delivery
+    (#862 §1 F3.2, Q2b): ``sync_age`` is ``max(0, int(monotonic_now -
+    anchor))``, ``until`` ``max(0, int((anchor - now_utc).total_seconds()))``
+    and ``since`` its reverse, exactly as ``snapshot_to_envelope`` computes
+    each from the delivery's clocks."""
+
+    __slots__ = ("kind", "anchor")
+
+    def __init__(self, kind: str, anchor) -> None:
+        self.kind = kind
+        self.anchor = anchor
+
+    def fill(self, ctx) -> str:
+        if self.kind == "sync_age":
+            if ctx.monotonic_now is None:
+                return "null"
+            return int.__repr__(max(0, int(ctx.monotonic_now - self.anchor)))
+        if self.kind == "until":
+            seconds = (self.anchor - ctx.now_utc).total_seconds()
+        else:
+            seconds = (ctx.now_utc - self.anchor).total_seconds()
+        return int.__repr__(max(0, int(seconds)))
+
+    def wire_bound(self, limit: int) -> int:
+        return INT_BOUND_CHARS
+
+
+class _FreshnessSlot(DeliverySlot):
+    """``current_week.freshness`` for the delivery's clock and its
+    connection's oauth_usage thresholds (#862 §1 F3.2, Q2b)."""
+
+    __slots__ = ("captured",)
+
+    def __init__(self, captured) -> None:
+        self.captured = captured
+
+    def fill(self, ctx) -> str:
+        return encode_dashboard_json(
+            current_week_freshness(self.captured, now_utc=ctx.now_utc,
+                                   oauth_usage_cfg=ctx.oauth_usage_cfg),
+            ensure_ascii=False)
+
+    def wire_bound(self, limit: int) -> int:
+        # Every label is five characters; the age is an integer, counted
+        # at its widest.
+        sample = current_week_freshness(self.captured, now_utc=self.captured
+                                        if self.captured.tzinfo is not None
+                                        else self.captured.replace(
+                                            tzinfo=dt.timezone.utc))
+        return dashboard_wire_bound(sample, limit)
 
 
 def _wire_data_version(internal: str) -> str:
@@ -882,6 +953,21 @@ def _source_wire_value(value: object) -> object:
     return value
 
 
+def _source_wire_leaf(value: object) -> object:
+    """``_source_wire_value`` of a node that is neither a mapping nor a
+    sequence (#862 §1 F1.1's in-place walk; one module-level function, so the
+    frozen-tree size memo keys on it)."""
+    return _iso_z(value) if isinstance(value, dt.datetime) else value
+
+
+def _source_wire_tree(value: object, lazy: bool) -> object:
+    """A published source value on the wire: copied per delivery, or (the
+    streamed delivery and the publication bound) walked in place."""
+    if lazy and isinstance(value, (Mapping, tuple, list)):
+        return FrozenTreeWire(value, leaf=_source_wire_leaf)
+    return _source_wire_value(value)
+
+
 def _unavailable_source_wire() -> dict:
     return {
         "availability": "unavailable",
@@ -908,7 +994,7 @@ def _unavailable_source_wire() -> dict:
     }
 
 
-def _source_state_to_wire(state: object) -> dict:
+def _source_state_to_wire(state: object, *, lazy: bool = False) -> dict:
     """Serialize one immutable source state without exposing its storage ID."""
     warnings = getattr(state, "warnings", ())
     capabilities = getattr(state, "capabilities", {})
@@ -950,21 +1036,26 @@ def _source_state_to_wire(state: object) -> dict:
             }
             for name, capability in capabilities.items()
         },
-        "data": _source_wire_value(getattr(state, "data", None)),
+        "data": _source_wire_tree(getattr(state, "data", None), lazy),
         # #834 S2 (#828, #829): published from the state's carrier and from
         # nowhere else, so the value the detail routes decide from and the
         # value the client normalizes are the same object. `None` on a
         # provider that describes no Codex metadata — and on every payload an
         # older server produced, which is why the client normalizes an absent
         # object to unknown rather than to healthy.
-        "metadata_health": _source_wire_value(
-            getattr(state, "metadata_health", None)
+        "metadata_health": _source_wire_tree(
+            getattr(state, "metadata_health", None), lazy
         ),
     }
 
 
-def _source_bundle_to_envelope(bundle: object | None) -> dict:
-    """Return S4's additive source contract from a published bundle only."""
+def _source_bundle_to_envelope(bundle: object | None, *,
+                               lazy: bool = False) -> dict:
+    """Return S4's additive source contract from a published bundle only.
+
+    ``lazy`` (#862 §1 F1.1) leaves each state's ``data`` and
+    ``metadata_health`` trees in place as ``FrozenTreeWire`` nodes, which only
+    the streaming encoder and the delivery bound read."""
     unavailable = {source: _unavailable_source_wire() for source in ("claude", "codex", "all")}
     if bundle is None:
         return {
@@ -983,7 +1074,7 @@ def _source_bundle_to_envelope(bundle: object | None) -> dict:
             "default_source": bundle.default_source,
             "source_order": list(order),
             "sources": {
-                source: _source_state_to_wire(sources[source])
+                source: _source_state_to_wire(sources[source], lazy=lazy)
                 for source in order
             },
         }
@@ -1742,15 +1833,56 @@ def current_week_freshness(captured, *, now_utc: "dt.datetime",
     }
 
 
+# #1156 spec §5.7: whether this process runs the periodic publisher, which is
+# what retries a failed panel read by itself. `cmd_dashboard` sets it once at
+# startup, and only without `--no-sync`; every other caller (share builders,
+# fixtures, tests) keeps the default, so it publishes nothing new.
+_PANEL_RETRY_SCHEDULED: bool = False
+
+
+def set_panel_retry_scheduled(value: bool) -> None:
+    global _PANEL_RETRY_SCHEDULED
+    _PANEL_RETRY_SCHEDULED = bool(value)
+
+
+def _projects_retry_pending(snap: "DataSnapshot") -> bool:
+    """True when the frame's failed Projects read will be retried without a
+    data change. Keyed on the record's presence only: a keyless frame
+    published during a held-build repair carries the memo's record with
+    ``not_before = +inf``, and the retry still follows the repair."""
+    rec = getattr(snap, "panel_retry", None)
+    return (_PANEL_RETRY_SCHEDULED and rec is not None
+            and "projects-envelope" in rec.legs)
+
+
 def snapshot_to_envelope(snap: "DataSnapshot", *,
                          now_utc: "dt.datetime",
                          monotonic_now: "float | None" = None,
                          oauth_usage_cfg: "dict | None" = None,
                          display_tz_pref_override: "str | None" = None,
                          runtime_bind: "str | None" = None,
-                         transcripts_visible: bool = False) -> dict:
+                         transcripts_visible: bool = False,
+                         lazy_sources: bool = False,
+                         delivery_slots: bool = False) -> dict:
     """Serialize a DataSnapshot into the JSON envelope consumed by the
     browser (design spec §2.2).
+
+    ``delivery_slots`` (#862 §1 F3.2, Q2b) builds the PUBLICATION's envelope,
+    once per published snapshot, for ``encode_delivery_template``: every
+    value a delivery decides is a typed slot instead (the clock-derived ages
+    and countdowns, ``current_week.freshness``, and the transcript-gated
+    Claude ``title`` and Codex ``label`` at every site, as optional members or
+    visibility overlays), and the source trees stay in place as with
+    ``lazy_sources``. ``now_utc``, ``monotonic_now``, ``oauth_usage_cfg`` and
+    ``transcripts_visible`` do not reach a slot envelope.
+
+    ``lazy_sources`` (#862 §1 Amendment F1, F1.1) builds the same envelope
+    with every published source tree left in place as a ``FrozenTreeWire``
+    and the transcript overlays recorded on those nodes: the per-request copy
+    of the provider data, the unbounded part of the envelope, is never made.
+    The result is for ``iter_dashboard_json_segments`` and
+    ``dashboard_wire_bound`` only (the oversized delivery path and the
+    publication bound); its encoded bytes equal the eager envelope's.
 
     ``transcripts_visible`` gates transcript-derived Claude session ``title``
     and Codex session ``label`` values: each key is emitted ONLY when the flag
@@ -1851,7 +1983,11 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     display_block = _compute_display_block(config, snap.generated_at)
     resolved_tz_obj = ZoneInfo(display_block["resolved_tz"])
 
-    if snap.last_sync_at is not None and monotonic_now is not None:
+    if delivery_slots:
+        lazy_sources = True
+        sync_age_s = (None if snap.last_sync_at is None
+                      else _ClockSlot("sync_age", snap.last_sync_at))
+    elif snap.last_sync_at is not None and monotonic_now is not None:
         sync_age_s = max(0, int(monotonic_now - snap.last_sync_at))
     else:
         sync_age_s = None
@@ -1921,9 +2057,13 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     # displayed value (#1018 twin spec 5.4). None when cw is absent or has no
     # resolvable confirmation; the React client renders a placeholder then.
     # `last_snapshot_age_sec` below keeps the stored row's capture.
-    cw_freshness = current_week_freshness(
-        None if cw is None else getattr(cw, "latest_weekly_reading_at", None),
-        now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg)
+    _captured = (None if cw is None
+                 else getattr(cw, "latest_weekly_reading_at", None))
+    if delivery_slots and isinstance(_captured, dt.datetime):
+        cw_freshness = _FreshnessSlot(_captured)
+    else:
+        cw_freshness = current_week_freshness(
+            _captured, now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg)
 
     week_lbl: "str | None" = None
     reset_at_utc: "dt.datetime | None" = None
@@ -2026,7 +2166,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     # "synced + no data" (empty rows). For Weekly/Monthly, sync always
     # builds the rows list (even if empty), so we always emit the object.
     weekly_env = {
-        "rows": [_weekly_row_to_dict(r) for r in snap.weekly_periods],
+        "rows": [_weekly_row_to_dict(r)
+                 for r in _checked(snap.weekly_periods)],
         # View-model unification (Bundle 1; spec §6.6): pre-computed
         # totals. Sourced from sum-over-visible-rows in the sync thread
         # (``_tui_build_snapshot``) so the footer total is structurally
@@ -2041,7 +2182,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         "total_tokens":   snap.weekly_total_tokens,
     }
     monthly_env = {
-        "rows": [_monthly_row_to_dict(r) for r in snap.monthly_periods],
+        "rows": [_monthly_row_to_dict(r)
+                 for r in _checked(snap.monthly_periods)],
         # View-model unification (Bundle 1; spec §6.6): pre-computed
         # totals via sum-over-visible-rows so the React MonthlyPanel's
         # smoking-gun ``rows.reduce(...)`` collapses to a single envelope
@@ -2051,7 +2193,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     }
 
     blocks_env = {
-        "rows": [_blocks_row_to_dict(r) for r in snap.blocks_panel],
+        "rows": [_blocks_row_to_dict(r)
+                 for r in _checked(snap.blocks_panel)],
         # View-model unification follow-up (issue #56): additive scalars
         # so the React BlocksPanel can stop running `rows.reduce(...)`
         # in JS. Cost is summed-over-visible-rows in
@@ -2076,7 +2219,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
             peak_row = max(nonzero_rows, key=lambda r: r.cost_usd)
             daily_peak = {"date": peak_row.date, "cost_usd": peak_row.cost_usd}
     daily_env = {
-        "rows":                [_daily_row_to_dict(r) for r in daily_rows],
+        "rows":                [_daily_row_to_dict(r)
+                                for r in _checked(daily_rows)],
         "quantile_thresholds": daily_thresholds,
         "peak":                daily_peak,
         # View-model unification (Bundle 1; spec §6.6): pre-computed
@@ -2387,6 +2531,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                 "five_hour_pct":            cw.five_hour_pct,
                 "five_hour_resets_in_sec":
                     None if cw.five_hour_resets_at is None
+                    else _ClockSlot("until", cw.five_hour_resets_at)
+                    if delivery_slots
                     else max(0, int((cw.five_hour_resets_at - now_utc).total_seconds())),
                 "spent_usd":                cw.spent_usd,
                 # #556 S1 §3.3 — the token half of the same accumulation pass
@@ -2405,9 +2551,13 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                 "reset_at_utc":             _iso_z(reset_at_utc),
                 "reset_in_sec":
                     None if reset_at_utc is None
+                    else _ClockSlot("until", reset_at_utc)
+                    if delivery_slots
                     else max(0, int((reset_at_utc - now_utc).total_seconds())),
                 "last_snapshot_age_sec":
                     None if cw.latest_snapshot_at is None
+                    else _ClockSlot("since", cw.latest_snapshot_at)
+                    if delivery_slots
                     else max(0, int((now_utc - cw.latest_snapshot_at).total_seconds())),
                 "freshness":                cw_freshness,
                 # Current 5h block (spec §4.1) — populated upstream by
@@ -2429,7 +2579,7 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                             else round(m.marginal_cost_usd, 4),
                         "five_hour_pct_at_cross": m.five_hour_pct_at_crossing,
                     }
-                    for m in (snap.percent_milestones or [])
+                    for m in _checked(snap.percent_milestones or [])
                 ],
                 # Spec §5.3 (Codex r1 finding 3) — NEW envelope key
                 # parallel to ``milestones`` (which carries the WEEKLY
@@ -2496,7 +2646,7 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                         # week has no cost snapshot.
                         "cost_usd":       round(_wc, 4) if (_wc := getattr(w, "weekly_cost_usd", None)) is not None else None,
                     }
-                    for w in snap.trend
+                    for w in _checked(snap.trend)
                 ],
                 "spark_heights": [w.spark_height for w in snap.trend],
                 "history": [
@@ -2512,7 +2662,7 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                         # getattr tolerance for minimal/older trend shapes).
                         "cost_usd":       round(_wc, 4) if (_wc := getattr(w, "weekly_cost_usd", None)) is not None else None,
                     }
-                    for w in (snap.weekly_history or [])
+                    for w in _checked(snap.weekly_history or [])
                 ],
                 # View-model unification (Bundle 1; spec §6.6): the
                 # pre-computed 3-sample $/% mean. TrendPanel reads this
@@ -2564,12 +2714,17 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                     # em-dash fallback and committed goldens (empty conversation
                     # fixtures -> no title) never carry a `title` key. Default
                     # transcripts_visible=False therefore fails fully closed.
-                    **({"title": getattr(s, "title", None)}
+                    # #862 §1 F3.2: a publication envelope carries it as an
+                    # optional member every delivery decides.
+                    **({"title": OptionalMember(getattr(s, "title"))}
+                       if (delivery_slots
+                           and getattr(s, "title", None) is not None)
+                       else {"title": getattr(s, "title", None)}
                        if (transcripts_visible
                            and getattr(s, "title", None) is not None)
                        else {}),
                 }
-                for s in snap.sessions
+                for s in _checked(snap.sessions)
             ],
         },
 
@@ -2636,7 +2791,20 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
             and isinstance(envelope.get("current_week"), dict)):
         envelope["current_week"]["account_key"] = cw.account_key
         envelope["current_week"]["account_label"] = cw.account_label
-    envelope.update(_source_bundle_to_envelope(getattr(snap, "source_bundle", None)))
+    # #1156 spec §5.7: top-level and present only when true, so a frame with
+    # no outstanding Projects retry, and every `--no-sync` frame, keeps its
+    # bytes. The Projects panel shows its loading state on it instead of
+    # advising a restart.
+    if _projects_retry_pending(snap):
+        envelope["projects_retry_pending"] = True
+    envelope.update(_source_bundle_to_envelope(
+        getattr(snap, "source_bundle", None), lazy=lazy_sources))
+    if delivery_slots:
+        _overlay_claude_source_session_titles(envelope, snap, True,
+                                              wrap=VisibleOverlay)
+        _overlay_codex_source_session_labels(envelope, snap, True,
+                                             wrap=VisibleOverlay)
+        return envelope
     _overlay_claude_source_session_titles(envelope, snap, transcripts_visible)
     _overlay_codex_source_session_labels(envelope, snap, transcripts_visible)
     return envelope
@@ -2664,7 +2832,7 @@ def _claude_source_session_rows(envelope: dict) -> list:
 
 
 def _overlay_claude_source_session_titles(
-    envelope: dict, snap, transcripts_visible: bool,
+    envelope: dict, snap, transcripts_visible: bool, *, wrap=None,
 ) -> None:
     """Inject the gated session title into the source-scoped Claude rows (#363).
 
@@ -2687,12 +2855,21 @@ def _overlay_claude_source_session_titles(
     if not transcripts_visible:
         return
     titles = {}
-    for session in getattr(snap, "sessions", ()) or ():
+    for index, session in enumerate(getattr(snap, "sessions", ()) or ()):
+        if index and not index & 63:
+            # #862 R3-E R6: 20,000 titles keyed 47 ms between checks.
+            delivery_checkpoint()
         session_id = getattr(session, "session_id", None)
         title = getattr(session, "title", None)
         if isinstance(session_id, str) and session_id and title is not None:
             titles[_dashboard_resource_key("session", "claude", session_id)] = title
     if not titles:
+        return
+    node = _frozen_source_data(envelope, "claude")
+    if node is not None:
+        _overlay_frozen_rows(
+            node, _frozen_session_rows(node.value, ()), "title",
+            lambda key: titles.get(key), wrap=wrap)
         return
     for rows in _claude_source_session_rows(envelope):
         for row in rows:
@@ -2701,6 +2878,51 @@ def _overlay_claude_source_session_titles(
             title = titles.get(row.get("key"))
             if title is not None:
                 row["title"] = title
+
+
+def _frozen_source_data(envelope: dict, source: str):
+    """The ``FrozenTreeWire`` holding ``sources[source].data`` in a
+    ``lazy_sources`` envelope, else None."""
+    sources = envelope.get("sources")
+    if not isinstance(sources, Mapping):
+        return None
+    data = (sources.get(source) or {}).get("data")
+    return data if isinstance(data, FrozenTreeWire) else None
+
+
+def _frozen_session_rows(data, path: tuple) -> list:
+    """``(rows_path, rows)`` for ``data.sessions.rows`` in a frozen tree,
+    under the same shape tests the eager overlays apply to the copy: each
+    level a mapping and the rows a sequence (a tuple or list, which the copy
+    makes a list)."""
+    if not isinstance(data, Mapping):
+        return []
+    sessions = data.get("sessions")
+    if not isinstance(sessions, Mapping):
+        return []
+    rows = sessions.get("rows")
+    if not isinstance(rows, (tuple, list)):
+        return []
+    return [(path + ("sessions", "rows"), rows)]
+
+
+def _overlay_frozen_rows(node, targets, key: str, value_for, *,
+                         wrap=None) -> None:
+    """Record ``row[key] = value_for(row's wire key)`` on ``node`` for every
+    mapping row of ``targets``, as the eager overlays assign it onto each
+    row's copy (a None value assigns nothing). ``wrap`` (a publication
+    envelope's ``VisibleOverlay``, #862 §1 F3.2) makes each assignment one
+    every delivery decides."""
+    for rows_path, rows in targets:
+        for index, row in enumerate(rows):
+            if index and not index & 63:
+                delivery_checkpoint()
+            if not isinstance(row, Mapping):
+                continue
+            value = value_for(_source_wire_value(row.get("key")))
+            if value is not None:
+                node.overlays[rows_path + (index,)] = (
+                    key, value if wrap is None else wrap(value))
 
 
 def _codex_source_session_rows(envelope: dict) -> list:
@@ -2747,7 +2969,7 @@ def _codex_source_session_rows(envelope: dict) -> list:
 
 
 def _overlay_codex_source_session_labels(
-    envelope: dict, snap, transcripts_visible: bool,
+    envelope: dict, snap, transcripts_visible: bool, *, wrap=None,
 ) -> None:
     """Inject Codex task labels only into this request's source-row copies.
 
@@ -2767,6 +2989,23 @@ def _overlay_codex_source_session_labels(
     codex = sources.get("codex")
     labels = getattr(codex, "private_session_labels", None)
     if not isinstance(labels, Mapping) or not labels:
+        return
+
+    def label_for(key):
+        label = labels.get(key)
+        return label if isinstance(label, str) and label else None
+
+    node = _frozen_source_data(envelope, "codex")
+    if node is not None:
+        data = node.value
+        targets = _frozen_session_rows(data, ())
+        account_scopes = (data.get("account_scopes")
+                          if isinstance(data, Mapping) else None)
+        if isinstance(account_scopes, Mapping):
+            for scope_key, child in account_scopes.items():
+                targets += _frozen_session_rows(
+                    child, ("account_scopes", str(scope_key)))
+        _overlay_frozen_rows(node, targets, "label", label_for, wrap=wrap)
         return
     for rows in _codex_source_session_rows(envelope):
         for row in rows:

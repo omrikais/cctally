@@ -2,11 +2,12 @@
 """Build seeded SQLite fixtures for `cctally dashboard`.
 
 Writes one pair of (stats.db, cache.db) per scenario under
-``tests/fixtures/dashboard/<scenario>/.local/share/cctally/``.
+``tests/fixtures/dashboard/<scenario>/.local/share/cctally/``, plus a
+conversations.db for a scenario that seeds session titles.
 All schema/seeding goes through ``bin/_fixture_builders.py`` — do not
 duplicate schema here. Idempotent: each builder overwrites existing DBs.
 
-Seventeen scenarios:
+Scenarios:
   * ``ok``         — current week at ~40% with 8 weeks of history; forecast
                      verdict ``"ok"`` (renders as GOOD in the browser).
   * ``warn``       — current week at ~67% with a heavy recent-24h burn that
@@ -73,6 +74,19 @@ Seventeen scenarios:
                      shift), distinct per-week quota percentages, and project
                      cost on both sides of every Monday 00:00Z boundary and
                      every Thursday 09:00Z boundary (#620 S1 A1/A3).
+  * ``all-decorated-live`` — both providers decorated, with every live and
+                     configured state the field matrix's other variants leave
+                     empty (#862): an unexpired five-hour block per Claude
+                     account with crossings and a credit, a meter rate
+                     change, account-only Claude budgets, Codex quota windows
+                     with crossings, a configured Codex budget with per-account
+                     crossings and projections, an alerted Codex quota
+                     threshold, a stale Codex account, titled sessions and an
+                     outstanding Codex ingest backlog.
+  * ``codex-partial-metadata`` — Codex sessions with and without conversation
+                     metadata (``malformed_row_partial``), beside a configured
+                     Claude budget with no usage reading, whose subscription
+                     week therefore cannot resolve (#862).
 
 Each scenario writes ``input.env`` containing a single line
 ``AS_OF=<iso-utc>`` consumed by the dashboard harness via
@@ -107,6 +121,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fixture_builders import (  # noqa: E402
     bump_codex_physical_mutation_seq,
     create_cache_db,
+    create_conversations_db,
     create_stats_db,
     fixture_source_timestamp_z,
     seed_account,
@@ -173,6 +188,8 @@ def _insert_usage_snapshot(
     pct: float,
     account_key: str = "unattributed",
     journal_id: str | None = None,
+    five_hour_percent: float | None = None,
+    five_hour_resets_at: dt.datetime | None = None,
 ) -> None:
     """Write one weekly_usage_snapshots row carrying both ISO-timestamp
     and date-only boundary columns so the production selector picks it
@@ -182,11 +199,17 @@ def _insert_usage_snapshot(
     `_backfill_week_reset_events` reads it to name the origin of any reset
     event it synthesizes from this row, so a scenario that seeds an event with
     an explicit `origin_observation_id` must stamp the matching
-    `"sa:" + <origin>` here (#750 S3 §4.3)."""
+    `"sa:" + <origin>` here (#750 S3 §4.3).
+
+    `five_hour_percent` / `five_hour_resets_at` make the row a five-hour
+    READING as well (the status line records both windows in one row), which
+    is what names the current five-hour window. Both default to NULL, the
+    weekly-only row every earlier caller writes."""
     stats_conn.execute(
         "INSERT INTO weekly_usage_snapshots(captured_at_utc, week_start_date, "
         "week_end_date, week_start_at, week_end_at, weekly_percent, source, "
-        "payload_json, account_key, journal_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "payload_json, account_key, journal_id, five_hour_percent, "
+        "five_hour_resets_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             _iso(captured_at),
             week_start.date().isoformat(),
@@ -198,6 +221,9 @@ def _insert_usage_snapshot(
             json.dumps({"fixture": True}),
             account_key,
             journal_id,
+            five_hour_percent,
+            (None if five_hour_resets_at is None
+             else _iso(five_hour_resets_at)),
         ),
     )
 
@@ -296,6 +322,7 @@ def _seed_budget_milestone(
     vendor: str = "claude",
     alerted: bool = True,
     alerted_at_raw: str | None = None,          # #556 S3 §5.3
+    account_key: str | None = None,
 ) -> None:
     """Seed one ``budget_milestones`` row (issue #19) in the unified
     vendor-tagged table (#143). ``vendor`` ∈ ``'claude'|'codex'`` (default
@@ -316,13 +343,18 @@ def _seed_budget_milestone(
     firing instant is a different moment from the crossing instant and a
     fixture must be able to say so, and ``_iso`` canonicalizes every aware
     datetime to UTC ``Z``, which would erase the offset spelling the
-    ``all-combined`` alert rows exist to exercise."""
+    ``all-combined`` alert rows exist to exercise.
+
+    ``account_key`` (#862) stamps a per-account crossing; ``None`` keeps the
+    column default, which is what every earlier caller wrote."""
     consumption_pct = (spent_usd / budget_usd * 100.0) if budget_usd else 0.0
+    account_column = "" if account_key is None else ", account_key"
+    account_value = () if account_key is None else (str(account_key),)
     stats_conn.execute(
-        """INSERT INTO budget_milestones
+        f"""INSERT INTO budget_milestones
            (vendor, period_start_at, period, threshold, budget_usd, spent_usd,
-            consumption_pct, crossed_at_utc, alerted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            consumption_pct, crossed_at_utc, alerted_at{account_column})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?{", ?" * len(account_value)})""",
         (
             str(vendor),
             _iso(week_start),
@@ -337,6 +369,7 @@ def _seed_budget_milestone(
             # spelling this fixture exists to exercise.
             (alerted_at_raw if alerted_at_raw is not None
              else (_iso(crossed_at) if alerted else None)),
+            *account_value,
         ),
     )
 
@@ -352,6 +385,7 @@ def _seed_projected_milestone(
     crossed_at: dt.datetime,
     period: str = "subscription-week",
     alerted: bool = True,
+    account_key: str | None = None,
 ) -> None:
     """Seed one ``projected_milestones`` row (issue #121). ``week_start_at``
     is the effective (post-reset) ISO timestamp the resolver returns,
@@ -366,12 +400,15 @@ def _seed_projected_milestone(
     ``alerted`` so the dashboard envelope's projected leg
     (``WHERE alerted_at IS NOT NULL``) picks it up; left NULL otherwise.
     ``denominator`` is the at-crossing target the envelope renders from the ROW
-    (100.0 for weekly_pct, target_usd for budget_usd)."""
+    (100.0 for weekly_pct, target_usd for budget_usd). ``account_key``
+    (#862) stamps a per-account crossing; ``None`` keeps the column default."""
+    account_column = "" if account_key is None else ", account_key"
+    account_value = () if account_key is None else (str(account_key),)
     stats_conn.execute(
-        """INSERT INTO projected_milestones
+        f"""INSERT INTO projected_milestones
            (week_start_at, period, metric, threshold, projected_value,
-            denominator, crossed_at_utc, alerted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            denominator, crossed_at_utc, alerted_at{account_column})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?{", ?" * len(account_value)})""",
         (
             _iso(week_start),
             str(period),
@@ -381,6 +418,7 @@ def _seed_projected_milestone(
             float(denominator),
             _iso(crossed_at),
             _iso(crossed_at) if alerted else None,
+            *account_value,
         ),
     )
 
@@ -396,6 +434,8 @@ def _seed_percent_milestone(
     alerted: bool = True,
     account_key: str = "unattributed",
     retain_week_start_at: bool = True,
+    usage_snapshot_id: int = 0,
+    marginal_cost_usd: "float | None" = None,
 ) -> None:
     """Seed one alerted ``percent_milestones`` row — the WEEKLY alert axis.
 
@@ -409,6 +449,12 @@ def _seed_percent_milestone(
     ``week_start_at`` column, which is the shape of a row written before that
     column existed. It is the only way to reach the reader's day-granularity
     fallback from a real envelope row.
+
+    ``usage_snapshot_id`` / ``marginal_cost_usd`` default to the "no snapshot
+    row" sentinel and a null marginal. Consecutive thresholds that share a real
+    snapshot id and ``captured_at`` are the catch-up writer's back-filled run
+    (one reading crossed several percents), whose later null marginals the
+    week detail discloses as an observation gap.
     """
     stats_conn.execute(
         """INSERT INTO percent_milestones
@@ -426,8 +472,8 @@ def _seed_percent_milestone(
             _iso(week_end) if retain_week_start_at else None,
             int(threshold),
             float(cumulative_cost_usd),
-            None,
-            0,
+            marginal_cost_usd,
+            int(usage_snapshot_id),
             0,
             None,
             _iso(captured_at) if alerted else None,
@@ -1001,20 +1047,7 @@ def build_ok(as_of: dt.datetime) -> None:
     # Persist a `budget` config block so the envelope's alerts_settings
     # carries budget_thresholds + budget_enabled=True (issue #19). Budget
     # is its OWN config block, sourced from `_get_budget_config`.
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "budget": {
-                    "weekly_usd": 50.0,
-                    "alerts_enabled": True,
-                    "alert_thresholds": [90, 100],
-                }
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    _write_scenario_config(app_dir, "ok")
 
     (scenario_dir / "input.env").write_text(
         f"AS_OF={_iso(as_of)}\n"
@@ -1441,7 +1474,6 @@ def _build_credited_scenario(
     week_end: dt.datetime,
     cuts: "list[dt.datetime]",
     pct_ladder: "list[tuple[dt.datetime, float]]",
-    display_tz: "str | None" = None,
 ) -> None:
     """One in-place-credited week, as `_apply_reset_events_to_subweeks` sees it.
 
@@ -1455,7 +1487,8 @@ def _build_credited_scenario(
     with `new_week_end_at` holding the week's unchanged end, which is the shape
     both appliers require. N cuts produce N+1 billing cycles.
 
-    `display_tz` pins the scenario's rendered zone. The two collision paths
+    The scenario's config (`SCENARIO_CONFIGS`) pins its rendered zone
+    (`display.tz`). The two collision paths
     §3.2a describes derive their base date differently — the Weekly panel's
     from host-local `display_start_date`, the Trend panel's through the
     display-timezone chokepoint — so an unqualified "same calendar day"
@@ -1466,10 +1499,7 @@ def _build_credited_scenario(
     cache_path = app_dir / "cache.db"
     create_stats_db(stats_path)
     create_cache_db(cache_path)
-    if display_tz is not None:
-        (app_dir / "config.json").write_text(
-            json.dumps({"display": {"tz": display_tz}}, indent=2) + "\n"
-        )
+    _write_scenario_config(app_dir, name)
 
     stats_conn = sqlite3.connect(stats_path)
     cache_conn = sqlite3.connect(cache_path)
@@ -1581,7 +1611,6 @@ def build_credited_week(as_of: dt.datetime) -> None:
             (cut, 19.0),                                  # exactly at the cut
             (cut + dt.timedelta(hours=20), 30.0),
         ],
-        display_tz="Etc/UTC",
     )
 
 
@@ -1608,7 +1637,6 @@ def build_credited_week_same_day(as_of: dt.datetime) -> None:
             (cut_b + dt.timedelta(hours=2), 5.0),
             (cut_b + dt.timedelta(hours=14), 13.0),
         ],
-        display_tz="Etc/UTC",
     )
 
 
@@ -1682,10 +1710,7 @@ def build_tz_override(as_of: dt.datetime) -> None:
     cache_path = app_dir / "cache.db"
     create_stats_db(stats_path)
     create_cache_db(cache_path)
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps({"display": {"tz": "Asia/Tokyo"}}, indent=2) + "\n"
-    )
+    _write_scenario_config(app_dir, "tz-override")
 
     # Subscription week containing AS_OF (2026-04-20T12:00Z): Mon
     # 2026-04-13T14Z → next Mon 2026-04-20T14Z. The single usage
@@ -1814,10 +1839,7 @@ def build_utc_tz(as_of: dt.datetime) -> None:
     cache_path = app_dir / "cache.db"
     create_stats_db(stats_path)
     create_cache_db(cache_path)
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps({"display": {"tz": "utc"}}, indent=2) + "\n"
-    )
+    _write_scenario_config(app_dir, "utc-tz")
     conn = sqlite3.connect(stats_path)
     try:
         _stamp_and_verify(conn)
@@ -1915,25 +1937,7 @@ def build_projected_alerts(as_of: dt.datetime) -> None:
     # Budget config with BOTH projected toggles ON so alerts_settings carries
     # projected_weekly_enabled=True (via alerts.projected_enabled) and
     # projected_budget_enabled=True (via budget.projected_enabled).
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "alerts": {
-                    "enabled": True,
-                    "projected_enabled": True,
-                },
-                "budget": {
-                    "weekly_usd": 50.0,
-                    "alerts_enabled": True,
-                    "alert_thresholds": [90, 100],
-                    "projected_enabled": True,
-                },
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    _write_scenario_config(app_dir, "projected-alerts")
 
     (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
 
@@ -1996,25 +2000,7 @@ def build_command_secret(as_of: dt.datetime) -> None:
     # Configured, secret-bearing command_template + notifier=command. The
     # bearer token (``SECRETXYZ``) is the canary the harness asserts never
     # reaches a client through either the SSE mirror or the POST echo.
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "alerts": {
-                    "enabled": True,
-                    "notifier": "command",
-                    "command_template": [
-                        "curl",
-                        "-H",
-                        "Authorization: Bearer SECRETXYZ",
-                        "https://hook.example/x",
-                    ],
-                }
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    _write_scenario_config(app_dir, "command-secret")
 
     (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
 
@@ -2170,8 +2156,7 @@ def build_cache_report_qa(as_of: dt.datetime) -> None:
         finally:
             source.close()
             target.close()
-    config_text = (source_app / "config.json").read_text()
-    (app_dir / "config.json").write_text(config_text)
+    _write_scenario_config(app_dir, "cache-report-qa")
 
     cache_conn = sqlite3.connect(app_dir / "cache.db")
     try:
@@ -2741,7 +2726,11 @@ def _pin_reconcile_nondeterminism(app_dir: Path) -> None:
 # not fixture input, and the journal's bootstrap file carries a wall-clock
 # name — so a committed copy would differ on every rebuild and a `--out`
 # scratch build would not match the tracked tree.
-_RECONCILE_KEEP: frozenset[str] = frozenset({"stats.db", "cache.db"})
+# `conversations.db` is scenario input where a scenario seeds transcript titles
+# (#862 `all-decorated-live`).
+_RECONCILE_KEEP: frozenset[str] = frozenset({
+    "stats.db", "cache.db", "conversations.db",
+})
 #
 # `cache.db-wal` / `cache.db-shm` appear only from the SECOND scenario onward in
 # one builder process, because the previous scenario's registered cache
@@ -3204,34 +3193,62 @@ def build_all_budget_account_focus(as_of: dt.datetime) -> None:
     _reconcile_fixture_quota_projection(
         app_dir, root_key=_BAF_CODEX_ROOT_KEY, now=as_of,
     )
-    config_path = app_dir / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "budget": {
-                    "weekly_usd": _BAF_CLAUDE_BUDGET_USD,
-                    "period": "calendar-month",
-                    "alerts_enabled": True,
-                    "alert_thresholds": [90, 100],
-                    "accounts": {
-                        _BAF_CLAUDE_ACCOUNT_KEY: _BAF_CLAUDE_ACCOUNT_BUDGET_USD,
-                    },
-                    "codex": {
-                        "amount_usd": _BAF_CODEX_BUDGET_USD,
-                        "period": "calendar-week",
-                        "alerts_enabled": True,
-                        "alert_thresholds": [80, 100],
-                        "accounts": {
-                            _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
-                            _BAF_CODEX_ACCOUNT_B: _BAF_CODEX_ACCOUNT_B_BUDGET_USD,
-                        },
-                    },
-                },
-            },
-            indent=2,
+    _write_scenario_config(app_dir, "all-budget-account-focus")
+    (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
+    _assert_ac_display_zone(scenario_dir)
+
+
+# === #862 — `all-decorated-both` ============================================
+#
+# The one build that decorates BOTH providers at once (#862 field matrix,
+# "Populated variants that are missing"): the two real Claude accounts of
+# `all-combined-decorated` beside the two real Codex accounts of
+# `all-budget-account-focus`. Only Codex account A has a per-account budget,
+# so account B's scope publishes `budget.not_configured` naming A's configured
+# amount (`configured_accounts`), which no other variant populates.
+def build_all_decorated_both(as_of: dt.datetime) -> None:
+    """Two real Claude accounts and two real Codex accounts in one build."""
+    scenario_dir, app_dir = _scenario_dirs("all-decorated-both")
+    stats_path = app_dir / "stats.db"
+    cache_path = app_dir / "cache.db"
+    create_stats_db(stats_path)
+    create_cache_db(cache_path)
+    stats_conn = sqlite3.connect(stats_path)
+    cache_conn = sqlite3.connect(cache_path)
+    try:
+        _seed_all_combined_claude(stats_conn, cache_conn, as_of)
+        _seed_budget_focus_codex(cache_conn, as_of)
+        _seed_all_combined_decorated_accounts(
+            stats_conn, cache_conn, as_of=as_of,
         )
-        + "\n"
+        for key, natural, email, label, plan in (
+            (_BAF_CODEX_ACCOUNT_A, "uuid-decoratedboth-codex-a",
+             "codex-a@example.com", "codex-work", "pro"),
+            (_BAF_CODEX_ACCOUNT_B, "uuid-decoratedboth-codex-b",
+             "codex-b@example.com", "codex-home", "plus"),
+        ):
+            seed_account(
+                stats_conn,
+                account_key=key,
+                provider="codex",
+                natural_id=natural,
+                email=email,
+                label=label,
+                plan_type=plan,
+                label_source="user",
+                first_seen_utc=_iso(_AC_CODEX_CYCLE_START),
+                last_seen_utc=_iso(as_of),
+            )
+        _stamp_and_verify(stats_conn)
+        stats_conn.commit()
+        cache_conn.commit()
+    finally:
+        stats_conn.close()
+        cache_conn.close()
+    _reconcile_fixture_quota_projection(
+        app_dir, root_key=_BAF_CODEX_ROOT_KEY, now=as_of,
     )
+    _write_scenario_config(app_dir, "all-decorated-both")
     (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
     _assert_ac_display_zone(scenario_dir)
 
@@ -3791,6 +3808,612 @@ def build_alerts_project_budget(as_of: dt.datetime) -> None:
         _close_alerts_axis_world(scenario_dir, stats_conn, cache_conn, as_of)
 
 
+# === #862 — the populated variants of the field matrix ========================
+#
+# `docs/superpowers/specs/862-task-a/field-matrix.md` § "Populated variants that
+# are missing" names the envelope leaves no golden reached: their values were
+# code-only, so no golden could catch a change to them when Part 2 moves every
+# dashboard consumer onto the read models. The two scenarios below put each of
+# those states into a committed golden. Both are decorated builds (two real
+# accounts per provider), because most of the missing leaves are the R8
+# account decoration of a populated surface.
+#
+#   all-decorated-live      a live, credited Claude five-hour block with its
+#                           milestones; decorated Claude and Codex alerts; a
+#                           metering-rate change; titled sessions; a Claude
+#                           budget set per account only; retained Codex weekly
+#                           and five-hour windows with crossings; a configured
+#                           Codex budget with crossings and a projection; a
+#                           stale Codex account cycle; an ingest backlog.
+#   codex-partial-metadata  a Claude subscription-week budget set before the
+#                           first usage reading (period unresolved); Codex rows
+#                           whose conversation identity is missing (a partial
+#                           metadata generation, which qualifies the All
+#                           Projects ranking); a Codex budget set per account
+#                           only.
+_ADL_CODEX_ROOT_KEY = "fixture-decorated-live-root"
+_ADL_CODEX_ROOT_PATH = "/fake/codex-decorated-live"
+_ADL_CODEX_CWD = "/fake/repos/decorated-live-codex"
+_ADL_CODEX_WEEKLY_LIMIT = "fixture-decorated-live-weekly"
+_ADL_CODEX_FIVE_HOUR_LIMIT = "fixture-decorated-live-5h"
+_ADL_CLAUDE_ACCOUNT_BUDGET_USD = 40.0
+#: The Codex weekly window both accounts observe. Account D's cycle is fresh;
+#: account E's newest weekly reading is two hours old, past the one-hour
+#: staleness bound of a 10,080-minute window, so its card discloses a stale
+#: cycle while keeping its retained percentage.
+_ADL_CODEX_WEEKLY_RESETS_AT = dt.datetime(2026, 4, 20, 16, 0, 0, tzinfo=dt.timezone.utc)
+_ADL_CODEX_FIVE_HOUR_RESETS_AT = dt.datetime(2026, 4, 16, 15, 0, 0, tzinfo=dt.timezone.utc)
+#: The live Claude five-hour window: [11:00Z, 16:00Z) on the AS_OF day.
+_ADL_CLAUDE_FIVE_HOUR_RESETS_AT = dt.datetime(2026, 4, 16, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def _seed_five_hour_credit(
+    stats_conn: sqlite3.Connection,
+    *,
+    window_key: int,
+    prior_percent: float,
+    post_percent: float,
+    effective_at: dt.datetime,
+    account_key: str,
+) -> None:
+    """One in-place five-hour credit: the window's percent dropped without a
+    reset, as `five_hour_reset_events` records it."""
+    stats_conn.execute(
+        "INSERT INTO five_hour_reset_events (detected_at_utc, "
+        "five_hour_window_key, prior_percent, post_percent, "
+        "effective_reset_at_utc, account_key) VALUES (?,?,?,?,?,?)",
+        (_iso(effective_at), int(window_key), float(prior_percent),
+         float(post_percent), _iso(effective_at), str(account_key)),
+    )
+
+
+def _seed_decorated_live_claude(
+    stats_conn: sqlite3.Connection,
+    cache_conn: sqlite3.Connection,
+    as_of: dt.datetime,
+) -> None:
+    """The live five-hour block, its credit and milestones, and the alerts."""
+    _seed_all_combined_claude(stats_conn, cache_conn, as_of)
+    _seed_all_combined_decorated_accounts(stats_conn, cache_conn, as_of=as_of)
+    resets_at = _ADL_CLAUDE_FIVE_HOUR_RESETS_AT
+    block_start = resets_at - dt.timedelta(hours=5)
+    window_key = int(resets_at.timestamp())
+    # One five-hour READING per real account, newest for `work`, so `work`
+    # owns the displayed week and the block the Current Week card publishes.
+    for key, pct, five_hour_pct, seconds_ago in (
+        ("b" * 32, 23.0, 31.0, 300),
+        ("a" * 32, 17.0, 46.0, 240),
+    ):
+        _insert_usage_snapshot(
+            stats_conn,
+            captured_at=as_of - dt.timedelta(seconds=seconds_ago),
+            week_start=_AC_CLAUDE_WEEK_START, week_end=_AC_CLAUDE_WEEK_END,
+            pct=pct, account_key=key,
+            five_hour_percent=five_hour_pct, five_hour_resets_at=resets_at,
+        )
+        block_id = _seed_five_hour_block(
+            stats_conn,
+            window_key=window_key, block_start=block_start,
+            resets_at=resets_at, final_pct=five_hour_pct,
+            total_cost_usd=0.324, account_key=key,
+        )
+        # Two crossings inside the live block, both dispatched: they are the
+        # Current Week card's five-hour milestones and two decorated alerts.
+        for threshold, minutes in ((20, 70), (40, 160)):
+            _seed_five_hour_milestone(
+                stats_conn,
+                block_id=block_id, window_key=window_key,
+                threshold=threshold,
+                captured_at=block_start + dt.timedelta(minutes=minutes),
+                block_cost_usd=0.324, account_key=key,
+            )
+    # `work` was credited in place mid-window: 52% fell to 38% without a reset.
+    _seed_five_hour_credit(
+        stats_conn,
+        window_key=window_key, prior_percent=52.0, post_percent=38.0,
+        effective_at=block_start + dt.timedelta(minutes=130),
+        account_key="a" * 32,
+    )
+    # A dispatched weekly crossing owned by a real account, and the next
+    # percent crossed by the same reading: a back-filled run, so the week
+    # detail discloses the second row's null marginal as an observation gap.
+    (snapshot_id,) = stats_conn.execute(
+        "SELECT MAX(id) FROM weekly_usage_snapshots WHERE account_key = ?",
+        ("a" * 32,)).fetchone()
+    for threshold, cumulative, marginal, alerted in (
+        (15, 0.6375, 0.1275, True), (16, 0.6375, None, False),
+    ):
+        _seed_percent_milestone(
+            stats_conn,
+            week_start=_AC_CLAUDE_WEEK_START, week_end=_AC_CLAUDE_WEEK_END,
+            threshold=threshold, cumulative_cost_usd=cumulative,
+            captured_at=_AC_CLAUDE_WEEK_START + dt.timedelta(hours=44),
+            alerted=alerted, account_key="a" * 32,
+            usage_snapshot_id=snapshot_id, marginal_cost_usd=marginal,
+        )
+    # A metering-rate transition on `work`, written as the regime-recovery
+    # route writes it: the four disclosure columns are NULL by construction
+    # there (no `QuotaAnalysis` is available to that route).
+    import _lib_meter_rate_change
+
+    previous_rate, new_rate = 4.65, 3.9
+    stats_conn.execute(
+        "INSERT INTO meter_rate_change_events (provider, account_key, "
+        "effective_from, previous_units_per_point, new_units_per_point, "
+        "severity, detected_at_utc, created_at_utc) VALUES (?,?,?,?,?,?,?,?)",
+        ("claude", "a" * 32, "2026-04-14T00:00:00Z", previous_rate, new_rate,
+         _lib_meter_rate_change.transition_severity(previous_rate, new_rate),
+         "2026-04-15T09:00:00Z", "2026-04-15T09:00:00Z"),
+    )
+
+
+def _seed_decorated_live_codex(
+    cache_conn: sqlite3.Connection, as_of: dt.datetime,
+) -> None:
+    """Two real Codex accounts with retained weekly and five-hour windows."""
+    seed_codex_source_root(
+        cache_conn,
+        source_root_key=_ADL_CODEX_ROOT_KEY,
+        canonical_root_path=_ADL_CODEX_ROOT_PATH,
+    )
+    cycle_start = _ADL_CODEX_WEEKLY_RESETS_AT - dt.timedelta(minutes=10_080)
+    # (account, suffix, weekly readings (age, percent), five-hour readings
+    #  (age, percent), accounting rows). Two five-hour readings per account,
+    #  so the live five-hour window records crossings of its own.
+    accounts = (
+        (
+            _BAF_CODEX_ACCOUNT_A, "d",
+            ((dt.timedelta(hours=30), 2.0), (dt.timedelta(hours=6), 4.0),
+             (dt.timedelta(seconds=1200), 6.0)),
+            ((dt.timedelta(hours=2, minutes=30), 20.0),
+             (dt.timedelta(seconds=1200), 35.0)),
+            (
+                (cycle_start + dt.timedelta(hours=9), 220_000, 70_000, 18_000, 4_000),
+                (as_of - dt.timedelta(hours=3), 150_000, 48_000, 12_000, 2_500),
+            ),
+        ),
+        (
+            _BAF_CODEX_ACCOUNT_B, "e",
+            ((dt.timedelta(hours=30), 1.0), (dt.timedelta(hours=2), 3.0)),
+            ((dt.timedelta(hours=3), 4.0), (dt.timedelta(hours=2), 12.0)),
+            (
+                (cycle_start + dt.timedelta(hours=11), 90_000, 28_000, 7_000, 1_500),
+                (as_of - dt.timedelta(hours=2), 60_000, 19_000, 5_000, 900),
+            ),
+        ),
+    )
+    line_offset = 0
+    for account_key, suffix, weekly, five_hour, rows in accounts:
+        session_id = f"fixture-decoratedlive-{suffix}-0000-000000000001"
+        conversation_key = f"v1.{_ADL_CODEX_ROOT_KEY}.{session_id}"
+        file_path = f"{_ADL_CODEX_ROOT_PATH}/sessions/{session_id}.jsonl"
+        seed_codex_session_file(
+            cache_conn,
+            path=file_path,
+            last_session_id=session_id,
+            last_model="gpt-5",
+            source_root_key=_ADL_CODEX_ROOT_KEY,
+            last_native_thread_id=session_id,
+            last_conversation_key=conversation_key,
+        )
+        seed_codex_conversation_thread(
+            cache_conn,
+            conversation_key=conversation_key,
+            source_root_key=_ADL_CODEX_ROOT_KEY,
+            native_thread_id=session_id,
+            source_path=file_path,
+            cwd=_ADL_CODEX_CWD,
+        )
+        for entry_offset, (ts, inp, cached, out, reasoning) in enumerate(rows):
+            seed_codex_session_entry(
+                cache_conn,
+                source_path=file_path,
+                line_offset=entry_offset,
+                timestamp_utc=ts,
+                session_id=session_id,
+                model="gpt-5",
+                input_tokens=inp,
+                cached_input_tokens=cached,
+                output_tokens=out,
+                reasoning_output_tokens=reasoning,
+                total_tokens=inp + out,
+                source_root_key=_ADL_CODEX_ROOT_KEY,
+                conversation_key=conversation_key,
+                account_key=account_key,
+            )
+        quota_path = f"{_ADL_CODEX_ROOT_PATH}/sessions/quota-{suffix}.jsonl"
+        for age, percent in weekly:
+            seed_codex_quota_snapshot(
+                cache_conn,
+                source_root_key=_ADL_CODEX_ROOT_KEY,
+                source_path=quota_path,
+                line_offset=line_offset,
+                captured_at_utc=_iso(as_of - age),
+                logical_limit_key=_ADL_CODEX_WEEKLY_LIMIT,
+                window_minutes=10_080,
+                used_percent=percent,
+                resets_at_utc=_iso(_ADL_CODEX_WEEKLY_RESETS_AT),
+                limit_name="Fixture weekly quota",
+                account_key=account_key,
+            )
+            line_offset += 1
+        for age, percent in five_hour:
+            seed_codex_quota_snapshot(
+                cache_conn,
+                source_root_key=_ADL_CODEX_ROOT_KEY,
+                source_path=quota_path,
+                line_offset=line_offset,
+                captured_at_utc=_iso(as_of - age),
+                logical_limit_key=_ADL_CODEX_FIVE_HOUR_LIMIT,
+                window_minutes=300,
+                used_percent=percent,
+                resets_at_utc=_iso(_ADL_CODEX_FIVE_HOUR_RESETS_AT),
+                limit_name="Fixture five-hour quota",
+                account_key=account_key,
+            )
+            line_offset += 1
+    bump_codex_physical_mutation_seq(cache_conn)
+
+
+def _seed_codex_accounts(stats_conn: sqlite3.Connection, *, tag: str,
+                         as_of: dt.datetime) -> None:
+    for key, suffix, email, label, plan in (
+        (_BAF_CODEX_ACCOUNT_A, "a", "codex-a@example.com", "codex-work", "pro"),
+        (_BAF_CODEX_ACCOUNT_B, "b", "codex-b@example.com", "codex-home", "plus"),
+    ):
+        seed_account(
+            stats_conn,
+            account_key=key,
+            provider="codex",
+            natural_id=f"uuid-{tag}-codex-{suffix}",
+            email=email,
+            label=label,
+            plan_type=plan,
+            label_source="user",
+            first_seen_utc=_iso(_AC_CODEX_CYCLE_START),
+            last_seen_utc=_iso(as_of),
+        )
+
+
+def build_all_decorated_live(as_of: dt.datetime) -> None:
+    """Decorated Claude and Codex with every live, credited and alerted state."""
+    scenario_dir, app_dir = _scenario_dirs("all-decorated-live")
+    # The titles store is written after the projector pass. A previous
+    # build's copy must not be there during it: the pass opens it, and the
+    # WAL it leaves is an entry the side-artifact check rightly refuses.
+    for name in ("conversations.db", "conversations.db-wal",
+                 "conversations.db-shm"):
+        (app_dir / name).unlink(missing_ok=True)
+    stats_path = app_dir / "stats.db"
+    cache_path = app_dir / "cache.db"
+    create_stats_db(stats_path)
+    create_cache_db(cache_path)
+    stats_conn = sqlite3.connect(stats_path)
+    cache_conn = sqlite3.connect(cache_path)
+    week_start = dt.datetime(2026, 4, 13, 0, 0, 0, tzinfo=dt.timezone.utc)
+    try:
+        _seed_decorated_live_claude(stats_conn, cache_conn, as_of)
+        _seed_decorated_live_codex(cache_conn, as_of)
+        _seed_codex_accounts(stats_conn, tag="decoratedlive", as_of=as_of)
+        # Codex budget crossings per account (calendar-week, Monday UTC), a
+        # dispatched projected crossing, and both alerted: they are the
+        # per-scope budget ladders, the projection rows and the budget and
+        # projected Codex alert rows.
+        for key, threshold, budget, spent, hours_ago in (
+            (_BAF_CODEX_ACCOUNT_A, 80, _BAF_CODEX_ACCOUNT_A_BUDGET_USD, 46.0, 4),
+            (_BAF_CODEX_ACCOUNT_B, 80, _BAF_CODEX_ACCOUNT_B_BUDGET_USD, 29.0, 5),
+        ):
+            _seed_budget_milestone(
+                stats_conn,
+                week_start=week_start, threshold=threshold, budget_usd=budget,
+                spent_usd=spent, crossed_at=as_of - dt.timedelta(hours=hours_ago),
+                period="calendar-week", vendor="codex", account_key=key,
+            )
+            _seed_projected_milestone(
+                stats_conn,
+                week_start=week_start, metric="codex_budget_usd",
+                threshold=100, projected_value=budget * 1.12,
+                denominator=budget,
+                crossed_at=as_of - dt.timedelta(hours=hours_ago - 1),
+                period="calendar-week", account_key=key,
+            )
+        _stamp_and_verify(stats_conn)
+        stats_conn.commit()
+        cache_conn.commit()
+    finally:
+        stats_conn.close()
+        cache_conn.close()
+    _reconcile_fixture_quota_projection(
+        app_dir, root_key=_ADL_CODEX_ROOT_KEY, now=as_of,
+    )
+    # After the projector pass, which owns the projection tables: a dispatched
+    # Codex quota threshold on D's live weekly window, and the hook's
+    # budgeted-ingest backlog record, written by the hook's own writer.
+    import _cctally_cache
+
+    stats_conn = sqlite3.connect(stats_path)
+    cache_conn = sqlite3.connect(cache_path)
+    try:
+        crossed = as_of - dt.timedelta(hours=6)
+        stats_conn.execute(
+            "INSERT INTO quota_threshold_events (source, source_root_key, "
+            "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
+            "threshold, qualifying_kind, qualifying_percent, severity, "
+            "created_at_utc, disposition, alerted_at, account_key) "
+            "VALUES ('codex',?,?,?,?,?,?,'actual',?,?,?,'alerted',?,?)",
+            (_ADL_CODEX_ROOT_KEY, _ADL_CODEX_WEEKLY_LIMIT, "primary", 10_080,
+             _iso(_ADL_CODEX_WEEKLY_RESETS_AT), 4, 4.0,
+             sys.modules["cctally"].severity_for(4), _iso(crossed),
+             _iso(crossed), _BAF_CODEX_ACCOUNT_A),
+        )
+        stats_conn.commit()
+        _cctally_cache._write_codex_backlog_record(
+            cache_conn, files=3, owed_bytes=1_048_576,
+            since="2026-04-16T12:30:00Z",
+        )
+        cache_conn.commit()
+    finally:
+        stats_conn.close()
+        cache_conn.close()
+    _seed_session_titles(app_dir, {
+        "allcomb-claude-overlap-0000-0000-0000-0": "Overlap refactor",
+        "allcomb-claude-prefix-0000-0000-0000-00": "Prefix cleanup",
+    })
+    _write_scenario_config(app_dir, "all-decorated-live")
+    (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
+    _assert_ac_display_zone(scenario_dir)
+
+
+def _seed_session_titles(app_dir: Path, titles: "dict[str, str]") -> None:
+    """The transcript store's AI titles, the Sessions panel's title source."""
+    path = app_dir / "conversations.db"
+    create_conversations_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.executemany(
+            "INSERT INTO conversation_ai_titles (session_id, ai_title, "
+            "source_path, byte_offset) VALUES (?, ?, ?, 0)",
+            [(sid, title, f"/fake/jsonl/{sid}.jsonl")
+             for sid, title in sorted(titles.items())],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_CPM_CODEX_ROOT_KEY = "fixture-codex-partial-root"
+_CPM_CODEX_ROOT_PATH = "/fake/codex-partial"
+_CPM_CODEX_CWD = "/fake/repos/codex-partial"
+
+
+def build_codex_partial_metadata(as_of: dt.datetime) -> None:
+    """A partial Codex metadata generation beside an unresolved Claude budget.
+
+    Each Codex account has one session whose rows carry their conversation
+    identity and one whose rows do not (rows ingested before the rollout's
+    thread metadata was known), so the probe counts incomplete rows and the
+    generation is `malformed_row_partial`. Claude has spend but no usage
+    reading yet, so its configured subscription-week budget has no window.
+    """
+    scenario_dir, app_dir = _scenario_dirs("codex-partial-metadata")
+    stats_path = app_dir / "stats.db"
+    cache_path = app_dir / "cache.db"
+    create_stats_db(stats_path)
+    create_cache_db(cache_path)
+    stats_conn = sqlite3.connect(stats_path)
+    cache_conn = sqlite3.connect(cache_path)
+    try:
+        _seed_session(
+            cache_conn,
+            session_id="codexpartial-claude-0000-0000-0000-0000",
+            project_path="/fake/repos/codex-partial-claude",
+            model="claude-sonnet-4-6",
+            entries=[(as_of - dt.timedelta(hours=5), 90_000, 14_000, 0, 0)],
+        )
+        seed_codex_source_root(
+            cache_conn,
+            source_root_key=_CPM_CODEX_ROOT_KEY,
+            canonical_root_path=_CPM_CODEX_ROOT_PATH,
+        )
+        resets_at = as_of + dt.timedelta(days=3)
+        quota_offset = 0
+        for account_key, suffix, percent in (
+            (_BAF_CODEX_ACCOUNT_A, "d", 41.0),
+            (_BAF_CODEX_ACCOUNT_B, "e", 18.0),
+        ):
+            for kind, hours_ago, tokens in (("known", 4, 120_000),
+                                            ("unknown", 2, 60_000)):
+                session_id = f"fixture-codexpartial-{suffix}-{kind}-0000-0001"
+                file_path = f"{_CPM_CODEX_ROOT_PATH}/sessions/{session_id}.jsonl"
+                conversation_key = (
+                    f"v1.{_CPM_CODEX_ROOT_KEY}.{session_id}"
+                    if kind == "known" else None)
+                seed_codex_session_file(
+                    cache_conn,
+                    path=file_path,
+                    last_session_id=session_id,
+                    last_model="gpt-5",
+                    source_root_key=_CPM_CODEX_ROOT_KEY,
+                    last_native_thread_id=(
+                        session_id if kind == "known" else None),
+                    last_conversation_key=conversation_key,
+                )
+                if conversation_key is not None:
+                    seed_codex_conversation_thread(
+                        cache_conn,
+                        conversation_key=conversation_key,
+                        source_root_key=_CPM_CODEX_ROOT_KEY,
+                        native_thread_id=session_id,
+                        source_path=file_path,
+                        cwd=_CPM_CODEX_CWD,
+                    )
+                seed_codex_session_entry(
+                    cache_conn,
+                    source_path=file_path,
+                    line_offset=0,
+                    timestamp_utc=as_of - dt.timedelta(hours=hours_ago),
+                    session_id=session_id,
+                    model="gpt-5",
+                    input_tokens=tokens,
+                    cached_input_tokens=tokens // 3,
+                    output_tokens=tokens // 10,
+                    reasoning_output_tokens=tokens // 50,
+                    total_tokens=tokens + tokens // 10,
+                    source_root_key=_CPM_CODEX_ROOT_KEY,
+                    conversation_key=conversation_key,
+                    account_key=account_key,
+                )
+            seed_codex_quota_snapshot(
+                cache_conn,
+                source_root_key=_CPM_CODEX_ROOT_KEY,
+                source_path=f"{_CPM_CODEX_ROOT_PATH}/sessions/quota-{suffix}.jsonl",
+                line_offset=quota_offset,
+                captured_at_utc=_iso(as_of - dt.timedelta(seconds=900)),
+                logical_limit_key="fixture-codex-partial-weekly",
+                window_minutes=10_080,
+                used_percent=percent,
+                resets_at_utc=_iso(resets_at),
+                limit_name="Fixture weekly quota",
+                account_key=account_key,
+            )
+            quota_offset += 1
+        bump_codex_physical_mutation_seq(cache_conn)
+        _seed_codex_accounts(stats_conn, tag="codexpartial", as_of=as_of)
+        _stamp_and_verify(stats_conn)
+        stats_conn.commit()
+        cache_conn.commit()
+    finally:
+        stats_conn.close()
+        cache_conn.close()
+    _reconcile_fixture_quota_projection(
+        app_dir, root_key=_CPM_CODEX_ROOT_KEY, now=as_of,
+    )
+    _write_scenario_config(app_dir, "codex-partial-metadata")
+    (scenario_dir / "input.env").write_text(f"AS_OF={_iso(as_of)}\n")
+
+
+#: Every scenario's `config.json`, the one source of it. The file is
+#: gitignored under the committed `.local` tree, so a reader of a committed
+#: fixture (the field-matrix test's SSE frames) takes the configuration from
+#: here; the builders write exactly this through `_write_scenario_config`.
+SCENARIO_CONFIGS: "dict[str, dict]" = {
+    "ok": {
+        "budget": {
+            "weekly_usd": 50.0,
+            "alerts_enabled": True,
+            "alert_thresholds": [90, 100],
+        }
+    },
+    "credited-week": {"display": {"tz": "Etc/UTC"}},
+    "credited-week-same-day": {"display": {"tz": "Etc/UTC"}},
+    "tz-override": {"display": {"tz": "Asia/Tokyo"}},
+    "utc-tz": {"display": {"tz": "utc"}},
+    "projected-alerts": {
+        "alerts": {
+            "enabled": True,
+            "projected_enabled": True,
+        },
+        "budget": {
+            "weekly_usd": 50.0,
+            "alerts_enabled": True,
+            "alert_thresholds": [90, 100],
+            "projected_enabled": True,
+        },
+    },
+    "command-secret": {
+        "alerts": {
+            "enabled": True,
+            "notifier": "command",
+            "command_template": [
+                "curl",
+                "-H",
+                "Authorization: Bearer SECRETXYZ",
+                "https://hook.example/x",
+            ],
+        }
+    },
+    "all-budget-account-focus": {
+        "budget": {
+            "weekly_usd": _BAF_CLAUDE_BUDGET_USD,
+            "period": "calendar-month",
+            "alerts_enabled": True,
+            "alert_thresholds": [90, 100],
+            "accounts": {
+                _BAF_CLAUDE_ACCOUNT_KEY: _BAF_CLAUDE_ACCOUNT_BUDGET_USD,
+            },
+            "codex": {
+                "amount_usd": _BAF_CODEX_BUDGET_USD,
+                "period": "calendar-week",
+                "alerts_enabled": True,
+                "alert_thresholds": [80, 100],
+                "accounts": {
+                    _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
+                    _BAF_CODEX_ACCOUNT_B: _BAF_CODEX_ACCOUNT_B_BUDGET_USD,
+                },
+            },
+        },
+    },
+    "all-decorated-both": {
+        "budget": {
+            "codex": {
+                "amount_usd": _BAF_CODEX_BUDGET_USD,
+                "period": "calendar-week",
+                "accounts": {
+                    _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
+                },
+            },
+        },
+    },
+    # A Claude budget set per account only (no vendor-wide amount), and a
+    # vendor-wide Codex budget with per-account amounts and alerts.
+    "all-decorated-live": {
+        "budget": {
+            "accounts": {"a" * 32: _ADL_CLAUDE_ACCOUNT_BUDGET_USD},
+            "codex": {
+                "amount_usd": _BAF_CODEX_BUDGET_USD,
+                "period": "calendar-week",
+                "alerts_enabled": True,
+                "alert_thresholds": [80, 100],
+                "projected_enabled": True,
+                "accounts": {
+                    _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
+                    _BAF_CODEX_ACCOUNT_B: _BAF_CODEX_ACCOUNT_B_BUDGET_USD,
+                },
+            },
+        },
+    },
+    # A Claude subscription-week budget, and a Codex budget set per account
+    # only.
+    "codex-partial-metadata": {
+        "budget": {
+            "weekly_usd": 60.0,
+            "alerts_enabled": True,
+            "alert_thresholds": [90, 100],
+            "codex": {
+                "period": "calendar-week",
+                "accounts": {
+                    _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
+                },
+            },
+        },
+    },
+}
+SCENARIO_CONFIGS["cache-report-qa"] = SCENARIO_CONFIGS["ok"]
+
+
+def scenario_config(name: str) -> "dict | None":
+    """The scenario's `config.json` content, or None when it writes none."""
+    config = SCENARIO_CONFIGS.get(name)
+    return None if config is None else json.loads(json.dumps(config))
+
+
+def _write_scenario_config(app_dir: Path, name: str) -> None:
+    config = SCENARIO_CONFIGS.get(name)
+    if config is not None:
+        (app_dir / "config.json").write_text(
+            json.dumps(config, indent=2) + "\n")
+
+
 SCENARIOS: dict[str, tuple[dt.datetime, "callable"]] = {
     "ok": (
         dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
@@ -3864,6 +4487,10 @@ SCENARIOS: dict[str, tuple[dt.datetime, "callable"]] = {
         dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
         build_all_budget_account_focus,
     ),
+    "all-decorated-both": (
+        dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
+        build_all_decorated_both,
+    ),
     "codex-account-fallback": (
         dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
         build_codex_account_fallback,
@@ -3887,6 +4514,14 @@ SCENARIOS: dict[str, tuple[dt.datetime, "callable"]] = {
     "alerts-project-budget": (
         dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
         build_alerts_project_budget,
+    ),
+    "all-decorated-live": (
+        dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
+        build_all_decorated_live,
+    ),
+    "codex-partial-metadata": (
+        dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
+        build_codex_partial_metadata,
     ),
 }
 

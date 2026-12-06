@@ -88,9 +88,9 @@ A tick that did not ingest — a `--no-sync` dashboard — reports `ingest_ran`
 false and zero, rather than null, because a null is indistinguishable from a
 missing measurement.
 
-Main-loop CPU duty is `sum(cpu_ns) / sum(period_ns)` over retained tick records
+Main-loop CPU duty is `sum(cpu_ns + catch_up_cpu_ns) / sum(period_ns)` over retained tick records
 that carry both values. `cpu_ns` comes from `time.thread_time_ns()` on the
-refresh thread; `period_ns` is the backward interval from the prior publication
+refresh thread, and `catch_up_cpu_ns` is the thread CPU of the read-model catch-up steps that ran between the previous publication and this one, so each step is charged once, to the record whose period spans it (zero, or absent on an older dashboard, when no step ran); `period_ns` is the backward interval from the prior publication
 to this one, so that tick's CPU falls inside the period it is charged against.
 The process's first tick has no predecessor and contributes to neither sum.
 An older dashboard that publishes no CPU scalar reads `no samples yet`.
@@ -153,7 +153,12 @@ never started, so that is the correct and permanent reading in that mode.
 **Retained memory.** A numeric owner table reports estimated bytes, hard byte
 and entry ceilings, evictions, and oversize fallbacks for the process-local
 source/snapshot accelerators, conversation, outline-transfer, ingest-frontier,
-and hub-wide SSE delivery owners. It also reports the sum of those explicit
+hub-wide SSE delivery and read-model closed-window (`closedWindows`, 32 MiB and
+512 entries, charged when a result is admitted) owners, and the retained legacy
+source graph (`legacySourceGraph`: what a published source state built without
+a read-model projection retains, charged when it is published and released
+when the last snapshot holding it is gone; it states no ceiling of its own,
+because it is a publication rather than a cache). It also reports the sum of those explicit
 ceilings, current server thread count, and the 1.5 GiB whole-process RSS
 ceiling. The values contain no cache keys, account identity, paths, or
 transcript content. An owner can serve an oversize response while declining to
@@ -164,7 +169,13 @@ the last-resort branch that clears an owner outright because the total
 stayed over the budget for a reason the pass could not see, and
 `admissionRefusalCount` — reported for `codexSourceAccelerators` — counts an
 entry refused by the write that would have retained it, so it was never
-resident at all.
+resident at all. The `--json` diagnostic also carries, beside the owners and
+never in place of a process-tree measurement, `allocationHighWater` (macOS: the
+process's current and lifetime-maximum physical footprint from
+`proc_pid_rusage`; `null` elsewhere) and `childLifecycle` (the most recent 32
+child processes the dashboard ran, such as the transcript-reclaim planner,
+each with its spawn and exit instants on the process monotonic clock, its
+return code and its peak RSS read when it was reaped).
 
 **Dispatch mix.** Lifetime counts of `full`, `idle` and `degraded` ticks. The
 three sum to the number of completed refresh ticks. Both this and the Codex

@@ -42,6 +42,13 @@ export CCTALLY_DISABLE_RETENTION_SWEEP=1
 # environments (#965)".
 export CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF=1
 
+# #789 CR11: with FSEvents available every one-shot command catches up for up
+# to 1 s and seeds the shared-discovery registry (and a baseline ack) in its
+# data dir. Goldens must stay byte-identical and deterministic, and the LAN
+# runners' streams start but deliver no events, so harnesses keep today's
+# path. Discovery is tested in pytest against the fake event source.
+export CCTALLY_DISCOVERY_MECHANISM=unavailable
+
 # Issue #108: cctally now honors $CODEX_HOME. Neutralize a dev's exported
 # value so it can't leak into codex-* goldens (the codex harnesses pin HOME
 # to a fake tree whose .codex/sessions the fixtures populate).

@@ -187,12 +187,18 @@ export function SourceSessionsGrid() {
     >
       <div className="panel-header" style={{ justifyContent: 'space-between' }}>
         <div className="panel-title-wrap" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <svg className="icon" aria-hidden="true">
-            <use href="/static/icons.svg#clock" />
-          </svg>
-          <h2>
-            Recent Sessions <span className="sub">{showSkeleton ? '(loading)' : activeSource === 'claude' ? `(${total} total)` : `(${rows.length} shown)`}</span>
-          </h2>
+          {/* Above 640px `panel-title-main` puts the icon and heading in one
+              line box and `panel-title-text` keeps "Recent Sessions" whole,
+              so the caption and chips wrap after them and never under the
+              header actions (#1132). Both are layout-transparent on phones. */}
+          <span className="panel-title-main">
+            <svg className="icon" aria-hidden="true">
+              <use href="/static/icons.svg#clock" />
+            </svg>
+            <h2>
+              <span className="panel-title-text">Recent Sessions</span> <span className="sub">{showSkeleton ? '(loading)' : activeSource === 'claude' ? `(${total} total)` : `(${rows.length} shown)`}</span>
+            </h2>
+          </span>
           {singleModel && (
             <span className="sess-model-caption" title={`All sessions use ${singleModel}`}>
               <span
@@ -200,7 +206,7 @@ export function SourceSessionsGrid() {
                 style={modelChipStyle(singleModel)}
                 aria-hidden="true"
               />
-              all · {singleModel}
+              <span className="sess-model-caption-text">all · {singleModel}</span>
             </span>
           )}
           {gate.mode === 'degraded' && <DegradedChip gate={gate} />}
@@ -247,7 +253,7 @@ export function SourceSessionsGrid() {
           {!isMobile && <SessionsControls />}
           <ShareIcon
             panel="sessions"
-            panelLabel="Sessions"
+            placement="panel"
             triggerId="sessions-panel"
             onClick={() => dispatch(openShareModal('sessions', 'sessions-panel'))}
           />

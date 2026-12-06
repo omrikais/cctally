@@ -26,6 +26,8 @@ _NESTED_EXEMPT: dict[str, str] = {
 _SUBPROCESS_LAUNCHES = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 _OS_LAUNCH_PREFIXES = ("exec", "spawn", "posix_spawn")
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+#: list methods that add words to an argv a launch later receives (#958).
+_ARGV_MUTATORS = frozenset({"append", "extend", "insert"})
 
 
 def _own_nodes(scope):
@@ -63,19 +65,29 @@ def _is_pytest_argv(node):
             and not {"--collect-only", "--version"} & set(words))
 
 
-def _flowing(nodes, roots):
+def _flowing(nodes, roots, before=None):
     """The expressions whose values reach ``roots`` (launch inputs, or a
-    helper's argv parameters) through local assignments, to a fixpoint."""
+    helper's argv parameters) through local assignments and the list methods
+    that add to a name (``argv.extend([...])``), to a fixpoint. With ``before``
+    (a launch's line and column) only the statements ahead of it count, so a
+    list extended between two launches reaches only the second (#958)."""
     sources = list(roots)
     names = {n.id for e in sources for n in ast.walk(e) if isinstance(n, ast.Name)}
     assigns = []
     for node in nodes:
+        if before is not None and (getattr(node, "lineno", before[0]),
+                                   getattr(node, "col_offset", before[1])) >= before:
+            continue
         if isinstance(node, ast.Assign) and node.value is not None:
             targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
             assigns.append((targets, node.value))
         elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and node.value is not None:
             if isinstance(node.target, ast.Name):
                 assigns.append(([node.target.id], node.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and isinstance(node.func.value, ast.Name)
+              and node.func.attr in _ARGV_MUTATORS):
+            assigns.extend(([node.func.value.id], a) for a in node.args)
     grew = True
     while grew:
         grew = False
@@ -108,45 +120,80 @@ def _launchers(scopes):
 
 
 def _nested_pytest_functions(path):
-    """(scope name, source to search for a basetemp) for each scope that starts
-    a nested pytest session: a `-m pytest` argv literal that reaches a process
-    launch directly, through local names, or through a module-local launcher
-    helper (whose source is searched too). The module body is the scope
-    ``<module>``. A file that spells no ``-m`` word cannot build such an argv
-    and is not parsed."""
+    """(scope name, line, names a basetemp) for each nested pytest launch: a
+    `-m pytest` argv literal that reaches a process launch directly, through
+    local names, or through a module-local launcher helper. Each launch is
+    judged on its own argv (#958: the scan once pooled a scope's whole source,
+    so a comment, or another launch's argv, satisfied it). The module body is
+    the scope ``<module>``. A file that spells no ``-m`` word cannot build such
+    an argv and is not parsed."""
     source = path.read_text(encoding="utf-8")
     if '"-m"' not in source and "'-m'" not in source:
         return []
     tree = ast.parse(source)
-    lines = source.splitlines(True)
-
-    def segment(scope):
-        if scope is tree:   # the module's own statements, not its functions
-            return "".join(segment(s) for s in tree.body if not isinstance(s, _SCOPES))
-        return "".join(lines[scope.lineno - 1:scope.end_lineno])
-
     scopes = [("<module>", tree, list(_own_nodes(tree)))]
     scopes += [(fn.name, fn, list(_own_nodes(fn))) for fn in ast.walk(tree)
                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))]
     helpers = _launchers(scopes)
     found = []
     for name, scope, nodes in scopes:
-        roots = [e for n in nodes if isinstance(n, ast.Call) for e in _launch_inputs(n)]
-        searched = [scope]
+        launches = []
         for n in nodes:
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in helpers:
+            if not isinstance(n, ast.Call):
+                continue
+            direct = _launch_inputs(n)
+            if direct:
+                launches.append(((n.lineno, n.col_offset), direct, None))
+            elif isinstance(n.func, ast.Name) and n.func.id in helpers:
                 positions, keywords, helper = helpers[n.func.id]
                 passed = [a for i, a in enumerate(n.args) if i in positions]
                 passed += [k.value for k in n.keywords if k.arg in keywords]
                 if passed:
-                    roots.extend(passed)
-                    searched.append(helper)
-        if not roots:
-            continue
-        sources, _ = _flowing(nodes, roots)
-        if any(_is_pytest_argv(n) for e in sources for n in ast.walk(e)):
-            found.append((name, "\n".join(segment(s) for s in searched)))
+                    launches.append(((n.lineno, n.col_offset), passed, (helper, keywords)))
+        for at, roots, via in sorted(launches, key=lambda x: x[0]):
+            # Whether this is a pytest launch comes from the whole scope (a loop
+            # may build the argv below the launch for its next pass); whether
+            # it names a basetemp, only from the statements ahead of it.
+            whole, _ = _flowing(nodes, roots)
+            if not any(_is_pytest_argv(x) for e in whole for x in ast.walk(e)):
+                continue
+            names_basetemp = _names_a_basetemp(_flowing(nodes, roots, before=at)[0])
+            if via is not None and not names_basetemp:
+                names_basetemp = _helper_adds_basetemp(*via)
+            found.append((name, at[0], names_basetemp))
     return found
+
+
+def _helper_adds_basetemp(helper, params):
+    """Whether every launch in a launcher helper that receives one of its argv
+    parameters adds a basetemp of its own; a branch that launches without one
+    is not covered by another branch that adds it (#958)."""
+    h_nodes = list(_own_nodes(helper))
+    verdicts = []
+    for x in h_nodes:
+        if not (isinstance(x, ast.Call) and _launch_inputs(x)):
+            continue
+        sources, names = _flowing(h_nodes, _launch_inputs(x), before=(x.lineno, x.col_offset))
+        if names & set(params):
+            verdicts.append(_names_a_basetemp(sources))
+    return bool(verdicts) and all(verdicts)
+
+
+def _names_a_basetemp(exprs):
+    """Whether the expressions that reach one launch's argv hold the option
+    word itself (``--basetemp`` or ``--basetemp=...``, an f-string's literal
+    head included) or a ``nested_basetemp_args`` call. A comment, a docstring,
+    another launch's argv or another option that mentions the word does not
+    count (#958)."""
+    for expr in exprs:
+        for n in ast.walk(expr):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and (
+                    n.value == "--basetemp" or n.value.startswith("--basetemp=")):
+                return True
+            if isinstance(n, ast.Call) and "nested_basetemp_args" in (
+                    getattr(n.func, "id", None), getattr(n.func, "attr", None)):
+                return True
+    return False
 
 
 def test_every_nested_pytest_launch_names_its_basetemp():
@@ -160,9 +207,9 @@ def test_every_nested_pytest_launch_names_its_basetemp():
         rel = path.relative_to(REPO).as_posix()
         if rel in _NESTED_EXEMPT or not path.exists():
             continue
-        for name, segment in _nested_pytest_functions(path):
-            if "--basetemp" not in segment and "nested_basetemp_args(" not in segment:
-                missing.append("%s::%s" % (rel, name))
+        for name, lineno, names_basetemp in _nested_pytest_functions(path):
+            if not names_basetemp:
+                missing.append("%s::%s (line %d)" % (rel, name, lineno))
     assert missing == [], "nested pytest launches without an explicit basetemp: %s" % missing
 
 
@@ -204,6 +251,51 @@ def data_only():
 def collect_only():
     subprocess.run([sys.executable, "-m", "pytest", "--collect-only"])
 
+def named_only_in_prose():
+    """A docstring that says --basetemp is not a basetemp."""
+    # Nor is a comment that says it gets its own `--basetemp` (#958),
+    note = "nor a message that names --basetemp"
+    subprocess.run([sys.executable, "-m", "pytest", "p"], env={"NOTE": note})
+
+def basetemp_in_an_fstring(tmp):
+    subprocess.run([sys.executable, "-m", "pytest", f"--basetemp={tmp}"])
+
+def basetemp_by_extend(tmp):
+    argv = [sys.executable, "-m", "pytest"]
+    argv.extend(["--basetemp", tmp])
+    subprocess.run(argv)
+
+def basetemp_inside_another_option():
+    subprocess.run([sys.executable, "-m", "pytest", "--deselect=case[--basetemp]"])
+
+def two_launches_one_basetemp(tmp):
+    subprocess.run([sys.executable, "-m", "pytest", "--basetemp", tmp])
+    subprocess.run([sys.executable, "-m", "pytest", "q"])
+
+def one_list_extended_between_launches(tmp):
+    argv = [sys.executable, "-m", "pytest"]
+    subprocess.run(argv)
+    argv.extend(["--basetemp", tmp])
+    subprocess.run(argv)
+
+def built_on_the_launch_line(tmp):
+    argv = [sys.executable, "-m", "pytest", "--basetemp", tmp]; subprocess.run(argv)
+
+def built_below_for_the_next_pass(paths):
+    argv = None
+    for p in paths:
+        if argv:
+            subprocess.run(argv)
+        argv = [sys.executable, "-m", "pytest", p]
+
+def _maybe_basetemp(argv, bt=None):
+    if bt:
+        return subprocess.run(argv + ["--basetemp", bt])
+    return subprocess.run(argv)
+
+def through_a_helper_that_sometimes_skips_it(bt):
+    _maybe_basetemp([sys.executable, "-m", "pytest", "c"], bt)
+
 def outer():
     def inner():
         subprocess.run([sys.executable, "-m", "pytest", "z"])
@@ -222,10 +314,19 @@ def test_the_nested_launch_scan_matches_launches_not_data(tmp_path):
     never by exempting a file or adding --basetemp to a data literal."""
     path = tmp_path / "test_scan_cases.py"
     path.write_text(_SCAN_CASES, encoding="utf-8")
-    found = {name: ("--basetemp" in seg or "nested_basetemp_args(" in seg)
-             for name, seg in _nested_pytest_functions(path)}
-    assert found == {"<module>": False, "direct": False, "by_name": False, "by_keyword": False,
-                     "by_exec": False, "through_a_helper_with_basetemp": True,
-                     "through_a_helper": False, "inner": False}, found
+    found = {}
+    for name, _, names_basetemp in _nested_pytest_functions(path):
+        found.setdefault(name, []).append(names_basetemp)
+    assert found == {"<module>": [False], "direct": [False], "by_name": [False],
+                     "by_keyword": [False], "by_exec": [False],
+                     "through_a_helper_with_basetemp": [True], "through_a_helper": [False],
+                     "inner": [False], "named_only_in_prose": [False],
+                     "basetemp_in_an_fstring": [True], "basetemp_by_extend": [True],
+                     "basetemp_inside_another_option": [False],
+                     "two_launches_one_basetemp": [True, False],
+                     "one_list_extended_between_launches": [False, True],
+                     "built_on_the_launch_line": [True],
+                     "built_below_for_the_next_pass": [False],
+                     "through_a_helper_that_sometimes_skips_it": [False]}, found
 
 

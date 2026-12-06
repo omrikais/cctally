@@ -344,12 +344,13 @@ PROJECT_MANIFEST = (
 )
 
 UNREACHABLE = (
-    "_lib_snapshot_cache's rebuild state is reached through eleven named "
-    "reset_* functions rather than through exported attributes, so this "
-    "detector cannot compare it. tests/conftest.py's "
-    "_reset_snapshot_dispatch_state fixture calls every one of them before and "
-    "after each test, and that fixture — not this detector — is what covers "
-    "them.",
+    "_lib_snapshot_cache's rebuild state is reached through named reset_* "
+    "functions rather than through exported attributes, so this detector "
+    "cannot compare it. tests/conftest.py's reset_snapshot_cache_test_state "
+    "calls them, with the money-arithmetic watermark, before each item's "
+    "fixtures (its pytest_runtest_setup hook) and again before the test body "
+    "(the _reset_snapshot_dispatch_state fixture); that reset — not this "
+    "detector — is what covers them.",
     "_cctally_dashboard_sources' Codex account-scope and quota-observation "
     "caches are cleared through reset_codex_account_scope_cache() and "
     "reset_codex_quota_observation_cache(), with no attribute to compare. "

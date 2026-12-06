@@ -669,7 +669,7 @@ function AllForecastModal() {
   const headerExtras = (
     <ShareIcon
       panel="forecast"
-      panelLabel="Forecast"
+      placement="modal"
       triggerId="forecast-modal"
       onClick={() => dispatch(openShareModal('forecast', 'forecast-modal'))}
     />
@@ -884,7 +884,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
   const headerExtras = (
     <ShareIcon
       panel="forecast"
-      panelLabel="Forecast"
+      placement="modal"
       triggerId="forecast-modal"
       onClick={() => dispatch(openShareModal('forecast', 'forecast-modal'))}
     />

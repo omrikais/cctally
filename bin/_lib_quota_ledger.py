@@ -244,17 +244,42 @@ def physical_group_key_text(unit: Sequence) -> str:
         (str(root), str(limit_key), str(slot), str(int(minutes)), str(reset)))
 
 
+# `json.dumps(obj, ensure_ascii=False, separators=(",", ":"))` is exactly
+# `JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode(obj)`: the
+# other keywords `dumps` passes are the encoder's defaults. `encode` takes the
+# C encoder; `iterencode` without `_one_shot` would fall back to the pure-Python
+# one, which yields per token and is several times slower over a whole history.
+_DIGEST_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_DIGEST_ENCODE_BATCH = 512
+
+
 def group_digest(tuples: Iterable[Sequence]) -> str:
     """Digest one loading unit's observation tuples.
 
     The tuple shape is the whole-root signature's, unchanged, so a group's
     contribution is exactly the rows it owns.
+
+    The hashed bytes are those of ``json.dumps(sorted(lists), ensure_ascii=
+    False, separators=(",", ":")).encode("utf-8")``, streamed (#862/#788): the
+    sorted items are encoded in batches and fed to the hash one batch at a
+    time, so neither the whole JSON string nor its encoding ever exists. A list
+    encodes as ``[`` + items joined by ``,`` + ``]``, so a batch's encoding with
+    its single-byte brackets dropped is exactly that batch's run of items.
+    Tuples and lists encode and compare elementwise alike, so items are sorted
+    as tuples (only a non-tuple item is converted) instead of copied to lists.
     """
-    encoded = json.dumps(
-        sorted([list(item) for item in tuples]),
-        ensure_ascii=False, separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    ordered = sorted(
+        item if type(item) is tuple else tuple(item) for item in tuples)
+    digest = hashlib.sha256(b"[")
+    encode = _DIGEST_ENCODER.encode
+    for start in range(0, len(ordered), _DIGEST_ENCODE_BATCH):
+        if start:
+            digest.update(b",")
+        encoded = encode(
+            ordered[start:start + _DIGEST_ENCODE_BATCH]).encode("utf-8")
+        digest.update(memoryview(encoded)[1:-1])
+    digest.update(b"]")
+    return digest.hexdigest()
 
 
 def compose_root_signature(pairs: Iterable[tuple[str, str]]) -> str:

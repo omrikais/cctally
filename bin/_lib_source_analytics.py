@@ -8,6 +8,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Generic, Iterable, Literal, TypeVar
 
+import _lib_exact_sum
+
 
 Availability = Literal["ok", "empty", "partial", "unavailable"]
 _T = TypeVar("_T")
@@ -230,7 +232,8 @@ def _totals(entries: Iterable[QualifiedCodexEntry]) -> TokenTotals:
         output_tokens=sum(entry.output_tokens for entry in values),
         reasoning_output_tokens=sum(entry.reasoning_output_tokens for entry in values),
         total_tokens=sum(entry.total_tokens for entry in values),
-        cost_usd=math.fsum(entry.cost_usd for entry in values),
+        # #862 §5.3a: the build's exact `fsum` node, `math.fsum` elsewhere.
+        cost_usd=_lib_exact_sum.node_fsum(entry.cost_usd for entry in values),
     )
 
 
@@ -379,7 +382,7 @@ def build_codex_project_result(
         for (root_key, project_key), project_entries in grouped.items():
             if root_key != identity.source_root_key:
                 continue
-            project_cost = math.fsum(
+            project_cost = _lib_exact_sum.node_fsum(
                 entry.cost_usd for entry in project_entries
                 if _entry_in_half_open(entry, nominal_start, block_end)
             )

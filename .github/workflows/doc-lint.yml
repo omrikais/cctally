@@ -11,7 +11,7 @@ name: Doc lint
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-    paths: ['**/*.md', '!.claude-memory/**', '!.agentmem/codex-memory/**', '!.agentmem/topics.json']
+    paths: ['**/*.md', '!.claude-memory/**', '!.agentmem/codex-memory/**', '!.agentmem/gemini-memory/**', '!.agentmem/topics.json']
 
 jobs:
   doc-lint:

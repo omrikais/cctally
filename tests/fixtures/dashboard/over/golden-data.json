@@ -257,7 +257,7 @@
         "start_at": "2026-04-13T17:00:00+00:00"
       }
     ],
-    "total_cost_usd": 47.48000000000001,
+    "total_cost_usd": 47.480000000000004,
     "total_tokens": 6588000
   },
   "cache_report": {
@@ -459,7 +459,7 @@
     "window_days": 14
   },
   "current_week": {
-    "dollar_per_pct": 0.4521904761904763,
+    "dollar_per_pct": 0.45219047619047625,
     "five_hour_block": null,
     "five_hour_milestones": [],
     "five_hour_pct": null,
@@ -1174,7 +1174,7 @@
     ],
     "reset_at_utc": "2026-04-20T14:00:00Z",
     "reset_in_sec": 0,
-    "spent_usd": 47.48000000000001,
+    "spent_usd": 47.480000000000004,
     "total_tokens": 6588000,
     "used_pct": 105.0,
     "week_index": [
@@ -1893,12 +1893,12 @@
   },
   "generated_at": "__NOW__",
   "header": {
-    "dollar_per_pct": 0.4521904761904763,
+    "dollar_per_pct": 0.45219047619047625,
     "five_hour_pct": null,
     "forecast_pct": null,
     "forecast_verdict": "capped",
     "used_pct": 105.0,
-    "vs_last_week_delta": 0.016293040293040406,
+    "vs_last_week_delta": 0.01629304029304035,
     "week_label": "Apr 13\u2013Apr 20"
   },
   "hydrating": false,
@@ -1910,8 +1910,8 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 183.47999999999993,
-        "delta_cost_pct": -0.32544117647058846,
+        "cost_usd": 183.48,
+        "delta_cost_pct": -0.3254411764705883,
         "input_tokens": 19440000,
         "is_current": true,
         "label": "2026-04",
@@ -1919,13 +1919,13 @@
           {
             "chip": "opus",
             "cost_pct": 99.65663832570307,
-            "cost_usd": 182.84999999999994,
+            "cost_usd": 182.85,
             "display": "opus-4-7",
             "model": "claude-opus-4-7"
           },
           {
             "chip": "sonnet",
-            "cost_pct": 0.3433616742969262,
+            "cost_pct": 0.3433616742969261,
             "cost_usd": 0.63,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
@@ -1955,7 +1955,7 @@
         "total_tokens": 32640000
       }
     ],
-    "total_cost_usd": 455.4799999999999,
+    "total_cost_usd": 455.48,
     "total_tokens": 55548000
   },
   "projects": {
@@ -1976,14 +1976,14 @@
           "sessions_count": 6
         },
         {
-          "attributed_pct": 9.465037910699241,
+          "attributed_pct": 9.465037910699243,
           "bucket_path": "/fake/repos/fixture-demo",
           "cost_usd": 4.28,
           "key": "fixture-demo",
           "sessions_count": 1
         }
       ],
-      "total_cost_usd": 47.48000000000001,
+      "total_cost_usd": 47.480000000000004,
       "week_label": "Apr 13",
       "week_start_at": "2026-04-13T14:00:00Z",
       "week_start_date": "2026-04-13"
@@ -2152,7 +2152,7 @@
             null,
             null,
             null,
-            9.465037910699241
+            9.465037910699243
           ]
         }
       ],
@@ -2200,7 +2200,7 @@
           "week_start_date": "2026-04-06"
         },
         {
-          "total_cost_usd": 47.48000000000001,
+          "total_cost_usd": 47.480000000000004,
           "total_pct": 105.0,
           "week_label": "Apr 13",
           "week_start_at": "2026-04-13T14:00:00Z",
@@ -2452,10 +2452,10 @@
           "rows": []
         },
         "combined": {
-          "cost_usd": 47.48000000000001,
+          "cost_usd": 47.480000000000004,
           "legs": {
             "claude": {
-              "cost_usd": 47.48000000000001,
+              "cost_usd": 47.480000000000004,
               "period": {
                 "end_at": "2026-04-20T14:00:00Z",
                 "kind": "subscription_week",
@@ -2659,9 +2659,9 @@
           }
         },
         "hero": {
-          "cost_usd": 47.48000000000001,
+          "cost_usd": 47.480000000000004,
           "current_week": {
-            "dollar_per_pct": 0.4521904761904763,
+            "dollar_per_pct": 0.45219047619047625,
             "five_hour_block": null,
             "five_hour_milestones": [],
             "five_hour_pct": null,
@@ -3376,7 +3376,7 @@
             ],
             "reset_at_utc": "2026-04-20T14:00:00Z",
             "reset_in_sec": 100800,
-            "spent_usd": 47.48000000000001,
+            "spent_usd": 47.480000000000004,
             "total_tokens": 6588000,
             "used_pct": 105.0,
             "week_index": [
@@ -3555,12 +3555,12 @@
             "week_avg_projection_pct": null
           },
           "header": {
-            "dollar_per_pct": 0.4521904761904763,
+            "dollar_per_pct": 0.45219047619047625,
             "five_hour_pct": null,
             "forecast_pct": null,
             "forecast_verdict": "capped",
             "used_pct": 105.0,
-            "vs_last_week_delta": 0.016293040293040406,
+            "vs_last_week_delta": 0.01629304029304035,
             "week_label": "Apr 13\u2013Apr 20"
           },
           "total_tokens": 6588000,
@@ -4749,8 +4749,8 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 183.47999999999993,
-                "delta_cost_pct": -0.32544117647058846,
+                "cost_usd": 183.48,
+                "delta_cost_pct": -0.3254411764705883,
                 "input_tokens": 19440000,
                 "is_current": true,
                 "label": "2026-04",
@@ -4758,13 +4758,13 @@
                   {
                     "chip": "opus",
                     "cost_pct": 99.65663832570307,
-                    "cost_usd": 182.84999999999994,
+                    "cost_usd": 182.85,
                     "display": "opus-4-7",
                     "model": "claude-opus-4-7"
                   },
                   {
                     "chip": "sonnet",
-                    "cost_pct": 0.3433616742969262,
+                    "cost_pct": 0.3433616742969261,
                     "cost_usd": 0.63,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
@@ -4794,7 +4794,7 @@
                 "total_tokens": 32640000
               }
             ],
-            "total_cost_usd": 455.4799999999999,
+            "total_cost_usd": 455.48,
             "total_tokens": 55548000
           },
           "weekly": {
@@ -4802,9 +4802,9 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 47.48000000000001,
-                "delta_cost_pct": -0.30176470588235277,
-                "dollar_per_pct": 0.4521904761904763,
+                "cost_usd": 47.480000000000004,
+                "delta_cost_pct": -0.3017647058823529,
+                "dollar_per_pct": 0.45219047619047625,
                 "input_tokens": 5840000,
                 "is_current": true,
                 "label": "04-13",
@@ -4812,13 +4812,13 @@
                   {
                     "chip": "opus",
                     "cost_pct": 98.67312552653749,
-                    "cost_usd": 46.85000000000001,
+                    "cost_usd": 46.85,
                     "display": "opus-4-7",
                     "model": "claude-opus-4-7"
                   },
                   {
                     "chip": "sonnet",
-                    "cost_pct": 1.3268744734625102,
+                    "cost_pct": 1.3268744734625104,
                     "cost_usd": 0.63,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
@@ -4983,7 +4983,7 @@
           "aggregate": {
             "rows": [
               {
-                "cost_usd": 157.59999999999997,
+                "cost_usd": 157.6,
                 "drillable": true,
                 "key": "project:ey_wN5gjMV-LPMjjJoJ2g9CxDStxvQE3mof526KwKSE",
                 "label": "ship-it",
@@ -4991,7 +4991,7 @@
                 "source": "claude"
               },
               {
-                "cost_usd": 89.59999999999997,
+                "cost_usd": 89.6,
                 "drillable": true,
                 "key": "project:w-dQZwyp7HSDHT0o1DcH1ygyiXvlPk-02r59HK1MLlg",
                 "label": "heavy",
@@ -5025,14 +5025,14 @@
                 "source": "claude"
               },
               {
-                "attributed_pct": 9.465037910699241,
+                "attributed_pct": 9.465037910699243,
                 "cost_usd": 4.28,
                 "key": "project:C0M9cz7G-DSowXIR46PyDD-ppEf9EoVQ-xdvKiEYkfs",
                 "sessions_count": 1,
                 "source": "claude"
               }
             ],
-            "total_cost_usd": 47.48000000000001,
+            "total_cost_usd": 47.480000000000004,
             "week_label": "Apr 13",
             "week_start_at": "2026-04-13T14:00:00Z",
             "week_start_date": "2026-04-13"
@@ -5053,7 +5053,7 @@
               "source": "claude"
             },
             {
-              "attributed_pct": 9.465037910699241,
+              "attributed_pct": 9.465037910699243,
               "cost_usd": 4.28,
               "key": "project:C0M9cz7G-DSowXIR46PyDD-ppEf9EoVQ-xdvKiEYkfs",
               "sessions_count": 1,
@@ -5224,7 +5224,7 @@
                   null,
                   null,
                   null,
-                  9.465037910699241
+                  9.465037910699243
                 ]
               }
             ],
@@ -5272,7 +5272,7 @@
                 "week_start_date": "2026-04-06"
               },
               {
-                "total_cost_usd": 47.48000000000001,
+                "total_cost_usd": 47.480000000000004,
                 "total_pct": 105.0,
                 "week_label": "Apr 13",
                 "week_start_at": "2026-04-13T14:00:00Z",
@@ -5540,7 +5540,7 @@
             }
           ],
           "current_week": {
-            "dollar_per_pct": 0.4521904761904763,
+            "dollar_per_pct": 0.45219047619047625,
             "five_hour_block": null,
             "five_hour_pct": null,
             "five_hour_resets_in_sec": null,
@@ -5552,7 +5552,7 @@
             "last_snapshot_age_sec": 0,
             "reset_at_utc": "2026-04-20T14:00:00Z",
             "reset_in_sec": 100800,
-            "spent_usd": 47.48000000000001,
+            "spent_usd": 47.480000000000004,
             "total_tokens": 6588000,
             "used_pct": 105.0,
             "week_index": [
@@ -7091,9 +7091,9 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 47.48000000000001,
-        "delta_cost_pct": -0.30176470588235277,
-        "dollar_per_pct": 0.4521904761904763,
+        "cost_usd": 47.480000000000004,
+        "delta_cost_pct": -0.3017647058823529,
+        "dollar_per_pct": 0.45219047619047625,
         "input_tokens": 5840000,
         "is_current": true,
         "label": "04-13",
@@ -7101,13 +7101,13 @@
           {
             "chip": "opus",
             "cost_pct": 98.67312552653749,
-            "cost_usd": 46.85000000000001,
+            "cost_usd": 46.85,
             "display": "opus-4-7",
             "model": "claude-opus-4-7"
           },
           {
             "chip": "sonnet",
-            "cost_pct": 1.3268744734625102,
+            "cost_pct": 1.3268744734625104,
             "cost_usd": 0.63,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"

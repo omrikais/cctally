@@ -211,15 +211,15 @@
   },
   "daily": {
     "peak": {
-      "cost_usd": 3.7650000000000006,
+      "cost_usd": 3.765,
       "date": "2026-04-13"
     },
     "quantile_thresholds": [
       0.765,
       0.765,
       0.765,
-      3.7650000000000006,
-      3.7650000000000006
+      3.765,
+      3.765
     ],
     "rows": [
       {
@@ -318,7 +318,7 @@
         "cache_creation_tokens": 0,
         "cache_hit_pct": 0.0,
         "cache_read_tokens": 0,
-        "cost_usd": 3.7650000000000006,
+        "cost_usd": 3.765,
         "date": "2026-04-13",
         "input_tokens": 730000,
         "intensity_bucket": 2,
@@ -328,7 +328,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 3.7650000000000006,
+            "cost_usd": 3.765,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -1420,15 +1420,15 @@
         "periods": {
           "daily": {
             "peak": {
-              "cost_usd": 3.7650000000000006,
+              "cost_usd": 3.765,
               "date": "2026-04-13"
             },
             "quantile_thresholds": [
               0.765,
               0.765,
               0.765,
-              3.7650000000000006,
-              3.7650000000000006
+              3.765,
+              3.765
             ],
             "rows": [
               {
@@ -1527,7 +1527,7 @@
                 "cache_creation_tokens": 0,
                 "cache_hit_pct": 0.0,
                 "cache_read_tokens": 0,
-                "cost_usd": 3.7650000000000006,
+                "cost_usd": 3.765,
                 "date": "2026-04-13",
                 "input_tokens": 730000,
                 "intensity_bucket": 2,
@@ -1537,7 +1537,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 3.7650000000000006,
+                    "cost_usd": 3.765,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -1969,7 +1969,7 @@
                 "cache_creation_tokens": 0,
                 "cache_hit_pct": 0.0,
                 "cache_read_tokens": 0,
-                "cost_usd": 3.7650000000000006,
+                "cost_usd": 3.765,
                 "date": "2026-04-13",
                 "input_tokens": 730000,
                 "intensity_bucket": 2,
@@ -1979,7 +1979,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 3.7650000000000006,
+                    "cost_usd": 3.765,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }

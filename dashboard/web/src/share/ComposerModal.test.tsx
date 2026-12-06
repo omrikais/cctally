@@ -823,3 +823,53 @@ describe('composer section kebab (#531 items 1 and 3)', () => {
     expect(screen.getByRole('button', { name: /remove a/i })).toBeInTheDocument();
   });
 });
+
+// #862 §4.2 item 3 — "Refresh from current data" rebuilt the basket item
+// without `data_digest_version_at_add`, so compose omitted the version and the
+// server could never again report drift for that section (it reads a missing
+// version as "not comparable"). Detects: a refreshed section that loses the
+// digest version the render response carried.
+describe('<ComposerModal> refresh keeps the digest version', () => {
+  it('a refreshed section carries the render response digest version into compose', async () => {
+    const composeBodies: unknown[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/share/render') {
+        return jsonResponse({
+          body: '<section />', content_type: 'text/html',
+          snapshot: {
+            kernel_version: 1, panel: 'weekly', template_id: 'weekly-recap',
+            options: defaultOpts(), generated_at: '2026-11-18T09:00:00Z',
+            data_digest: 'sha256:new', data_digest_version: 3,
+          },
+        });
+      }
+      composeBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      return jsonResponse({
+        body: '<html />', content_type: 'text/html',
+        snapshot: { kernel_version: 1, composed_at: 't', section_results: [] },
+      });
+    });
+    seedBasket([{
+      id: 'a', panel: 'weekly', template_id: 'weekly-recap',
+      options: defaultOpts(), added_at: '2026-05-11T09:00:00Z',
+      data_digest_at_add: 'sha256:old', data_digest_version_at_add: 2,
+      kernel_version: 1, label_hint: 'Weekly recap', source: 'claude' as const,
+    }]);
+    dispatch(openComposer());
+    render(<ComposerModal />);
+    fireEvent.click(screen.getByRole('button', { name: /actions for weekly recap/i }));
+    fireEvent.click(screen.getByRole('button', { name: /refresh from current data/i }));
+    await waitFor(() => expect(getState().basket.items[0]?.data_digest_at_add)
+      .toBe('sha256:new'));
+    expect(getState().basket.items[0]?.data_digest_version_at_add).toBe(3);
+    await waitFor(() => {
+      const last = composeBodies[composeBodies.length - 1] as {
+        sections?: { snapshot: Record<string, unknown> }[];
+      } | undefined;
+      expect(last?.sections?.[0]?.snapshot).toMatchObject({
+        data_digest_at_add: 'sha256:new', data_digest_version_at_add: 3,
+      });
+    });
+  });
+});

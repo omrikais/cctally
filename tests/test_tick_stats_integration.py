@@ -369,6 +369,17 @@ def test_refresh_retains_bounded_ingest_and_final_build_phase_trees(
             "accounting",
             "projector",
         } <= ingest_names
+
+        def plan_metas(node):
+            own = ([node["meta"]] if node["name"] == "frontier"
+                   and "result" in (node.get("meta") or {}) else [])
+            return own + [meta for child in node.get("children", ())
+                          for meta in plan_metas(child)]
+
+        # #862 M1 D1: a full plan on an idle tick must name its cause in the
+        # trace, or a frontier that never certifies is unmeasurable.
+        plans = plan_metas(ingest["phases"])
+        assert plans and all(meta.get("reason") for meta in plans)
         assert build is not None
         assert build["phases"]["name"] == "snapshot"
         record = __import__("_lib_tick_stats").snapshot().records[-1]
@@ -2488,10 +2499,18 @@ def test_dashboard_recovery_promotes_both_caught_up_providers_to_full(
         )
 
 
+@pytest.mark.parametrize("family_after_retry", ["readable", "unreadable"])
 def test_dashboard_second_recovery_failure_retains_complete_snapshot(
-    private_corpus, monkeypatch,
+    private_corpus, monkeypatch, family_after_retry,
 ):
-    """The real recover-once loop cannot publish its partial replacement."""
+    """The real recover-once loop cannot publish its partial replacement.
+
+    ``unreadable``: the replacement family still fails to open after the
+    retried plan failed (#862, the regression `1195ed393` fixed by its
+    fixture). Detects a tick that, having already surfaced the sync error,
+    runs the read-model owner phase anyway: its `open_cache_db` meets the
+    unreadable family and starts a second destructive recovery in the same
+    tick."""
     bbf = _load_build_bench()
     corpus = private_corpus("small")
     with _corpus_env(corpus, bbf) as cctally:
@@ -2541,15 +2560,37 @@ def test_dashboard_second_recovery_failure_retains_complete_snapshot(
             finally:
                 replacement_conn.close()
                 active_conn.close()
-            cache_path.replace(backup)
+            # Like `_recover_corrupt_cache`, the W9 keeper yields and the
+            # whole family moves: a replacement opened beside the old WAL and
+            # WAL index would read the old store's frames over its own pages.
+            import _lib_wal_checkpoint
+            _lib_wal_checkpoint.release(cache_path)
+            for sidecar in ("", "-wal", "-shm"):
+                member = cache_path.with_name(cache_path.name + sidecar)
+                if member.exists():
+                    member.replace(backup.with_name(backup.name + sidecar))
             replacement.replace(cache_path)
             return True
 
         monkeypatch.setattr(cache_mod, "_recover_corrupt_cache", replace_once)
+        if family_after_retry == "unreadable":
+            real_open = cache_mod._cache_open_guarded
+
+            def open_after_retry():
+                # Once the retried plan has failed, every later open of the
+                # family in this tick meets the corruption again.
+                if calls["plan"] >= 2:
+                    raise sqlite3.DatabaseError(
+                        "database disk image is malformed")
+                return real_open()
+
+            monkeypatch.setattr(
+                cache_mod, "_cache_open_guarded", open_after_retry)
         locked(False)
 
         after = ref.get()
-        assert calls == {"plan": 2, "recover": 1}
+        assert calls == {"plan": 2, "recover": 1}, (
+            "one tick may make at most one recovery attempt")
         assert after.sessions == prior.sessions
         assert after.trend == prior.trend
         assert after.current_week == prior.current_week

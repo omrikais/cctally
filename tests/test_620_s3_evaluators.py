@@ -19,6 +19,7 @@ import pytest
 
 import _lib_diagnosis as kernel
 from conftest import as_process_owner, load_script, redirect_paths
+from _script_loader import load_script_module
 
 UTC = dt.timezone.utc
 WINDOW_START = dt.datetime(2026, 8, 10, tzinfo=UTC)
@@ -46,6 +47,21 @@ def _sources():
     if module is None:
         module = importlib.import_module("_cctally_diagnosis_sources")
     return module
+
+
+@pytest.fixture
+def sources():
+    """The diagnosis-sources module, with ``bin/cctally`` loaded first (#1105).
+
+    Its helpers reach the script through ``sys.modules["cctally"]``
+    (``_cctally()``), so a test that calls one without loading the script
+    passes only when an earlier test in the same worker happened to load it.
+    Running this module alone under the default ``-n 8`` distribution was
+    enough to break that ordering. Every test here that uses the module
+    without loading the script takes this fixture instead of ``_sources()``.
+    """
+    load_script_module()
+    return _sources()
 
 
 def _scope(source="claude", account_key=None):
@@ -413,8 +429,7 @@ def _row(**kw):
     return row
 
 
-def test_claude_human_turn_excludes_sidechain_and_subagent_rows():
-    sources = _sources()
+def test_claude_human_turn_excludes_sidechain_and_subagent_rows(sources):
     rows = [
         _row(id=1, uuid="main-1", text="first", blocks_json=_blocks("first")),
         _row(id=2, uuid="side-1", is_sidechain=1, text="from a sidechain",
@@ -433,10 +448,9 @@ def test_claude_human_turn_excludes_sidechain_and_subagent_rows():
     assert [item["anchor"]["uuid"] for item in turns] == ["main-1", "main-2"]
 
 
-def test_claude_command_normalization_can_promote_a_meta_row_to_human():
+def test_claude_command_normalization_can_promote_a_meta_row_to_human(sources):
     """`entry_type` alone is NOT decisive, which is exactly why deciding a
     candidate costs a normalization and why §2.3 carries a budget."""
-    sources = _sources()
     marker = ("<command-name>/plan</command-name>"
               "<command-args>write the thing down</command-args>")
     rows = [_row(entry_type="meta", text="", blocks_json=_blocks(marker))]
@@ -444,14 +458,12 @@ def test_claude_command_normalization_can_promote_a_meta_row_to_human():
     assert len(turns) == 1
 
 
-def test_an_empty_human_row_is_not_a_turn():
-    sources = _sources()
+def test_an_empty_human_row_is_not_a_turn(sources):
     assert _shipped_human_turns(
         [_row(text="   ", blocks_json=_blocks("   "))]) == []
 
 
-def test_several_assistant_replies_associate_with_one_human_turn():
-    sources = _sources()
+def test_several_assistant_replies_associate_with_one_human_turn(sources):
     rows = [_row(id=1, uuid="h", text="do it", blocks_json=_blocks("do it"))]
     rows += [_row(id=index, uuid=f"a{index}", entry_type="assistant",
                   text=f"reply {index}", blocks_json=_blocks("r"),
@@ -462,15 +474,13 @@ def test_several_assistant_replies_associate_with_one_human_turn():
     assert len(associations[0].replies) == 3
 
 
-def test_an_assistant_before_any_human_is_orphaned_and_makes_no_turn():
-    sources = _sources()
+def test_an_assistant_before_any_human_is_orphaned_and_makes_no_turn(sources):
     rows = [_row(id=1, uuid="a", entry_type="assistant", text="unprompted",
                  blocks_json=_blocks("unprompted"), msg_id="m", req_id="r")]
     assert _shipped_associations(rows) == []
 
 
-def test_codex_origin_recognises_only_two_literals():
-    sources = _sources()
+def test_codex_origin_recognises_only_two_literals(sources):
     assert sources._codex_origin("user") == "main"
     assert sources._codex_origin("subagent") == "delegated"
     assert sources._codex_origin("root-thread-a") == "ambiguous"
@@ -478,8 +488,7 @@ def test_codex_origin_recognises_only_two_literals():
     assert sources._codex_origin(None) == "ambiguous"
 
 
-def test_median_human_turns_takes_the_lower_median_on_an_even_count():
-    sources = _sources()
+def test_median_human_turns_takes_the_lower_median_on_an_even_count(sources):
     assert sources._median_turns([1, 2, 3, 4]) == 2
     assert sources._median_turns([3]) == 3
     assert sources._median_turns([]) is None
@@ -583,10 +592,9 @@ def test_the_seed_starts_at_the_last_compaction_strictly_before_the_window(
     assert seeded.predicate_evaluated is True       # evaluated, and no match
 
 
-def test_compaction_is_found_through_blocks_json_not_the_text_column():
+def test_compaction_is_found_through_blocks_json_not_the_text_column(sources):
     """`isCompactSummary` blanks `text` and is never persisted — `MessageRow`
     has no such field. Only the summary body survives, inside blocks_json."""
-    sources = _sources()
     assert sources._is_compaction_row("", _blocks(COMPACTION_BODY)) is True
     assert sources._is_compaction_row("", _blocks("an ordinary reply")) is False
 
@@ -1288,11 +1296,10 @@ def test_codex_cache_churn_is_not_applicable_everywhere(tmp_path, monkeypatch):
 
 # --- R7: the Task 1 seam is gone ---------------------------------------
 
-def test_no_class_is_left_behind_the_task_one_seam():
+def test_no_class_is_left_behind_the_task_one_seam(sources):
     """Both the seam and a genuinely absent store rendered
     `withheld / signal_unavailable` with identical coverage, so nothing
     distinguished a class accidentally left behind it."""
-    sources = _sources()
     source = importlib.import_module("inspect").getsource(
         sources.load_class_facts)
     assert "TASK 1 SEAM" not in source
@@ -1492,8 +1499,8 @@ def test_mutating_the_gate_state_moves_the_identifier_and_the_cause(
         tmp_path, monkeypatch):
     """A denied class reports `transcripts_not_visible` and its store is never
     opened, probed or digested — so the identifier differs too."""
-    sources = _sources()
     ns = _stores(tmp_path, monkeypatch)
+    sources = _sources()
     _seed_churn(ns, compaction_before_window=False)
     scope = _scope()
     seen = {}
@@ -1776,13 +1783,12 @@ def test_an_ambiguous_codex_origin_excludes_the_main_thread_population(
     assert facts.subjects == ()
 
 
-def test_the_adapter_and_the_kernel_agree_on_which_classes_read_transcripts():
+def test_the_adapter_and_the_kernel_agree_on_which_classes_read_transcripts(sources):
     """Two statements of one fact drift. The kernel decides whether a plan
     OPENS the conversations store; the adapter decides whether an evaluator
     needs the connection and whether the class's facts belong to that
     component's digest. If they disagree, a class either evaluates against a
     connection nobody opened or publishes facts no digest describes."""
-    sources = _sources()
     for source in ("claude", "codex"):
         plan = kernel.resolve_policy_plan(source, transcripts_visible=True)
         for kind in sources._S3_CLASS_KINDS:
@@ -1876,9 +1882,8 @@ def test_a_resumed_session_counts_each_human_turn_exactly_once(
     assert facts.evidence["medianHumanTurns"].value == 2
 
 
-def test_the_claude_predicate_deduplicates_on_session_and_uuid():
+def test_the_claude_predicate_deduplicates_on_session_and_uuid(sources):
     """The pure predicate, over rows the reader would hand it."""
-    sources = _sources()
     rows = [
         _row(id=1, uuid="u-1", text="first", blocks_json=_blocks("first"),
              source_path="/tmp/projects/sess-a.jsonl"),
@@ -2006,12 +2011,11 @@ def test_the_claude_evaluator_reaches_the_extracted_canonical_fold(
         "calculation_failed"
 
 
-def test_the_physical_row_predicate_wrappers_are_gone():
+def test_the_physical_row_predicate_wrappers_are_gone(sources):
     """`_claude_human_turns` and `_claude_associate` had no production caller
     — the evaluator folds once and calls the item-level helpers — so a test
     over them exercised a function nothing ships, which is the defect F10
     removed elsewhere."""
-    sources = _sources()
     for name in ("_claude_human_turns", "_claude_associate", "_by_session"):
         assert not hasattr(sources, name), name
 
@@ -2649,11 +2653,10 @@ def test_the_session_level_capacity_mark_follows_the_published_maximum(
             not in facts.evidence["maxContextWindowFraction"].qualifications)
 
 
-def test_codex_capacity_is_read_only_from_a_turn_context_record():
+def test_codex_capacity_is_read_only_from_a_turn_context_record(sources):
     """Spec 2.3 names `turn_context.model_context_window`. Accepting the key
     from any event payload takes a capacity from a record that never described
     a turn."""
-    sources = _sources()
 
     class _Event:
         def __init__(self, record_type, payload, turn_id=None):
@@ -2731,11 +2734,10 @@ def test_one_exhausted_session_does_not_hide_the_sessions_that_seeded(
     assert facts.population.evaluability_coverage < 1.0
 
 
-def test_the_dead_codex_helpers_are_gone(tmp_path, monkeypatch):
+def test_the_dead_codex_helpers_are_gone(sources):
     """A tested function no production path uses, whose docstring describes
     canonical normalization while its body counts physical rows, certifies
     nothing."""
-    sources = _sources()
     assert not hasattr(sources, "_codex_associate")
     assert not hasattr(sources, "_CODEX_WINDOW_CONVERSATIONS_SQL")
 
@@ -3254,12 +3256,11 @@ def test_a_memoized_class_is_never_re_evaluated(tmp_path, monkeypatch):
     assert set(memo) == {"short_high_context", "subagent_fanout"}
 
 
-def test_our_own_sql_failures_are_never_classified_as_store_failures():
+def test_our_own_sql_failures_are_never_classified_as_store_failures(sources):
     """F6: a syntax error from a window function on an older SQLite, a missing
     function and a missing collation are all our code or our environment. Each
     reported a store cause, which tells the user to fix a store that is fine.
     """
-    sources = _sources()
     ours = (
         sqlite3.OperationalError('near "OVER": syntax error'),
         sqlite3.OperationalError("no such function: ROW_NUMBER"),

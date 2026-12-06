@@ -38,9 +38,23 @@ import threading
 import pathlib
 import shlex
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 from _lib_retained_size import retained_size_bytes
+import _lib_work_counters as _work_counters
+
+
+def _counted(table: str, rows):
+    """#789 spec 5.11 (ruling 2): yield the cursor-table ``rows`` unchanged,
+    adding how many the frontier read to ``cursor_rows[table]``."""
+    read = 0
+    try:
+        for row in rows:
+            read += 1
+            yield row
+    finally:
+        if read:
+            _work_counters.bump(_work_counters.CURSOR_ROWS, table, read)
 
 #: The default for ``plan_provider``'s ``configuration_generation``, meaning
 #: "derive it from the guard paths". An explicit ``None`` is a different
@@ -157,7 +171,7 @@ def _codex_activity_since(owner, extent) -> bool:
 
     Review r3 F2: the Claude hook and the Codex hook append to one shared
     marker (`record_activity`), so a moved extent alone would end the
-    conversation hold on any Claude Code activity. A ``codex`` record
+    conversation hold on any Claude Code activity. A ``codex`` hook ticket
     appended after ``extent`` ends it, and so does a replaced marker (a
     rotation or a recreated pathname, whose old tail this reader can no
     longer see) or a removed one (`invalidate_activity_marker` runs after a
@@ -189,7 +203,21 @@ def _codex_activity_since(owner, extent) -> bool:
         records = _decode_marker_records(complete)
     except ValueError:
         return True
-    return any(record[0] == "codex" for record in records)
+    return any(record[0] == "codex" for record in _planner_evidence(records))
+
+
+#: The reason of a debt-only hold's ``caught_up`` plan (`_debt_hold_plan`).
+#: A holding owner skips the walk that requests the prune drain, so each
+#: frontier's caller makes that request itself from the debt the hold read
+#: (#862 §1 F2.4(d): the dashboard's next tick or pass after the startup
+#: release re-derives every dropped maintenance request; the accounting
+#: frontier's call site in ``_cctally_tui`` and the conversation pass's in
+#: ``_cctally_dashboard``). Both ask through
+#: ``_cctally_cache.request_codex_prune_drain_in_order``: while the identity
+#: inventory is pending it requests the inventory bootstrap instead and no
+#: drain, so the drain's settlement does not find the inventory pending;
+#: once it is ready it requests the drain.
+DEBT_HOLD_REASON = "debt_hold"
 
 
 def _debt_hold_plan(owner, provider: str, conn) -> "FrontierPlan | None":
@@ -211,7 +239,17 @@ def _debt_hold_plan(owner, provider: str, conn) -> "FrontierPlan | None":
     not end it, review r3 F2): no hook writes conversations.db, so Codex
     hook activity is transcript content only a walk can publish. The
     accounting frontier's hold does not read tickets at all; the bounded
-    delay that costs is a stated residual (review r3 F3).
+    delay that costs is a stated residual (review r3 F3). Both callers
+    re-derive what the skipped walk would have requested
+    (`DEBT_HOLD_REASON`; #862 §1 F2.4(d), FIX14 item 2): the dashboard's
+    accounting tick and its conversation pass each ask, on every held tick
+    and under the drain's spawn throttle, for the inventory bootstrap alone
+    while the identity inventory is pending, then the prune drain, so a held
+    store still asks for its drain once the drain can settle. No hook writes
+    conversations.db, so without that request a held conversation store
+    would wait for the hold's end. The hold's FRONTIER_DEBT_HOLD_SECONDS
+    bound means a bootstrap that never becomes ready delays the drain only
+    until the next full walk requests it.
     """
     if provider != "codex":
         return None
@@ -233,7 +271,7 @@ def _debt_hold_plan(owner, provider: str, conn) -> "FrontierPlan | None":
         return None
     owner._generations.drop(provider, owner.CONSUMER)
     owner._states.pop(provider, None)
-    return FrontierPlan(provider, "caught_up", reason="debt_hold")
+    return FrontierPlan(provider, "caught_up", reason=DEBT_HOLD_REASON)
 
 _PENDING_META_KEYS = (
     "conversation_backfill_pending",
@@ -785,8 +823,8 @@ def select_recently_active_codex_paths(
                 None if inode is None else int(inode),
             )
 
-    _absorb(conn.execute(
-        f"SELECT {columns} FROM {table} WHERE {predicate}", (floor,)))
+    _absorb(_counted(table, conn.execute(
+        f"SELECT {columns} FROM {table} WHERE {predicate}", (floor,))))
     wanted = {str(item) for item in extra_paths if item}
     missing = sorted(wanted - set(selected))
     # CHUNKED, at the same 400 `_load_codex_session_files_rows` uses. One
@@ -797,9 +835,9 @@ def select_recently_active_codex_paths(
     for start in range(0, len(missing), _CURSOR_QUERY_CHUNK):
         chunk = missing[start:start + _CURSOR_QUERY_CHUNK]
         placeholders = ",".join("?" for _ in chunk)
-        _absorb(conn.execute(
+        _absorb(_counted(table, conn.execute(
             f"SELECT {columns} FROM {table} WHERE path IN ({placeholders})",
-            chunk))
+            chunk)))
     return selected
 
 
@@ -1051,7 +1089,7 @@ def _ticket_target_paths(provider: str, records, roots):
     archive pathname never becomes a second target.
     """
     provider_paths = tuple(
-        path for kind, path, _e, _s, _c in records if kind == provider)
+        record[1] for record in records if record[0] == provider)
     if any(not path for path in provider_paths):
         return None, "ambiguous_activity"
     if provider == "codex":
@@ -1264,103 +1302,745 @@ def invalidate_activity_marker(app_dir: pathlib.Path) -> bool:
                 os.close(lock_fd)
 
 
+# ── Registry format 2 (#789/#863 spec §5.2) ─────────────────────────────────
+#
+# The activity ledger above is the discovery registry. Format 2 keeps its
+# journal, sidecar, flock and epoch/sequence protocol and adds:
+#
+# - change and rescan records, each also a valid version-1 ticket, so an older
+#   reader decodes them (a change record is a ticket for its path; a rescan's
+#   empty path is `ambiguous_activity`, a full walk);
+# - append-then-publish ordering with a consistency check of the physical
+#   journal against the sidecar, where any inconsistency is damage repaired by
+#   a rotation without a link;
+# - the discovery file (coverage, the consumer table and the rotation link),
+#   which older binaries never read or write;
+# - rotation deferral for lagging consumers, a 16 MiB hard cap, and the epoch
+#   link that lets a caught-up consumer cross a rotation without a walk.
+#
+# Every write of the sidecar, the discovery file or the journal goes through
+# `write_registry` (its locked core `_write_registry_locked`). The one other
+# journal mutation is `invalidate_activity_marker`'s fail-closed unlink after
+# a hook could not append, which format 2 reads as damage (a journal ending
+# below the sidecar) and the next writer repairs.
+
+_DISCOVERY_STATE_NAME = "dashboard-ingest-activity.discovery.json"
+_PRODUCER_LOCK_NAME = "discovery-producer.lock"
+REGISTRY_FORMAT = 2
+#: The journal size at which rotation is forced whatever a consumer needs.
+_MARKER_HARD_CAP_BYTES = 16 * 1024 * 1024
+#: A consumer entry published within this window defers a soft rotation.
+_CONSUMER_DEFERRAL_SECONDS = 30 * 24 * 3600
+
+#: Every rescan reason a format-2 record may carry (spec §6). Closed.
+RESCAN_REASONS = frozenset({
+    "dropped", "ids_wrapped", "volume_changed", "root_changed",
+    "root_membership", "access_changed", "alias", "directory_overflow",
+    "directory_changed", "subdirs", "mount", "no_history", "replay_budget",
+    "producer_stall", "no_watermark",
+})
+#: Every reason that keeps a provider out of coverage after a walk or a
+#: mount check (spec §5.3). Closed.
+#: ``alias`` is read only (an older binary's entry, cleared by the next full
+#: walk): since #789 fix4 R-ALIAS a symlinked source is polled, and only a
+#: polled set past `DISCOVERY_POLLED_CAP` (``too_many_aliases``) withholds.
+#: ``held_open_writers`` (#789 fix12) is Codex's, always: it is reported,
+#: never written to the discovery file.
+INCOMPLETE_REASONS = frozenset({"unreadable", "alias", "child_mount",
+                                "too_many_aliases", "held_open_writers"})
+#: #789 fix12 (spec §5.5 "The provider decision"): the providers coverage
+#: may prove. FSEvents reports a written file only at close, and Codex keeps
+#: a session's rollout open across turns and appends through that
+#: descriptor, so no record can prove a Codex rollout unchanged: Codex takes
+#: its existing fallback entry point in every caller, and its roots get no
+#: stream, record, wake or fence.
+DISCOVERY_COVERED_PROVIDERS = frozenset({"claude"})
+#: The closed reason every Codex coverage check reports (#789 fix12).
+HELD_OPEN_REASON = "incomplete:held_open_writers"
+
+
+def discovery_covers(provider: str) -> bool:
+    """Whether coverage may ever prove ``provider`` (#789 fix12)."""
+    return provider in DISCOVERY_COVERED_PROVIDERS
+#: The `ev` vocabulary of a change record (spec §5.2). Closed.
+CHANGE_EVENTS = frozenset({
+    "created", "removed", "renamed", "modified", "inode_meta", "cloned",
+})
+
+_REGISTRY_COUNTERS_LOCK = threading.Lock()
+_REGISTRY_COUNTERS = {"repairs": 0, "rotations": 0, "rotations_deferred": 0}
+
+
+def registry_counters() -> dict:
+    """Process-local registry write counts (closed keys, counts only)."""
+    with _REGISTRY_COUNTERS_LOCK:
+        return dict(_REGISTRY_COUNTERS)
+
+
+def _bump_registry(name: str) -> None:
+    with _REGISTRY_COUNTERS_LOCK:
+        _REGISTRY_COUNTERS[name] += 1
+
+
+def discovery_state_path(app_dir) -> pathlib.Path:
+    """The discovery file: coverage, the consumer table and the link."""
+    return pathlib.Path(app_dir) / _DISCOVERY_STATE_NAME
+
+
+def producer_lock_path(app_dir) -> pathlib.Path:
+    """The producer lease: its flock is held only by a live producer."""
+    return pathlib.Path(app_dir) / _PRODUCER_LOCK_NAME
+
+
+def change_record(provider: str, path: str, fid, ev) -> dict:
+    """A format-2 change record (epoch and sequence are assigned on write)."""
+    if provider not in _PROVIDERS:
+        raise ValueError("unknown provider")
+    events = sorted(set(ev))
+    if not events or not set(events) <= CHANGE_EVENTS:
+        raise ValueError("unknown change event")
+    return {
+        "provider": provider, "path": str(path), "v": REGISTRY_FORMAT,
+        "kind": "change",
+        "fid": None if fid is None else int(fid), "ev": events,
+    }
+
+
+def rescan_record(provider: str, reason: str) -> dict:
+    """A format-2 rescan record: an empty path, so older readers walk too."""
+    if provider not in _PROVIDERS:
+        raise ValueError("unknown provider")
+    if reason not in RESCAN_REASONS:
+        raise ValueError("unknown rescan reason")
+    return {
+        "provider": provider, "path": "", "v": REGISTRY_FORMAT,
+        "kind": "rescan", "reason": reason,
+    }
+
+
+class DiscoveryState(NamedTuple):
+    """The discovery file as a reader may use it.
+
+    ``valid`` is false unless the file is format 2, names the sidecar's epoch
+    and was published at or below the sidecar's sequence. An invalid file
+    reads as unproven coverage, no link and no consumer table."""
+
+    epoch: str
+    sequence_at: int
+    previous: "tuple[str, int] | None"
+    coverage: dict
+    consumers: dict
+    valid: bool
+
+
+_INVALID_DISCOVERY = DiscoveryState("", 0, None, {}, {}, False)
+
+
+def _read_discovery_raw(app_dir) -> "dict | None":
+    try:
+        raw = discovery_state_path(app_dir).read_bytes()
+    except OSError:
+        return None
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _link_of(raw: dict) -> "tuple[str, int] | None":
+    link = raw.get("previous")
+    if not isinstance(link, dict):
+        return None
+    epoch, tail = link.get("epoch"), link.get("tail")
+    if not isinstance(epoch, str) or not epoch:
+        return None
+    if not isinstance(tail, int) or isinstance(tail, bool) or tail < 0:
+        return None
+    return (epoch, tail)
+
+
+def _discovery_valid_for(raw: "dict | None", ledger) -> bool:
+    if raw is None or ledger is None or raw.get("format") != REGISTRY_FORMAT:
+        return False
+    at = raw.get("sequence_at")
+    if not isinstance(at, int) or isinstance(at, bool) or at < 0:
+        return False
+    return raw.get("epoch") == ledger.epoch and at <= ledger.sequence
+
+
+def _discovery_state_of(raw: "dict | None", ledger) -> DiscoveryState:
+    if not _discovery_valid_for(raw, ledger):
+        return _INVALID_DISCOVERY
+    coverage = raw.get("coverage")
+    consumers = raw.get("consumers")
+    return DiscoveryState(
+        raw["epoch"], raw["sequence_at"], _link_of(raw),
+        coverage if isinstance(coverage, dict) else {},
+        consumers if isinstance(consumers, dict) else {}, True)
+
+
+def read_discovery_state(app_dir, ledger) -> DiscoveryState:
+    """The discovery file, validated against ``ledger`` (the sidecar)."""
+    return _discovery_state_of(_read_discovery_raw(app_dir), ledger)
+
+
+class JournalCheck(NamedTuple):
+    """The physical journal against the sidecar (spec §5.2 step 1).
+
+    ``status`` is ``ok``, ``tail_ahead`` (complete valid records past the
+    sidecar's sequence: a crash between a format-2 append and its publish),
+    ``tail_missing`` (the journal ends below the sidecar's sequence) or
+    ``damaged`` (an unterminated or malformed line, a gap, a record from
+    another epoch). ``physical_tail`` is the last record's sequence (0 when
+    empty) and ``base`` the first's (``None`` when empty)."""
+
+    status: str
+    physical_tail: int
+    base: "int | None"
+
+
+@dataclass
+class _JournalIndex:
+    """One journal's validated prefix, memoized per process.
+
+    Validation reads only the bytes past ``size`` while the file keeps its
+    identity and has not shrunk, so a writer or a reader pays for what was
+    appended since it last looked, not for the whole journal. Every format-2
+    writer and every older writer only appends or replaces the file."""
+
+    identity: tuple
+    size: int = 0
+    epoch: "str | None" = None
+    base: "int | None" = None
+    offsets: "list[int]" = None
+    damaged: bool = False
+
+    def __post_init__(self):
+        if self.offsets is None:
+            self.offsets = []
+
+    @property
+    def last(self) -> int:
+        if self.base is None:
+            return 0
+        return self.base + len(self.offsets) - 1
+
+
+_JOURNAL_INDEX_LOCK = threading.Lock()
+_JOURNAL_INDEXES: "dict[str, _JournalIndex]" = {}
+#: Per journal: serializes bringing its index forward (#789 CR1).
+_JOURNAL_INDEX_GATES: "dict[str, threading.Lock]" = {}
+
+
+def _valid_record_fields(value) -> "tuple[str, int] | None":
+    """The ``(epoch, seq)`` of a structurally valid stamped record."""
+    if not isinstance(value, dict) or value.get("provider") not in _PROVIDERS:
+        return None
+    if not isinstance(value.get("path"), str):
+        return None
+    epoch, seq = value.get("epoch"), value.get("seq")
+    if not isinstance(epoch, str) or not epoch:
+        return None
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return None
+    cfg = value.get("cfg")
+    if cfg is not None and not isinstance(cfg, str):
+        return None
+    return epoch, seq
+
+
+def _index_journal(marker: pathlib.Path) -> "tuple[_JournalIndex, bytes] | None":
+    """Bring the memoized index up to the file's end; ``None`` if absent.
+
+    Returns the index and the file's full content when it had to be read
+    whole, or ``b""`` when only an appended suffix was read.
+
+    One journal's index is brought forward by one thread at a time (a lock
+    per journal, held across the read and the update), and an update builds
+    a fresh index that replaces the memoized one: a returned index is never
+    mutated afterwards. Two threads reading the same new tail through one
+    shared index would otherwise see each other's offsets and report a gap
+    the file does not hold (#789 CR1)."""
+    key = str(marker)
+    with _JOURNAL_INDEX_LOCK:
+        gate = _JOURNAL_INDEX_GATES.setdefault(key, threading.Lock())
+    with gate:
+        try:
+            fh = marker.open("rb")
+        except FileNotFoundError:
+            with _JOURNAL_INDEX_LOCK:
+                _JOURNAL_INDEXES.pop(key, None)
+            return None
+        with fh:
+            st = os.fstat(fh.fileno())
+            identity = (st.st_dev, st.st_ino)
+            with _JOURNAL_INDEX_LOCK:
+                current = _JOURNAL_INDEXES.get(key)
+            if (current is not None and current.identity == identity
+                    and st.st_size == current.size):
+                # Nothing appended: the memoized index as it is (it is never
+                # mutated once returned), with no copy of its offsets.
+                return current, b""
+            if (current is None or current.identity != identity
+                    or st.st_size < current.size):
+                index = _JournalIndex(identity)
+            else:
+                index = _JournalIndex(
+                    current.identity, current.size, current.epoch,
+                    current.base, list(current.offsets), current.damaged)
+            fh.seek(index.size)
+            tail = fh.read()
+        start = index.size
+        position = start
+        if index.damaged:
+            pass
+        elif tail and not tail.endswith(b"\n"):
+            index.damaged = True
+        else:
+            for line in tail.splitlines(keepends=True):
+                try:
+                    value = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    index.damaged = True
+                    break
+                stamp = _valid_record_fields(value)
+                if stamp is None:
+                    index.damaged = True
+                    break
+                epoch, seq = stamp
+                if index.base is None:
+                    index.epoch, index.base = epoch, seq
+                elif epoch != index.epoch or seq != index.last + 1:
+                    index.damaged = True
+                    break
+                index.offsets.append(position)
+                position += len(line)
+        if not index.damaged:
+            index.size = start + len(tail)
+        with _JOURNAL_INDEX_LOCK:
+            _JOURNAL_INDEXES[key] = index
+        return index, tail
+
+
+def _check_with_index(app_dir, ledger):
+    marker = activity_marker_path(app_dir)
+    indexed = _index_journal(marker)
+    index = None if indexed is None else indexed[0]
+    if index is None or (index.base is None and not index.damaged):
+        if ledger.sequence == 0:
+            return JournalCheck("ok", 0, None), index
+        return JournalCheck("tail_missing", 0, None), index
+    if index.damaged or index.epoch != ledger.epoch:
+        return JournalCheck("damaged", index.last, index.base), index
+    if index.last < ledger.sequence:
+        return JournalCheck("tail_missing", index.last, index.base), index
+    if index.last > ledger.sequence:
+        return JournalCheck("tail_ahead", index.last, index.base), index
+    return JournalCheck("ok", index.last, index.base), index
+
+
+def _check_journal_unlocked(app_dir, ledger) -> JournalCheck:
+    return _check_with_index(app_dir, ledger)[0]
+
+
+def _registry_lock(app_dir, mode: int):
+    """Open and flock the writer lock; the caller closes the descriptor."""
+    marker = activity_marker_path(pathlib.Path(app_dir))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = marker.with_name(_MARKER_LOCK_NAME)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _release_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def check_journal(app_dir, ledger) -> JournalCheck:
+    """`JournalCheck` of the journal against ``ledger``, under a shared lock.
+
+    A missing journal reads as empty: consistent at sequence 0 only."""
+    fd = _registry_lock(app_dir, fcntl.LOCK_SH)
+    try:
+        return _check_journal_unlocked(pathlib.Path(app_dir), ledger)
+    finally:
+        _release_lock(fd)
+
+
+class SliceResult(NamedTuple):
+    """The records a consumer at ``ack`` may plan from.
+
+    ``reason`` names a discontinuity or damage (and ``records`` is then
+    empty), or is ``None``. ``ack`` is the input acknowledgement after
+    crossing the rotation link, which a caller acknowledges from."""
+
+    records: "list[dict]"
+    reason: "str | None"
+    ack: "tuple[str, int]"
+
+
+def read_slice(app_dir, ack) -> SliceResult:
+    """The journal records in ``(ack, sidecar.sequence]`` (spec §5.2, §5.5).
+
+    An ack exactly at the discovery file's ``previous`` link is translated to
+    ``(epoch, 0)`` before every other check. Then a changed epoch is
+    ``ledger_epoch_changed``, an ack past the tail
+    ``ledger_cursor_beyond_tail``, a journal ending below the sidecar
+    ``ledger_tail_missing``, and any other inconsistency ``ledger_damaged``.
+    Records past the sidecar's sequence are never returned."""
+    app_dir = pathlib.Path(app_dir)
+    ack = (ack[0], int(ack[1]))
+    fd = _registry_lock(app_dir, fcntl.LOCK_SH)
+    try:
+        ledger = read_ledger_state(app_dir)
+        if ledger is None:
+            return SliceResult([], "ledger_epoch_changed", ack)
+        discovery = read_discovery_state(app_dir, ledger)
+        if discovery.previous is not None and ack == discovery.previous:
+            ack = (ledger.epoch, 0)
+        if ack[0] != ledger.epoch:
+            return SliceResult([], "ledger_epoch_changed", ack)
+        if ack[1] > ledger.sequence:
+            return SliceResult([], "ledger_cursor_beyond_tail", ack)
+        check, index = _check_with_index(app_dir, ledger)
+        if check.status == "tail_missing":
+            return SliceResult([], "ledger_tail_missing", ack)
+        if check.status == "damaged":
+            return SliceResult([], "ledger_damaged", ack)
+        if ack[1] == ledger.sequence:
+            return SliceResult([], None, ack)
+        if check.base is None or ack[1] < check.base - 1:
+            return SliceResult([], "ledger_sequence_gap", ack)
+        start = index.offsets[ack[1] + 1 - check.base]
+        stop = (index.offsets[ledger.sequence + 1 - check.base]
+                if ledger.sequence < check.physical_tail else index.size)
+        with activity_marker_path(app_dir).open("rb") as fh:
+            fh.seek(start)
+            raw = fh.read(stop - start)
+    finally:
+        _release_lock(fd)
+    records = [json.loads(line.decode("utf-8")) for line in raw.splitlines()]
+    return SliceResult(records, None, ack)
+
+
+def _publish_json(target: pathlib.Path, body: dict) -> None:
+    staging = target.with_name(target.name + ".next")
+    payload = json.dumps(
+        body, ensure_ascii=True, separators=(",", ":"), sort_keys=True,
+    ).encode("utf-8")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        _write_all(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(staging, target)
+
+
+def _parse_at(value) -> "float | None":
+    if not isinstance(value, str):
+        return None
+    try:
+        import datetime as _dt
+        parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def _rotation_deferred(consumers: dict, ledger) -> bool:
+    """Whether a current-epoch consumer published within 30 days lags.
+
+    Only an entry of a provider coverage may prove counts (#789 fix12): no
+    Codex plan reads a discovery ack any more, so an old Codex entry (left by
+    a binary that covered Codex) never defers a rotation."""
+    now = time.time()
+    for key, entry in consumers.items():
+        if not discovery_covers(str(key).rpartition(":")[2]):
+            continue
+        if not isinstance(entry, dict) or entry.get("epoch") != ledger.epoch:
+            continue
+        sequence = entry.get("sequence")
+        if not isinstance(sequence, int) or sequence >= ledger.sequence:
+            continue
+        at = _parse_at(entry.get("at"))
+        if at is not None and now - at <= _CONSUMER_DEFERRAL_SECONDS:
+            return True
+    return False
+
+
+def _rotate_locked(app_dir: pathlib.Path, ledger, *, link: bool, consumers):
+    """Start a fresh epoch at sequence 0 with an empty journal.
+
+    The new journal is staged, the sidecar published, then the journal
+    renamed into place; the caller publishes the discovery file last. With
+    ``link`` the closed ``(epoch, tail)`` is returned as the link and every
+    consumer entry at exactly that position is translated to ``(new, 0)``."""
+    marker = activity_marker_path(app_dir)
+    staging = marker.with_name(marker.name + ".next")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    epoch = _mint_ledger_epoch()
+    generation = None if ledger is None else ledger.configuration_generation
+    _write_ledger_state(app_dir, epoch, 0, generation)
+    os.replace(staging, marker)
+    with _JOURNAL_INDEX_LOCK:
+        _JOURNAL_INDEXES.pop(str(marker), None)
+    previous = None
+    if link and ledger is not None:
+        previous = (ledger.epoch, ledger.sequence)
+        for key, entry in list(consumers.items()):
+            if (isinstance(entry, dict) and entry.get("epoch") == previous[0]
+                    and entry.get("sequence") == previous[1]):
+                consumers[key] = {**entry, "epoch": epoch, "sequence": 0}
+    return LedgerState(epoch, 0, generation), previous
+
+
+def _incomplete_entries(value) -> "list[dict]":
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)
+            and entry.get("provider") in _PROVIDERS
+            and entry.get("reason") in INCOMPLETE_REASONS]
+
+
+def _merge_coverage(current: dict, update: dict) -> dict:
+    """Top-level keys of ``update`` replace ``current``'s (``None`` deletes);
+    ``walks`` merges per provider, so concurrent walk outcomes of different
+    providers never clobber each other. ``incomplete`` is never replaced
+    whole by the producer: ``incomplete_clear`` (``[provider, reason]``
+    pairs) removes entries and ``incomplete_add`` (entries) adds them, under
+    the writer flock, so the producer's child-mount entries and a walk's
+    ``unreadable``/``alias`` entries never overwrite each other."""
+    merged = dict(current)
+    clear = update.get("incomplete_clear")
+    add = update.get("incomplete_add")
+    if clear or add:
+        drop = {tuple(pair) for pair in (clear or ())
+                if isinstance(pair, (list, tuple)) and len(pair) == 2}
+        kept = [entry for entry in _incomplete_entries(merged.get("incomplete"))
+                if (entry["provider"], entry["reason"]) not in drop]
+        present = {(entry["provider"], entry["reason"]) for entry in kept}
+        for entry in _incomplete_entries(add):
+            if (entry["provider"], entry["reason"]) not in present:
+                kept.append(dict(entry))
+                present.add((entry["provider"], entry["reason"]))
+        merged["incomplete"] = kept
+    for key, value in update.items():
+        if key in ("incomplete_clear", "incomplete_add"):
+            continue
+        if value is None:
+            merged.pop(key, None)
+        elif key == "walks" and isinstance(value, dict):
+            walks = dict(merged.get("walks") or {})
+            walks.update(value)
+            merged["walks"] = walks
+        else:
+            merged[key] = value
+    return merged
+
+
+def _write_registry_locked(app_dir: pathlib.Path, records, coverage, consumer):
+    marker = activity_marker_path(app_dir)
+    staging = marker.with_name(marker.name + ".next")
+    try:
+        staging.unlink()       # a stale rotation staging file (crash safety)
+    except FileNotFoundError:
+        pass
+    ledger = read_ledger_state(app_dir)
+    raw = _read_discovery_raw(app_dir) or {}
+    coverage_obj = raw.get("coverage") if isinstance(
+        raw.get("coverage"), dict) else {}
+    consumers = dict(raw.get("consumers")) if isinstance(
+        raw.get("consumers"), dict) else {}
+    publish = False
+    if ledger is None:
+        # An unreadable sidecar mints a new epoch (as v1 does); whatever the
+        # journal holds belongs to no epoch any more, so it is replaced.
+        try:
+            had_bytes = marker.stat().st_size > 0
+        except OSError:
+            had_bytes = False
+        ledger, _ = _rotate_locked(app_dir, None, link=False,
+                                   consumers=consumers)
+        if had_bytes:
+            _bump_registry("repairs")
+        previous = None
+        publish = True
+    else:
+        check = _check_journal_unlocked(app_dir, ledger)
+        if check.status == "tail_ahead":
+            ledger = LedgerState(ledger.epoch, check.physical_tail,
+                                 ledger.configuration_generation)
+            _write_ledger_state(app_dir, ledger.epoch, ledger.sequence,
+                                ledger.configuration_generation)
+        elif check.status in ("tail_missing", "damaged"):
+            ledger, _ = _rotate_locked(app_dir, ledger, link=False,
+                                       consumers=consumers)
+            _bump_registry("repairs")
+            publish = True
+        if _discovery_valid_for(raw, ledger):
+            previous = _link_of(raw)
+        else:
+            previous = None
+            publish = True
+    if records:
+        try:
+            size = marker.stat().st_size
+        except OSError:
+            size = 0
+        if size >= _MARKER_ROTATE_BYTES:
+            if (size < _MARKER_HARD_CAP_BYTES
+                    and _rotation_deferred(consumers, ledger)):
+                _bump_registry("rotations_deferred")
+            else:
+                ledger, previous = _rotate_locked(
+                    app_dir, ledger, link=True, consumers=consumers)
+                _bump_registry("rotations")
+                publish = True
+        lines = []
+        generation = ledger.configuration_generation
+        sequence = ledger.sequence
+        for record in records:
+            sequence += 1
+            body = {**record, "epoch": ledger.epoch, "seq": sequence}
+            if body.get("cfg"):
+                generation = str(body["cfg"])
+            lines.append(json.dumps(
+                body, ensure_ascii=True, separators=(",", ":"),
+                sort_keys=True).encode("utf-8") + b"\n")
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            _write_all(fd, b"".join(lines))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _write_ledger_state(app_dir, ledger.epoch, sequence, generation)
+        ledger = LedgerState(ledger.epoch, sequence, generation)
+    elif not marker.exists():
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+    if coverage is not None:
+        coverage_obj = _merge_coverage(coverage_obj, coverage)
+        publish = True
+    if consumer is not None:
+        key, entry = consumer
+        entry = dict(entry)
+        if (previous is not None and entry.get("epoch") == previous[0]
+                and entry.get("sequence") == previous[1]):
+            entry.update(epoch=ledger.epoch, sequence=0)
+        existing = consumers.get(key)
+        pub = entry.get("pub")
+        if not isinstance(pub, int) or isinstance(pub, bool):
+            raise ValueError("consumer entry needs an integer pub")
+        if not isinstance(existing, dict) or not isinstance(
+                existing.get("pub"), int) or pub > existing["pub"]:
+            consumers[str(key)] = entry
+            publish = True
+    if publish:
+        body = {
+            "format": REGISTRY_FORMAT, "epoch": ledger.epoch,
+            "sequence_at": ledger.sequence, "previous": None,
+            "coverage": coverage_obj, "consumers": consumers,
+        }
+        if previous is not None:
+            body["previous"] = {"epoch": previous[0], "tail": previous[1]}
+        _publish_json(discovery_state_path(app_dir), body)
+    for path in (marker, marker.with_name(_MARKER_LOCK_NAME),
+                 ledger_state_path(app_dir), discovery_state_path(app_dir)):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return ledger
+
+
+def write_registry(app_dir, *, records=(), coverage: "dict | None" = None,
+                   consumer: "tuple[str, dict] | None" = None) -> LedgerState:
+    """The one writer of the journal, the sidecar and the discovery file.
+
+    Under the writer flock (spec §5.2 steps 1–4):
+
+    1. validate the journal against the sidecar: complete valid records past
+       the sidecar are published first; any other inconsistency (a journal
+       ending below the sidecar, a torn or malformed line, a gap, a record
+       from another epoch) is repaired by a rotation without a link;
+    2. append ``records`` (each gets the epoch and the next sequences) and
+       fsync, rotating first at 4 MiB unless a current-epoch consumer
+       published within 30 days lags, and at the 16 MiB hard cap regardless;
+    3. publish the sidecar;
+    4. publish the discovery file when coverage, a consumer entry or the
+       link changed, or when the file is not valid for the current epoch.
+
+    ``coverage`` merges by top-level key (``None`` deletes a key, ``walks``
+    merges per provider). ``consumer`` is ``(key, entry)``; the entry
+    replaces the stored one only when its ``pub`` is greater, and an entry
+    at the link is translated to ``(epoch, 0)``. Returns the sidecar state
+    as published. Raises ``OSError`` on any I/O failure, before the sidecar
+    names records the journal does not hold."""
+    app_dir = pathlib.Path(app_dir)
+    fd = _registry_lock(app_dir, fcntl.LOCK_EX)
+    try:
+        return _write_registry_locked(app_dir, tuple(records), coverage,
+                                      consumer)
+    finally:
+        _release_lock(fd)
+
+
+def _materialize_ledger_locked(app_dir: pathlib.Path):
+    """The sidecar under an already-held writer flock (`capture_cutoff`).
+
+    The cutoff writes only to materialize: when the sidecar is absent or
+    unreadable, or the journal is absent. Every materialization goes through
+    the writer core, which validates first, so an absent journal under a
+    nonzero sequence (a hook's fail-closed unlink) is repaired rather than
+    recreated empty under a sequence it no longer holds. A present journal is
+    only read here; damage in it fails the seed's prefix validation, and the
+    next ticket's writer repairs it."""
+    ledger = read_ledger_state(app_dir)
+    if ledger is None or not activity_marker_path(app_dir).exists():
+        ledger = _write_registry_locked(app_dir, (), None, None)
+    return ledger
+
+
 def record_activity(
     app_dir: pathlib.Path, provider: str, source_path: str,
     *, configuration_generation: "str | None" = None,
 ) -> bool:
     """Append one hook-owned activity ticket before background work starts.
 
-    Every ticket carries the ledger generation it was written under and the
-    next durable sequence in that ledger. Both are assigned here, under the
-    writer flock, so two concurrent hooks can never mint the same sequence.
-
-    The sidecar is published BEFORE the ticket, and the ordering is
-    deliberate. A crash between the two leaves a sequence number that no
-    ticket ever claims, which the next consumer reads as a gap and answers
-    with an exhaustive walk. The opposite order would leave two tickets
-    sharing one sequence, which is the same recovery at the cost of a
-    duplicate the ledger can never explain.
+    The ticket ``{provider, path, epoch, seq, cfg?}`` is unchanged from v1;
+    it is written through `write_registry`, so it takes the next sequence
+    under the writer flock and is appended BEFORE the sidecar names it. A
+    ticket's ``cfg`` becomes the sidecar's ``configuration_generation``; a
+    ticket without one keeps the evidence another writer left, because one
+    ledger serves both providers and a Claude ticket must not erase the only
+    durable record that the Codex hook ever ran.
     """
     if provider not in _PROVIDERS:
         return False
-    marker = activity_marker_path(pathlib.Path(app_dir))
+    ticket = {"provider": provider, "path": str(source_path or "")}
+    if configuration_generation:
+        ticket["cfg"] = str(configuration_generation)
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = marker.with_name(_MARKER_LOCK_NAME)
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
-                rotate = marker.stat().st_size >= _MARKER_ROTATE_BYTES
-                present = True
-            except OSError:
-                rotate = False
-                present = False
-            state = read_ledger_state(pathlib.Path(app_dir))
-            if state is None:
-                # No usable ledger state. Minting a fresh generation is what
-                # stops a restarted counter from looking like a continuation
-                # of the one every consumer already acknowledged.
-                state = LedgerState(_mint_ledger_epoch(), 0)
-                retained_generation = None
-            else:
-                retained_generation = state.configuration_generation
-            epoch, sequence = state.epoch, state.sequence
-            if rotate or not present:
-                # Both are replacements of the pathname, and a replacement is
-                # exactly what a consumer holding a byte cursor cannot follow.
-                epoch = _mint_ledger_epoch()
-            sequence += 1
-            # A writer that supplies no configuration evidence must not erase
-            # the evidence another writer left. One ledger serves both
-            # providers, so a Claude ticket would otherwise wipe the only
-            # durable record that the Codex hook ever ran.
-            generation = configuration_generation or retained_generation
-            _write_ledger_state(
-                pathlib.Path(app_dir), epoch, sequence, generation)
-            body = {
-                "provider": provider,
-                "path": str(source_path or ""),
-                "epoch": epoch,
-                "seq": sequence,
-            }
-            if configuration_generation:
-                body["cfg"] = str(configuration_generation)
-            payload = json.dumps(
-                body,
-                ensure_ascii=True, separators=(",", ":"), sort_keys=True,
-            ).encode("utf-8") + b"\n"
-            if rotate:
-                replacement = marker.with_name(marker.name + ".next")
-                fd = os.open(
-                    replacement, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                try:
-                    _write_all(fd, payload)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                os.replace(replacement, marker)
-            else:
-                fd = os.open(
-                    marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                try:
-                    _write_all(fd, payload)
-                finally:
-                    os.close(fd)
-            try:
-                os.chmod(marker, 0o600)
-                os.chmod(lock_path, 0o600)
-                os.chmod(ledger_state_path(pathlib.Path(app_dir)), 0o600)
-            except OSError:
-                pass
-        finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
-        return True
+        write_registry(pathlib.Path(app_dir), records=(ticket,))
     except OSError:
         return False
+    return True
 
 
 def _write_all(fd: int, payload: bytes) -> None:
@@ -1394,6 +2074,10 @@ class FrontierPlan:
     # every ticket in between.
     ledger_epoch: "str | None" = None
     ledger_sequence: int = 0
+    # #789/#863 T3: what this plan's completion acknowledges with (spec
+    # §5.5); ``None`` for a plan made outside the discovery adapter. Not
+    # part of a plan's identity.
+    discovery: "DiscoveryContext | None" = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1442,12 +2126,20 @@ class _ProviderState:
 
 
 def _frontier_memory_stats(owner):
-    estimated = retained_size_bytes(
-        owner._states, stop_after=FRONTIER_MAX_BYTES)
+    # #862 I8f: a diagnostic reader (`/api/debug/backend`) calls this from a
+    # request thread while the owning ingest thread admits and pops states.
+    # The walk runs Python code between items (`sys.getsizeof`), so walking
+    # the live dict raised "dictionary changed size during iteration". The
+    # frontier has no lock of its own; `dict.copy()` clones the table in one
+    # C call under the GIL, which is the safe snapshot. A state's attributes
+    # are only ever rebound, never grown or mutated in place, so walking a
+    # snapshotted state's namespace cannot change size underneath the walk.
+    states = owner._states.copy()
+    estimated = retained_size_bytes(states, stop_after=FRONTIER_MAX_BYTES)
     return {
         "estimatedBytes": estimated,
         "maxBytes": FRONTIER_MAX_BYTES,
-        "entryCount": len(owner._states),
+        "entryCount": len(states),
         "maxEntries": len(_PROVIDERS),
         "fallbackCount": int(owner._fallback_count),
     }
@@ -1750,8 +2442,16 @@ def _write_generation_stamp(conn, provider: str, generation: str) -> None:
     Refusing the seed instead would turn a read-only or contended connection
     into a permanent full-walk loop, which is a worse outcome than losing one
     cross-restart consistency check.
+
+    #862 I8i: a stamp that already holds ``generation`` is not rewritten (a
+    seed that joins the live generation would otherwise commit the identical
+    row, moving the store's write identity for nothing); the commit still
+    runs, so a caller's open transaction ends exactly as before.
     """
     try:
+        if _read_generation_stamp(conn, provider) == generation:
+            conn.commit()
+            return
         conn.execute(
             "INSERT INTO cache_meta(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1909,7 +2609,7 @@ def _source_paths(conn, provider: str) -> tuple[str, ...]:
     table = _ingest_source_table(provider)
     return tuple(
         str(row[0])
-        for row in conn.execute(f"SELECT path FROM {table}")
+        for row in _counted(table, conn.execute(f"SELECT path FROM {table}"))
         if row[0] and os.path.isabs(str(row[0]))
     )
 
@@ -2082,7 +2782,8 @@ def _read_marker(marker: pathlib.Path, offset: int):
 
 
 def _decode_marker_records(raw: bytes):
-    """Decode a ledger slice into ``(provider, path, epoch, sequence, cfg)``.
+    """Decode a ledger slice into ``(provider, path, epoch, sequence, cfg,
+    kind)``.
 
     A record written before the continuity protocol carries neither an epoch
     nor a sequence, and it decodes to ``(provider, path, None, None)`` rather
@@ -2090,6 +2791,11 @@ def _decode_marker_records(raw: bytes):
     pre-protocol tickets ahead of its cursor, and treating them as malformed
     would refuse to seed a certificate at all instead of forcing one recovery
     walk that then consumes them.
+
+    ``kind`` is ``None`` for a hook ticket and the record's ``kind`` for a
+    format-2 discovery record (``change``, ``rescan``). Every record counts
+    for sequence continuity; a Codex discovery record is not evidence
+    (`_planner_evidence`, #789 fix13/fix14).
     """
     records = []
     for line in raw.splitlines():
@@ -2117,8 +2823,33 @@ def _decode_marker_records(raw: bytes):
         generation = value.get("cfg")
         if generation is not None and not isinstance(generation, str):
             raise ValueError("malformed")
-        records.append((value["provider"], path, epoch, sequence, generation))
+        records.append((value["provider"], path, epoch, sequence, generation,
+                        value.get("kind")))
     return records
+
+
+def _planner_evidence(records):
+    """The decoded records a native planner may treat as activity evidence
+    (#789 fix13, narrowed in fix14; spec §5.5 "The provider decision" and
+    "Fallback plan").
+
+    Every hook ticket is evidence, and so is every **Claude** discovery
+    record: Claude is a covered provider, and when a seeded Claude consumer
+    temporarily lacks coverage its native planner is the fallback, where "a
+    change record in that slice is just a ticket" (a ``change`` targets its
+    path, a ``rescan``'s empty path plans a full walk). Dropping those would
+    leave a grown transcript ``caught_up`` until certificate expiry.
+
+    Only a **Codex** discovery record is excluded. Codex is never covered, so
+    an unread Codex record that a #789 build before fix 12 wrote must not
+    read as a ticket for its path (an extra target) or, with its empty path,
+    as ``ambiguous_activity`` (a full walk); Codex plans as it does without
+    the producer. Such records still consume their sequences
+    (`_ledger_slice_decision` reads every record). A record carrying no
+    ``kind`` is a ticket, so every journal an older hook wrote stays
+    evidence."""
+    return [record for record in records
+            if record[0] != "codex" or len(record) < 6 or record[5] is None]
 
 
 def _validate_marker_prefix(marker: pathlib.Path, cutoff: "MarkerCutoff") -> None:
@@ -2138,10 +2869,10 @@ def _validate_marker_prefix(marker: pathlib.Path, cutoff: "MarkerCutoff") -> Non
 def _target_has_cursor_gap(conn, provider: str, source_path: str, *,
                            roots=()) -> bool:
     table = "session_files" if provider == "claude" else "codex_session_files"
-    row = conn.execute(
+    row = next(_counted(table, conn.execute(
         f"SELECT size_bytes, last_byte_offset FROM {table} WHERE path=?",
         (source_path,),
-    ).fetchone()
+    )), None)
     if row is None:
         return False  # a genuinely new file is a valid targeted append
     floor = max(int(row[0] or 0), int(row[1] or 0))
@@ -2349,22 +3080,18 @@ class DashboardIngestFrontier:
             marker.parent.mkdir(parents=True, exist_ok=True)
             lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            marker_fd = os.open(marker, os.O_RDONLY | os.O_CREAT, 0o600)
-            st = os.fstat(marker_fd)
             # Materialize the ledger generation here for the same reason the
             # marker itself is materialized here: the first full walk needs a
             # real zero-sequence boundary to acknowledge. Without one the
             # consumer would acknowledge "no ledger", the first hook ticket
             # would mint a generation, and that first ticket would present as
-            # a replacement rather than as the append it is.
-            ledger = read_ledger_state(self.app_dir)
-            if ledger is None:
-                # A `LedgerState`, not a bare pair. Every other reader of this
-                # value reaches it by attribute, and a 2-tuple standing in for
-                # a 3-field record is exactly the kind of substitution that
-                # works until somebody reads the third field.
-                ledger = LedgerState(_mint_ledger_epoch(), 0)
-                _write_ledger_state(self.app_dir, ledger.epoch, ledger.sequence)
+            # a replacement rather than as the append it is. The sidecar is
+            # minted through the registry's one writer (#789 spec §5.2), and
+            # BEFORE the marker is opened, because minting replaces a journal
+            # that belongs to no epoch.
+            ledger = _materialize_ledger_locked(pathlib.Path(self.app_dir))
+            marker_fd = os.open(marker, os.O_RDONLY | os.O_CREAT, 0o600)
+            st = os.fstat(marker_fd)
         except OSError:
             return _MARKER_CUTOFF_FAILURE
         finally:
@@ -2506,12 +3233,13 @@ class DashboardIngestFrontier:
             self, provider, state, records)
         if reason is not None:
             return FrontierPlan(provider, "full", reason=reason)
+        evidence = _planner_evidence(records)
         reason = _configuration_generation_reason(
-            self, provider, records, guard_paths, configuration_generation)
+            self, provider, evidence, guard_paths, configuration_generation)
         if reason is not None:
             return FrontierPlan(
                 provider, "full", marker_end=marker_end, reason=reason)
-        paths, reason = _ticket_target_paths(provider, records, roots)
+        paths, reason = _ticket_target_paths(provider, evidence, roots)
         if reason is not None:
             return FrontierPlan(
                 provider, "full", marker_end=marker_end, reason=reason)
@@ -2596,7 +3324,7 @@ def _conversation_source_paths(conn, provider: str) -> tuple[str, ...]:
     table = _conversation_source_table(provider)
     return tuple(
         str(row[0])
-        for row in conn.execute(f"SELECT path FROM {table}")
+        for row in _counted(table, conn.execute(f"SELECT path FROM {table}"))
         if row[0] and os.path.isabs(str(row[0]))
     )
 
@@ -2613,14 +3341,43 @@ def _conversation_directory_identity(conn, provider: str, roots):
     }
 
 
-def _conversation_target_risk(conn, provider: str, source_path: str, *,
-                              roots=()) -> str | None:
-    """Classify a ticketed path that cannot use ordinary append ingest."""
+def _conversation_row_has_evidence(conn, provider: str,
+                                   source_path: str) -> bool:
+    """Whether the path's transcript cursor row carries the #789 spec 5.6
+    incarnation evidence its sync resolves a same-size change with (Claude:
+    ``source_ctime_ns``; Codex: the head anchor). A store without the
+    columns has none."""
     table = _conversation_source_table(provider)
-    row = conn.execute(
+    column = "source_ctime_ns" if provider == "claude" else "head_sha256"
+    try:
+        row = next(_counted(table, conn.execute(
+            f"SELECT {column} FROM {table} WHERE path=?", (source_path,))),
+            None)
+    except sqlite3.OperationalError:
+        return False
+    return row is not None and row[0] is not None
+
+
+def _conversation_target_risk(conn, provider: str, source_path: str, *,
+                              roots=(), resolver: bool = False) -> str | None:
+    """Classify a ticketed path that cannot use ordinary append ingest.
+
+    ``resolver`` (a covered plan, #789 fix8 R-REPLACED): a same-size change
+    of a Claude row that carries spec 5.6 evidence is not
+    ``source_replaced``. Its targeted read fails the four-field shortcut and
+    reaches the incarnation resolver, which hashes the whole committed
+    prefix and re-reads only that file when its bytes changed, so it needs
+    no from-zero rebuild of the provider's whole transcript store. A row
+    without evidence keeps today's size rule, so it still escalates, and so
+    does every Codex row (#789 fix9): its two 4 KiB anchors cannot see a
+    same-size rewrite between them, and its targeted reader defers a
+    replacement it does see instead of replaying it."""
+    resolver = resolver and provider == "claude"
+    table = _conversation_source_table(provider)
+    row = next(_counted(table, conn.execute(
         f"SELECT size_bytes,mtime_ns,last_byte_offset FROM {table} WHERE path=?",
         (source_path,),
-    ).fetchone()
+    )), None)
     if row is None:
         return None
     stored_size = int(row[0] or 0)
@@ -2639,7 +3396,9 @@ def _conversation_target_risk(conn, provider: str, source_path: str, *,
         if observed.size < floor:
             return "cursor_gap"
         if (observed.kind == _rc.PLAIN and observed.size == stored_size
-                and observed.mtime_ns != int(row[1] or 0)):
+                and observed.mtime_ns != int(row[1] or 0)
+                and not (resolver and _conversation_row_has_evidence(
+                    conn, provider, source_path))):
             return "source_replaced"
         return None
     try:
@@ -2648,7 +3407,9 @@ def _conversation_target_risk(conn, provider: str, source_path: str, *,
         return "cursor_gap"
     if stat.st_size < floor:
         return "cursor_gap"
-    if stat.st_size == stored_size and stat.st_mtime_ns != int(row[1] or 0):
+    if (stat.st_size == stored_size and stat.st_mtime_ns != int(row[1] or 0)
+            and not (resolver and _conversation_row_has_evidence(
+                conn, provider, source_path))):
         return "source_replaced"
     return None
 
@@ -2724,6 +3485,77 @@ def conversation_census_complete(
     if mode == "targeted":
         return int(getattr(stats, "files_total", 0) or 0) == expected_paths
     return mode == "full"
+
+
+def conversation_residual_paths(stats) -> "frozenset[str] | None":
+    """The per-file residual of one Claude transcript pass (#789 fix8
+    R-BARRIER): every file the pass could not finish now and a later read
+    may, named from the result's own leftover fields (its outstanding and
+    failed reads). Only Claude transcripts acknowledge discovery (#789
+    fix12: Codex is never covered, so its container, barrier and held-read
+    leftovers are not collected for an ack).
+
+    ``None`` when a failed count has no named path behind it: such a
+    residual cannot be carried as outstanding, so the ack stays withheld."""
+    if stats is None:
+        return frozenset()
+    paths = {str(p) for p in (getattr(stats, "outstanding_paths", None)
+                              or ())}
+    failed = {str(p) for p in (getattr(stats, "failed_paths", None) or ())}
+    if getattr(stats, "files_failed", 0) and not failed:
+        return None
+    return frozenset(paths | failed)
+
+
+def conversation_ack_certifiable(mode: str, stats: object, *,
+                                 expected_paths: int = 0) -> bool:
+    """Whether one transcript pass may write its discovery ack (#789 fix8
+    R-BARRIER). Per-file residuals never withhold it: they become the ack's
+    outstanding paths (`conversation_residual_paths`). The pass must have
+    visited its census (`conversation_census_complete`) and met no
+    pass-level deferral: a deferred reason (a pending rebuild, a refused
+    pricing write, insufficient free space, an unavailable barrier, a torn
+    identity read), a maintenance failure, a refused rebuild or prune, prune
+    debt after a full walk, or a torn deferral. Those still withhold the ack,
+    so the next plan retries the pass, exactly as before."""
+    if mode == "caught_up":
+        return True
+    if not conversation_census_complete(mode, stats,
+                                        expected_paths=expected_paths):
+        return False
+    if conversation_pass_refusal(mode, stats) is not None:
+        return False
+    return conversation_residual_paths(stats) is not None
+
+
+#: The closed reasons `conversation_pass_refusal` reports besides a
+#: deferred reason (#789 fix9 R-BARRIER (k)).
+CONVERSATION_REFUSAL_REASONS = frozenset({
+    "maintenance_failed", "rebuild_refused", "prune_refused",
+    "torn_deferral", "prune_debt"})
+
+
+def conversation_pass_refusal(mode: str, stats) -> "str | None":
+    """The pass-level deferral that withholds a transcript pass's ack, as a
+    closed reason (#789 fix9 R-BARRIER (k), spec 5.5): the deferred reason
+    itself (a pending rebuild, a refused pricing write, insufficient free
+    space, an unavailable barrier, a torn identity read), else one of
+    `CONVERSATION_REFUSAL_REASONS`; ``None`` for a pass with none."""
+    if stats is None or mode == "caught_up":
+        return None
+    reason = getattr(stats, "deferred_reason", None)
+    if reason:
+        return str(reason)
+    for flag, value in (
+            ("maintenance_failed", getattr(stats, "maintenance_failed", False)),
+            ("rebuild_refused", getattr(stats, "rebuild_refused", None)),
+            ("prune_refused", getattr(stats, "prune_refused", False)),
+            ("torn_deferral", getattr(stats, "files_deferred_torn", 0)),
+            ("prune_debt", mode == "full"
+             and getattr(stats, "prune_debt_pending", 0))):
+        if value:
+            return flag
+    return None
 
 
 def _codex_publication_backlog(conn) -> "tuple[bool, frozenset[str]]":
@@ -2938,12 +3770,13 @@ class ConversationSyncFrontier:
             self, provider, state, records)
         if reason is not None:
             return FrontierPlan(provider, "full", reason=reason)
+        evidence = _planner_evidence(records)
         reason = _configuration_generation_reason(
-            self, provider, records, guard_paths, configuration_generation)
+            self, provider, evidence, guard_paths, configuration_generation)
         if reason is not None:
             return FrontierPlan(
                 provider, "full", marker_end=marker_end, reason=reason)
-        paths, reason = _ticket_target_paths(provider, records, roots)
+        paths, reason = _ticket_target_paths(provider, evidence, roots)
         if reason is not None:
             return FrontierPlan(
                 provider, "full", marker_end=marker_end, reason=reason)
@@ -2999,3 +3832,963 @@ class ConversationSyncFrontier:
             conn, plan.provider, roots)
         state.guard_identity = _guard_identity(guard_paths)
         _admit_frontier_state(self, plan.provider, state)
+
+
+# ── #789/#863 T3: durable acknowledgements and covered planning (spec §5.5) ──
+
+DISCOVERY_CONSUMER_ID_KEY = "discovery_consumer_id"
+DISCOVERY_PUBLICATION_SEQ_KEY = "discovery_publication_seq"
+#: An ack's outstanding set holds at most this many paths; a larger set is
+#: stored as ``"full"``, which makes the next plan full (spec §5.5).
+DISCOVERY_OUTSTANDING_CAP = 1024
+DISCOVERY_OUTSTANDING_FULL = "full"
+#: An ack's polled set (#789 fix4 R-ALIAS) holds at most this many symlinked
+#: sources; a full walk finding more lists the provider incomplete
+#: (``too_many_aliases``) and the fallback planner runs.
+DISCOVERY_POLLED_CAP = 2000
+#: A polled entry whose read did not reach its bytes: it never equals an
+#: observed stat, so the next plan targets it.
+DISCOVERY_POLLED_UNREAD = "unread"
+#: A long-lived process retries an uncertifiable covered targeted result for
+#: this long before its next plan is full (``targeted_uncertified``).
+DISCOVERY_TARGETED_UNCERTIFIED_SECONDS = 120.0
+#: An ack's residual paths (a subset of its outstanding set: files no read
+#: can finish now, #789 fix8 R-BARRIER) are targeted by a covered plan only
+#: when a slice record names them, or at most this often (the producer's
+#: upkeep cadence), never on every plan.
+DISCOVERY_RESIDUAL_RETARGET_SECONDS = 60.0
+
+
+def _discovery_clock() -> float:
+    """The residual retarget cadence's clock (a test seam)."""
+    return time.monotonic()
+#: The store each frontier acknowledges in (D3), named in consumer entries.
+_DISCOVERY_STORE_OF = {"accounting": "cache", "conversation": "conversations"}
+
+
+def discovery_population_key(provider: str) -> str:
+    if provider not in _PROVIDERS:
+        raise ValueError("unknown provider")
+    return f"discovery_population_{provider}"
+
+
+def discovery_ack_key(provider: str) -> str:
+    if provider not in _PROVIDERS:
+        raise ValueError("unknown provider")
+    return f"discovery_ack_{provider}"
+
+
+class DurableAck(NamedTuple):
+    """One consumer's durable position for one provider (spec §5.5)."""
+
+    epoch: str
+    sequence: int
+    population: str
+    store: "tuple[int, int]"
+    schema: "tuple[int, int]"
+    roots: str
+    outstanding: "frozenset[str] | str"
+    at: str
+    #: The polled set (#789 fix4 R-ALIAS): sorted ``(path, observed)``
+    #: pairs, ``observed`` the alias target's ``(size, mtime_ns, ino)``
+    #: before its last read, ``None`` when it resolved to no regular file,
+    #: or `DISCOVERY_POLLED_UNREAD`.
+    polled: tuple = ()
+    #: The outstanding paths that are per-file residuals (#789 fix8
+    #: R-BARRIER), retargeted on a record or every
+    #: `DISCOVERY_RESIDUAL_RETARGET_SECONDS`.
+    residual: "frozenset[str]" = frozenset()
+
+
+def polled_paths(ack) -> dict:
+    """``{path: observed}`` of an ack's polled set (empty without an ack)."""
+    return dict(getattr(ack, "polled", ()) or ())
+
+
+def _polled_pairs(polled) -> tuple:
+    return tuple(sorted((str(p), v) for p, v in dict(polled or {}).items()))
+
+
+def _polled_json(polled) -> dict:
+    out = {}
+    for path, value in _polled_pairs(polled):
+        out[path] = (value if value is None or value == DISCOVERY_POLLED_UNREAD
+                     else [int(v) for v in value])
+    return out
+
+
+def _polled_from_json(raw) -> tuple:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("polled")
+    out = {}
+    for path, value in raw.items():
+        if value is None or value == DISCOVERY_POLLED_UNREAD:
+            out[str(path)] = value
+        else:
+            size, mtime_ns, ino = value
+            out[str(path)] = (int(size), int(mtime_ns), int(ino))
+    return _polled_pairs(out)
+
+
+def _meta_value(conn, key: str) -> "str | None":
+    row = conn.execute(
+        "SELECT value FROM main.cache_meta WHERE key=?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _meta_put(conn, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO main.cache_meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def rotate_population(conn, provider: str) -> str:
+    """Rotate ``discovery_population_<provider>`` inside the caller's reset
+    transaction (spec §5.5 "Invalidation"); returns the new token, or ``""``
+    when the store never registered a population (nothing to invalidate).
+
+    A token exists from the first plan that could acknowledge
+    (`ensure_population`), so a reset after it always rotates, and a reset
+    before it is already behind the position that plan captures. Writing no
+    token on a store that never registered keeps resets on a CLI-only
+    install byte-identical to today."""
+    token = secrets.token_hex(16)
+    try:
+        cursor = conn.execute(
+            "UPDATE main.cache_meta SET value=? WHERE key=?",
+            (token, discovery_population_key(provider)))
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return ""      # a store older than cache_meta never registered
+        raise
+    return token if cursor.rowcount else ""
+
+
+def ensure_population(conn, provider: str) -> str:
+    """The provider's population token, minted (and committed) when absent.
+
+    Called at plan start, before the position an acknowledgement will carry
+    is captured, so any later reset rotates a token that already exists."""
+    key = discovery_population_key(provider)
+    value = _meta_value(conn, key)
+    if value:
+        return value
+    if conn.in_transaction:
+        raise sqlite3.OperationalError("ensure_population inside a transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO main.cache_meta(key, value) VALUES(?, ?)",
+            (key, secrets.token_hex(16)))
+        value = _meta_value(conn, key)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return str(value)
+
+
+def _volume_uuid_of(path: str) -> "str | None":
+    try:
+        import _lib_fsevents as _fse
+        return _fse.root_binding(path).volume_uuid
+    except Exception:
+        return None
+
+
+def roots_digest(specs, provider: str) -> str:
+    """The digest of ``provider``'s ordered root realpaths, roles and device
+    UUIDs (spec §5.5, an ack's ``roots``)."""
+    import hashlib
+    entries = [[spec.role, os.path.realpath(os.fspath(spec.path)),
+                _volume_uuid_of(spec.path)]
+               for spec in specs if spec.provider == provider]
+    payload = json.dumps(entries, separators=(",", ":"), sort_keys=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _outstanding_value(outstanding) -> "frozenset[str] | str":
+    if outstanding == DISCOVERY_OUTSTANDING_FULL:
+        return DISCOVERY_OUTSTANDING_FULL
+    paths = frozenset(str(p) for p in (outstanding or ()))
+    if len(paths) > DISCOVERY_OUTSTANDING_CAP:
+        return DISCOVERY_OUTSTANDING_FULL
+    return paths
+
+
+def read_durable_ack(conn, provider: str) -> "DurableAck | None":
+    """The store's ack for ``provider``, or ``None`` when absent or not a
+    well-formed ack (which then reads as no baseline)."""
+    try:
+        raw = _meta_value(conn, discovery_ack_key(provider))
+    except sqlite3.Error:
+        return None
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+        store = value["store"]
+        schema = value["schema"]
+        outstanding = value["outstanding"]
+        ack = DurableAck(
+            epoch=str(value["epoch"]), sequence=int(value["sequence"]),
+            population=str(value["population"]),
+            store=(int(store[0]), int(store[1])),
+            schema=(int(schema[0]), int(schema[1])),
+            roots=str(value["roots"]),
+            outstanding=(DISCOVERY_OUTSTANDING_FULL
+                         if outstanding == DISCOVERY_OUTSTANDING_FULL
+                         else frozenset(str(p) for p in outstanding)),
+            at=str(value["at"]),
+            polled=_polled_from_json(value.get("polled")),
+            residual=frozenset(str(p) for p in (value.get("residual") or ())))
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+    if not ack.epoch or ack.sequence < 0:
+        return None
+    return ack
+
+
+def _consumer_id(conn) -> str:
+    value = _meta_value(conn, DISCOVERY_CONSUMER_ID_KEY)
+    if value:
+        return value
+    value = secrets.token_hex(16)
+    _meta_put(conn, DISCOVERY_CONSUMER_ID_KEY, value)
+    return value
+
+
+def _consumer_entry(ack: DurableAck, store: str, pub: int) -> dict:
+    return {"store": store, "epoch": ack.epoch, "sequence": ack.sequence,
+            "population": ack.population, "pub": pub, "at": ack.at}
+
+
+#: An unchanged acknowledgement is rewritten at most this often, so its
+#: published consumer entry stays inside the 30-day rotation deferral
+#: (#789 CR3).
+DISCOVERY_ACK_REFRESH_SECONDS = 24 * 3600
+
+
+def _ack_unchanged(conn, provider: str, *, app_dir, epoch: str,
+                   sequence: int, population: str, store, roots: str,
+                   outstanding, orphans, polled=(),
+                   residual=frozenset()) -> bool:
+    """Whether the stored ack already says exactly what a new one would:
+    the same position, outstanding set, population, store, schema and
+    roots, the same sidecar epoch, every orphan candidate already noted,
+    and written less than `DISCOVERY_ACK_REFRESH_SECONDS` ago. An idle
+    covered ``caught_up`` plan then writes nothing: no transaction, no
+    ``pub`` bump and no discovery-file rewrite (#789 CR3)."""
+    try:
+        stored = read_durable_ack(conn, provider)
+        if stored is None:
+            return False
+        if (stored.epoch, stored.sequence, stored.population, stored.store,
+                stored.roots) != (epoch, sequence, population,
+                                  tuple(store), roots):
+            return False
+        if stored.outstanding != outstanding:
+            return False
+        if stored.residual != _residual_value(residual, outstanding):
+            return False
+        if stored.polled != _polled_pairs(polled):
+            return False
+        if stored.schema != _schema_identity(conn):
+            return False
+        if (_meta_value(conn, discovery_population_key(provider))
+                != population or _database_identity(conn) != tuple(store)):
+            return False
+        at = _parse_at(stored.at)
+        if at is None or time.time() - at >= DISCOVERY_ACK_REFRESH_SECONDS:
+            return False
+        ledger = read_ledger_state(app_dir)
+        if ledger is None or ledger.epoch != epoch:
+            return False
+        for path in orphans or ():
+            if conn.execute(
+                    "SELECT 1 FROM main.discovery_orphan_candidates "
+                    "WHERE path=?", (str(path),)).fetchone() is None:
+                return False
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _residual_value(residual, outstanding) -> "frozenset[str]":
+    """The residual an ack records: its paths still outstanding (none when
+    the outstanding set is ``"full"``)."""
+    if isinstance(outstanding, str):
+        return frozenset()
+    return frozenset(str(p) for p in (residual or ())) & frozenset(
+        str(p) for p in outstanding)
+
+
+def write_durable_ack(conn, provider: str, *, app_dir, cutoff,
+                      captured_population: str, captured_store,
+                      roots: str, outstanding, full_walk: bool,
+                      store: str = "cache", orphans=(), polled=(),
+                      residual=frozenset(), planned=None,
+                      resolved=frozenset()) -> bool:
+    """Write one acknowledgement in its own ``BEGIN IMMEDIATE`` (spec §5.5).
+
+    Inside it: the population token and store identity must still equal the
+    values captured at plan start (a delayed writer never restores a
+    position a reset invalidated); a covered ack never lowers the stored
+    position in the same epoch; a full walk's ack requires the sidecar's
+    epoch to equal its cutoff's and no stored ack higher in that epoch. The
+    transaction increments ``discovery_publication_seq`` and inserts the
+    accounting consumer's orphan candidates. After the commit the entry is
+    published through `write_registry`; a failed publication is repaired by
+    the next plan's republication. Returns whether the ack was written.
+
+    ``planned`` (a covered completion, #789 fix9 R-BARRIER (e)) is the
+    ``(outstanding, residual)`` of the ack its plan read. Every path the
+    stored ack holds beyond it was recorded by another process meanwhile, at
+    this sequence or below; unless this completion read it (``resolved``)
+    it stays outstanding, and residual where it was, so a delayed writer
+    never drops another process's unfinished work. Accounting and
+    transcript acks share this path."""
+    app_dir = pathlib.Path(app_dir)
+    epoch, sequence = str(cutoff[0]), int(cutoff[1])
+    if conn.in_transaction:
+        return False
+    if _ack_unchanged(conn, provider, app_dir=app_dir, epoch=epoch,
+                      sequence=sequence, population=captured_population,
+                      store=captured_store, roots=roots,
+                      outstanding=_outstanding_value(outstanding),
+                      orphans=orphans, polled=polled, residual=residual):
+        return True
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if (_meta_value(conn, discovery_population_key(provider))
+                != captured_population
+                or _database_identity(conn) != tuple(captured_store)):
+            conn.rollback()
+            return False
+        stored = read_durable_ack(conn, provider)
+        ledger = read_ledger_state(app_dir)
+        if full_walk and (ledger is None or ledger.epoch != epoch):
+            conn.rollback()
+            return False
+        if (stored is not None and stored.epoch == epoch
+                and stored.sequence > sequence):
+            conn.rollback()
+            return False
+        if not full_walk and (ledger is None or ledger.epoch != epoch):
+            conn.rollback()
+            return False
+        value = _outstanding_value(outstanding)
+        if (planned is not None and stored is not None
+                and stored.epoch == epoch
+                and value != DISCOVERY_OUTSTANDING_FULL):
+            before = (frozenset() if isinstance(planned[0], str)
+                      else frozenset(planned[0]))
+            if isinstance(stored.outstanding, str):
+                if planned[0] != stored.outstanding:
+                    value = DISCOVERY_OUTSTANDING_FULL
+            else:
+                introduced = (stored.outstanding - before
+                              - frozenset(str(p) for p in resolved))
+                if introduced:
+                    value = _outstanding_value(value | introduced)
+                    residual = frozenset(residual) | (
+                        (stored.residual - frozenset(planned[1]))
+                        & introduced)
+        import datetime as _dt
+        at = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ack = DurableAck(epoch, sequence, captured_population,
+                         tuple(captured_store), _schema_identity(conn), roots,
+                         value, at, _polled_pairs(polled),
+                         _residual_value(residual, value))
+        body = {
+            "epoch": ack.epoch, "sequence": ack.sequence,
+            "population": ack.population, "store": list(ack.store),
+            "schema": list(ack.schema), "roots": ack.roots,
+            "outstanding": (value if value == DISCOVERY_OUTSTANDING_FULL
+                            else sorted(value)),
+            "at": ack.at}
+        if ack.polled:
+            # Only an install with symlinked sources carries the key.
+            body["polled"] = _polled_json(ack.polled)
+        if ack.residual:
+            # Only an ack with per-file residuals carries the key (fix8).
+            body["residual"] = sorted(ack.residual)
+        _meta_put(conn, discovery_ack_key(provider), json.dumps(
+            body, separators=(",", ":"), sort_keys=True))
+        cid = _consumer_id(conn)
+        pub = int(_meta_value(conn, DISCOVERY_PUBLICATION_SEQ_KEY) or 0) + 1
+        _meta_put(conn, DISCOVERY_PUBLICATION_SEQ_KEY, str(pub))
+        if orphans:
+            conn.executemany(
+                "INSERT OR IGNORE INTO main.discovery_orphan_candidates"
+                "(path, noted_at) VALUES(?, ?)",
+                [(str(p), at) for p in sorted(orphans)])
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    try:
+        write_registry(app_dir, consumer=(f"{cid}:{provider}",
+                                          _consumer_entry(ack, store, pub)))
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def republish_ack(conn, provider: str, *, app_dir, store: str) -> bool:
+    """Republish the store's entry when the published one is missing, has a
+    lower ``pub`` or belongs to another epoch (spec §5.5 "Commit"). Returns
+    whether a publication was attempted."""
+    ack = read_durable_ack(conn, provider)
+    if ack is None:
+        return False
+    try:
+        cid = _meta_value(conn, DISCOVERY_CONSUMER_ID_KEY)
+        pub = int(_meta_value(conn, DISCOVERY_PUBLICATION_SEQ_KEY) or 0)
+    except (sqlite3.Error, ValueError):
+        return False
+    if not cid or pub <= 0:
+        return False
+    app_dir = pathlib.Path(app_dir)
+    ledger = read_ledger_state(app_dir)
+    entry = read_discovery_state(app_dir, ledger).consumers.get(
+        f"{cid}:{provider}")
+    if (isinstance(entry, dict) and isinstance(entry.get("pub"), int)
+            and entry["pub"] >= pub and entry.get("epoch") in (
+                ack.epoch, None if ledger is None else ledger.epoch)):
+        return False
+    try:
+        write_registry(app_dir, consumer=(f"{cid}:{provider}",
+                                          _consumer_entry(ack, store, pub)))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class DiscoveryContext:
+    """What a plan's completion acknowledges with (spec §5.5), captured at
+    plan start: the position (``cutoff``: the slice end for a covered plan,
+    the pre-walk journal tail for a full one), the population token and
+    store identity the ack transaction re-checks, the roots digest, the
+    previous outstanding set and the targets, and the orphan candidates the
+    plan found."""
+
+    covered: bool
+    cutoff: "tuple[str, int] | None"
+    population: str
+    store: "tuple[int, int]"
+    roots: str
+    outstanding: "frozenset[str]"
+    orphans: "frozenset[str]" = frozenset()
+    generation: "int | None" = None
+    #: The polled set this plan observed (`DurableAck.polled` pairs), which
+    #: a covered ack records (#789 fix4 R-ALIAS).
+    polled: tuple = ()
+    #: The previous outstanding paths that are per-file residuals, in the
+    #: plan's spelling (#789 fix8 R-BARRIER).
+    residual: "frozenset[str]" = frozenset()
+    #: ``(outstanding, residual)`` of the stored ack a covered plan
+    #: descended from, as stored, so its completion keeps what another
+    #: process recorded since (#789 fix9 R-BARRIER (e)).
+    planned: "tuple | None" = None
+
+
+def _respell(path: str, spellings) -> str:
+    """``path`` with a canonical (realpath) root prefix replaced by the
+    walk's spelling of that root, component-wise; unchanged otherwise."""
+    for canonical, spelled in spellings:
+        prefix = canonical.rstrip(os.sep) + os.sep
+        if path.startswith(prefix) and canonical != spelled:
+            return spelled.rstrip(os.sep) + os.sep + path[len(prefix):]
+    return path
+
+
+def _qualifies(provider: str, path: str, specs, spellings) -> bool:
+    """The shared source predicate over the provider's roots, as spelled by
+    the producer (realpaths) or by the walk."""
+    canonical = path
+    for spelled_root, real_root in ((s, c) for c, s in spellings):
+        prefix = spelled_root.rstrip(os.sep) + os.sep
+        if path.startswith(prefix):
+            canonical = real_root.rstrip(os.sep) + os.sep + path[len(prefix):]
+            break
+    try:
+        import _lib_source_predicate as _sp
+    except ImportError:  # pragma: no cover - shipped together
+        return False
+    return any(spec.provider == provider
+               and (_sp.source_qualifies(spec, canonical)
+                    or _sp.source_qualifies(spec, path))
+               for spec in specs)
+
+
+def _codex_exists_anywhere(logical: str, roots) -> bool:
+    try:
+        selected = _rc.select_container(
+            pathlib.Path(logical),
+            archive_dir=_archive_dir_for(pathlib.Path(logical), roots))
+    except OSError:
+        return False
+    if selected is not None:
+        return True
+    archive = _archive_dir_for(pathlib.Path(logical), roots)
+    for _kind, _location, candidate in _rc.container_candidates(
+            pathlib.Path(logical), archive_dir=archive):
+        if os.path.lexists(candidate):
+            return True
+    return False
+
+
+def live_coverage(app_dir, specs, *, wall=time.time):
+    """A holder's or observer's coverage from the discovery file (spec
+    §5.4): ``live``, a heartbeat within 120 s, every caller root recorded
+    with the same path, role and device UUID, and the provider not listed
+    incomplete. A root on a volume with no FSEvents history is never covered
+    (``no_history``). Returns a `Coverage` whose ``generation`` the caller
+    re-checks after planning. A provider coverage never proves (Codex,
+    #789 fix12) is reported ``incomplete:held_open_writers``."""
+    import _lib_discovery_producer as dp
+    import _lib_fsevents as _fse
+    providers = sorted({spec.provider for spec in specs})
+    if not _fse.available():
+        return dp.Coverage(frozenset(), {}, {p: "mechanism_unavailable"
+                                             for p in providers}, None)
+    held = {p: HELD_OPEN_REASON for p in providers if not discovery_covers(p)}
+    specs = [spec for spec in specs if discovery_covers(spec.provider)]
+    providers = [p for p in providers if discovery_covers(p)]
+    coverage = dp._read_coverage(app_dir)
+    generation = coverage.get("generation")
+    beat = dp._parse_iso(coverage.get("heartbeat_at"))
+    if (coverage.get("state") != "live" or beat is None
+            or wall() - beat > dp.HEARTBEAT_FRESH_S):
+        return dp.Coverage(frozenset(), {}, {**held, **{
+            p: "holder_stale" for p in providers}}, generation)
+    reasons: "dict[str, str]" = dict(held)
+    for entry in _incomplete_entries(coverage.get("incomplete")):
+        reasons.setdefault(entry["provider"], f"incomplete:{entry['reason']}")
+    recorded = dp._recorded_roots(coverage)
+    for spec in specs:
+        try:
+            binding = _fse.root_binding(spec.path)
+        except OSError:
+            reasons.setdefault(spec.provider, "uncovered_root")
+            continue
+        if binding.history_uuid is None:
+            # A volume with no FSEvents history is never covered (#789
+            # P-NH), whatever an older holder recorded for it.
+            reasons.setdefault(spec.provider, "no_history")
+            continue
+        entry = recorded.get(dp.root_key(spec))
+        if entry is None:
+            reasons.setdefault(spec.provider, "uncovered_root")
+            continue
+        if entry.get("device_uuid") != binding.history_uuid:
+            reasons.setdefault(spec.provider, "uncovered_root")
+    return dp.Coverage(frozenset(p for p in providers if p not in reasons),
+                       {}, reasons, generation)
+
+
+def coverage_proven(owner, provider: str, conn, *, coverage, ack,
+                    specs) -> "tuple[bool, str]":
+    """Conditions (a)–(e) of spec §5.5 for one plan. The reason names the
+    first failed condition; ``unseeded`` (and the ledger reasons) mean a
+    baseline exists but no longer describes the store, which plans full."""
+    try:
+        import _lib_fsevents as _fse
+        available = _fse.available()
+    except Exception:
+        available = False
+    if not available:
+        return False, "mechanism_unavailable"
+    if not discovery_covers(provider):
+        return False, HELD_OPEN_REASON
+    if coverage is None or provider not in coverage.proven:
+        reason = ("uncovered_root" if coverage is None else
+                  coverage.unproven_reasons.get(provider, "uncovered_root"))
+        return False, reason
+    if ack is None:
+        return False, "no_baseline"
+    app_dir = pathlib.Path(owner.app_dir)
+    try:
+        if (_meta_value(conn, discovery_population_key(provider))
+                != ack.population
+                or _database_identity(conn) != ack.store
+                or _schema_identity(conn) != ack.schema
+                or roots_digest(specs, provider) != ack.roots):
+            return False, "unseeded"
+    except (OSError, sqlite3.Error):
+        return False, "unseeded"
+    ledger = read_ledger_state(app_dir)
+    if ledger is None:
+        return False, "ledger_epoch_changed"
+    position = (ack.epoch, ack.sequence)
+    discovery = read_discovery_state(app_dir, ledger)
+    if discovery.previous is not None and position == discovery.previous:
+        position = (ledger.epoch, 0)
+    if position[0] != ledger.epoch:
+        return False, "ledger_epoch_changed"
+    if position[1] > ledger.sequence:
+        return False, "ledger_cursor_beyond_tail"
+    if owner.CONSUMER == "accounting":
+        if _pending_identity(conn):
+            return False, "maintenance_pending"
+        if not _provider_complete(conn, provider):
+            return False, "incomplete_store"
+    elif _conversation_pending_identity(conn):
+        return False, "maintenance_pending"
+    if ack.outstanding == DISCOVERY_OUTSTANDING_FULL:
+        return False, "outstanding_full"
+    status = check_journal(app_dir, ledger).status
+    if status == "tail_missing":
+        return False, "ledger_tail_missing"
+    if status == "damaged":
+        return False, "ledger_damaged"
+    return True, ""
+
+
+#: Reasons of `coverage_proven` that plan full rather than fall back: the
+#: baseline exists but no longer describes the store or the journal.
+_BASELINE_LOST = frozenset({
+    "unseeded", "ledger_epoch_changed", "ledger_cursor_beyond_tail",
+    "ledger_tail_missing", "ledger_damaged", "outstanding_full"})
+
+
+def _escalation(owner) -> dict:
+    state = getattr(owner, "_discovery_escalation", None)
+    if state is None:
+        state = {}
+        owner._discovery_escalation = state
+    return state
+
+
+def _residual_attempts(owner) -> dict:
+    """Per provider, the `_discovery_clock` time this process last read every
+    residual path (a full walk, or a covered plan that retargeted them)."""
+    state = getattr(owner, "_discovery_residual_at", None)
+    if state is None:
+        state = {}
+        owner._discovery_residual_at = state
+    return state
+
+
+def _residual_due(owner, provider: str) -> bool:
+    last = _residual_attempts(owner).get(provider)
+    return (last is None or _discovery_clock() - last
+            >= DISCOVERY_RESIDUAL_RETARGET_SECONDS)
+
+
+def _is_link(path: str) -> bool:
+    try:
+        return os.path.islink(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _sp_alias_target_stat(provider: str, path: str):
+    import _lib_source_predicate as _sp
+    return _sp.alias_target_stat(provider, path)
+
+
+def _poll_aliases(provider: str, polled: dict, candidates: list) -> dict:
+    """Stat each polled alias's target (one counted source stat each,
+    #789 fix4 R-ALIAS) and return what this plan observed. A changed target
+    joins ``candidates`` (origin ``polled``); so does an alias that is gone
+    (it becomes an orphan candidate, as its removal record would). An entry
+    that is no longer a symlink leaves the set: its writes are root events
+    now. Claude's only (#789 fix12): a Codex alias is canonical Codex
+    discovery's, and Codex never plans covered."""
+    observed: dict = {}
+    for path, recorded in polled.items():
+        if not _is_link(path):
+            if not os.path.lexists(path):
+                candidates.append((path, "polled"))
+            continue
+        now = _sp_alias_target_stat(provider, path)
+        observed[path] = now
+        if now != recorded:
+            candidates.append((path, "polled"))
+    return observed
+
+
+def plan_covered(owner, provider: str, conn, *, coverage, ack, roots=(),
+                 specs=(), spellings=()) -> FrontierPlan:
+    """The covered slice table of spec §5.5, for an ack `coverage_proven`
+    accepted (a Claude ack: Codex is never covered, #789 fix12). Full on a
+    rescan; otherwise targeted over the qualified union of the slice's
+    change and ticket paths, ``coverage.extra_targets``, the ack's
+    outstanding paths and the polled aliases whose target changed, with
+    removed paths dropped before the validators (orphan candidates);
+    ``caught_up`` when the union is empty."""
+    app_dir = pathlib.Path(owner.app_dir)
+    result = read_slice(app_dir, (ack.epoch, ack.sequence))
+    store = (ack.store[0], ack.store[1])
+    base = DiscoveryContext(True, None, ack.population, store, ack.roots,
+                            frozenset() if isinstance(ack.outstanding, str)
+                            else ack.outstanding,
+                            generation=getattr(coverage, "generation", None),
+                            planned=(ack.outstanding,
+                                     frozenset(ack.residual)))
+    if result.reason is not None:
+        return FrontierPlan(provider, "full", reason=result.reason,
+                            discovery=base)
+    tail = result.ack[1] if not result.records else int(
+        result.records[-1].get("seq", result.ack[1]))
+    cutoff = (result.ack[0], tail)
+    escalation = _escalation(owner).get(provider) or {}
+    forced = escalation.get("force")
+    if forced:
+        return FrontierPlan(provider, "full", reason=forced,
+                            ledger_epoch=cutoff[0], ledger_sequence=tail,
+                            discovery=replace(base, cutoff=cutoff))
+    #: #789 fix8 R-BARRIER: the outstanding paths that are per-file
+    #: residuals join the targets only when this plan is due to retry them
+    #: (a record naming one targets it through the record).
+    residual = (frozenset() if isinstance(ack.outstanding, str)
+                else frozenset(ack.residual) & ack.outstanding)
+    retarget = bool(residual) and _residual_due(owner, provider)
+    if retarget:
+        _residual_attempts(owner)[provider] = _discovery_clock()
+    #: ``(path, origin)``: a slice record, a catch-up or hook target, an
+    #: outstanding path, or a polled alias whose target changed.
+    candidates: "list[tuple[str, str]]" = []
+    for record in result.records:
+        if record.get("provider") != provider:
+            continue
+        if record.get("kind") == "rescan":
+            return FrontierPlan(
+                provider, "full",
+                reason=f"discovery_rescan:{record.get('reason') or 'other'}",
+                ledger_epoch=cutoff[0], ledger_sequence=tail,
+                discovery=replace(base, cutoff=cutoff))
+        path = record.get("path")
+        if isinstance(path, str) and path:
+            candidates.append((path, "record"))
+    candidates.extend(
+        (path, "extra") for path in (getattr(coverage, "extra_targets", None)
+                                     or {}).get(provider, ()))
+    candidates.extend((path, "outstanding") for path in base.outstanding
+                      if retarget or path not in residual)
+    observed = _poll_aliases(provider, polled_paths(ack), candidates)
+    targets: "set[str]" = set()
+    orphans: "set[str]" = set()
+    for raw, _origin in candidates:
+        if not os.path.isabs(raw) or not _qualifies(provider, raw, specs,
+                                                    spellings):
+            continue
+        path = _respell(raw, spellings)
+        if _is_link(path) and path not in observed:
+            # An alias a record or an outstanding path names joins the
+            # polled set with its target as observed now, before the read.
+            target = _sp_alias_target_stat(provider, path)
+            if target is not None:
+                observed[path] = target
+        if not os.path.lexists(path):
+            orphans.add(path)
+            continue
+        targets.add(path)
+    # The previous outstanding set in the spelling the plan targets, so a
+    # completed target clears it, and without the paths that no longer
+    # exist (a removed path is handed to the orphan candidates instead and
+    # can never be read again): either would otherwise stay outstanding
+    # forever (#789 CR10).
+    previous: "set[str]" = set()
+    previous_residual: "set[str]" = set()
+    for raw in base.outstanding:
+        spelled = raw
+        if os.path.isabs(raw) and _qualifies(provider, raw, specs, spellings):
+            spelled = _respell(raw, spellings)
+        previous.add(spelled)
+        if raw in residual:
+            previous_residual.add(spelled)
+    context = replace(base, cutoff=cutoff, orphans=frozenset(orphans),
+                      outstanding=frozenset(previous - orphans),
+                      polled=_polled_pairs(observed),
+                      residual=frozenset(previous_residual - orphans))
+    if owner.CONSUMER == "accounting":
+        if any(_target_has_cursor_gap(conn, provider, path, roots=roots)
+               for path in targets):
+            return FrontierPlan(provider, "full", reason="cursor_gap",
+                                ledger_epoch=cutoff[0], ledger_sequence=tail,
+                                discovery=context)
+    else:
+        risks = {_conversation_target_risk(conn, provider, path, roots=roots,
+                                           resolver=True)
+                 for path in targets}
+        for reason in ("source_replaced", "cursor_gap"):
+            if reason in risks:
+                return FrontierPlan(provider, "full", reason=reason,
+                                    ledger_epoch=cutoff[0],
+                                    ledger_sequence=tail, discovery=context)
+    if not targets:
+        return FrontierPlan(provider, "caught_up", ledger_epoch=cutoff[0],
+                            ledger_sequence=tail, discovery=context)
+    return FrontierPlan(provider, "targeted", paths=frozenset(targets),
+                        ledger_epoch=cutoff[0], ledger_sequence=tail,
+                        discovery=context)
+
+
+def plan_discovery(owner, provider: str, conn, *, coverage, specs, roots=(),
+                   spellings=(), fallback=None, recheck_generation=None):
+    """One plan for a discovery consumer (spec §5.5): covered when
+    `coverage_proven` holds, ``full`` (``unseeded`` or a ledger reason) when
+    a baseline exists but no longer describes the store, otherwise the
+    fallback plan ``fallback()`` returns, with the §5.2 consistency check
+    and the ack's outstanding paths applied. Every plan carries the
+    `DiscoveryContext` its completion acknowledges with (the population
+    token is minted here when absent, before any position is captured).
+
+    A provider coverage never proves (Codex, #789 fix12) gets the fallback
+    plan unchanged: no population token, no discovery context, and no stored
+    discovery ack (an older binary's) merged into it. Its callers do not
+    reach this adapter (`_cctally_cache._discovery_engaged` is False for
+    it), so this is only the adapter's own guarantee."""
+    if not discovery_covers(provider):
+        return (fallback() if fallback is not None
+                else FrontierPlan(provider, "full", reason="unseeded"))
+    app_dir = pathlib.Path(owner.app_dir)
+    store_name = _DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache")
+    population = ensure_population(conn, provider)
+    republish_ack(conn, provider, app_dir=app_dir, store=store_name)
+    ack = read_durable_ack(conn, provider)
+    proven, reason = coverage_proven(owner, provider, conn,
+                                     coverage=coverage, ack=ack, specs=specs)
+    hold = _debt_hold_plan(owner, provider, conn)
+    if hold is not None and owner.CONSUMER == "accounting":
+        return hold
+    try:
+        store = _database_identity(conn)
+    except OSError:
+        store = (0, 0)
+    digest = roots_digest(specs, provider)
+    if proven:
+        plan = plan_covered(owner, provider, conn, coverage=coverage, ack=ack,
+                            roots=roots, specs=specs, spellings=spellings)
+        if recheck_generation is not None and (
+                recheck_generation() != getattr(coverage, "generation", None)):
+            proven, reason = False, "generation_changed"
+        else:
+            return plan
+    full_context = DiscoveryContext(False, None, population, store, digest,
+                                    frozenset())
+    if reason in _BASELINE_LOST:
+        return FrontierPlan(provider, "full", reason=reason,
+                            discovery=full_context)
+    plan = (fallback() if fallback is not None
+            else FrontierPlan(provider, "full", reason="unseeded"))
+    ledger = read_ledger_state(app_dir)
+    if ledger is not None and plan.mode != "full":
+        status = check_journal(app_dir, ledger).status
+        if status in ("tail_missing", "damaged"):
+            plan = FrontierPlan(provider, "full", reason=(
+                "ledger_tail_missing" if status == "tail_missing"
+                else "ledger_damaged"))
+    previous = frozenset()
+    if ack is not None and ack.population == population:
+        if ack.outstanding == DISCOVERY_OUTSTANDING_FULL:
+            plan = FrontierPlan(provider, "full", reason="outstanding_full")
+        else:
+            previous = ack.outstanding
+            present = frozenset(p for p in previous if os.path.lexists(p))
+            if plan.mode in ("targeted", "caught_up") and present:
+                plan = replace(plan, mode="targeted",
+                               paths=plan.paths | present)
+    return replace(plan, discovery=replace(full_context, outstanding=previous))
+
+
+def _polled_after(polled, outstanding, residual=frozenset()) -> dict:
+    """The polled set an ack records: an alias whose read stopped short is
+    `DISCOVERY_POLLED_UNREAD`, so the next plan targets it again. A residual
+    alias (#789 fix9 R-BARRIER (h)) keeps its observed target instead: the
+    residual cadence retargets it, and only a changed target joins a plan
+    sooner."""
+    out = dict(polled or {})
+    pending = frozenset() if isinstance(outstanding, str) else outstanding
+    for path in pending:
+        if path in out and path not in residual:
+            out[path] = DISCOVERY_POLLED_UNREAD
+    return out
+
+
+def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
+                       complete: bool, outstanding_paths=frozenset(),
+                       orphans=(), truncated: bool = False,
+                       clock=time.monotonic, polled=None,
+                       residual_paths=frozenset()) -> bool:
+    """Completion before acknowledgement (spec §5.5) for one plan's result.
+
+    A certified covered targeted or caught-up result acknowledges the slice
+    end with the outstanding set the result leaves; a certified complete
+    full walk acknowledges the cutoff captured before it (``plan.discovery
+    .cutoff``, set by the caller from `capture_cutoff`). An uncertifiable
+    covered targeted result arms the escalation: a shrink forces the next
+    plan full at once (``source_truncated``), anything else after 120 s
+    (``targeted_uncertified``). Codex is never covered (#789 fix12), so no
+    completion of a Codex plan writes an ack or arms an escalation.
+    Returns whether an ack was written. A covered ack keeps the outstanding
+    paths another process recorded after this plan read the stored ack
+    (`write_durable_ack` ``planned``).
+
+    The ack records the polled set (#789 fix4 R-ALIAS): a covered plan's
+    observed set, or ``polled`` (a full walk's ``WalkReport.aliases``). A
+    covered set grown past `DISCOVERY_POLLED_CAP` stores the outstanding
+    set as ``full``, so the next plan walks and lists the provider
+    incomplete.
+
+    ``residual_paths`` (#789 fix8 R-BARRIER) are the result's per-file
+    residuals: they join the outstanding set and are recorded as the ack's
+    residual, which a covered plan retargets on a record or on its cadence.
+    A full walk counts as this process's latest attempt at every residual."""
+    context = getattr(plan, "discovery", None)
+    if (context is None or context.cutoff is None
+            or not discovery_covers(provider)):
+        return False
+    state = _escalation(owner)
+    if plan.mode in ("targeted", "caught_up") and context.covered:
+        if not certifiable:
+            entry = state.setdefault(provider, {})
+            if truncated:
+                entry["force"] = "source_truncated"
+            else:
+                since = entry.setdefault("since", clock())
+                if clock() - since >= DISCOVERY_TARGETED_UNCERTIFIED_SECONDS:
+                    entry["force"] = "targeted_uncertified"
+            return False
+        state.pop(provider, None)
+        planned = plan.paths
+        remaining = (context.outstanding - planned) | frozenset(
+            outstanding_paths) | frozenset(residual_paths)
+        residual = (context.residual - planned) | frozenset(residual_paths)
+        observed = _polled_after(dict(context.polled), remaining, residual)
+        if len(observed) > DISCOVERY_POLLED_CAP:
+            remaining = DISCOVERY_OUTSTANDING_FULL
+        return write_durable_ack(
+            conn, provider, app_dir=owner.app_dir, cutoff=context.cutoff,
+            captured_population=context.population,
+            captured_store=context.store, roots=context.roots,
+            outstanding=remaining, full_walk=False, polled=observed,
+            residual=residual, planned=context.planned, resolved=planned,
+            store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
+            orphans=(context.orphans | frozenset(orphans)
+                     if owner.CONSUMER == "accounting"
+                     and provider == "claude" else ()))
+    if plan.mode != "full":
+        return False
+    if not (certifiable and complete):
+        return False
+    state.pop(provider, None)
+    outstanding = frozenset(outstanding_paths) | frozenset(residual_paths)
+    _residual_attempts(owner)[provider] = _discovery_clock()
+    return write_durable_ack(
+        conn, provider, app_dir=owner.app_dir, cutoff=context.cutoff,
+        captured_population=context.population,
+        captured_store=context.store, roots=context.roots,
+        outstanding=outstanding, full_walk=True,
+        polled=_polled_after(polled, outstanding, frozenset(residual_paths)),
+        residual=frozenset(residual_paths),
+        store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
+        orphans=(frozenset(orphans) if owner.CONSUMER == "accounting"
+                 and provider == "claude" else ()))

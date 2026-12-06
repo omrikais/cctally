@@ -30,6 +30,7 @@ ACCOUNT_B = "2" * 32
 MIGRATION = "047_spill_free_read_paths"
 LOADER_ROW_SITES = {
     "_cctally_quota._iter_shard_rows",
+    "_cctally_quota._iter_recent_branch_rows",
     "_cctally_quota._codex_quota_latest_rows",
     "_cctally_quota.load_codex_quota_observations",
 }
@@ -589,12 +590,27 @@ def test_the_legacy_index_is_what_sorted_each_shard(store):
 
 
 def test_the_bounded_recent_read_keeps_only_its_limit_sorter(store):
+    """#862 Task B item 3: each branch seeks its migration-056 index, so none
+    filters the whole history, and only the LIMIT's sorter remains."""
     statements = _loader_statements(
         source_root_keys={ROOT_LIVE},
-        captured_at_or_after=NOW - dt.timedelta(days=1),
-        active_at=NOW, max_rows=5)
-    assert len(statements) == 1, [s.sql for s in statements]
-    assert statements[0].sql.endswith("LIMIT ?")
+        captured_at_or_after=NOW - dt.timedelta(days=40),
+        active_at=NOW, max_rows=50)
+    assert len(statements) == 3, [s.sql for s in statements]
+    for statement, index in zip(statements, (
+            "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
+            "idx_qws_codex_reset_epoch")):
+        assert statement.sql.endswith("LIMIT ?")
+        assert statement.plan[0].startswith(
+            f"SEARCH quota_window_snapshots USING INDEX {index} (<expr>"
+        ), statement.plan
+    # The closed-row branch walks its index in the read's own (capture, reset)
+    # order and sorts only each tied run by the remaining terms, so the walk
+    # stops at the cap.
+    assert any(
+        re.fullmatch(
+            r"USE TEMP B-TREE FOR (LAST 3 TERMS|RIGHT PART) OF ORDER BY", row)
+        for row in statements[1].plan), statements[1].plan
     unexplained, _stale = guard.classify(
         statements, allowlist=guard.ALLOWLIST, pending=())
     assert unexplained == [], guard.format_findings(unexplained)
@@ -616,3 +632,298 @@ def test_a_store_without_the_summary_falls_back_to_the_window_query(store):
         "non-vacuity: with a trigger missing the summary must not be trusted")
     assert quota.load_codex_quota_observations(
         latest_per_identity=True) == before
+
+
+# ── #862 Task B item 3: the dashboard's bounded recent read ──────────────────
+#
+# `source.quota` reads the current roots' observations active at `now` or
+# captured in the last 35 days, ordered active-first and capped at 1,000. That
+# read used to filter and sort the whole retained Codex quota history on every
+# tick; these tests hold its replacement to the single statement it replaced
+# (reached by hiding the replacement's indexes) and its work to the rows the
+# bounds admit.
+
+RECENT_DAYS = 35
+
+
+def _bounded_row(cache, *, root, path, offset, captured, resets,
+                 limit="weekly", slot="primary", percent=10.0,
+                 window_minutes=10080):
+    cache.execute(
+        "INSERT INTO quota_window_snapshots (source, source_root_key,"
+        " source_path, line_offset, captured_at_utc, observed_slot,"
+        " logical_limit_key, limit_id, window_minutes, used_percent,"
+        " resets_at_utc) VALUES ('codex', ?, ?, ?, ?, ?, ?, 'codex', ?, ?, ?)",
+        (root, path, offset, captured, slot, limit, window_minutes, percent,
+         resets))
+
+
+def _seed_bounded(cache, *, history=0, recent_closed=0):
+    """Every boundary the bounded read's order and bounds have."""
+    cutoff = NOW - dt.timedelta(days=RECENT_DAYS)
+    offset = 10_000
+
+    def add(**kwargs):
+        nonlocal offset
+        offset += 1
+        kwargs.setdefault("root", ROOT_LIVE)
+        kwargs.setdefault("path", "/synthetic/codex/bounded/a.jsonl")
+        _bounded_row(cache, offset=offset, **kwargs)
+
+    # Closed windows captured inside the 35 days, newest last.
+    for day in range(1, 30, 3):
+        captured = NOW - dt.timedelta(days=day)
+        add(captured=_iso(captured), resets=_iso(captured + dt.timedelta(
+            hours=1)), percent=float(day))
+    # Still active although captured before the cutoff.
+    add(captured=_iso(cutoff - dt.timedelta(days=3)),
+        resets=_iso(NOW + dt.timedelta(days=1)), percent=61.0)
+    # The two exact boundaries: captured AT the cutoff, reset AT `now`.
+    add(captured=_iso(cutoff), resets=_iso(cutoff + dt.timedelta(hours=2)),
+        percent=62.0)
+    add(captured=_iso(NOW - dt.timedelta(days=2)), resets=_iso(NOW),
+        percent=63.0)
+    # Spellings unixepoch reads but text order does not.
+    add(captured=_iso(NOW - dt.timedelta(days=4)).replace("Z", ".900000Z"),
+        resets=_iso(NOW - dt.timedelta(days=3)).replace("Z", "+00:00"),
+        percent=64.0)
+    add(captured=(NOW - dt.timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S"),
+        resets=_iso(NOW + dt.timedelta(hours=5)), percent=65.0)
+    # An unreadable reset (its active-first key is NULL, so it sorts last)
+    # and an unreadable capture on an active window.
+    add(captured=_iso(NOW - dt.timedelta(days=1)), resets="not-a-time",
+        percent=66.0)
+    add(captured="not-a-time", resets=_iso(NOW + dt.timedelta(days=2)),
+        percent=67.0)
+    # One line carrying two limits with the same instants: tied on every
+    # ordered column but the limit key.
+    tie = NOW - dt.timedelta(days=6)
+    for limit in ("weekly", "weekly-b"):
+        _bounded_row(cache, root=ROOT_LIVE,
+                     path="/synthetic/codex/bounded/b.jsonl", offset=1,
+                     captured=_iso(tie),
+                     resets=_iso(tie + dt.timedelta(hours=3)), limit=limit,
+                     percent=68.0)
+    # Same instants on two paths and two offsets.
+    for path, line in (("/synthetic/codex/bounded/c.jsonl", 7),
+                       ("/synthetic/codex/bounded/c.jsonl", 8),
+                       ("/synthetic/codex/bounded/d.jsonl", 7)):
+        _bounded_row(cache, root=ROOT_LIVE, path=path, offset=line,
+                     captured=_iso(tie), resets=_iso(tie), percent=69.0)
+    # A retired root's recent and active rows (filtered by the root bound).
+    add(root=ROOT_RETIRED, captured=_iso(NOW - dt.timedelta(days=1)),
+        resets=_iso(NOW + dt.timedelta(days=1)), percent=70.0)
+    add(root=ROOT_RETIRED, captured=_iso(NOW - dt.timedelta(days=2)),
+        resets=_iso(NOW - dt.timedelta(days=1)), percent=71.0)
+    # Closed windows captured in the week after NOW, newest first by line.
+    for index in range(recent_closed):
+        captured = NOW + dt.timedelta(days=7) - dt.timedelta(minutes=index)
+        _bounded_row(cache, root=ROOT_LIVE,
+                     path=f"/synthetic/codex/recent/{index % 89}.jsonl",
+                     offset=index, captured=_iso(captured),
+                     resets=_iso(captured + dt.timedelta(minutes=30)),
+                     percent=float(index % 100))
+    # Retained history no bound admits: captured before the cutoff, reset
+    # long past.
+    for index in range(history):
+        captured = cutoff - dt.timedelta(days=1, minutes=7 * index)
+        _bounded_row(cache, root=ROOT_LIVE,
+                     path=f"/synthetic/codex/history/{index % 97}.jsonl",
+                     offset=index, captured=_iso(captured),
+                     resets=_iso(captured + dt.timedelta(days=7)),
+                     percent=float(index % 100))
+    cache.commit()
+
+
+@pytest.fixture
+def bounded_store(monkeypatch, tmp_path):
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    cache = ns["open_cache_db"]()
+    try:
+        _seed(cache)
+        _seed_bounded(cache)
+    finally:
+        cache.close()
+    return ns
+
+
+def _bounded_kwargs(clock, max_rows, roots):
+    return {
+        "captured_at_or_after": clock - dt.timedelta(days=RECENT_DAYS),
+        "active_at": clock, "max_rows": max_rows, "source_root_keys": roots,
+    }
+
+
+def test_the_bounded_recent_read_equals_the_single_statement_query(
+        bounded_store, monkeypatch):
+    """Detects: the dashboard quota card, its cycle and the account it
+    attributes being computed from a different top-N population than the
+    single ordered query defines (a wrong or missing window on the card)."""
+    import _cctally_core
+    import _cctally_quota as quota
+
+    conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+    real_objects = quota._codex_quota_read_objects
+
+    def single_statement(**kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(quota, "_codex_quota_read_objects", lambda c: (
+                real_objects(c) - frozenset(quota._CODEX_QUOTA_RECENT_INDEXES)
+                if hasattr(quota, "_CODEX_QUOTA_RECENT_INDEXES")
+                else real_objects(c)))
+            return quota.load_codex_quota_observations(
+                cache_conn=conn, **kwargs)
+
+    clocks = (NOW, FIVE_HOUR_RESET, WEEK_RESET, NOW - dt.timedelta(days=30),
+              NOW + dt.timedelta(days=400))
+    seen = set()
+    try:
+        for clock in clocks:
+            for max_rows in (1, 3, 8, 1000):
+                for roots in ({ROOT_LIVE}, {ROOT_LIVE, ROOT_RETIRED}, None):
+                    kwargs = _bounded_kwargs(clock, max_rows, roots)
+                    got = quota.load_codex_quota_observations(
+                        cache_conn=conn, **kwargs)
+                    want = single_statement(**kwargs)
+                    assert got == want, (clock, max_rows, roots)
+                    for observation in got:
+                        seen.add((
+                            observation.resets_at > clock,
+                            observation.captured_at >= clock - dt.timedelta(
+                                days=RECENT_DAYS)))
+    finally:
+        conn.close()
+    # Non-vacuity: active rows, recent closed rows and an active row captured
+    # before the cutoff were all selected somewhere.
+    assert {(True, True), (False, True), (True, False)} <= seen, seen
+
+
+@pytest.mark.parametrize("shape", ["history", "recent"])
+def test_the_bounded_recent_read_does_not_grow_with_retained_history(
+        monkeypatch, tmp_path, shape):
+    """Detects: the dashboard re-reading all retained Codex quota history on
+    every tick (idle and full-tick CPU that grows with the store), and a
+    closed-window walk that does not stop at its cap ("recent": thousands of
+    closed rows inside the 35 days, five taken)."""
+    clock, max_rows = (NOW, 1000) if shape == "history" else (
+        NOW + dt.timedelta(days=10), 5)
+    work = {}
+    results = {}
+    for history in (20, 4_000):
+        root = tmp_path / str(history)
+        root.mkdir()
+        ns = load_script()
+        redirect_paths(ns, monkeypatch, root)
+        import _cctally_core
+        import _cctally_quota as quota
+        cache = ns["open_cache_db"]()
+        try:
+            _seed(cache)
+            _seed_bounded(cache, **{
+                "history" if shape == "history" else "recent_closed": history})
+        finally:
+            cache.close()
+        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+        steps = [0]
+
+        def tick():
+            steps[0] += 1
+            return 0
+        try:
+            kwargs = _bounded_kwargs(clock, max_rows, {ROOT_LIVE})
+            quota.load_codex_quota_observations(cache_conn=conn, **kwargs)
+            conn.set_progress_handler(tick, 10)
+            results[history] = quota.load_codex_quota_observations(
+                cache_conn=conn, **kwargs)
+            conn.set_progress_handler(None, 0)
+        finally:
+            conn.close()
+        work[history] = steps[0]
+    if shape == "history":
+        assert results[20] == results[4_000]
+    else:
+        assert len(results[20]) == len(results[4_000]) == max_rows
+    assert results[20], "non-vacuity: the read selected rows"
+    # Less than one VM instruction per extra retained row.
+    assert (work[4_000] - work[20]) * 10 < 4_000 - 20, work
+
+
+# ── #862 I8t: the adoption unit's canonical-reset range ──────────────────────
+#
+# Window-spend adoption loads one root's windows whose canonical reset is in
+# [first candidate, last candidate + 7 days]. The load-order walk it streams
+# from used to visit every retained entry of the root to apply that range; it
+# now starts and stops at the capture span of the admitted rows, which two
+# scalar seeks of cache migration 057's anchor index find.
+
+
+def test_the_canonical_reset_range_bounds_its_load_order_walk(store):
+    """The walk is still the load-order index (so its order is unchanged), but
+    bounded on the capture column by the two seeks, and nothing is sorted."""
+    statements = _loader_statements(
+        source_root_keys={ROOT_LIVE},
+        canonical_resets_between=(NOW - dt.timedelta(days=7),
+                                  NOW + dt.timedelta(days=7)))
+    assert len(statements) == 1, [s.sql for s in statements]
+    (statement,) = statements
+    assert statement.plan[0] == (
+        "SEARCH quota_window_snapshots USING INDEX idx_qws_codex_load_order "
+        "(source_root_key=? AND captured_at_utc>? AND captured_at_utc<?)"
+    ), statement.plan
+    seeks = [detail for detail in statement.plan
+             if "idx_qws_codex_anchor_capture" in detail]
+    assert len(seeks) == 2, statement.plan
+    # Covering on the runners' SQLite; older planners may still say INDEX.
+    assert all(re.match(
+        r"SEARCH quota_window_snapshots USING (COVERING )?INDEX "
+        r"idx_qws_codex_anchor_capture \(source_root_key=\? AND "
+        r"<expr>>\? AND <expr><\?\)", detail) for detail in seeks), statement.plan
+    assert not _has_temp(statement), statement.plan
+    unexplained, _stale = guard.classify(
+        statements, allowlist=guard.ALLOWLIST, pending=())
+    assert unexplained == [], guard.format_findings(unexplained)
+
+
+def test_the_canonical_reset_range_does_not_grow_with_retained_history(
+        monkeypatch, tmp_path):
+    """Detects: every Codex ingest's adoption unit re-walking the root's whole
+    retained quota history (1.5 s of each full dashboard build and the live
+    tail's ingest at full size, #862 M5/M6), which grows with the store."""
+    work = {}
+    results = {}
+    for history in (20, 4_000):
+        root = tmp_path / str(history)
+        root.mkdir()
+        ns = load_script()
+        redirect_paths(ns, monkeypatch, root)
+        import _cctally_core
+        import _cctally_quota as quota
+        cache = ns["open_cache_db"]()
+        try:
+            _seed(cache)
+            _seed_bounded(cache, history=history)
+        finally:
+            cache.close()
+        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+        steps = [0]
+
+        def tick():
+            steps[0] += 1
+            return 0
+        try:
+            kwargs = {"source_root_keys": {ROOT_LIVE},
+                      "canonical_resets_between": (NOW, NOW + dt.timedelta(
+                          days=7))}
+            quota.load_codex_quota_observations(cache_conn=conn, **kwargs)
+            conn.set_progress_handler(tick, 10)
+            results[history] = quota.load_codex_quota_observations(
+                cache_conn=conn, **kwargs)
+            conn.set_progress_handler(None, 0)
+        finally:
+            conn.close()
+        work[history] = steps[0]
+    assert results[20] == results[4_000]
+    assert results[20], "non-vacuity: the read selected rows"
+    # Less than one VM instruction per extra retained row.
+    assert (work[4_000] - work[20]) * 10 < 4_000 - 20, work

@@ -235,7 +235,7 @@ def test_schema_codex_fused_tables_and_nullable_linkage_are_exact():
             # account_key (#341): trailing observe-and-stamp column.
             ("account_key", "TEXT", 0),
         ]
-        assert _columns(conn, "codex_session_files")[-21:] == [
+        assert _columns(conn, "codex_session_files")[-24:] == [
             ("source_root_key", "TEXT", 0),
             ("last_native_thread_id", "TEXT", 0),
             ("last_root_thread_id", "TEXT", 0),
@@ -268,6 +268,12 @@ def test_schema_codex_fused_tables_and_nullable_linkage_are_exact():
             ("container_state_reason", "TEXT", 0),
             ("pending_container_fingerprint", "TEXT", 0),
             ("container_resume_strikes", "INTEGER", 1),
+            # #789 spec 5.6 (cache 058): incarnation evidence; trailing for
+            # the same ordinal reason, nullable because an existing row has
+            # none.
+            ("source_ctime_ns", "INTEGER", 0),
+            ("head_sha256", "TEXT", 0),
+            ("tail_sha256", "TEXT", 0),
         ]
 
         quota_sql = _schema_sql(conn, "quota_window_snapshots")

@@ -23,6 +23,7 @@ import dataclasses
 import datetime as dt
 import enum
 import math
+import typing
 
 import _lib_quota_model as qm
 
@@ -336,7 +337,10 @@ def population_units(entries, *, era) -> float:
     it would divide part of the population by the regime's budget and report
     the result as the whole.
     """
-    total = 0.0
+    # #862 §5.3a: an exact sum rounded once inside a dashboard/TUI build
+    # (`population_lane_units`' node), the left fold everywhere else.
+    import _lib_exact_sum
+    total = _lib_exact_sum.money_zero()
     for entry in entries:
         if qm.family_participation(qm.normalize_family(entry.model)) \
                 != "general":
@@ -348,8 +352,101 @@ def population_units(entries, *, era) -> float:
                 f"era {era.id!r}")
         if weighed.units is None:
             continue
-        total += weighed.units
-    return total
+        total = _lib_exact_sum.money_add(total, weighed.units)
+    return _lib_exact_sum.money_value(total)
+
+
+class LanePopulation(typing.NamedTuple):
+    """One model's share of a population summed by the read models (#862).
+
+    `entries` counts the entries `qm.token_class_units` keeps; `quantities`
+    maps each `qm.TOKEN_CLASSES` name to the exact sum of those entries' raw
+    class quantities and `units` is the exact sum of their weighted units
+    under the regime's era (both `_lib_exact_sum.ExactSum`).
+    """
+
+    model: str
+    entries: int
+    quantities: typing.Mapping[str, typing.Any]
+    units: typing.Any
+
+
+def population_lane_units(population) -> float:
+    """`population_units` over a `LanePopulation`: the general-meter
+    families' weighted units as one exact sum, rounded once (spec §5.3a)."""
+    total = None
+    for lane in population:
+        if qm.family_participation(qm.normalize_family(lane.model)) \
+                != "general" or lane.entries <= 0:
+            continue
+        total = lane.units if total is None else total + lane.units
+    return 0.0 if total is None else total.value("ieee")
+
+
+def _era_refusal(regime: ValidatedRegime, interval):
+    """The regime's era, or the rejection that refuses `interval`."""
+    era = qm.era_by_id(regime.coefficient_era)
+    if era is None:
+        return None, ApplyRejection.UNVALIDATED_COEFFICIENT_ERA
+    start, end = interval
+    qm.require_aware(start, "interval.start")
+    qm.require_aware(end, "interval.end")
+    era_start, era_end = qm.era_bounds(era)
+    if start < era_start or (era_end is not None and end > era_end):
+        return None, ApplyRejection.UNVALIDATED_COEFFICIENT_ERA
+    return era, None
+
+
+def _applied(regime: ValidatedRegime, era, aggregated, units_of
+             ) -> "AppliedQuota | ApplyRejection":
+    """The support test and the inversion over one aggregated population;
+    `units_of()` yields its weighted units once support passed."""
+    if aggregated is None:
+        return ApplyRejection.EMPTY_POPULATION
+    family_shares, class_shares = aggregated
+    # #991 spec 4.6: the same evaluator as the forecast probe, against the
+    # regime's OWN fit-weighted family composition and era.
+    support = qm.evaluate_prediction_support(
+        family_shares, class_shares,
+        family_centre=regime.family_shares,
+        family_radius=regime.family_radius,
+        class_centre=regime.class_shares,
+        class_radius=regime.class_radius,
+        fit_family_shares=regime.fit_family_shares, era=era)
+    if not support.supported:
+        return ApplyRejection.UNSUPPORTED_COMPOSITION
+
+    units = units_of()
+    if not _finite(units) or units < 0.0:
+        return ApplyRejection.EMPTY_POPULATION
+
+    consumed = units / regime.units_per_point
+    consumed_lo = (units / regime.interval_hi
+                   if regime.interval_hi else 0.0)
+    consumed_hi = (units / regime.interval_lo
+                   if regime.interval_lo > 0.0 else None)
+    return AppliedQuota(consumed_points=consumed, consumed_lo=consumed_lo,
+                        consumed_hi=consumed_hi, units=units)
+
+
+def apply_regime_lanes(regime: ValidatedRegime, population, *, interval
+                       ) -> "AppliedQuota | ApplyRejection":
+    """`apply_regime` over a `LanePopulation` (#862 T9, the dashboard and
+    TUI builds with a matching read-model cut).
+
+    The interval check is `apply_regime`'s. Its per-entry era check is
+    implied: the population is read over a half-open window inside
+    `interval`, so an interval inside the era leaves every entry inside it.
+    Composition and units are the same trees with each former left fold an
+    exact sum rounded once (spec §4.2 item 1, §5.3a).
+    """
+    era, refusal = _era_refusal(regime, interval)
+    if refusal is not None:
+        return refusal
+    population = tuple(population)
+    return _applied(regime, era,
+                    qm.aggregate_lane_composition(population, era=era),
+                    lambda: population_lane_units(population))
 
 
 def apply_regime(regime: ValidatedRegime, entries, *, interval
@@ -369,42 +466,11 @@ def apply_regime(regime: ValidatedRegime, entries, *, interval
     starting before the era whose retained entries all fall after its start
     is in-era entry by entry, yet modelling the whole week is forbidden.
     """
-    era = qm.era_by_id(regime.coefficient_era)
-    if era is None:
-        return ApplyRejection.UNVALIDATED_COEFFICIENT_ERA
-    start, end = interval
-    qm.require_aware(start, "interval.start")
-    qm.require_aware(end, "interval.end")
-    era_start, era_end = qm.era_bounds(era)
-    if start < era_start or (era_end is not None and end > era_end):
-        return ApplyRejection.UNVALIDATED_COEFFICIENT_ERA
+    era, refusal = _era_refusal(regime, interval)
+    if refusal is not None:
+        return refusal
     entries = list(entries)
     if any(not qm.era_contains(era, entry.at) for entry in entries):
         return ApplyRejection.UNVALIDATED_COEFFICIENT_ERA
-    aggregated = qm.aggregate_composition(entries, era=era)
-    if aggregated is None:
-        return ApplyRejection.EMPTY_POPULATION
-    family_shares, class_shares = aggregated
-    # #991 spec 4.6: the same evaluator as the forecast probe, against the
-    # regime's OWN fit-weighted family composition and era.
-    support = qm.evaluate_prediction_support(
-        family_shares, class_shares,
-        family_centre=regime.family_shares,
-        family_radius=regime.family_radius,
-        class_centre=regime.class_shares,
-        class_radius=regime.class_radius,
-        fit_family_shares=regime.fit_family_shares, era=era)
-    if not support.supported:
-        return ApplyRejection.UNSUPPORTED_COMPOSITION
-
-    units = population_units(entries, era=era)
-    if not _finite(units) or units < 0.0:
-        return ApplyRejection.EMPTY_POPULATION
-
-    consumed = units / regime.units_per_point
-    consumed_lo = (units / regime.interval_hi
-                   if regime.interval_hi else 0.0)
-    consumed_hi = (units / regime.interval_lo
-                   if regime.interval_lo > 0.0 else None)
-    return AppliedQuota(consumed_points=consumed, consumed_lo=consumed_lo,
-                        consumed_hi=consumed_hi, units=units)
+    return _applied(regime, era, qm.aggregate_composition(entries, era=era),
+                    lambda: population_units(entries, era=era))

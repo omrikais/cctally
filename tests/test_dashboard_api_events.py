@@ -17,6 +17,7 @@ import json
 import sys
 import threading
 import time
+import zlib
 
 import pytest
 
@@ -500,12 +501,15 @@ def test_publish_stores_a_delivery_and_latest_reads_it():
 
 
 def _shareable_snapshot(ns):
-    """An empty snapshot carrying an `envelope_precompute` block.
+    """An empty snapshot carrying a live tick's `envelope_precompute` block and
+    doctor payload.
 
     #583 S3 §5: a projection may only be shared across clients when it is a
-    function of the snapshot plus the variant key. Without this block
-    `snapshot_to_envelope` reads configuration inline and runs the real doctor
-    gather per call, so the dashboard refuses to share it.
+    function of the snapshot plus the variant key. Without the precompute
+    `snapshot_to_envelope` reads configuration inline, so the dashboard
+    refuses to share it. #862 §1 F1.1: without the doctor payload the doctor
+    block is gathered per delivery, so the snapshot has no publication-time
+    wire bound and every delivery streams; a live tick carries both.
     """
     import dataclasses
     return dataclasses.replace(
@@ -514,6 +518,11 @@ def _shareable_snapshot(ns):
             "config": {},
             "update_state": None,
             "update_suppress": {"skipped_versions": [], "remind_after": None},
+        },
+        doctor_payload={
+            "severity": "ok", "counts": {"ok": 1, "warn": 0, "fail": 0},
+            "generated_at": "2026-04-20T12:00:00Z",
+            "fingerprint": "sha1:" + "0" * 40, "rebuild_worker": None,
         },
     )
 
@@ -590,6 +599,50 @@ def test_drain_to_newest_returns_the_only_item_when_nothing_is_queued():
     assert ns["_drain_to_newest"](q, first) is first
 
 
+def _count_projections(monkeypatch, dashboard, calls):
+    """Append to ``calls`` once per delivery projection, on either path.
+
+    A delivery is projected either by building its envelope
+    (`snapshot_to_envelope`) or, since #862 §1 F3.2, by filling its
+    publication's template (`DeliveryTemplate.chunks`). A published shareable
+    snapshot takes the template path and never builds a per-delivery envelope,
+    so counting only the envelope seam reads zero whatever the loop does
+    (#1162). Each entry is the projection's transcript gate. The publication's
+    own sizing walk calls the envelope module's function directly; it is not a
+    delivery projection and is not counted.
+    """
+    real_envelope = dashboard.snapshot_to_envelope
+
+    def envelope(snap, **kwargs):
+        calls.append(kwargs.get("transcripts_visible"))
+        return real_envelope(snap, **kwargs)
+
+    monkeypatch.setattr(dashboard, "snapshot_to_envelope", envelope)
+    template_cls = sys.modules[
+        dashboard.encode_delivery_template.__module__].DeliveryTemplate
+    real_chunks = template_cls.chunks
+
+    def chunks(self, ctx, *args, **kwargs):
+        calls.append(ctx.visible)
+        return real_chunks(self, ctx, *args, **kwargs)
+
+    monkeypatch.setattr(template_cls, "chunks", chunks)
+
+
+def _cached_frame_bytes(value):
+    """The complete SSE frame a cache entry holds, requiring it byte-ready.
+
+    #862 caches an admitted frame as its bounded byte segments rather than
+    one joined `bytes`; either shape is ready for the socket. A `str` (or any
+    segment that is not `bytes`) would leave every connection to UTF-8 encode
+    the same frame again, which is the regression this guards.
+    """
+    parts = (value,) if isinstance(value, bytes) else tuple(value)
+    assert parts and all(type(part) is bytes for part in parts), (
+        type(value), [type(part) for part in parts])
+    return b"".join(parts)
+
+
 def test_one_projection_per_variant_per_tick_with_two_clients(monkeypatch):
     """#583 S3 §5 acceptance 7. Two SSE connections, one published tick, ONE
     projection.
@@ -601,15 +654,8 @@ def test_one_projection_per_variant_per_tick_with_two_clients(monkeypatch):
     connected client receives as the same delivery object.
     """
     ns = load_script()
-    dashboard = ns["_cctally_dashboard"]
     calls = []
-    real = dashboard.snapshot_to_envelope
-
-    def counting(snap, **kwargs):
-        calls.append(kwargs.get("transcripts_visible"))
-        return real(snap, **kwargs)
-
-    monkeypatch.setattr(dashboard, "snapshot_to_envelope", counting)
+    _count_projections(monkeypatch, ns["_cctally_dashboard"], calls)
 
     hub = ns["SSEHub"]()
     snap = _shareable_snapshot(ns)
@@ -681,10 +727,10 @@ def test_shareable_delivery_caches_complete_frame_bytes_for_two_clients():
             if token is delivery._cache_token
         ]
         assert len(cached) == 1, cached
-        assert isinstance(cached[0], bytes), type(cached[0])
-        assert cached[0].startswith(b"event: update\ndata: {")
-        assert cached[0].endswith(b"\n\n")
-        assert received == [cached[0], cached[0]]
+        frame = _cached_frame_bytes(cached[0])
+        assert frame.startswith(b"event: update\ndata: {")
+        assert frame.endswith(b"\n\n")
+        assert received == [frame, frame]
     finally:
         stop(srv, thread, connections=[part for pair in clients for part in pair])
 
@@ -734,22 +780,36 @@ def test_a_snapshot_without_precompute_is_never_shared(monkeypatch):
 
 def test_the_sse_loop_drains_its_queue_to_the_newest_delivery(monkeypatch):
     """#583 S3 §5 acceptance 8. A lagging client renders the NEWEST delivery
-    rather than replaying the backlog.
+    rather than replaying a delivery it already took off its queue.
 
-    Counting projections is what makes this observable and deterministic: the
-    loop projects before every write, so replaying a four-deep backlog projects
-    four times and writes four frames. Draining first projects once.
+    Since #684 the hub's queue holds one delivery and `publish` discards the
+    older one, so a burst published while the client is idle is coalesced
+    before the loop ever drains it. The loop's own `_drain_to_newest` only
+    matters when newer deliveries arrive AFTER the loop took one off the
+    queue. The test therefore pauses the handler inside that drain, holding
+    the delivery it took, publishes three more, then releases it. A loop that
+    skipped the drain would project and write the stale delivery and then the
+    newest (two projections, two frames). Gating on the drain also removes
+    the thread-scheduling race of publishing a burst and hoping the handler
+    does not wake in between (#1162 review).
     """
     ns = load_script()
     dashboard = ns["_cctally_dashboard"]
     calls = []
-    real = dashboard.snapshot_to_envelope
+    _count_projections(monkeypatch, dashboard, calls)
 
-    def counting(snap, **kwargs):
-        calls.append(1)
-        return real(snap, **kwargs)
+    real_drain = dashboard._drain_to_newest
+    taken, release = threading.Event(), threading.Event()
+    seen = []
 
-    monkeypatch.setattr(dashboard, "snapshot_to_envelope", counting)
+    def gated_drain(q, first):
+        seen.append(first)
+        if len(seen) > 1:  # the first drain is the seed frame's
+            taken.set()
+            release.wait(PRESENCE_BACKSTOP_SECONDS)
+        return real_drain(q, first)
+
+    monkeypatch.setattr(dashboard, "_drain_to_newest", gated_drain)
 
     hub = ns["SSEHub"]()
     snap = _shareable_snapshot(ns)
@@ -766,16 +826,24 @@ def test_the_sse_loop_drains_its_queue_to_the_newest_delivery(monkeypatch):
         assert "event: update" in _read_one_frame(r)
         calls.clear()
 
-        # Fill the client's queue to capacity while it is not reading. Each
-        # publication is a DISTINCT delivery, so a replaying loop would render
-        # every one of them.
-        for _ in range(4):
+        # The handler takes this delivery off its queue and pauses in the
+        # drain; three DISTINCT newer deliveries are published behind it.
+        hub.publish(snap)
+        assert taken.wait(PRESENCE_BACKSTOP_SECONDS), "the handler never took a delivery"
+        for _ in range(3):
             hub.publish(snap)
+        newest = hub.latest()
+        release.set()
+
         frames = _read_one_frame(r).count("event: update")
         assert frames == 1, f"expected one frame after the drain, got {frames}"
         assert len(calls) == 1, (
-            f"a four-deep backlog must project once, not {len(calls)} times")
+            f"a lagging client must project once, not {len(calls)} times")
+        assert newest._cache_token in {
+            token for token, _variant in newest._frame_cache._cache}, (
+            "the frame written was not the newest delivery's")
     finally:
+        release.set()
         # `c` and `r` are bound inside the `try`, so a connection or
         # `getresponse()` failure would otherwise raise UnboundLocalError
         # here and chain over the real error.
@@ -966,12 +1034,74 @@ def test_sse_falls_back_to_identity_without_negotiation():
         stop(srv, t, connections=closing)
 
 
-def test_first_frame_is_flushed_not_buffered():
-    """Z_SYNC_FLUSH proof: the FIRST update decodes before any second frame is
-    produced. Without the flush the compressor holds a small frame entirely and
-    the client receives nothing at all."""
-    import zlib
+class _RecordingWriter:
+    """Delegates to a handler's socket writer and keeps every write, in order,
+    so a test can decode exactly what the server had sent after each one."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._writes = []
+
+    def write(self, data):
+        with self._lock:
+            self._writes.append(bytes(data))
+        return self._inner.write(data)
+
+    def writes(self):
+        with self._lock:
+            return list(self._writes)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _decoded_through_first_frame(writes):
+    """The gzip body decoded write by write, as it stood after the first write
+    that completed an event frame; None while no write has.
+
+    The first write ending in a blank line is the response head
+    (`flush_headers` writes it whole); every later write is compressed body.
+    """
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    in_body = False
+    text = b""
+    for data in writes:
+        if not in_body:
+            in_body = data.endswith(b"\r\n\r\n")
+            continue
+        text += dec.decompress(data)
+        if b"\n\n" in text:
+            return text
+    return None
+
+
+def test_first_frame_is_flushed_not_buffered(monkeypatch):
+    """Z_SYNC_FLUSH proof: the FIRST update is decodable from what the server
+    has written before it writes anything else. Without the flush the
+    compressor holds a small frame entirely, and the frame reaches the client
+    only when a later write (the next keep-alive) happens to spill it.
+
+    #1162: an admitted frame is written segment by segment (#862 §5.11), and
+    the compressor's first output is the 10-byte gzip header, written on its
+    own. Asserting on the client's FIRST read therefore depended on whether
+    that read caught the header alone (it decodes to nothing; 12 of 15 reads
+    on an idle runner) or the header and the frame together. What the server
+    wrote is observed instead, write by write, so the result no longer depends
+    on how the client's reads are chunked or timed: some write must leave the
+    decoded stream holding exactly one complete frame, and no keep-alive.
+    """
     ns = load_script()
+    handler_cls = ns["DashboardHTTPHandler"]
+    recorders = []
+    real_setup = handler_cls.setup
+
+    def recording_setup(self):
+        real_setup(self)
+        self.wfile = _RecordingWriter(self.wfile)
+        recorders.append(self.wfile)
+
+    monkeypatch.setattr(handler_cls, "setup", recording_setup)
     hub = ns["SSEHub"]()
     snap = _shareable_snapshot(ns)
     srv, t = _serve(ns, hub, snap)
@@ -980,11 +1110,25 @@ def test_first_frame_is_flushed_not_buffered():
     try:
         hub.publish(snap)
         c, r = _connect(port, accept_encoding="gzip")
-        raw = _read_bytes(r, lambda b: b, deadline_s=PRESENCE_BACKSTOP_SECONDS)
-        assert raw, "nothing was written — the compressor buffered the frame"
-        text = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
-        assert text.endswith(b"\n\n"), text[-40:]
-        assert b"event: update" in text
+        # End to end, the client decodes the seed frame from the one stream.
+        received = _read_gzip_until(
+            r, zlib.decompressobj(16 + zlib.MAX_WBITS), b"",
+            lambda b: b"\n\n" in b, deadline_s=PRESENCE_BACKSTOP_SECONDS)
+        assert b"event: update" in received, received[:80]
+
+        assert len(recorders) == 1, recorders
+        first = None
+        deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+        while first is None and time.monotonic() < deadline:
+            first = _decoded_through_first_frame(recorders[0].writes())
+            if first is None:
+                time.sleep(0.01)
+        assert first, "no write completed a frame — the compressor buffered it"
+        assert first.startswith(b"event: update\ndata: "), first[:80]
+        # Exactly one frame: a missing flush makes the frame decodable only
+        # from the keep-alive's write, which carries the comment with it.
+        assert first.count(b"\n\n") == 1 and first.endswith(b"\n\n"), (
+            first[-80:])
     finally:
         # `c` and `r` are bound inside the `try`, so a connection or
         # `getresponse()` failure would otherwise raise UnboundLocalError

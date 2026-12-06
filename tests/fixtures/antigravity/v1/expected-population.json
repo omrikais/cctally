@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 1,
+  "basis": "Manually enumerated physical source attempts and known replicas. Values are synthetic raw counters, and null marks a counter absent on the wire. This ledger makes no live coverage or pricing claim.",
+  "scenarios": {
+    "app": {
+      "attempts": [
+        {
+          "id": "app.1",
+          "source_response_id": "app-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": null, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "app-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "app-jsonl", "line": 2}]
+        }
+      ]
+    },
+    "cli": {
+      "attempts": [
+        {
+          "id": "cli.1",
+          "source_response_id": "cli-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 313, "output_tokens": 31, "cache_creation_tokens": 0, "cache_read_tokens": 87, "reasoning_tokens": 11, "visible_output_tokens": 20},
+          "origin": {"artifact": "cli-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "cli-db", "table": "steps", "idx": 1, "usage": "primary"}, {"artifact": "cli-jsonl", "line": 2}]
+        }
+      ]
+    },
+    "ide": {
+      "attempts": [
+        {
+          "id": "ide.1",
+          "source_response_id": "ide-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "ide-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "ide-jsonl", "line": 2}, {"artifact": "ide-db", "table": "steps", "idx": 1, "usage": "primary"}]
+        }
+      ],
+      "unresolved": [
+        {"artifact":"ide-db","table":"gen_metadata","idx":11,"reason":"Interrupted invocation with only a model enum. No completed usage or response ID."}
+      ]
+    },
+    "ide-separate-root": {
+      "attempts": [
+        {
+          "id":"ide.alternate","source_response_id":"ide-alternate","model":"gemini-3.6-flash",
+          "tokens":{"input_tokens":120,"output_tokens":30,"cache_creation_tokens":7,"cache_read_tokens":40,"reasoning_tokens":8,"visible_output_tokens":22},
+          "origin":{"artifact":"alternate-db","table":"gen_metadata","idx":10,"usage":"primary"},
+          "replicas":[{"artifact":"alternate-jsonl","line":2}]
+        }
+      ]
+    },
+    "retry": {
+      "attempts": [
+        {
+          "id": "retry.1",
+          "source_response_id": "retry-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "retry-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "retry-db", "table": "gen_metadata", "idx": 10, "usage": "retry_infos[0]"}, {"artifact": "retry-jsonl", "line": 2}]
+        },
+        {
+          "id": "retry.2",
+          "source_response_id": "retry-distinct",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "retry-db", "table": "gen_metadata", "idx": 10, "usage": "retry_infos[1]"}
+        }
+      ],
+      "unresolved": [
+        {
+          "artifact": "unkeyed-db",
+          "table": "gen_metadata",
+          "idx": 10,
+          "reason": "Primary and retry entries have no source IDs. Equal counters do not prove either a mirror or distinct physical attempts."
+        }
+      ]
+    },
+    "subagent": {
+      "attempts": [
+        {
+          "id": "subagent.parent",
+          "source_response_id": "parent-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "parent-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "parent-jsonl", "line": 2}]
+        },
+        {
+          "id": "subagent.child",
+          "source_response_id": "child-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 44, "output_tokens": 10, "cache_creation_tokens": 0, "cache_read_tokens": 11, "reasoning_tokens": 2, "visible_output_tokens": 8},
+          "origin": {"artifact": "child-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "child-jsonl", "line": 2}]
+        }
+      ],
+      "conversationLinks": [{"parent": "parent-db", "child": "child-db", "artifact": "parent-jsonl", "line": 3}]
+    },
+    "mirror": {
+      "attempts": [
+        {
+          "id": "mirror.1",
+          "source_response_id": "mirror-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "app-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "cli-db", "table": "gen_metadata", "idx": 10, "usage": "primary"}, {"artifact": "app-jsonl", "line": 2}, {"artifact": "cli-jsonl", "line": 2}]
+        },
+        {
+          "id": "mirror.independent",
+          "source_response_id": "mirror-independent",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "independent-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "independent-jsonl", "line": 2}]
+        }
+      ]
+    },
+    "backup": {
+      "attempts": [
+        {
+          "id": "backup.1",
+          "source_response_id": "backup-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "app-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "backup-db", "table": "gen_metadata", "idx": 10, "usage": "primary"}, {"artifact": "app-jsonl", "line": 2}, {"artifact": "backup-jsonl", "line": 2}]
+        },
+        {
+          "id": "backup.only",
+          "source_response_id": "backup-only",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "backup-only-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "backup-only-jsonl", "line": 2}],
+          "scope": "backup_root_only"
+        }
+      ]
+    },
+    "placeholder": {
+      "attempts": [
+        {
+          "id": "placeholder.named",
+          "source_response_id": "placeholder-named",
+          "model": "gemini-3.6-flash",
+          "numericModelId": 999999,
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "named-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "named-jsonl", "line": 2}]
+        },
+        {
+          "id": "placeholder.unnamed",
+          "source_response_id": "placeholder-unnamed",
+          "model": null,
+          "numericModelId": 999999,
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "unnamed-db", "table": "gen_metadata", "idx": 10, "usage": "primary"}
+        }
+      ]
+    },
+    "third-party": {
+      "attempts": [
+        {
+          "id": "third-party.claude",
+          "source_response_id": "third-party-claude",
+          "model": "claude-sonnet-5-5",
+          "tokens": {"input_tokens": 300, "output_tokens": 50, "cache_creation_tokens": 159, "cache_read_tokens": 231, "reasoning_tokens": 12, "visible_output_tokens": 38},
+          "origin": {"artifact": "claude-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "claude-jsonl", "line": 2}]
+        },
+        {
+          "id": "third-party.gpt-oss",
+          "source_response_id": "third-party-gpt-oss",
+          "model": "gpt-oss-120b",
+          "tokens": {"input_tokens": 202, "output_tokens": 40, "cache_creation_tokens": 0, "cache_read_tokens": 32, "reasoning_tokens": 0, "visible_output_tokens": 40},
+          "origin": {"artifact": "gpt-oss-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "gpt-oss-jsonl", "line": 2}]
+        }
+      ]
+    },
+    "workspace-less": {
+      "attempts": [
+        {
+          "id": "workspace-less.1",
+          "source_response_id": "workspace-less",
+          "model": "gemini-3.6-flash",
+          "workspace": null,
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "workspace-less-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "workspace-less-jsonl", "line": 2}]
+        }
+      ]
+    },
+    "unknown-schema": {
+      "attempts": [],
+      "unresolved": [
+        {"artifact": "unknown-db", "reason": "Unknown DB revision and column layout."},
+        {"artifact": "opaque-pb", "reason": "Opaque legacy format without a supported decoder."}
+      ]
+    },
+    "jsonl-only": {
+      "attempts": [],
+      "unresolved": [
+        {
+          "artifact": "jsonl",
+          "line": 1,
+          "knownCounters": {"input_tokens": 911, "output_tokens": 61, "cache_read_tokens": 77},
+          "reason": "Lossy mirror without per-call or cache-write and reasoning evidence."
+        }
+      ]
+    },
+    "retention": {
+      "attempts": [
+        {
+          "id": "retention.1",
+          "source_response_id": "retained-primary",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "original-db", "table": "gen_metadata", "idx": 10, "usage": "primary"},
+          "replicas": [{"artifact": "relocated-db", "table": "gen_metadata", "idx": 10, "usage": "primary"}]
+        }
+      ],
+      "unresolved": [
+        {
+          "artifact": "pruned-db",
+          "table": "gen_metadata",
+          "idx": 10,
+          "reason": "The known source row has lost its usage payload. An absent file or this pruned row alone supplies no deletion evidence."
+        }
+      ]
+    },
+    "wal": {
+      "attempts": [
+        {
+          "id": "wal.1",
+          "source_response_id": "wal-base",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "base-db", "table": "gen_metadata", "idx": 10, "usage": "primary"}
+        },
+        {
+          "id": "wal.2",
+          "source_response_id": "wal-update",
+          "model": "gemini-3.6-flash",
+          "tokens": {"input_tokens": 120, "output_tokens": 30, "cache_creation_tokens": 7, "cache_read_tokens": 40, "reasoning_tokens": 8, "visible_output_tokens": 22},
+          "origin": {"artifact": "update-db", "table": "gen_metadata", "idx": 11, "usage": "primary"},
+          "scope": "after_wal_commit"
+        }
+      ]
+    }
+  }
+}

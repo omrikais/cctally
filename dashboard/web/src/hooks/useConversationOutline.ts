@@ -45,6 +45,12 @@ function assertOutlineAvailable(body: unknown): void {
   if (reason) throw new ConversationOutlineDegraded(reason);
 }
 
+// #1154 — a failure worth retrying once absence was observed: a server error or
+// a network failure. Never an abort, another 4xx or a degraded store.
+function isTransientFailure(e: unknown): boolean {
+  return (e instanceof HttpError && e.status >= 500) || e instanceof TypeError;
+}
+
 function isProgressiveOutline<T>(body: T | ProgressiveOutline<T>): body is ProgressiveOutline<T> {
   return typeof body === 'object' && body !== null
     && (body as { progressive?: unknown }).progressive === 1;
@@ -134,15 +140,30 @@ async function hydrateOutlineTransfer<T>(
 // (the all-inputs `data_version`, falling back to `generated_at`) rather than
 // the raw 5s `generated_at` heartbeat, so a finished/static conversation
 // fetches its outline once instead of re-GET every tick while open.
+// #1154 — `recoverAbsent` (default false) opts into absence recovery for a
+// conversation opened before its transcript reached the store. Only the
+// mounted single reader of ConversationsView passes it; ComparisonView and the
+// cost-only CacheRebuildsSection keep today's static absent outline. While
+// opted in, an initial GET that answers the bare 200 `{"status":"not_found"}`,
+// a 404 (either ref kind) or normalization_pending stays retry-eligible: every
+// growthNonce change and every accepted dashboard envelope (a new snapshot
+// object) retries it through the existing one-active/one-pending coalescing,
+// with the pending signal recorded from the start of the first request. A
+// failed transfer chunk or qualified `/prompts` request is not absence. The
+// returned `recovering` holds from the absence until a usable outline (after
+// hydration and, for qualified Claude, the prompts step) or a terminal failure.
 export function useConversationOutline(
   rawRef: ConversationRefInput | null,
-  opts?: { revalidateOnTick?: boolean; growthNonce?: number; live?: boolean },
+  opts?: { revalidateOnTick?: boolean; growthNonce?: number; live?: boolean; recoverAbsent?: boolean },
 ) {
   const conversationRef = rawRef ? normalizeConversationRef(rawRef) : null;
   const identityKey = conversationRef ? conversationRefKey(conversationRef) : null;
   const revalidateOnTick = opts?.revalidateOnTick ?? true;
   const growthNonce = opts?.growthNonce ?? 0;
   const live = opts?.live ?? false;
+  const recoverAbsent = opts?.recoverAbsent ?? false;
+  const recoverAbsentRef = useRef(recoverAbsent);
+  recoverAbsentRef.current = recoverAbsent;
   const [outline, setOutline] = useState<ConversationOutline | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,6 +176,18 @@ export function useConversationOutline(
   const pendingRef = useRef(false);
   const requestGenerationRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  // #1154 — retry eligibility (kept apart from the displayed absent state) and
+  // whether a usable outline has landed for the current identity.
+  const absentRef = useRef(false);
+  const usableRef = useRef(false);
+  // #1154 — a recovery trigger recorded while a request was in flight. Kept
+  // apart from `pendingRef` (the loaded outline's growth coalescing): it replays
+  // only when the request ends retry-eligible, or when that request was itself
+  // a retry after observed absence and succeeded (its replay delivers a message
+  // committed during the recovering read). A first request that succeeds
+  // discards it, so a present open builds its outline once.
+  const recoveryPendingRef = useRef(false);
+  const [absentRecovering, setAbsentRecovering] = useState(false);
 
   const refetch = useCallback(async () => {
     // Coalesce a tick that lands mid-fetch into ONE trailing replay (the
@@ -171,6 +204,14 @@ export function useConversationOutline(
       && identityRef.current === key
       && !controller.signal.aborted;
     fetchingRef.current = true;
+    // #1154 — absence is classified only at the initial GET; a request still
+    // looking for its first usable outline is a recovery request, whose pending
+    // retry a non-absence failure discards.
+    let stage: 'initial' | 'transfer' = 'initial';
+    const recoveryRequest = recoverAbsentRef.current && !usableRef.current;
+    // Absence already observed in this identity: this request is a retry.
+    const retryAfterAbsence = absentRef.current;
+    const settleUsable = () => { absentRef.current = false; usableRef.current = true; setAbsentRecovering(false); };
     try {
       const outlineUrl = conversationEntityUrl(ref, 'outline', { progressive: 1 });
       if (isQualifiedConversationRef(ref)) {
@@ -191,6 +232,7 @@ export function useConversationOutline(
           setOutline(body); setError(null); setDegraded(null); setNotFound(false); setLoading(false);
         }
 
+        stage = 'transfer';
         const fullRaw = progressive
           ? await hydrateOutlineTransfer<RawQualified>(raw.transfer, controller.signal)
           : summaryRaw as RawQualified;
@@ -211,6 +253,7 @@ export function useConversationOutline(
         if (!ownsRequest()) return;
         outlineRef.current = body;
         setOutline(body); setError(null); setDegraded(null); setNotFound(false); setLoading(false);
+        settleUsable();
       } else {
         const raw = await fetchJson<ConversationOutline | ProgressiveOutline<ConversationOutline> | { status: 'not_found' }>(
           outlineUrl,
@@ -221,8 +264,11 @@ export function useConversationOutline(
         if ('status' in raw && raw.status === 'not_found') {
           outlineRef.current = null;
           setOutline(null); setError(null); setDegraded(null); setNotFound(true); setLoading(false);
+          absentRef.current = true;
+          setAbsentRecovering(true);
           return;
         }
+        stage = 'transfer';
         const progressive = isProgressiveOutline(raw);
         let body: ConversationOutline;
         if (progressive) {
@@ -240,6 +286,7 @@ export function useConversationOutline(
         if (!ownsRequest()) return;
         outlineRef.current = body;
         setOutline(body); setError(null); setDegraded(null); setNotFound(false); setLoading(false);
+        settleUsable();
       }
     } catch (e) {
       // A session switch aborts the obsolete progressive transfer. Only a
@@ -247,6 +294,15 @@ export function useConversationOutline(
       // banner; aborts and stale generations are silent.
       if (isAbortError(e)) return;
       if (!ownsRequest()) return;
+      // #1154 — classify for recovery; the displayed state below is unchanged.
+      // Once absence was observed, a transient failure of a retry's initial GET
+      // keeps the eligibility: its error shows, and the next trigger retries.
+      const absent = stage === 'initial'
+        && ((e instanceof HttpError && e.status === 404) || e instanceof ConversationNormalizationPending);
+      const eligible = absent || (stage === 'initial' && retryAfterAbsence && isTransientFailure(e));
+      absentRef.current = eligible;
+      setAbsentRecovering(eligible);
+      if (!eligible && recoveryRequest) pendingRef.current = false;
       if (e instanceof ConversationOutlineDegraded) {
         outlineRef.current = null;
         setOutline(null); setError(null); setDegraded(conversationDegradedNotice(e.reason)); setNotFound(false); setLoading(false);
@@ -267,6 +323,10 @@ export function useConversationOutline(
       if (requestGenerationRef.current === generation) {
         controllerRef.current = null;
         fetchingRef.current = false;
+        if (recoveryPendingRef.current) {
+          recoveryPendingRef.current = false;
+          if (absentRef.current || (retryAfterAbsence && usableRef.current)) pendingRef.current = true;
+        }
         if (pendingRef.current) { pendingRef.current = false; void refetch(); }
       }
     }
@@ -283,6 +343,10 @@ export function useConversationOutline(
     // new request's flags, while aborting stops obsolete progressive chunks.
     fetchingRef.current = false;
     pendingRef.current = false;
+    recoveryPendingRef.current = false;
+    absentRef.current = false;
+    usableRef.current = false;
+    setAbsentRecovering(false);
     setOutline(null); setError(null); setDegraded(null); setNotFound(false);
     if (!conversationRef) { setLoading(false); return; }
     setLoading(true);
@@ -292,6 +356,7 @@ export function useConversationOutline(
       requestGenerationRef.current += 1;
       fetchingRef.current = false;
       pendingRef.current = false;
+      recoveryPendingRef.current = false;
     };
   }, [identityKey, refetch]);
 
@@ -312,14 +377,36 @@ export function useConversationOutline(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, revalidateOnTick, live]);
 
+  // #1154 — route a trigger to absence recovery while the opted-in outline has
+  // nothing usable yet: record one recovery signal while a request is in flight
+  // (the first one included; see `recoveryPendingRef` for when it replays), or
+  // retry an absent outline. Returns whether the trigger was consumed.
+  const signalRecovery = useCallback((): boolean => {
+    if (!recoverAbsentRef.current || outlineRef.current) return false;
+    if (fetchingRef.current) { recoveryPendingRef.current = true; return true; }
+    if (absentRef.current) { void refetch(); return true; }
+    return false;
+  }, [refetch]);
+
+  // #1154 — every accepted dashboard envelope (a new snapshot object, even when
+  // generated_at and data_version repeat) is a recovery trigger, whatever `live`
+  // says. The loaded outline keeps the token fallback above.
+  const lastEnvRef = useRef(env);
+  useEffect(() => {
+    if (env === lastEnvRef.current) return;
+    lastEnvRef.current = env;
+    signalRecovery();
+  }, [env, signalRecovery]);
+
   // #278 — genuine per-conversation growth push → refetch the whole-session
   // outline. (ComparisonView passes revalidateOnTick:false and no live-tail, so
   // both effects stay inert for it.)
   useEffect(() => {
     if (growthNonce === 0) return;
+    if (signalRecovery()) return;
     if (revalidateOnTick && outlineRef.current) void refetch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [growthNonce]);
 
-  return { outline, loading, error, degraded, notFound };
+  return { outline, loading, error, degraded, notFound, recovering: recoverAbsent && absentRecovering };
 }

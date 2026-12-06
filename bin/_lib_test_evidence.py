@@ -25,6 +25,10 @@ Exceptions to "pure functions only", recorded rather than quietly taken:
   allowlist when present, the contract library and the tracked fixture
   names. They know the public-mirror grammar only through that matcher, and
   the transformer still receives their answers as injected facts.
+- `evidence_logs_discarded` (#1122 spec 5.8) resolves the paths it is given
+  through `os.path.abspath` and `os.path.realpath`, so it reads the working
+  directory and the filesystem's links. It lives here so the path logic is
+  tested in-process; the aggregator's embedded Python only calls it.
 """
 from __future__ import annotations
 
@@ -125,6 +129,37 @@ def resolve_evidence_layout(root, remote_dir: str, run_id: str):
         "failure_context": f"{export}/failure-context.txt",
         "manifest": f"{run_dir}/manifest.json",
     }
+
+
+def _path_within(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return path == root or path.startswith(root if root == "/" else root + "/")
+
+
+def evidence_logs_discarded(evidence_dir, runner_temp, run_dir) -> bool:
+    """Whether a run's evidence directory is temporary storage (#1122 5.8).
+
+    True when the directory's absolute spelling or its real path lies inside
+    the absolute spelling or the real path of a non-empty `runner_temp`
+    (GitHub empties `RUNNER_TEMP` at each job's end) or `run_dir` (the runner
+    supervisor removes `CCTALLY_RUNNER_RUN_DIR` when its run ends). Both forms
+    are checked, so a printed path that reaches durable storage only through
+    a temporary link is never promised, and a durable-looking spelling that
+    resolves into a temporary root is caught. "Temporary" is the guarantee at
+    the original evidence path only: a copy an export made is not covered.
+    The retention messages read it to promise nothing the destination does
+    not guarantee.
+    """
+    if not evidence_dir:
+        return False
+    forms = {os.path.abspath(evidence_dir), os.path.realpath(evidence_dir)}
+    for root in (runner_temp, run_dir):
+        if not root:
+            continue
+        for root_form in {os.path.abspath(root), os.path.realpath(root)}:
+            if any(_path_within(form, root_form) for form in forms):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- markers
@@ -260,6 +295,42 @@ def _water_fill(alloc, targets, remaining: int) -> int:
     return remaining
 
 
+def subject_failure_windows(name, lines):
+    """`(windows, hard, supplemental, extra)`: one subject's extract demand.
+
+    `windows`, `hard` and `supplemental` are exactly what the bridge computed
+    before #1122, for every subject: the failing windows and the sums of the
+    hard and the other windows' lengths. `extra` is the demand the failing
+    pytest sections add (spec 5.2): for a subject in PYTEST_DETAIL_SUBJECTS
+    whose log parses into at least one section, the indices from each
+    section's header to the end of its uncaptured traceback, the accepted
+    summary rows and the counts line, minus every index a window already
+    covers. It is 0 for every other subject and for a section-less pytest
+    log, so `allocate_budget` serves it only from what every subject's
+    existing demand leaves unused.
+    """
+    windows = select_failure_windows(lines, failing=True)
+    hard = sum(
+        win["end"] - win["start"] + 1 for win in windows if win["kind"] == "hard"
+    )
+    supplemental = sum(
+        win["end"] - win["start"] + 1 for win in windows if win["kind"] != "hard"
+    )
+    extra = 0
+    if name in PYTEST_DETAIL_SUBJECTS:
+        parsed = extract_pytest_failure_sections(lines)
+        if parsed["sections"]:
+            wanted = set(parsed["summary_rows"])
+            if parsed["counts"] is not None:
+                wanted.add(parsed["counts"])
+            for section in parsed["sections"]:
+                wanted.update(range(section["start"], section["traceback_stop"]))
+            for win in windows:
+                wanted.difference_update(range(win["start"], win["end"] + 1))
+            extra = len(wanted)
+    return windows, hard, supplemental, extra
+
+
 def allocate_budget(
     subjects,
     per_subject_cap: int = PER_SUBJECT_LINE_CAP,
@@ -282,6 +353,14 @@ def allocate_budget(
     from equal-share filling alone — except in the degenerate case where the
     budget is smaller than the number of subjects, where it made the result
     depend on the order the caller declared them in.
+
+    A third phase (#1122) serves each subject's optional `extra` demand (a
+    failing pytest section's lines, `subject_failure_windows`) only after
+    every subject's hard and supplemental demand, under the same caps. The
+    first two phases run exactly as before, and a subject whose `extra` is 0
+    cannot gain: `_water_fill` ends a phase with every subject at its target
+    or nothing left, so whenever anything is left such a subject already sits
+    at its third-phase target.
     """
     if not subjects:
         return {}
@@ -292,6 +371,7 @@ def allocate_budget(
         s["name"]: max(0, int(s.get("hard", 0)) + int(s.get("supplemental", 0)))
         for s in subjects
     }
+    extra = {s["name"]: max(0, int(s.get("extra", 0))) for s in subjects}
     remaining = int(global_cap)
 
     # 1. Hard clusters up to the per-subject cap.
@@ -302,6 +382,12 @@ def allocate_budget(
     # 2. Supplemental context with whatever is left.
     remaining = _water_fill(
         alloc, {n: min(total[n], per_subject_cap) for n in names}, remaining
+    )
+
+    # 3. Failing pytest sections (#1122), from what both phases left.
+    remaining = _water_fill(
+        alloc, {n: min(total[n] + extra[n], per_subject_cap) for n in names},
+        remaining,
     )
     return alloc
 
@@ -351,6 +437,26 @@ def bound_extract_lines(
         out.append(text)
         total += size
     return out, stats
+
+
+def guard_extract(new_lines, legacy_lines):
+    """The rendering a bridge publishes (#1122 spec 5.6, the byte guard).
+
+    A pytest block grown by its failing sections can reach the byte ceiling
+    where the ordinary cluster selection did not, and because subjects render
+    in sorted order the cut then removes a later subject's block. So the
+    caller renders both and this returns `legacy_lines`, the ordinary cluster
+    selection (`build_scrubbed_extract(..., sections=False)`), exactly when
+    `bound_extract_lines(new_lines)` reports a cut, else `new_lines`
+    (`legacy_lines` None means there is nothing to fall back to). It decides
+    on the byte ceiling alone, BEFORE validation, and the caller bounds,
+    validates and redacts only what it returns: a validator refusal of the
+    published rendering is never swapped for the other one.
+    """
+    if legacy_lines is None:
+        return new_lines
+    _bounded, stats = bound_extract_lines(new_lines)
+    return legacy_lines if stats["truncated"] else new_lines
 
 
 # ----------------------------------------------------------- the transformer
@@ -1079,28 +1185,41 @@ def scrub_line(line, ctx: "ScrubContext", *, _in_gutter: bool = False) -> str:
     return UNCLASSIFIED_PLACEHOLDER
 
 
-def normalize_clusters(clusters, total: int):
-    """`(start, end, marker_index)` triples, sorted, validated against `total`.
+def _cluster_records(clusters, total: int):
+    """`(start, end, marker, hard)` records, coalesced, in log order (#1128).
 
     `select_failure_windows` yields dicts and a caller may equally hand in
     plain `(start, end)` pairs; both are accepted, which removes the one place
-    the two shapes could be wired up wrong without failing loudly.
+    the two shapes could be wired up wrong without failing loudly. A pair, or
+    a dict without a `kind`, is hard; a dict whose `kind` is anything but
+    `"hard"` is not. A marker outside its own entry's span is recorded as
+    None.
 
     Raises ValueError when a boundary falls outside `[0, total - 1]`. The
     indices address the ORIGINAL log — see `build_scrubbed_extract` — and the
     competing reading, indices into the concatenated windows, produces a
-    plausible extract built from the wrong lines rather than an error. Task 6
-    is the first caller, so the mis-wiring has to be loud.
+    plausible extract built from the wrong lines rather than an error, so the
+    mis-wiring has to be loud.
+
+    The entries are sorted by `(start, end)` alone, with a stable sort, so no
+    marker is ever compared (a None beside an integer marker on tied bounds
+    used to raise TypeError). An entry starting at or before the current
+    record's end coalesces into it, so an overlap is never charged twice: its
+    end is the maximum, it is hard when either is, and its marker is the
+    smallest recorded one, whatever the input order. Adjacent spans stay
+    separate records, as `select_failure_windows` leaves them.
     """
-    bounds = []
+    entries = []
     for cluster in clusters or ():
         if isinstance(cluster, dict):
             start = cluster.get("start")
             end = cluster.get("end")
             marker = cluster.get("marker_index")
+            hard = "kind" not in cluster or cluster["kind"] == "hard"
         else:
             start, end = cluster
             marker = None
+            hard = True
         if start is None or end is None:
             continue
         start, end = int(start), int(end)
@@ -1111,59 +1230,163 @@ def normalize_clusters(clusters, total: int):
                 f"cluster ({start}, {end}) is outside a {total}-line subject; "
                 f"cluster indices address the subject's full line list"
             )
-        bounds.append((start, end, None if marker is None else int(marker)))
-    return sorted(bounds)
+        if marker is not None:
+            marker = int(marker)
+            if not start <= marker <= end:
+                marker = None
+        entries.append((start, end, marker, hard))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    records = []
+    for start, end, marker, hard in entries:
+        if records and start <= records[-1][1]:
+            cur_start, cur_end, cur_marker, cur_hard = records[-1]
+            markers = [m for m in (cur_marker, marker) if m is not None]
+            records[-1] = (cur_start, max(cur_end, end),
+                           min(markers) if markers else None, cur_hard or hard)
+            continue
+        records.append((start, end, marker, hard))
+    return records
 
 
-def _cluster_slice(cluster, budget: int):
-    """`(start, stop)` for at most `budget` lines of one cluster.
+def normalize_clusters(clusters, total: int):
+    """`(start, end, marker_index)` triples in log order, validated against
+    `total`: `_cluster_records` projected to the triple contract.
 
-    A cluster that fits comes back whole. One that does not is truncated
-    AROUND ITS MARKER, keeping as much of the preceding context as fits:
-    the marker is the line the cluster exists for, and the forty lines before
-    it are the explanation a harness prints ahead of its marker, which is the
-    case the window rewrite exists for. With no marker recorded the opening of
-    the cluster is kept, for the same reason.
+    Overlapping or duplicate spans are coalesced and the triples are sorted
+    by their bounds alone; see `_cluster_records` for the accepted shapes and
+    the ValueError on a boundary outside `[0, total - 1]`.
     """
-    start, end, marker = cluster
-    length = end - start + 1
-    if length <= budget:
-        return start, end + 1
-    if marker is None or not start <= marker <= end:
-        return start, start + budget
-    context = min(marker - start, budget - 1)
-    low = marker - context
-    return low, low + budget
+    return [(start, end, marker)
+            for start, end, marker, _hard in _cluster_records(clusters, total)]
 
 
-def _cluster_selection(total: int, ordered, budget: int):
-    """`(head, tail)` index ranges to retain, or None for an absent block.
+def _cluster_shares(lengths, hard, budget: int):
+    """One line share per record, `sum == min(budget, sum(lengths))` (#1128).
 
-    With no clusters this is the even split from the ends of the line list,
-    the tail taking the odd line. With clusters it selects from the SPANS:
-    the latest cluster first, because it is usually the one that ended the
-    run, then the earliest if it fits whole in what is left. The earliest is
-    whole-or-nothing rather than truncated, because one or two lines of a
-    cluster's opening is noise where the whole of the latest cluster is the
-    failure.
+    The hard tier is water-filled first and the supplemental tier only from
+    what it leaves, so supplemental context never displaces a failure, as in
+    `allocate_budget`. Within a tier each member with a positive length is
+    ranked once: the tier's latest member, then its earliest, then the rest
+    newest first. `_water_fill` raises every member toward its length in equal
+    shares and, once a round's share is below one line, gives one line each in
+    that rank order, so the ranks are its sorted keys.
+    """
+    shares = [0] * len(lengths)
+    remaining = max(0, int(budget))
+    for tier in (True, False):
+        members = [n for n, length in enumerate(lengths)
+                   if length > 0 and bool(hard[n]) is tier]
+        if not members:
+            continue
+        ranked = [members[-1]]
+        if len(members) > 1:
+            ranked.append(members[0])
+            ranked.extend(reversed(members[1:-1]))
+        alloc = dict.fromkeys(range(len(ranked)), 0)
+        targets = {rank: lengths[n] for rank, n in enumerate(ranked)}
+        remaining = _water_fill(alloc, targets, remaining)
+        for rank, n in enumerate(ranked):
+            shares[n] = alloc[rank]
+    return shares
+
+
+def _anchor_position(indices, hard, marker, lines):
+    """The position in `indices` (ascending source indices) of a record's
+    anchor (#1128 D3), or None.
+
+    A hard record's anchor is its first line that `classify_failure_marker`
+    reads as hard; otherwise (a supplemental record, or a hard one with no
+    hard line among `indices`) it is the recorded marker, when that is among
+    `indices`. A WARN-opened hard window would otherwise spend every share on
+    its warnings and lose the failure the window is hard for. A hard record's
+    span is scanned once: the marker's position is noted on the way.
+    """
+    if hard:
+        marker_pos = None
+        for pos, idx in enumerate(indices):
+            if classify_failure_marker(lines[idx]) == "hard":
+                return pos
+            if idx == marker:
+                marker_pos = pos
+        return marker_pos
+    if marker is None:
+        return None
+    for pos, idx in enumerate(indices):
+        if idx >= marker:
+            return pos if idx == marker else None
+    return None
+
+
+def _cluster_selection(total: int, records, budget: int, lines):
+    """Half-open `(start, stop)` ranges to retain, nonempty, disjoint and in
+    log order (#1128).
+
+    `records` are `_cluster_records` output and `lines` the subject's full
+    line list, read only to find an anchor. With no records this is the even
+    split from the ends of the line list, the tail taking the odd line. With
+    records every one shares the body (`_cluster_shares`), so no cluster the
+    allocation can pay for is dropped and no allocated line goes unused while
+    a cluster line is left out. A record that fits its share comes back
+    whole. One that does not is cut AROUND ITS ANCHOR (`_anchor_position`),
+    keeping at most WINDOW_BEFORE_LINES of the preceding context, the
+    explanation a harness prints ahead of its marker, and clamped inside the
+    record. With no anchor, a record that starts after line 0 and ends at the
+    log's last line (the marker-less fallback's tail) keeps its last lines,
+    and any other keeps its opening.
     """
     if budget <= 0:
-        return None, None
-    if not ordered:
+        return []
+    if not records:
         head = min(budget // 2, total)
         tail = max(0, min(budget - head, total - head))
-        return (0, head), (total - tail, total)
-    earliest, latest = ordered[0], ordered[-1]
-    tail = _cluster_slice(latest, budget)
-    remaining = budget - (tail[1] - tail[0])
-    if earliest is latest or earliest[0] >= tail[0]:
-        return None, tail
-    if earliest[1] - earliest[0] + 1 <= remaining:
-        return (earliest[0], earliest[1] + 1), tail
-    return None, tail
+        return [(lo, hi) for lo, hi in ((0, head), (total - tail, total))
+                if hi > lo]
+    lengths = [end - start + 1 for start, end, _marker, _hard in records]
+    shares = _cluster_shares(
+        lengths, [hard for _start, _end, _marker, hard in records], budget)
+    selected = []
+    for (start, end, marker, hard), length, share in zip(records, lengths, shares):
+        if share <= 0:
+            continue
+        if share >= length:
+            selected.append((start, end + 1))
+            continue
+        pos = _anchor_position(range(start, end + 1), hard, marker, lines)
+        if pos is not None:
+            anchor = start + pos
+            context = min(anchor - start, share - 1, WINDOW_BEFORE_LINES)
+            low = min(anchor - context, end + 1 - share)
+        elif start > 0 and end == total - 1:
+            low = end + 1 - share
+        else:
+            low = start
+        selected.append((low, low + share))
+    return selected
 
 
-def _session_extract_block(name, lines, ctx, budget, ordered, ranges, retained):
+# The R1 retention notice (#1122 spec 8), one definition per state. KEPT is
+# the pre-#1122 bytes, which every consumer pins; TEMPORARY is printed when
+# the run's evidence directory is not guaranteed to outlive the run (5.8).
+# Both are extract lines, so each must pass `validate_export` (the digit of
+# the count keeps them off its free-form-text leg).
+OMISSION_NOTICE_KEPT = (
+    "[OMITTED: {omitted} lines outside the retained blocks; "
+    "full log retained at {log}]"
+)
+OMISSION_NOTICE_TEMPORARY = (
+    "[OMITTED: {omitted} lines outside the retained blocks; "
+    "the full log, {log}, may not outlive this run]"
+)
+
+
+def _omission_notice(omitted, log_name, logs_discarded) -> str:
+    """The one producer of the extract's `[OMITTED: …]` notice (R1)."""
+    template = OMISSION_NOTICE_TEMPORARY if logs_discarded else OMISSION_NOTICE_KEPT
+    return template.format(omitted=omitted, log=log_name)
+
+
+def _session_extract_block(name, lines, ctx, budget, records, ranges, retained,
+                           logs_discarded=False):
     """One pytest subject's block when its log carries a session-violation
     block (#1109): that block is promoted to the head part.
 
@@ -1171,11 +1394,20 @@ def _session_extract_block(name, lines, ctx, budget, ordered, ranges, retained):
     never as the raw line; every other line goes through `scrub_line`. Over
     budget, at most half the body goes to the block's indices in admission
     priority, and the rest never repeats a session index: the marker-less
-    rest is the log's suffix, the marker rest is the counts line plus the
-    latest cluster trimmed from its START (so the summary's FAILED lines and
-    the counts survive the reservation) and the earliest cluster whole when it
-    fits. Both clusters are measured by their lines outside the session part
-    and the counts line, so no line is paid for twice.
+    rest is the log's suffix, and the marker rest is the counts line plus
+    every record's share of what is left (#1128, `_cluster_shares`). Each
+    record is measured by its ELIGIBLE lines, those outside the session part
+    and the counts line, so no line is paid for twice. A record whose share
+    is 0 contributes nothing, and one that fits its share comes back whole.
+    Otherwise the record that is last in log order keeps its last eligible
+    lines (so the summary's FAILED lines and the counts survive the
+    reservation), or its anchor and its last `share - 1` eligible lines when
+    the anchor (`_anchor_position`, over the eligible lines) is not among
+    them; every other record keeps the anchored cut over its eligible lines,
+    or their opening when none is an anchor. On either path, any allocation
+    the rest leaves unused extends the session part with the next indices of
+    the admission order (the session spill), so a session line is omitted
+    only when the allocation is spent.
     """
     headers = {start: header for start, _stop, header in ranges}
 
@@ -1194,7 +1426,7 @@ def _session_extract_block(name, lines, ctx, budget, ordered, ranges, retained):
     chosen = set(order[:body // 2])
     rest_budget = body - len(chosen)
     rest = set()
-    if ordered and any(marker is not None for _s, _e, marker in ordered):
+    if records and any(marker is not None for _s, _e, marker, _h in records):
         counts = None
         for idx in range(len(lines) - 1, -1, -1):
             if _PYTEST_COUNTER_LINE_RE.match(_SGR_RE.sub("", lines[idx])):
@@ -1205,35 +1437,200 @@ def _session_extract_block(name, lines, ctx, budget, ordered, ranges, retained):
             rest_budget -= 1
         if rest_budget > 0:
             excluded = session | rest
-            start, end, _marker = ordered[-1]
-            latest = [idx for idx in range(start, end + 1) if idx not in excluded]
-            picked = latest[max(0, len(latest) - rest_budget):]
-            left = rest_budget - len(picked)
-            low = picked[0] if picked else end + 1
-            earliest = ordered[0]
-            if len(ordered) > 1 and earliest[0] < low:
-                early = [idx for idx in range(earliest[0], earliest[1] + 1)
-                         if idx not in excluded]
-                if len(early) <= left:
-                    picked += early
-            rest.update(picked)
+            eligibles = [[idx for idx in range(start, end + 1) if idx not in excluded]
+                         for start, end, _marker, _hard in records]
+            shares = _cluster_shares(
+                [len(eligible) for eligible in eligibles],
+                [hard for _start, _end, _marker, hard in records], rest_budget)
+            last = len(records) - 1
+            for n, ((_start, _end, marker, hard), eligible, share) in enumerate(
+                    zip(records, eligibles, shares)):
+                size = len(eligible)
+                if share <= 0:
+                    continue
+                if share >= size:
+                    rest.update(eligible)
+                    continue
+                pos = _anchor_position(eligible, hard, marker, lines)
+                if n == last:
+                    suffix = size - share
+                    if pos is not None and pos < suffix:
+                        picked = [eligible[pos]] + eligible[suffix + 1:]
+                    else:
+                        picked = eligible[suffix:]
+                elif pos is not None:
+                    low = min(pos - min(pos, share - 1, WINDOW_BEFORE_LINES),
+                              size - share)
+                    picked = eligible[low:low + share]
+                else:
+                    picked = eligible[:share]
+                rest.update(picked)
     else:
         for idx in range(len(lines) - 1, -1, -1):
             if len(rest) >= rest_budget:
                 break
             if idx not in session:
                 rest.add(idx)
+    spare = body - len(chosen) - len(rest)
+    if spare > 0:
+        chosen.update(order[len(chosen):len(chosen) + spare])
     omitted = len(lines) - len(chosen) - len(rest)
     block.extend(emit(idx) for idx in sorted(chosen))
-    block.append(
-        f"[OMITTED: {omitted} lines outside the retained blocks; "
-        f"full log retained at {retained}]"
-    )
+    block.append(_omission_notice(omitted, retained, logs_discarded))
     block.extend(emit(idx) for idx in sorted(rest))
     return block
 
 
-def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=None):
+def _distance_order(low, high, anchor):
+    """`range(low, high)` nearest `anchor` first, the earlier index on a tie."""
+    return sorted(range(low, high), key=lambda idx: (abs(idx - anchor), idx))
+
+
+def pytest_extract_selection(lines, budget, windows, parsed, session_ranges):
+    """`(session_chosen, selected)`: the original indices a pytest block with
+    parsed failing sections retains (#1122 spec 5.3).
+
+    Pure. `windows` are the window dicts `select_failure_windows` returns (a
+    plain `(start, end)` pair counts as a hard window), `parsed` is
+    `extract_pytest_failure_sections(lines)` and `session_ranges` is
+    `pytest_session_violation_ranges(lines)`. `body = budget - 2` (the label
+    and the one notice). The #1109 reservation takes the first `body // 2`
+    of the session block's admission order, exactly as
+    `_session_extract_block` does, and every recognised session index is
+    then excluded. The remaining slots go, an index charged once, to: the
+    counts line; the summary rows and one anchor per section (its locator,
+    else its header), all of them when they fit, otherwise alternating
+    anchor, row, anchor, … from an anchor, the longer group continuing alone;
+    the headers of locator-anchored sections; traceback context, round-robin
+    over the sections, each section's lines nearest its anchor first; then
+    the windows, hard windows latest first, then the others latest first,
+    each window's lines nearest its anchor (its last hard marker, else its
+    last supplemental marker, else its last line) first. Any slots still left
+    then admit the next indices of the session admission order into
+    `session_chosen` (the session spill, `_session_extract_block`'s twin).
+
+    So when `body - len(session_chosen) >= 1 + rows + sections`, the counts
+    line, every summary row and every section's anchor are selected.
+    """
+    body = max(0, int(budget) - 2)
+    total = len(lines)
+    session_chosen = set()
+    excluded = set()
+    if session_ranges:
+        order = _session_admission_order(session_ranges)
+        session_chosen = set(order[:body // 2])
+        excluded = set(order)
+    selected = set(session_chosen)
+    slots = [body - len(session_chosen)]
+
+    def admit(idx):
+        """Admit `idx` if it is new; False once the slots have run out."""
+        if slots[0] <= 0:
+            return False
+        if idx is None or idx in excluded or idx in selected:
+            return True
+        selected.add(idx)
+        slots[0] -= 1
+        return True
+
+    sections = parsed["sections"]
+    anchors = [s["start"] if s["locator"] is None else s["locator"]
+               for s in sections]
+    rows = list(parsed["summary_rows"])
+    admit(parsed["counts"])
+    for position in range(max(len(anchors), len(rows))):
+        if position < len(anchors):
+            admit(anchors[position])
+        if position < len(rows):
+            admit(rows[position])
+    for section in sections:
+        if section["locator"] is not None:
+            admit(section["start"])
+    queues = [
+        _distance_order(s["start"] + 1, s["traceback_stop"], anchor)
+        for s, anchor in zip(sections, anchors)
+    ]
+    cursors = [0] * len(queues)
+    live = [n for n, queue in enumerate(queues) if queue]
+    while live and slots[0] > 0:
+        still = []
+        for n in live:
+            queue = queues[n]
+            while cursors[n] < len(queue) and (
+                    queue[cursors[n]] in selected or queue[cursors[n]] in excluded):
+                cursors[n] += 1
+            if cursors[n] < len(queue):
+                admit(queue[cursors[n]])
+                cursors[n] += 1
+            if cursors[n] < len(queue):
+                still.append(n)
+        live = still
+    spans = []
+    for win in windows or ():
+        if isinstance(win, dict):
+            start, end, kind = win.get("start"), win.get("end"), win.get("kind")
+        else:
+            (start, end), kind = win, "hard"
+        if start is None or end is None:
+            continue
+        start, end = max(0, int(start)), min(total - 1, int(end))
+        if end < start:
+            continue
+        anchor = None
+        for wanted in ("hard", "supplemental"):
+            for idx in range(end, start - 1, -1):
+                if classify_failure_marker(lines[idx]) == wanted:
+                    anchor = idx
+                    break
+            if anchor is not None:
+                break
+        spans.append((0 if kind == "hard" else 1, -start, start, end,
+                      end if anchor is None else anchor))
+    for _rank, _key, start, end, anchor in sorted(spans):
+        for idx in _distance_order(start, end + 1, anchor):
+            if not admit(idx):
+                break
+        if slots[0] <= 0:
+            break
+    if session_ranges and slots[0] > 0:
+        spill = order[len(session_chosen):len(session_chosen) + slots[0]]
+        session_chosen.update(spill)
+        selected.update(spill)
+    return session_chosen, selected
+
+
+def _pytest_section_block(name, lines, ctx, budget, windows, parsed, ranges,
+                          retained, logs_discarded):
+    """One pytest subject's block when its log has parsed failing sections
+    (#1122 spec 5.4): the selection in log order with one aggregate notice,
+    placed after the last retained session line when the #1109 reservation
+    retained any, else at the first omitted run."""
+    headers = {start: header for start, _stop, header in ranges}
+    session_chosen, selected = pytest_extract_selection(
+        lines, budget, windows, parsed, ranges)
+
+    def emit(idx):
+        if idx in headers:
+            return SESSION_VIOLATION_HEADERS[headers[idx]]
+        return scrub_line(lines[idx], ctx)
+
+    order = sorted(selected)
+    if session_chosen:
+        split = max(session_chosen) + 1
+    else:
+        split = 0
+        while split in selected:
+            split += 1
+    notice = _omission_notice(len(lines) - len(selected), retained, logs_discarded)
+    block = [f"---- {name} ----"]
+    block.extend(emit(idx) for idx in order if idx < split)
+    block.append(notice)
+    block.extend(emit(idx) for idx in order if idx >= split)
+    return block
+
+
+def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=None,
+                           *, sections=True, logs_discarded=False):
     """Assemble the extract: one labelled block per subject, every line
     scrubbed, each block reduced to its allocated line count.
 
@@ -1242,14 +1639,17 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
     the run-wide cap advisory rather than a cap: fifty-six subjects allocated
     four lines each emitted six each.
 
-    Over budget, the block retains the EARLIEST and the LATEST clusters and
-    states how many lines it dropped, naming the log that still holds all of
-    them. `clusters` carries the boundaries `select_failure_windows` computed;
-    without them this function sees a flat line list and keeps its two ends,
-    which retains no part of the failure whenever the clusters sit inside the
-    log. `log_names` lets the caller supply the retained log's name per
-    subject; the default names it relative to the evidence root, because an
-    absolute path in the extract is exactly what the validator refuses.
+    Over budget, every cluster shares the block's body (#1128,
+    `_cluster_selection`): the retained ranges in log order, then one
+    aggregate notice placed before the last range, stating how many lines
+    were dropped and naming the log that holds all of them with the retention
+    its evidence destination gives (`_omission_notice`). `clusters` carries
+    the boundaries `select_failure_windows` computed; without them this
+    function sees a flat line list and keeps its two ends, which retains no
+    part of the failure whenever the clusters sit inside the log.
+    `log_names` lets the caller supply the retained log's name per subject;
+    the default names it relative to the evidence root, because an absolute
+    path in the extract is exactly what the validator refuses.
 
     INDEX CONTRACT, enforced rather than assumed: `clusters[name]` indexes into
     `subject_lines[name]`, which must therefore be the subject's FULL line list
@@ -1257,7 +1657,15 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
     indices into that list. Passing the concatenated windows as
     `subject_lines` while passing whole-log indices as `clusters` is the
     competing reading; it silently builds an extract out of the wrong lines, so
-    `normalize_clusters` raises on any boundary outside the list instead.
+    `_cluster_records` raises on any boundary outside the list instead.
+
+    `sections` (#1122): a pytest subject whose log does not fit and parses
+    into at least one failing section is selected by
+    `pytest_extract_selection` (its sections, their locators, the summary
+    rows and the counts line before the windows). `sections=False` is the
+    ordinary cluster selection, without the section path, which the bridge's
+    byte guard renders beside it. `logs_discarded` picks the notice's
+    wording (`_omission_notice`).
     """
     log_names = dict(log_names or {})
     clusters = dict(clusters or {})
@@ -1267,37 +1675,38 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
         lines = list(subject_lines[name])
         # Validated before the budget is consulted, so a mis-wired caller fails
         # on every run rather than only on the runs that overflow.
-        ordered = normalize_clusters(clusters.get(name), len(lines))
+        records = _cluster_records(clusters.get(name), len(lines))
         # One line buys a header with nothing underneath it, which reports
         # nothing the run manifest does not already carry.
         if budget <= 1:
             continue
         ranges = (pytest_session_violation_ranges(lines)
                   if name in PYTEST_DETAIL_SUBJECTS else [])
+        retained = log_names.get(name) or f"logs/{name}.log"
+        if sections and name in PYTEST_DETAIL_SUBJECTS and len(lines) > budget - 1:
+            parsed = extract_pytest_failure_sections(lines)
+            if parsed["sections"]:
+                out.extend(_pytest_section_block(
+                    name, lines, ctx, budget, clusters.get(name), parsed, ranges,
+                    retained, logs_discarded))
+                continue
         if ranges:
             out.extend(_session_extract_block(
-                name, lines, ctx, budget, ordered, ranges,
-                log_names.get(name) or f"logs/{name}.log"))
+                name, lines, ctx, budget, records, ranges, retained,
+                logs_discarded))
             continue
         out.append(f"---- {name} ----")
         if len(lines) <= budget - 1:
             out.extend(scrub_line(line, ctx) for line in lines)
             continue
-        head, tail = _cluster_selection(len(lines), ordered, budget - 2)
-        kept = 0
-        for block in (head, tail):
-            if block is not None:
-                kept += block[1] - block[0]
-        omitted = len(lines) - kept
-        retained = log_names.get(name) or f"logs/{name}.log"
-        if head is not None:
-            out.extend(scrub_line(line, ctx) for line in lines[head[0]:head[1]])
-        out.append(
-            f"[OMITTED: {omitted} lines outside the retained blocks; "
-            f"full log retained at {retained}]"
-        )
-        if tail is not None:
-            out.extend(scrub_line(line, ctx) for line in lines[tail[0]:tail[1]])
+        selection = _cluster_selection(len(lines), records, budget - 2, lines)
+        kept = sum(stop - start for start, stop in selection)
+        for start, stop in selection[:-1]:
+            out.extend(scrub_line(line, ctx) for line in lines[start:stop])
+        out.append(_omission_notice(len(lines) - kept, retained, logs_discarded))
+        if selection:
+            start, stop = selection[-1]
+            out.extend(scrub_line(line, ctx) for line in lines[start:stop])
     return out
 
 
@@ -3349,6 +3758,31 @@ def _session_admission_order(ranges):
     return headers + firsts + rest
 
 
+def is_pytest_location_line(line) -> bool:
+    """Whether `line` is a pytest traceback location, `path:N: <detail>`.
+
+    The locator shape the scrubbed extract anchors a failing section on
+    (#1122): no leading whitespace, a `": "` separator followed by a
+    non-empty detail, and before it a non-empty, whitespace-free path and a
+    colon with ASCII decimal digits. It covers `path:279: AssertionError`,
+    `path:12: Failed` and `path:240: in helper`, and rejects a long-form
+    non-final entry (`path:5: ` with an empty detail), an `E` line, a source
+    line and a `File "…", line N` frame. A plain string scan, linear in the
+    line's length; no pattern, so no backtracking.
+    """
+    if not line or line[:1].isspace():
+        return False
+    head, sep, detail = line.partition(": ")
+    if not sep or not detail.strip():
+        return False
+    path, colon, digits = head.rpartition(":")
+    if not colon or not digits or not path:
+        return False
+    if not all("0" <= ch <= "9" for ch in digits):
+        return False
+    return not any(ch.isspace() for ch in path)
+
+
 def extract_pytest_failure_sections(lines) -> dict:
     """pytest's failing sections, parsed from one log.
 
@@ -3368,6 +3802,19 @@ def extract_pytest_failure_sections(lines) -> dict:
     pytest accepts back), `unparsed_nodes` (summary nodes no section names,
     in the same plain form), `has_region` and `empty_region` (a
     FAILURES/ERRORS region that yielded no section).
+
+    Original-log indices (#1122), additive, for the scrubbed extract's
+    selector; the private renderer reads none of them. Per section: `start`
+    (the header), `stop` (one past the last index the region loop assigned
+    to it, so an empty section has `start + 1`), `traceback_stop` (its first
+    captured sub-header, else `stop`), `captured_ranges` (one half-open range
+    per captured part, from its sub-header) and `locator` (the last index in
+    `[start + 1, traceback_stop)` that `is_pytest_location_line` accepts, or
+    None: captured output never supplies one). On the result: `summary_rows`
+    (the summary lines that yield an accepted node, in log order, empty
+    without a summary) and `counts` (the last counts-grammar line after the
+    last summary banner, or None; without a summary there is none, so
+    captured count-shaped text is never taken for it).
     """
     lines = list(lines)
     banners = {}
@@ -3383,12 +3830,14 @@ def extract_pytest_failure_sections(lines) -> dict:
             break
     summary = []
     summary_nodes = []
+    summary_rows = []
+    counts = None
     limit = len(lines)
     if summary_at is not None:
         end = next((i for i in sorted(banners) if i > summary_at), len(lines))
         summary = lines[summary_at + 1:end]
         limit = summary_at
-        for line in summary:
+        for offset, line in enumerate(summary):
             match = _PYTEST_SUMMARY_NODE_RE.match(line)
             if match:
                 raw = match.group("rest").split(" - ", 1)[0].strip()
@@ -3397,6 +3846,11 @@ def extract_pytest_failure_sections(lines) -> dict:
                 node = plain_pytest_node_id(raw) if "::" in raw else raw
                 if node:
                     summary_nodes.append((match.group("kind"), node))
+                    summary_rows.append(summary_at + 1 + offset)
+        for idx in range(len(lines) - 1, summary_at, -1):
+            if _PYTEST_COUNTER_LINE_RE.match(_SGR_RE.sub("", lines[idx])):
+                counts = idx
+                break
     valid = None
     if summary_at is not None:
         valid = set()
@@ -3441,28 +3895,46 @@ def extract_pytest_failure_sections(lines) -> dict:
         if not in_region:
             continue
         if idx in genuine:
-            current = {"title": genuine[idx], "lines": []}
+            current = {"title": genuine[idx], "lines": [], "indices": [],
+                       "start": idx, "stop": idx + 1}
             sections.append(current)
             region_sections += 1
             continue
         if current is not None:
             current["lines"].append(line)
+            current["indices"].append(idx)
+            current["stop"] = idx + 1
     if in_region and region_sections == 0:
         empty_region = True
 
     parsed_sections = []
     for section in sections:
         traceback, captured = [], []
-        for line in section["lines"]:
+        start, stop = section["start"], section["stop"]
+        captured_starts = []
+        for idx, line in zip(section["indices"], section["lines"]):
             if _PYTEST_CAPTURED_RE.match(line):
                 captured.append([line])
+                captured_starts.append(idx)
             elif captured:
                 captured[-1].append(line)
             else:
                 traceback.append(line)
-        parsed_sections.append(
-            {"title": section["title"], "traceback": traceback, "captured": captured}
-        )
+        traceback_stop = captured_starts[0] if captured_starts else stop
+        locator = None
+        for idx in range(traceback_stop - 1, start, -1):
+            if is_pytest_location_line(lines[idx]):
+                locator = idx
+                break
+        parsed_sections.append({
+            "title": section["title"], "traceback": traceback, "captured": captured,
+            "start": start, "stop": stop, "traceback_stop": traceback_stop,
+            "captured_ranges": [
+                (low, high) for low, high in
+                zip(captured_starts, captured_starts[1:] + [stop])
+            ],
+            "locator": locator,
+        })
 
     titles = {section["title"] for section in parsed_sections}
     unparsed = []
@@ -3480,6 +3952,8 @@ def extract_pytest_failure_sections(lines) -> dict:
         "unparsed_nodes": unparsed,
         "has_region": has_region,
         "empty_region": empty_region,
+        "summary_rows": summary_rows,
+        "counts": counts,
     }
 
 

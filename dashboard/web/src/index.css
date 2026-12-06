@@ -272,7 +272,9 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
      is the containing <th>); NEVER a ::before pseudo (its overhang would
      intercept the first data row). */
   .dash-grid .th-sortable .th-sort-btn { min-height: var(--tap-target); }
-  /* Board card actions. */
+  /* Board card actions. #1132: Share joins them; it was the one 22px box
+     beside 44px Expand and grip in every board card's action cluster. */
+  .dash-grid .share-icon,
   .dash-grid .panel-expand,
   .dash-grid .panel-collapse-toggle,
   .dash-grid .ctrl-btn {
@@ -326,6 +328,14 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   .share-modal-close,
   .composer-modal-close,
   .share-manage-close {
+    min-width: var(--tap-target);
+    min-height: var(--tap-target);
+  }
+  /* #1132 — the modal header's Share button, beside the 44px close above.
+     #293 S1 routed modal share-icons here and S4 never listed them, so on a
+     coarse pointer above 640px they stayed 22px. Real box grow, the board
+     rule's twin (the glyph centres through the base .share-icon rule). */
+  .modal-header .share-icon {
     min-width: var(--tap-target);
     min-height: var(--tap-target);
   }
@@ -1222,7 +1232,8 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   font-family: var(--font-mono);
 }
 .panel-header h2 .sub { color: var(--text-dim); font-weight: 500; margin-left: 6px; }
-/* Layout-transparent unless a header opts in (the desktop Projects header, #1111). */
+/* Layout-transparent unless a header opts in (the desktop Projects header, #1111,
+   and the desktop Sessions header, #1132). */
 .panel-title-main { display: contents; }
 
 /* #762 — title content is the yielding side of a header. The wrapper around
@@ -3606,6 +3617,9 @@ mark.current {
   color: var(--text);
   display: inline-flex;
   align-items: center;
+  /* Centred in a 44px touch box (#1132), as .panel-expand is; a no-op at the
+     22px content size. */
+  justify-content: center;
   border-radius: var(--radius-xs);
 }
 .share-icon:hover {
@@ -3636,7 +3650,9 @@ mark.current {
   gap: var(--space-1);
   /* This rule deliberately declares NO `min-width`, so the cluster keeps the
      initial `auto` and cannot shrink below its own min-content. See the
-     `:has()` rule immediately below for the one case that overrides it. */
+     `:has()` rule immediately below for the phone case that overrides it, and
+     the #1132 Sessions block (inside `@media (min-width: 641px)`) for the
+     desktop one. */
 }
 
 /* #730 / #750 S2 — the floor that lets this cluster shrink is NOT here. It is
@@ -3644,7 +3660,10 @@ mark.current {
    `@media (max-width: 640px)`, beside the `.sessions-ctrls` floor it needs to
    do anything, because the two are only useful together. Above that breakpoint
    the cluster keeps `auto`, which is what this file shipped before #730 and
-   what the measurement below says it must keep. */
+   what the measurement below says it must keep — except Sessions since #1132,
+   whose cluster and controls strip take `min-width: 0` only together with
+   `flex-wrap: wrap` on the header, the cluster and the strip, so they wrap
+   inside the card instead of overflowing their box. */
 /* ⤢ expand button — the consistent "open this card's detail modal"
    affordance, distinct from Share. Matches the sibling header buttons
    (.share-icon / .panel-collapse-toggle): borderless, muted at rest, full
@@ -6263,7 +6282,10 @@ mark.current {
      child of the cluster and its width is the search box a person uses; at or
      below 640px the `SessionsControls` hoist makes it a block-level sibling
      of `.panel-header`, where a min-width floor changes no rendered box. So
-     the defense costs nothing visible on either side of the breakpoint. */
+     the defense costs nothing visible on either side of the breakpoint.
+     (#1132 adds a separate Sessions-only floor above 640px, safe there only
+     because the header, the cluster and the strip also wrap: the overflow
+     measured below came from shrinking without wrapping.) */
   .sessions-ctrls { min-width: 0; }
 
   /* #730 / #750 S2 — the cluster half of the same defense, in the same query
@@ -6468,6 +6490,12 @@ mark.current {
      the card body already shows the heatmap + legend, so the descriptor is
      redundant. Forecast's h2 already fits (unchanged). */
   #panel-daily .panel-header h2 .sub { display: none; }
+
+  /* #1132 — on a touch screen the 44px grip floor left "Daily" cut to "Da…"
+     at 390px whenever the degraded chip showed (32 of 40px). The title group
+     wraps instead, so the chip takes the next line under the icon, as
+     #1113's Projects count does; a mouse's 24px grip leaves room. */
+  #panel-daily > .panel-header > div:first-child { flex-wrap: wrap; row-gap: 6px; }
 
   /* Help overlay — full-screen on phones (matches the modal sheet
      pattern). Gesture rows are large enough to be tapped (no functional
@@ -7033,23 +7061,148 @@ mark.current {
   /* The sub is one unbreakable inline-block, but #762's `min-width: 0` let
      the h2 shrink below it in the 1200-1440px board band, so a Projects sub
      painted under the "partial" chip (a 52px h2 against a 120px
-     "(unavailable)" at 1200). The icon and heading form one nowrap row whose
-     flex basis is its min-content (icon plus the sub), and the title row
-     wraps, so the chip takes its own line exactly when the row cannot hold
-     the heading's longest word beside it. Neither the heading nor its icon
-     ever wraps away from the other (#1111). An engine without an intrinsic
-     flex-basis keeps `auto`: the chip then wraps more often, never overlaps. */
-  #panel-projects > .panel-header > div:first-child { flex-wrap: wrap; }
+     "(unavailable)" at 1200). The icon and heading form one nowrap title row
+     whose flex basis is its min-content, and the title group wraps, so the
+     chip takes its own line exactly when the row cannot hold the heading's
+     longest word beside it. Neither the heading nor its icon ever wraps away
+     from the other (#1111). An engine without an intrinsic flex-basis keeps
+     `auto`: the chip then wraps more often, never overlaps.
+     #1113: the title row is one inline formatting context in the heading's
+     font, not a flex row, so a wrapped sub starts under the icon instead of
+     in the h2's column, 34px to its right (18px icon, 10px gap, 6px sub
+     margin). The sub margin moves onto the space before it, so it vanishes
+     at the wrap and one-line layouts do not move. On a fine pointer a
+     three-digit count then fits beside the actions at 1200-1245px. */
   #panel-projects .panel-title-main {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    display: block;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--fs-strong);
     flex: 1 1 auto;
     flex-basis: min-content;
     min-width: 0;
   }
+  #panel-projects .panel-title-main > .icon {
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 10px;
+  }
+  #panel-projects .panel-title-main > h2 {
+    display: inline;
+    word-spacing: 6px;
+  }
+  #panel-projects .panel-title-main > h2 .sub {
+    margin-left: 0;
+    word-spacing: normal;
+  }
+  /* #1113 header guard (the phone header's rule): the actions take their own
+     row exactly when the title group's narrowest layout cannot fit beside
+     them, which on a touch screen's 44px Expand and grip happens for most
+     counts at 1200-1340px. The title group's basis is its min-content, and it
+     grows no wider than its one-line width, so on a wide card the chip stays
+     beside the heading instead of being pushed to the actions. An engine
+     without an intrinsic flex-basis keeps `auto` (the one-line width): the
+     actions then take their own row more often, never overlap. */
+  #panel-projects > .panel-header { flex-wrap: wrap; row-gap: 6px; }
+  #panel-projects > .panel-header > div:first-child {
+    flex-wrap: wrap;
+    flex: 1 1 auto;
+    flex-basis: min-content;
+    max-width: max-content;
+  }
   #panel-projects .panel-header .icon,
   #panel-sessions .panel-header .icon { flex-shrink: 0; }
+
+  /* #1132 — the Sessions header keeps its caption, chips and notes clear of
+     its actions. The single-model caption ("● all · <model>") and the
+     degraded chip are unbreakable, and the title group's #762 `min-width: 0`
+     let them paint under the filter, search and sort controls (up to 221px in
+     the notes state on either pointer; in the stress state 64px with a mouse
+     and 112px on a touch screen, where the 44px floors widen the cluster).
+     - The icon and heading form one line box, as in #1113's Projects title:
+       the icon is inline at its start, so it stays on the heading's first
+       line, and a wrapped count starts under the icon. "Recent Sessions"
+       never breaks, so the heading wraps only before its count.
+     - The title group wraps, so the caption, chip and notes take the next
+       line when the heading's row cannot hold them. The heading keeps its
+       one-line width until it is alone on a line (basis `auto`).
+     - The header wraps, and the title group's basis is its min-content, so
+       the actions take their own row exactly when its narrowest layout
+       cannot fit beside them (#1113's header guard). Unlike Projects the
+       group is not capped at max-content, so free space stays after the
+       chips and the caption keeps the heading's line wherever both fit.
+     - A caption wider than the card (a long raw model id) ends in an
+       ellipsis inside the card. */
+  #panel-sessions .panel-title-main {
+    display: block;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--fs-strong);
+  }
+  #panel-sessions .panel-title-main > .icon {
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 10px;
+  }
+  #panel-sessions .panel-title-main > h2 {
+    display: inline;
+    word-spacing: 6px;
+  }
+  #panel-sessions .panel-title-main > h2 .sub {
+    margin-left: 0;
+    word-spacing: normal;
+  }
+  #panel-sessions .panel-title-text {
+    white-space: nowrap;
+    word-spacing: normal;
+  }
+  #panel-sessions > .panel-header { flex-wrap: wrap; row-gap: 6px; }
+  #panel-sessions > .panel-header > .panel-title-wrap {
+    flex-wrap: wrap;
+    flex: 1 1 auto;
+    flex-basis: min-content;
+  }
+  #panel-sessions .sess-model-caption { min-width: 0; max-width: 100%; }
+  #panel-sessions .sess-model-caption-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* #1132 — an open search (input, match count, previous and next), an open
+     filter input or a saved-filter chip makes the controls wider than a
+     1200px bento card on a touch screen, where every button keeps its 44px
+     floor (the cluster then reached 548px before gaps against 530px). The
+     cluster and the controls strip may wrap inside the card instead, right-
+     aligned. While the cluster sits beside the title nothing changes: the
+     header guard above gives it its own row before it would need to shrink,
+     so it shrinks (and wraps) only when it alone is wider than the card. A
+     saved-filter chip longer than the card ends in an ellipsis. */
+  #panel-sessions > .panel-header > .panel-header-actions,
+  #panel-sessions > .panel-header .sessions-ctrls {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 6px;
+    min-width: 0;
+  }
+  #panel-sessions > .panel-header .ctrl-btn.as-chip { min-width: 0; max-width: 100%; }
+  #panel-sessions > .panel-header .ctrl-btn.as-chip .chip {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* #1132 — Trend sits in a 3-column bento card. On a touch screen its three
+     44px actions left "$/1% Trend" 62-68px at 1200-1230px, cut to "$/1% …";
+     the actions take their own row instead whenever the whole title cannot
+     fit beside them (the line break uses the heading's max-content), which on
+     a touch screen is about 1200-1345px. A mouse's smaller actions always fit.
+     Alerts is its twin: on a touch screen a focused account's note left
+     "Recent alerts (last N)" cut short wherever the stacked card was too
+     narrow for the title, the note and the actions on one line (641-660px
+     with an account note, 641-700px with the longer unfiltered note), so its
+     actions wrap the same way (the #423 phone rule above already wraps it). */
+  #panel-trend > .panel-header,
+  #panel-alerts > .panel-header { flex-wrap: wrap; row-gap: 6px; }
 }
 .projects-row:hover { background: color-mix(in srgb, var(--accent-magenta) 6%, transparent); }
 .projects-row.tail { cursor: default; }

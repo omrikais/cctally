@@ -259,6 +259,10 @@ db, kind, units = sys.argv[3], sys.argv[4], int(sys.argv[5])
 r._PLANNER_MIN_DEADLINE_SECONDS = float(sys.argv[6])
 if kind == "fallback":
     r.DELETION_FALLBACK_ROW_THRESHOLD = 10
+if kind == "group-cache-fallback":
+    # #1157 spec §3.6: the 256 MiB whole-group cache the primary's probe may
+    # select instead of the 128 MiB target.
+    r.DELETION_GROUP_CACHE_KIB = r.DELETION_GROUP_CACHE_FALLBACK_KIB
 acct.activate()
 interval = acct.measure("crash child").begin()
 if kind == "reclaim":
@@ -312,7 +316,9 @@ def _measure(retention, db_path, kind, units, variant, monkeypatch, wio):
             child = subprocess.run(
                 [sys.executable, "-c", _CRASH_CHILD, str(_BIN),
                  str(fx.TESTS_DIR), str(db_path),
-                 kind if kind != "delete-fallback" else "fallback",
+                 {"delete-fallback": "fallback",
+                  "delete-group-cache-fallback": "group-cache-fallback"}
+                 .get(kind, kind),
                  str(units), repr(retention._PLANNER_MIN_DEADLINE_SECONDS)],
                 capture_output=True, text=True, timeout=120, env=env)
             report, writes = fx.child_writes(child.stdout, "crash child",
@@ -376,9 +382,17 @@ VARIANTS = ("base", "pinned", "no-counter", "crash")
 @pytest.mark.parametrize("kind, units", [
     ("reclaim", 1), ("reclaim", 16),
     ("delete", 50), ("delete", 300),
-    ("delete-fallback", 50), ("delete-fallback", 300)])
+    ("delete-fallback", 50), ("delete-fallback", 300),
+    ("delete-group-cache-fallback", 300)])
 def test_the_charge_covers_every_attributable_write(
         tmp_path, monkeypatch, kind, units):
+    """The deletion and reclaim charges cover every attributable page write
+    in every variant. #1157 spec §3.6: whole-group deletion runs at its
+    production 128 MiB cache with spill enabled, and the
+    ``delete-group-cache-fallback`` case runs it at the 256 MiB fallback the
+    primary's probe may select. Detects a group cache whose spills or
+    journal writes escape the reserved charge (an over-budget deletion the
+    hourly write budget never sees)."""
     ns, conn, retention, wio, db_path = _store(tmp_path, monkeypatch)
     try:
         if kind == "reclaim":
@@ -393,6 +407,9 @@ def test_the_charge_covers_every_attributable_write(
         if kind == "delete-fallback":
             monkeypatch.setattr(retention, "DELETION_FALLBACK_ROW_THRESHOLD",
                                 10)
+        if kind == "delete-group-cache-fallback":
+            monkeypatch.setattr(retention, "DELETION_GROUP_CACHE_KIB",
+                                retention.DELETION_GROUP_CACHE_FALLBACK_KIB)
         template = _copy(conn, tmp_path / "g3v-template.db")
     finally:
         conn.close()

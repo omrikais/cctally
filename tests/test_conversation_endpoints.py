@@ -533,9 +533,7 @@ def test_outline_transfer_cache_bounds_pending_tickets_and_evicts_oversize():
     """Unmaterialized closures and rejected payloads cannot occupy the cache."""
     ns = load_script()
     transfer_mod = ns["_load_sibling"]("_cctally_dashboard_conversation")
-    with transfer_mod._OUTLINE_TRANSFERS_LOCK:
-        transfer_mod._OUTLINE_TRANSFERS.clear()
-        transfer_mod._OUTLINE_TRANSFERS_BYTES = 0
+    transfer_mod._clear_outline_transfers()
     try:
         tokens = [
             transfer_mod._store_outline_transfer(lambda _handler: (True, {}))["token"]
@@ -556,9 +554,130 @@ def test_outline_transfer_cache_bounds_pending_tickets_and_evicts_oversize():
         assert transfer_mod._outline_transfer_builder(newest) is None
         assert dict(transfer_mod.outline_transfer_cache_stats())["fallbackCount"] == 1
     finally:
-        with transfer_mod._OUTLINE_TRANSFERS_LOCK:
-            transfer_mod._OUTLINE_TRANSFERS.clear()
-            transfer_mod._OUTLINE_TRANSFERS_BYTES = 0
+        transfer_mod._clear_outline_transfers()
+
+
+def test_outline_transfer_stats_reuse_an_unchanged_estimate(monkeypatch):
+    """#862 I8q: every `/api/debug/backend` GET walked every retained outline
+    transfer to report its estimated bytes, 2.15 ms of the route's ~4.3 ms
+    per GET at full size under a 15.7 GET/s poll, although no transfer had
+    changed since the previous GET (CPU on the measured path). An unchanged
+    cache must not be walked again; a written one must be."""
+    ns = load_script()
+    transfer_mod = ns["_load_sibling"]("_cctally_dashboard_conversation")
+    transfer_mod._clear_outline_transfers()
+    walks = []
+    real = transfer_mod.retained_size_bytes
+
+    def counted(value, **kwargs):
+        if value is transfer_mod._OUTLINE_TRANSFERS:
+            walks.append(1)
+        return real(value, **kwargs)
+
+    monkeypatch.setattr(transfer_mod, "retained_size_bytes", counted)
+    try:
+        token = transfer_mod._store_outline_transfer(
+            lambda *_args: (True, {}))["token"]
+        first = dict(transfer_mod.outline_transfer_cache_stats())
+        walked = len(walks)
+        assert dict(transfer_mod.outline_transfer_cache_stats()) == first
+        assert len(walks) == walked, (
+            "an unchanged outline-transfer cache was walked again")
+        assert transfer_mod._cancel_outline_transfer(token)
+        after = dict(transfer_mod.outline_transfer_cache_stats())
+        assert after["entryCount"] == 0
+        assert after["estimatedBytes"] < first["estimatedBytes"]
+    finally:
+        transfer_mod._clear_outline_transfers()
+
+
+def test_outline_transfer_estimate_equals_a_cold_walk_after_every_writer(
+        monkeypatch):
+    """#862 I8q oracle: the reused estimate is the same number a cold walk of
+    the cache returns, after each kind of write (insert, claim, join,
+    release, completion, chunk read, failure, cancel, rejection, oversize,
+    count and byte eviction, expiry, clear). A writer that skipped the change
+    counter would leave `/api/debug/backend` and the admission loops
+    measuring a cache that no longer exists (memory accounting)."""
+    ns = load_script()
+    mod = ns["_load_sibling"]("_cctally_dashboard_conversation")
+    mod._clear_outline_transfers()
+    # The steps claim slots and count evictions and fallbacks on purpose;
+    # every process-wide counter is restored for the tests that follow.
+    for counter in ("_OUTLINE_TRANSFERS_WAITERS", "_OUTLINE_TRANSFERS_PRODUCERS",
+                    "_OUTLINE_TRANSFERS_EVICTIONS",
+                    "_OUTLINE_TRANSFERS_FALLBACKS"):
+        monkeypatch.setattr(mod, counter, getattr(mod, counter))
+    builder = lambda *_args: (True, {})  # noqa: E731
+
+    def store():
+        return mod._store_outline_transfer(builder)["token"]
+
+    def cold():
+        with mod._OUTLINE_TRANSFERS_LOCK:
+            return mod.retained_size_bytes(
+                mod._OUTLINE_TRANSFERS,
+                stop_after=mod._OUTLINE_TRANSFER_TOTAL_CAP)
+
+    tokens = {}
+    records = {}
+
+    def claim(name, admit):
+        records[name] = mod._claim_outline_transfer(
+            tokens[name], admit=admit)[1]
+
+    def evict_by_bytes():
+        # Cap the cache just above what it holds now, then admit another.
+        monkeypatch.setattr(mod, "_OUTLINE_TRANSFER_TOTAL_CAP", cold() + 64)
+        tokens["f"] = store()
+
+    def expire():
+        monkeypatch.setattr(mod, "_OUTLINE_TRANSFER_TTL", -1.0)
+        assert mod._read_outline_transfer("absent", 0) is None
+
+    steps = [
+        ("insert", lambda: tokens.update(a=store(), b=store(), c=store())),
+        ("claim-build", lambda: claim("a", True)),
+        ("claim-join", lambda: claim("a", True)),
+        ("release-waiter", lambda: mod._release_outline_transfer_waiter(
+            tokens["a"], records["a"])),
+        ("complete", lambda: mod._materialize_outline_transfer(
+            tokens["a"], b"{}" * 512, claim=records["a"])),
+        ("read-chunk", lambda: mod._read_outline_transfer(tokens["a"], 0)),
+        ("claim-ready", lambda: claim("a", False)),
+        ("fail", lambda: (claim("b", True), mod._finish_outline_transfer_failure(
+            tokens["b"], records["b"], 500, {"error": "x"}))),
+        ("reject-too-large", lambda: (
+            claim("c", False),
+            mod._reject_outline_transfer_too_large(
+                tokens["c"], claim=records["c"]))),
+        ("oversize-complete", lambda: (
+            tokens.update(d=store()), claim("d", False),
+            monkeypatch.setattr(mod, "_OUTLINE_TRANSFER_ITEM_CAP", 8),
+            mod._materialize_outline_transfer(
+                tokens["d"], b"x" * 9, claim=records["d"]))),
+        ("cancel", lambda: (tokens.update(e=store()),
+                            mod._cancel_outline_transfer(tokens["e"]))),
+        ("evict-by-count", lambda: (
+            monkeypatch.setattr(mod, "_OUTLINE_TRANSFER_COUNT_CAP", 2),
+            [store() for _ in range(3)])),
+        ("evict-by-bytes", evict_by_bytes),
+        ("expire", expire),
+        ("refill", lambda: [store() for _ in range(2)]),
+        ("clear", mod._clear_outline_transfers),
+    ]
+    seen = set()
+    try:
+        for name, write in steps:
+            mod.outline_transfer_cache_stats()  # prime the reused estimate
+            write()
+            reported = dict(mod.outline_transfer_cache_stats())
+            assert reported["estimatedBytes"] == cold(), name
+            assert reported["entryCount"] == len(mod._OUTLINE_TRANSFERS), name
+            seen.add(reported["estimatedBytes"])
+        assert len(seen) > 5, "non-vacuity: the writes must move the estimate"
+    finally:
+        mod._clear_outline_transfers()
 
 
 def test_outline_transfer_concurrent_first_chunk_runs_one_builder(
@@ -618,9 +737,7 @@ def test_outline_transfer_concurrent_first_chunk_runs_one_builder(
     finally:
         release.set()
         stop(srv, srv._test_thread)
-        with transfer_mod._OUTLINE_TRANSFERS_LOCK:
-            transfer_mod._OUTLINE_TRANSFERS.clear()
-            transfer_mod._OUTLINE_TRANSFERS_BYTES = 0
+        transfer_mod._clear_outline_transfers()
 
 
 def test_outline_transfer_delete_cancels_abandoned_server_work(
@@ -670,9 +787,7 @@ def test_outline_transfer_delete_cancels_abandoned_server_work(
     finally:
         fallback_release.set()
         stop(srv, srv._test_thread)
-        with transfer_mod._OUTLINE_TRANSFERS_LOCK:
-            transfer_mod._OUTLINE_TRANSFERS.clear()
-            transfer_mod._OUTLINE_TRANSFERS_BYTES = 0
+        transfer_mod._clear_outline_transfers()
 
 
 def test_outline_transfer_obsolete_completion_cannot_replace_new_generation(
@@ -3877,3 +3992,65 @@ def test_share_swallowed_violation_not_published(tmp_path, monkeypatch):
     assert status == 500, raw[:200]
     assert json.loads(raw) == {"error": "internal error"}
     assert b"<svg" not in raw
+
+
+def test_admitted_routes_admit_before_their_session_and_answer_unchanged(
+        tmp_path, monkeypatch):
+    """#862 Task B (Codex Q2). Detects: an admitted conversation route
+    queueing for CPU while its store session is open (the wait would stretch
+    that session), a browse/detail/direct-outline/outline-producer read that
+    escapes the arbiter (M7: list + detail + outline landing together read
+    64.9), and an admission that changes one byte of a response."""
+    ns = load_script()
+    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
+    port = srv.server_address[1]
+    dconv = sys.modules["_cctally_dashboard_conversation"]
+    pacer = sys.modules["_lib_cpu_pacer"]
+    paths = ["/api/conversations", "/api/conversations?source=claude",
+             "/api/conversation/s1", "/api/conversation/v1.claude.s1",
+             "/api/conversation/s1/outline",
+             "/api/conversation/v1.claude.s1/outline"]
+
+    def progressive_body():
+        status, wire = _get(port, "/api/conversation/s1/outline?progressive=1")
+        assert status == 200, wire
+        token = json.loads(wire)["transfer"]["token"]
+        return _get(port,
+                    f"/api/conversation/outline-transfer/{token}?offset=0")
+
+    try:
+        unarmed = {path: _get(port, path) for path in paths}
+        unarmed_chunk = progressive_body()
+        events = []
+        real_open = dconv._open_conversation_session
+        real_admit = pacer.admit
+
+        def opened(*args, **kwargs):
+            events.append(("open", threading.get_ident()))
+            return real_open(*args, **kwargs)
+
+        def admit(op, mode="", **kwargs):
+            events.append(("admit", threading.get_ident(), (op, mode),
+                           pacer.PACER.in_store_scope()))
+            return real_admit(op, mode, **kwargs)
+
+        monkeypatch.setattr(dconv, "_open_conversation_session", opened)
+        monkeypatch.setattr(pacer, "admit", admit)
+        monkeypatch.setattr(pacer.PACER, "armed", True)
+        armed = {path: _get(port, path) for path in paths}
+        armed_chunk = progressive_body()
+    finally:
+        stop(srv, srv._test_thread)
+    assert armed == unarmed
+    assert armed_chunk[0] == 200 and armed_chunk == unarmed_chunk
+    admissions = [e for e in events if e[0] == "admit"]
+    assert {e[2] for e in admissions} == {
+        ("list", "bare"), ("list", "claude"), ("detail", "bare"),
+        ("detail", "qualified"), ("outline", "bare"),
+        ("outline", "qualified"), ("outline-producer", "bare")}
+    for i, event in enumerate(events):
+        if event[0] != "admit":
+            continue
+        assert event[3] is False, event          # outside every store scope
+        after = [e for e in events[i + 1:] if e[1] == event[1]]
+        assert after and after[0][0] == "open", (event, after[:1])

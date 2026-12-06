@@ -181,7 +181,7 @@ def test_ordinary_open_of_v12_store_delivers_input_fingerprint(ns):
         registry[index] = original
     try:
         assert seen["fence_rows"] == 1
-        assert _user_version(conn) == _head(ns) == 13
+        assert _user_version(conn) == _head(ns)
         for table in tables:
             assert "input_fingerprint" in {
                 row[1] for row in conn.execute(f"PRAGMA table_info({table})")}

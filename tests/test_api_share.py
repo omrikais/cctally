@@ -893,8 +893,11 @@ def _compose_request(port: int, sections: list[dict], **overrides):
         return json.loads(r.read())
 
 
+_CURRENT_DIGEST_VERSION = object()
+
+
 def _section_recipe(panel: str, template_id: str, digest: str = "sha256:fake",
-                    digest_version: "int | None" = 2):
+                    digest_version: "int | None | object" = _CURRENT_DIGEST_VERSION):
     """One compose section recipe.
 
     `digest_version` defaults to the CURRENT `_SHARE_DATA_DIGEST_VERSION`
@@ -913,6 +916,10 @@ def _section_recipe(panel: str, template_id: str, digest: str = "sha256:fake",
         "data_digest_at_add": digest,
         "kernel_version": 1,
     }
+    if digest_version is _CURRENT_DIGEST_VERSION:
+        import importlib
+        digest_version = importlib.import_module(
+            "_cctally_dashboard_share")._SHARE_DATA_DIGEST_VERSION
     if digest_version is not None:
         snapshot["data_digest_version_at_add"] = digest_version
     return {"snapshot": snapshot}

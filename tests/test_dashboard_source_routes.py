@@ -1,6 +1,7 @@
 """Source-qualified dashboard detail routes for #294 S4."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import pathlib
@@ -461,6 +462,294 @@ def test_build_source_detail_accepts_claude_session_emitted_by_project_detail(
         {},
         4,
     )]
+
+
+# #1153: four heuristic Claude 5-hour blocks, all closed at ``_BLOCKS_NOW``.
+# The panel lists them newest-first, so every block after 02:00 is a "later
+# row". The oldest (20:00 on the 13th) stays in the cache and the panel but is
+# left out of the published bundle, so its key exercises the publication gate
+# rather than an unbuildable block.
+_BLOCKS_NOW = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
+_BLOCK_ENTRY_TIMES = (
+    dt.datetime(2026, 7, 13, 20, 30, tzinfo=UTC),
+    dt.datetime(2026, 7, 14, 9, 10, tzinfo=UTC),
+    dt.datetime(2026, 7, 14, 9, 40, tzinfo=UTC),
+    dt.datetime(2026, 7, 14, 16, 20, tzinfo=UTC),
+    dt.datetime(2026, 7, 15, 2, 5, tzinfo=UTC),
+)
+_UNPUBLISHED_START = "2026-07-13T20:00:00+00:00"
+
+
+def _boot_claude_blocks(ns, tmp_path, monkeypatch, *,
+                        entry_times=_BLOCK_ENTRY_TIMES,
+                        unpublished=_UNPUBLISHED_START,
+                        raw_resets=(), with_current_week=False,
+                        week_tz=UTC):
+    """A dashboard serving real Claude block rows whose keys are minted by the
+    production envelope -> source-bundle path, over a real seeded cache.
+
+    ``raw_resets`` seeds weekly snapshots carrying a 5h reset and no 5h
+    percent (what a direct ``record-usage --five-hour-resets-at`` without
+    ``--five-hour-percent`` writes), so no canonical block backs them.
+    ``with_current_week`` installs the panel's week on the served snapshot;
+    ``week_tz`` is the zone its bounds are expressed in, as the dashboard
+    parses the stored week into the host zone."""
+    import sys
+
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    core = ns["_cctally_core"]
+    week_start = dt.datetime(2026, 7, 13, tzinfo=UTC).astimezone(week_tz)
+    week_end = dt.datetime(2026, 7, 20, tzinfo=UTC).astimezone(week_tz)
+    with core.establish_authority("process"):
+        stats = core.open_db()
+        try:
+            for offset, reset in enumerate(raw_resets):
+                stats.execute(
+                    "INSERT INTO weekly_usage_snapshots (week_start_date,"
+                    " week_end_date, captured_at_utc, week_start_at,"
+                    " weekly_percent, five_hour_percent, five_hour_resets_at,"
+                    " five_hour_window_key, payload_json) VALUES"
+                    " ('2026-07-13', '2026-07-20', ?, ?, ?, NULL, ?, ?, '{}')",
+                    (
+                        (week_start + dt.timedelta(minutes=offset)).isoformat(),
+                        week_start.isoformat(), 10.0 + offset, reset.isoformat(),
+                        ns["_canonical_5h_window_key"](int(reset.timestamp())),
+                    ),
+                )
+            stats.commit()
+        finally:
+            stats.close()
+        cache = ns["_cctally_cache"].open_cache_db()
+        try:
+            source_path = "/private/projects/blocks/session-1153.jsonl"
+            cache.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, session_id, project_path)"
+                " VALUES (?, 0, 0, 0, ?, 'session-1153', '/private/projects/blocks')",
+                (source_path, _BLOCKS_NOW.isoformat()),
+            )
+            for offset, moment in enumerate(entry_times):
+                cache.execute(
+                    "INSERT INTO session_entries (source_path, line_offset,"
+                    " timestamp_utc, model, input_tokens, output_tokens,"
+                    " cache_create_tokens, cache_read_tokens, usage_extra_json,"
+                    " cost_usd_raw) VALUES (?, ?, ?, 'claude-sonnet-4-5',"
+                    " 1000, 200, 0, 0, '{}', 0.25)",
+                    (source_path, offset, moment.isoformat()),
+                )
+            cache.commit()
+        finally:
+            cache.close()
+        stats = core.open_db()
+        try:
+            panel = ns["_dashboard_build_blocks_panel"](
+                stats, _BLOCKS_NOW,
+                week_start_at=week_start, week_end_at=week_end,
+                skip_sync=True,
+            )
+        finally:
+            stats.close()
+    snap = ns["_empty_dashboard_snapshot"]()
+    snap.blocks_panel = panel
+    snap.generated_at = _BLOCKS_NOW
+    envelope = ns["snapshot_to_envelope"](snap, now_utc=_BLOCKS_NOW)
+    claude_data = sys.modules["_cctally_tui"]._tui_project_claude_source_data(
+        envelope,
+    )
+    claude_data["quota"]["blocks"] = [
+        row for row in claude_data["quota"]["blocks"]
+        if row["start_at"] != unpublished
+    ]
+    if with_current_week:
+        snap.current_week = SimpleNamespace(
+            week_start_at=week_start, week_end_at=week_end,
+        )
+    claude = _state("claude", _BLOCKS_NOW, claude_data)
+    codex = _state("codex", _BLOCKS_NOW, {
+        "sessions": {"rows": ()},
+        "projects": {"rows": ()},
+        "quota": {"blocks": ({"key": "block:codex", "label": "Codex block"},)},
+    })
+    snap.source_bundle = SourceDashboardBundle(
+        source_schema_version=SOURCE_SCHEMA_VERSION,
+        default_source="claude",
+        source_order=("claude", "codex", "all"),
+        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
+    )
+    server, thread = _boot_snapshot(ns, snap)
+    return server, thread, snap, list(claude_data["quota"]["blocks"])
+
+
+def test_claude_block_route_serves_every_issued_key_not_only_the_first(
+    monkeypatch, tmp_path,
+):
+    """#1153 (accuracy): the Claude block-detail route reconstructed each
+    published row's key from its start, trying a parsed datetime as one
+    identity; the key builder refuses a datetime, so scanning past the first
+    row raised and every later block answered 400 instead of its detail.
+
+    Each issued key must resolve to its own block (not the first row's), also
+    when the current panel no longer holds that block (a panel rebuilt beside
+    a retained earlier bundle); a key that was never published is refused even
+    though its block is buildable; and a Claude key never resolves under the
+    Codex owner."""
+    from urllib.parse import quote
+
+    ns = load_script()
+    sources = __import__("sys").modules["_cctally_dashboard_sources"]
+    server, thread, snap, rows = _boot_claude_blocks(ns, tmp_path, monkeypatch)
+
+    def _served(row):
+        status, payload = _get(
+            server, f"/api/source/claude/block/{quote(row['key'], safe='')}",
+        )
+        assert status == 200, (row["start_at"], payload)
+        assert payload["source"] == "claude"
+        assert payload["resource"] == "block"
+        return payload["data"]
+
+    try:
+        assert [row["start_at"] for row in rows] == [
+            "2026-07-15T02:00:00+00:00",
+            "2026-07-14T16:00:00+00:00",
+            "2026-07-14T09:00:00+00:00",
+        ], "precondition: three published blocks, newest first"
+        entries_by_start = {
+            "2026-07-15T02:00:00+00:00": 1,
+            "2026-07-14T16:00:00+00:00": 1,
+            "2026-07-14T09:00:00+00:00": 2,
+        }
+        for row in rows:
+            detail = _served(row)
+            assert detail["detail_kind"] == "claude_block"
+            assert detail["key"] == row["key"]
+            assert detail["facts_source"] == "computed"
+            assert dt.datetime.fromisoformat(
+                detail["start_at"].replace("Z", "+00:00"),
+            ) == dt.datetime.fromisoformat(row["start_at"])
+            assert detail["entries_count"] == entries_by_start[row["start_at"]]
+
+        # A key that was never published is refused, although its block is
+        # in the cache and in the panel: the published bundle is the index.
+        assert _UNPUBLISHED_START in {r.start_at for r in snap.blocks_panel}
+        unpublished = sources.dashboard_resource_key(
+            "block", "claude", _UNPUBLISHED_START,
+        )
+        assert unpublished not in {row["key"] for row in rows}
+        status, payload = _get(
+            server, f"/api/source/claude/block/{quote(unpublished, safe='')}",
+        )
+        assert status == 404
+        assert payload == {
+            "code": "source_resource_not_found",
+            "error": "source resource not found",
+        }
+
+        # Provider-specific validation is unchanged: a Claude key is not a
+        # Codex resource, and a Codex key is not a Claude one.
+        later = quote(rows[-1]["key"], safe="")
+        status, payload = _get(server, f"/api/source/codex/block/{later}")
+        assert status == 404
+        assert payload["code"] == "source_resource_not_found"
+        status, payload = _get(server, "/api/source/claude/block/block%3Acodex")
+        assert status == 404
+        assert payload["code"] == "source_resource_not_found"
+
+        # A published row stays the authority when the current panel was
+        # rebuilt without its block (the bundle is retained across a failed
+        # source build): its key still serves its own block.
+        rebuilt = dataclasses.replace(snap, blocks_panel=[
+            r for r in snap.blocks_panel if r.start_at == rows[0]["start_at"]
+        ])
+        # `_SnapshotRef` holds its own stamped copy, so install a new one.
+        ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](rebuilt)
+        assert [r.start_at for r in (
+            ns["DashboardHTTPHandler"].snapshot_ref.get().blocks_panel
+        )] == [rows[0]["start_at"]]
+        detail = _served(rows[-1])
+        assert detail["entries_count"] == 2
+    finally:
+        _close(server, thread)
+
+
+def _utc(day, hour, minute=0):
+    return dt.datetime(2026, 7, day, hour, minute, tzinfo=UTC)
+
+
+def _conflicting(first):
+    """Raw-only resets at ``first`` (two readings), +4h (three), +8h (two)."""
+    return ([first] * 2 + [first + dt.timedelta(hours=4)] * 3
+            + [first + dt.timedelta(hours=8)] * 2)
+
+
+_UTC9 = dt.timezone(dt.timedelta(hours=9))
+
+
+@pytest.mark.parametrize(("entries", "first_reset", "week_tz", "listed", "historical"), [
+    # In the middle of the week: the panel keeps 12:20 and 20:20.
+    ((_utc(14, 11, 40), _utc(14, 19)), _utc(14, 12, 20), UTC,
+     ["2026-07-14T15:20:00+00:00", "2026-07-14T07:20:00+00:00"], None),
+    # At the week's opening: the panel lists a block that starts before the
+    # week (Sunday 21:20) because it overlaps the week.
+    ((_utc(13, 1, 40), _utc(13, 9)), _utc(13, 2, 20), UTC,
+     ["2026-07-13T05:20:00+00:00", "2026-07-12T21:20:00+00:00"], None),
+    # The same week parsed into a UTC+09 host zone, against UTC-stamped
+    # resets: the selection must not move with the host offset.
+    ((_utc(13, 1, 40), _utc(13, 9)), _utc(13, 2, 20), _UTC9,
+     ["2026-07-13T05:20:00+00:00", "2026-07-12T21:20:00+00:00"], None),
+    # A historical block the panel never lists (Sunday 20:00, its end cut at
+    # the 22:20 window by the narrow selection) keeps the narrow lookup: the
+    # week-wide selection would give its entry to a Sunday 18:20 block.
+    ((_utc(12, 20, 10),), _utc(12, 23, 20), UTC, [],
+     "2026-07-12T20:00:00+00:00"),
+])
+def test_claude_block_details_regroup_a_block_selected_from_conflicting_resets(
+    monkeypatch, tmp_path, entries, first_reset, week_tz, listed, historical,
+):
+    """#1153 review P1-1 (accuracy): conflicting raw-only 5h resets (two
+    readings, then three 4h later, then two 4h after that) are resolved by a
+    weighted non-overlap selection that is not local. Over the panel's week
+    it keeps the first and last, so the panel lists the block before the
+    first reset, holding the entry 40 minutes before it; over only that
+    block widened by one block it saw the first two, kept the middle one,
+    regrouped the entry into another block and answered 404 for the listed
+    block on both `/api/block` and the qualified route. A block the current
+    panel lists now selects over the panel's interval (also one starting
+    before the week, and with the selector binding its bounds in UTC, a
+    host-zone week); a start the panel does not list keeps the narrow
+    lookup, so a historical block still opens as before."""
+    from urllib.parse import quote
+
+    ns = load_script()
+    server, thread, _snap, rows = _boot_claude_blocks(
+        ns, tmp_path, monkeypatch,
+        entry_times=entries, unpublished=None,
+        raw_resets=_conflicting(first_reset),
+        with_current_week=True, week_tz=week_tz,
+    )
+    try:
+        assert [row["start_at"] for row in rows] == listed, (
+            "precondition: the panel kept the first and last anchors"
+        )
+        for row in rows:
+            status, payload = _get(
+                server, f"/api/source/claude/block/{quote(row['key'], safe='')}",
+            )
+            assert status == 200, (row["start_at"], payload)
+            assert payload["data"]["entries_count"] == 1
+            status, legacy = _get(
+                server, f"/api/block/{quote(row['start_at'], safe='')}",
+            )
+            assert status == 200, (row["start_at"], legacy)
+            assert legacy["entries_count"] == 1
+        if historical is not None:
+            status, legacy = _get(
+                server, f"/api/block/{quote(historical, safe='')}",
+            )
+            assert status == 200, (historical, legacy)
+            assert legacy["entries_count"] == 1
+    finally:
+        _close(server, thread)
 
 
 @pytest.mark.parametrize(("source", "resource", "key"), [

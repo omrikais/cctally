@@ -263,6 +263,30 @@ def test_each_store_stamps_the_generation_it_acknowledged(pair):
         assert stored[0] == token
 
 
+def test_a_reseed_into_the_stamped_generation_rewrites_nothing(pair):
+    """Detects: a seed that joins the generation its store already carries
+    rewriting the identical stamp (#862 I8i: a full-size idle dashboard
+    committed the same `dashboard_frontier_generation_*` value to cache.db
+    three times per provider per certificate cycle, each commit moving the
+    store's write identity that every identity-keyed reuse depends on)."""
+    accounting, transcripts, cache, conversations, roots = pair
+    assert accounting.seed_provider("codex", cache, roots=roots)
+    token = accounting.evidence_generation("codex")
+    statements = []
+    cache.set_trace_callback(statements.append)
+    try:
+        assert accounting.seed_provider("codex", cache, roots=roots)
+    finally:
+        cache.set_trace_callback(None)
+    # Precondition: the second seed joined the same live generation.
+    assert accounting.evidence_generation("codex") == token
+    key = frontier.frontier_generation_meta_key("codex")
+    assert not [s for s in statements if key in s and s.lstrip().upper()
+                .startswith(("INSERT", "UPDATE", "REPLACE"))], statements
+    assert cache.execute("SELECT value FROM cache_meta WHERE key=?",
+                         (key,)).fetchone()[0] == token
+
+
 def test_a_restart_that_finds_disagreeing_stamps_fails_closed(tmp_path):
     """Two stores describing different walks cannot both be trusted."""
     app_dir = tmp_path / "app"

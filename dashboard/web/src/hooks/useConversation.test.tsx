@@ -14,8 +14,22 @@ import type { OutlineTurn } from '../types/conversation';
 // `generated_at`, so the pre-#303 tick tests keep exercising the every-tick path.
 let mockGeneratedAt = 't0';
 let mockDataVersion: string | undefined = undefined;
+// #1154 — the real `useSnapshot()` returns the store's snapshot object, whose
+// identity changes once per ACCEPTED envelope (`updateSnapshot`), and never on
+// a plain re-render. The mock keeps that contract: it hands back the same object
+// until generated_at / data_version / the accepted-envelope epoch changes, so a
+// test can deliver an envelope that repeats both scalars (a pinned
+// CCTALLY_AS_OF, a republished held snapshot) by bumping `mockEnvEpoch`.
+let mockEnvEpoch = 0;
+let mockEnvCache: { key: string; env: { generated_at: string; data_version: string | undefined } } | null = null;
 vi.mock('./useSnapshot', () => ({
-  useSnapshot: () => ({ generated_at: mockGeneratedAt, data_version: mockDataVersion }),
+  useSnapshot: () => {
+    const key = `${mockGeneratedAt}|${mockDataVersion ?? ''}|${mockEnvEpoch}`;
+    if (mockEnvCache?.key !== key) {
+      mockEnvCache = { key, env: { generated_at: mockGeneratedAt, data_version: mockDataVersion } };
+    }
+    return mockEnvCache.env;
+  },
 }));
 
 function detail(items: unknown[], next_after: number | null, over: Record<string, unknown> = {}) {
@@ -38,6 +52,8 @@ beforeEach(() => {
   globalThis.fetch = vi.fn();
   mockGeneratedAt = 't0';
   mockDataVersion = undefined;
+  mockEnvEpoch = 0;
+  mockEnvCache = null;
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -229,18 +245,30 @@ describe('useConversation', () => {
     expect(result.current.tailRevision).toBeGreaterThan(rev1);
   });
 
-  it('does NOT bump tailRevision on an EMPTY poll (returned.length === 0 → genuine no-op) so an idle find bar stays quiet (#217 S4 / I-1 fixup)', async () => {
+  it('does NOT bump tailRevision when a poll changes nothing, so an idle find bar stays quiet (#217 S4 / I-1 fixup, #1123)', async () => {
     // Page 1: it1+it2 fully paged.
     mockOnce(detail([it1, it2], null, { cost_usd: 1 }));
     const { result, rerender } = renderHook(() => useConversation('s'));
     await waitFor(() => expect(result.current.detail?.items).toHaveLength(2));
     const rev0 = result.current.tailRevision;
+    const op0 = result.current.lastOp;
 
-    // A snapshot tick fires pollTail, but THIS conversation didn't grow: the
-    // overlap-window fetch returns ZERO items (`returned.length === 0`), so
-    // `merged === items` — nothing in the find corpus changed. tailRevision MUST
-    // stay put, else an idle conversation with the find bar open refetches /find
-    // every ~5s tick for nothing. (Header refresh still applies; it is not gated.)
+    // #1123: what the server really sends for an unchanged conversation is the
+    // overlap window again (here the whole two-item accumulator, as new JSON
+    // objects), never an empty list. Nothing in the find corpus changed, so
+    // tailRevision MUST stay put and no append op is emitted; otherwise every
+    // live-tail `ready` (and, with live-tail off, every data change) makes an
+    // open find bar abort its in-flight /find and re-run it, which can drop a
+    // Next/Previous step across a page boundary.
+    mockOnce(detail([structuredClone(it1), structuredClone(it2)], null, { cost_usd: 1.5 }));
+    await act(async () => { bumpTick(rerender, 't-quiet'); await Promise.resolve(); });
+    await waitFor(() => expect(result.current.detail?.cost_usd).toBe(1.5));   // header refresh still applies
+    await act(async () => { await Promise.resolve(); });
+    expect(result.current.tailRevision).toBe(rev0);
+    expect(result.current.lastOp).toBe(op0);
+
+    // An empty overlap response is a no-op too. (Header refresh still applies;
+    // it is not gated.)
     mockOnce(detail([], null, { cost_usd: 1 }));
     await act(async () => { bumpTick(rerender, 't1'); await Promise.resolve(); });
     // Let any (erroneous) state update settle before asserting no bump.
@@ -863,6 +891,83 @@ describe('useConversation — bidirectional windowed pager (#217 S3 E2)', () => 
     expect(result.current.openScrollIntent).toBe('top');
   });
 
+  it.each([
+    ['an unchanged', [] as number[]],
+    ['a growing', [15]],
+  ])('keeps a prepend that lands while %s live-tail poll is in flight (#1123)', async (_label, grown) => {
+    const mk = (id: number) => ({
+      kind: 'assistant', anchor: { session_id: 's', uuid: `u${id}`, id }, member_uuids: [`u${id}`],
+      ts: 't', text: `turn ${id}`, blocks: [], model: 'opus', is_sidechain: false, cost_usd: 1,
+    });
+    const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, k) => mk(from + k));
+    // Tail open on a multi-page conversation: window 3..14 (more than
+    // TAIL_WINDOW, so the poll sends a cursor), top edge armed.
+    mockOnce(pageDetail(range(3, 14), { next_after: null, has_more: false, prev_before: 3, has_prev: true }));
+    const { result, rerender } = renderHook(() => useConversation('s', { outlineTurns, openIntent: { kind: 'tail' } }));
+    await waitFor(() => expect(result.current.detail?.items).toHaveLength(12));
+
+    // A tick starts a tail poll; its response is held.
+    let resolvePoll: ((r: Response) => void) | undefined;
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolvePoll = resolve; }));
+    await act(async () => { bumpTick(rerender, 't1'); await Promise.resolve(); });
+    await waitFor(() => expect(resolvePoll).toBeDefined());
+    expect(lastUrl()).toContain('after=4');
+
+    // Meanwhile the user reaches the top and the reverse page lands.
+    mockOnce(pageDetail(range(1, 2), { next_after: 99, has_more: true, prev_before: null, has_prev: false }));
+    await act(async () => { await result.current.loadPrev(); });
+    await waitFor(() => expect(result.current.detail?.items).toHaveLength(14));
+
+    // The held poll answers with the window after its cursor (fresh objects),
+    // plus any growth. The prepended page must survive the write.
+    await act(async () => {
+      resolvePoll!({ ok: true, status: 200, json: async () => pageDetail(
+        [...range(5, 14), ...grown.map(mk)], { next_after: null }) } as Response);
+      await Promise.resolve(); await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(result.current.detail?.items.map((i: { anchor: { id: number } }) => i.anchor.id))
+      .toEqual([...range(1, 14), ...grown.map(mk)].map((i) => i.anchor.id));
+  });
+
+  it('runs the cap trim that an unchanged live-tail poll held back (#1123)', async () => {
+    // Each item carries blocks so a prepended page pushes the window over the
+    // block cap (WINDOW_CAP_BLOCKS 4000): 12 x 200 + 2 x 1000 = 4400.
+    const mk = (id: number, n: number) => ({
+      kind: 'assistant', anchor: { session_id: 's', uuid: `u${id}`, id }, member_uuids: [`u${id}`],
+      ts: 't', text: `turn ${id}`, model: 'opus', is_sidechain: false, cost_usd: 1,
+      blocks: Array.from({ length: n }, (_, k) => ({ type: 'text', text: `b${k}` })),
+    });
+    const tail = () => Array.from({ length: 12 }, (_, k) => mk(3 + k, 200));
+    mockOnce(pageDetail(tail(), { next_after: null, has_more: false, prev_before: 3, has_prev: true }));
+    const { result, rerender } = renderHook(() => useConversation('s', { outlineTurns, openIntent: { kind: 'tail' } }));
+    await waitFor(() => expect(result.current.detail?.items).toHaveLength(12));
+
+    // A tail poll is in flight while the reverse page lands, so the prepend's
+    // trim is skipped.
+    let resolvePoll: ((r: Response) => void) | undefined;
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolvePoll = resolve; }));
+    await act(async () => { bumpTick(rerender, 't1'); await Promise.resolve(); });
+    await waitFor(() => expect(resolvePoll).toBeDefined());
+    mockOnce(pageDetail([mk(1, 1000), mk(2, 1000)], { next_after: 99, has_more: true, prev_before: null, has_prev: false }));
+    await act(async () => { await result.current.loadPrev(); });
+    await waitFor(() => expect(result.current.detail?.items).toHaveLength(14));
+    expect(result.current.hasMore).toBe(false);
+
+    // The poll answers unchanged and emits no op; the held-back trim must still
+    // drop the bottom edge back under the cap.
+    await act(async () => {
+      resolvePoll!({ ok: true, status: 200, json: async () => pageDetail(tail().slice(2), { next_after: null }) } as Response);
+      await Promise.resolve(); await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+    const ids = result.current.detail!.items.map((i: { anchor: { id: number } }) => i.anchor.id);
+    expect(ids.slice(0, 2)).toEqual([1, 2]);
+    expect(ids.length).toBeLessThan(14);
+  });
+
   it('loadPrev prepends and never disturbs the bottom edge / live-tail gate (Codex P1)', async () => {
     // tail open: window = [it3, it4]; top edge armed (prev_before 3), bottom edge done.
     mockOnce(pageDetail([it3, it4], { next_after: null, has_more: false, prev_before: 3, has_prev: true }));
@@ -1475,5 +1580,360 @@ describe('useConversation — #303 body-poll data_version gate', () => {
     // generated_at is left at 't0'; only the change signal advances → tail-poll.
     await act(async () => { mockDataVersion = 'v2'; rerender(); await Promise.resolve(); });
     await waitFor(() => expect(result.current.detail?.items).toHaveLength(3));
+  });
+});
+
+// #1154 — a viewer opened before its transcript exists. The initial GET answers
+// 404 (or normalization_pending); the hook must keep retrying that load on every
+// live-tail signal and every accepted dashboard envelope until it succeeds, under
+// an open generation that also owns pollTail, and then stay current.
+describe('useConversation — absent open recovery (#1154)', () => {
+  type Responder = () => Promise<Response>;
+  const fetchMock = () => globalThis.fetch as ReturnType<typeof vi.fn>;
+  function respond(body: unknown, status = 200): Promise<Response> {
+    return Promise.resolve({ ok: status < 400, status, json: async () => body } as Response);
+  }
+  function held() {
+    let release!: (body: unknown, status?: number) => void;
+    const promise = new Promise<Response>((resolve) => {
+      release = (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body } as Response);
+    });
+    return { promise, release, responder: (() => promise) as Responder };
+  }
+  // Sequential responders: the Nth request gets the Nth responder; requests past
+  // the queue fail loudly so an unexpected extra request is visible.
+  function queue(...responders: Responder[]) {
+    fetchMock().mockImplementation(() => {
+      const next = responders.shift();
+      return next ? next() : Promise.reject(new Error('unexpected request'));
+    });
+  }
+  const r404: Responder = () => respond({}, 404);
+  const ok = (body: unknown): Responder => () => respond(body);
+  function urls(): string[] { return fetchMock().mock.calls.map((c) => String(c[0])); }
+  function rows(r: { current: { detail: { items: { anchor: { id: number | string } }[] } | null } }) {
+    return r.current.detail?.items.map((i) => i.anchor.id);
+  }
+  // Qualified items carry a hashed numeric anchor id; their identity is the uuid.
+  function keys(r: { current: { detail: { items: { anchor: { uuid: string } }[] } | null } }) {
+    return r.current.detail?.items.map((i) => i.anchor.uuid);
+  }
+  async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+  function tailPage(items: unknown[], hasPrev: boolean) {
+    return detail(items, null, { page: { next_after: null, has_more: false, prev_before: hasPrev ? 1 : null, has_prev: hasPrev } });
+  }
+  // Deliver an accepted envelope whose generated_at and data_version repeat.
+  function acceptEnvelope(rerender: () => void) { mockEnvEpoch += 1; rerender(); }
+  const qItem = (key: string, text: string) => ({
+    item_key: key, kind: 'human', timestamp_utc: '2026-12-03T00:00:00Z', model: null,
+    blocks: [{ kind: 'text', text }], cost_usd: null, tokens: null,
+  });
+  function qDetail(keys: string[]) {
+    return {
+      status: 'ok', conversation_key: 'v1.q', title: 'q',
+      items: keys.map((k) => qItem(k, `text ${k}`)),
+      page: { total: keys.length, returned: keys.length, before: null, after: null, has_before: false, has_after: false },
+      children: [], parent: null, total_cost_usd: 0,
+    };
+  }
+
+  // Detects: an early-opened viewer stays on "Conversation not found." forever,
+  // or a late first load ignores the open intent's landing rule.
+  it.each([
+    ['no intent (legacy head)', undefined, false, 'limit=500', null],
+    ['tail, single page', { kind: 'tail' as const }, false, 'tail=1', 'top'],
+    ['tail, multi page', { kind: 'tail' as const }, true, 'tail=1', 'bottom'],
+    ['anchor', { kind: 'anchor' as const, uuid: 'u1' }, true, 'tail=1', null],
+    ['restore', { kind: 'restore' as const, uuid: 'u1' }, true, 'tail=1', null],
+  ])('recovers an absent conversation on growthNonce: %s', async (_label, openIntent, hasPrev, urlPart, intent) => {
+    queue(r404, ok(tailPage([it1, it2], hasPrev)));
+    const seen: { loading: boolean; error: string | null }[] = [];
+    const { result, rerender } = renderHook(({ nonce }) => {
+      const r = useConversation('s', { growthNonce: nonce, live: true, openIntent });
+      seen.push({ loading: r.loading, error: r.error });
+      return r;
+    }, { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    const absentAt = seen.length - 1;
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2]));
+    expect(result.current.error).toBeNull();
+    expect(seen.slice(absentAt).every((s) => !s.loading)).toBe(true);
+    expect(urls()).toHaveLength(2);
+    expect(urls()[1]).toContain(urlPart);
+    if (openIntent == null) expect(urls()[1]).not.toContain('tail=1');
+    expect(result.current.openScrollIntent).toBe(intent);
+  });
+
+  // Detects: a retry keyed on generated_at / data_version, which a pinned
+  // CCTALLY_AS_OF or a republished snapshot repeats, so it never fires.
+  it('retries on a repeated accepted envelope while live', async () => {
+    queue(r404, r404, ok(detail([it1], null)));
+    const { result, rerender } = renderHook(() => useConversation('s', { growthNonce: 0, live: true }));
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(urls()).toHaveLength(2));
+    expect(result.current.detail).toBeNull();
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    expect(urls()).toHaveLength(3);
+  });
+
+  // Detects: normalization_pending is treated as a terminal failure.
+  it('recovers from normalization pending', async () => {
+    queue(ok({ status: 'normalization_pending', conversation_key: 'v1.q' }), ok(qDetail(['q1'])));
+    const ref = { source: 'claude' as const, key: 'v1.q' };
+    const { result, rerender } = renderHook(({ nonce }) => useConversation(ref, { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation indexing is still finishing.'));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(keys(result)).toEqual(['q1']));
+    expect(result.current.error).toBeNull();
+  });
+
+  // Detects: a still-absent retry resetting the shell (a loading flash, or the
+  // absent text disappearing) on every signal.
+  it('keeps the absent shell across a still-absent retry', async () => {
+    queue(r404, r404, ok(detail([it1], null)));
+    const seen: { loading: boolean; error: string | null }[] = [];
+    const { result, rerender } = renderHook(({ nonce }) => {
+      const r = useConversation('s', { growthNonce: nonce });
+      seen.push({ loading: r.loading, error: r.error });
+      return r;
+    }, { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    const absentAt = seen.length - 1;
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(urls()).toHaveLength(2));
+    expect(result.current.error).toBe('Conversation not found.');
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    const beforeSuccess = seen.slice(absentAt).filter((s) => s.error != null);
+    expect(beforeSuccess.every((s) => s.error === 'Conversation not found.' && !s.loading)).toBe(true);
+    expect(seen.slice(absentAt).every((s) => !s.loading)).toBe(true);
+  });
+
+  // Detects: the only signal arriving before the first 404 settles is lost, so
+  // the viewer waits for a later message that may never come.
+  it('replays once when the sole signal arrives during the held first GET', async () => {
+    const first = held();
+    queue(first.responder, ok(detail([it1], null)));
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    expect(urls()).toHaveLength(1);
+    await act(async () => { first.release({}, 404); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    await act(async () => { await flush(); });
+    expect(urls()).toHaveLength(2);
+  });
+
+  // Detects: signals that arrive while a successful retry is in flight being
+  // dropped, so a message committed after the retry's read never appears.
+  it('catches up once after a held successful retry missing the last append', async () => {
+    const retry = held();
+    queue(r404, retry.responder, ok(tailPage([it1, it2, it3], false)));
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce, openIntent: { kind: 'tail' } }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await act(async () => { rerender({ nonce: 3 }); await flush(); });
+    expect(urls()).toHaveLength(2);
+    await act(async () => { retry.release(tailPage([it1, it2], false)); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2, 3]));
+    await act(async () => { await flush(); });
+    expect(urls()).toHaveLength(3);
+    expect(urls()[2]).not.toContain('tail=1');
+  });
+
+  // Detects: an obsolete initial response for the same ref (A→B→A) replacing
+  // the newer open's window.
+  it('drops a stale initial response after A→B→A', async () => {
+    const oldA = held();
+    const itB = { ...it1, anchor: { session_id: 'b', uuid: 'b1', id: 91 }, member_uuids: ['b1'] };
+    queue(oldA.responder, ok(detail([itB], null)), ok(detail([it1, it2], null)));
+    const { result, rerender } = renderHook(({ sid }) => useConversation(sid), { initialProps: { sid: 'a' } });
+    await act(async () => { rerender({ sid: 'b' }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([91]));
+    await act(async () => { rerender({ sid: 'a' }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2]));
+    await act(async () => { oldA.release(detail([it3], null)); await flush(); });
+    expect(rows(result)).toEqual([1, 2]);
+  });
+
+  // Detects: a recovered viewer's held poll from an older open of the same ref
+  // overwriting the newer window, or swallowing the newer open's only signal.
+  it('a recovered poll released after A→B→A neither overwrites nor swallows the newer open', async () => {
+    const oldPoll = held();
+    const itB = { ...it1, anchor: { session_id: 'b', uuid: 'b1', id: 91 }, member_uuids: ['b1'] };
+    const itX = { ...it2, anchor: { session_id: 's', uuid: 'ux', id: 77 }, member_uuids: ['ux'] };
+    queue(
+      r404,                                    // A, first open: absent
+      ok(detail([it1], null)),                 // A recovers
+      oldPoll.responder,                       // A's poll, held across the switches
+      ok(detail([itB], null)),                 // B
+      ok(detail([it1, it2], null)),            // A reopened: a newer window
+      ok(detail([it1, it2, it3], null)),       // the newer open's poll: the final append
+    );
+    const { result, rerender } = renderHook(({ sid, nonce }) => useConversation(sid, { growthNonce: nonce, live: true }),
+      { initialProps: { sid: 's', nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { rerender({ sid: 's', nonce: 1 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    await act(async () => { rerender({ sid: 's', nonce: 2 }); await flush(); });
+    expect(urls()).toHaveLength(3);
+    await act(async () => { rerender({ sid: 'b', nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([91]));
+    await act(async () => { rerender({ sid: 's', nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2]));
+    // The final append's signal arrives while the old poll is still held.
+    await act(async () => { rerender({ sid: 's', nonce: 3 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2, 3]));
+    await act(async () => { oldPoll.release(detail([it1, itX], null)); await flush(); });
+    expect(rows(result)).toEqual([1, 2, 3]);
+  });
+
+  // Detects: an account-scoped live viewer never reading a message whose `tail`
+  // its stream suppressed (another writer committed it first).
+  it('reconciles an account-scoped live ref on a repeated envelope', async () => {
+    const scoped = { source: 'claude' as const, key: 'v1.q', account_key: 'acct-1' };
+    queue(ok(qDetail(['q1'])), ok(qDetail(['q1', 'q2'])), ok(qDetail(['q1', 'q2'])));
+    const onReconciledGrowth = vi.fn();
+    const { result, rerender } = renderHook(() => useConversation(scoped, { growthNonce: 0, live: true, onReconciledGrowth }));
+    await waitFor(() => expect(keys(result)).toEqual(['q1']));
+    expect(urls()).toHaveLength(1);
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(keys(result)).toEqual(['q1', 'q2']));
+    expect(urls()).toHaveLength(2);
+    expect(urls()[1]).toContain('account=acct-1');
+    expect(onReconciledGrowth).toHaveBeenCalledTimes(1);
+    // An unchanged reconciliation read merges nothing and reports no growth.
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(urls()).toHaveLength(3));
+    expect(onReconciledGrowth).toHaveBeenCalledTimes(1);
+  });
+
+  // Detects: the reconciliation read leaking onto unscoped live viewers, whose
+  // streams already emit on every clean ingest.
+  it('does not reconcile an unscoped live ref on an envelope', async () => {
+    queue(ok(qDetail(['q1'])));
+    const bare = { source: 'claude' as const, key: 'v1.q' };
+    const { result, rerender } = renderHook(() => useConversation(bare, { growthNonce: 0, live: true }));
+    await waitFor(() => expect(keys(result)).toEqual(['q1']));
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    expect(urls()).toHaveLength(1);
+  });
+
+  // Detects: a poll-set degraded notice hiding rows a later healthy poll merged.
+  it('clears a poll-set degraded notice on a healthy poll', async () => {
+    queue(
+      ok(detail([it1], null)),
+      ok({ status: 'degraded', degraded_reason: 'maintenance', items: [] }),
+      ok(detail([it1, it2], null)),
+    );
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce, live: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(result.current.degraded?.reason).toBe('maintenance'));
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2]));
+    expect(result.current.degraded).toBeNull();
+  });
+
+  // Detects: a paging-set degraded notice (with its Retry) silently dropped by
+  // an unrelated healthy live-tail poll.
+  it('keeps a paging-set degraded notice across a healthy poll', async () => {
+    queue(
+      ok(tailPage([it2], true)),
+      ok({ status: 'degraded', degraded_reason: 'maintenance', items: [] }),
+      ok(detail([it2, it3], null)),
+    );
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce, live: true, openIntent: { kind: 'tail' } }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(rows(result)).toEqual([2]));
+    await act(async () => { await result.current.loadPrev(); });
+    expect(result.current.degraded?.reason).toBe('maintenance');
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([2, 3]));
+    expect(result.current.degraded?.reason).toBe('maintenance');
+  });
+
+  // Detects: one transient server error during the absent phase ending
+  // recovery, so the viewer stays on an error while messages arrive.
+  it('keeps retrying after a transient failure once absence was observed', async () => {
+    queue(r404, () => respond({}, 500), ok(detail([it1], null)));
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(result.current.error).toBe("Couldn't load the conversation."));
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    expect(result.current.error).toBeNull();
+    expect(urls()).toHaveLength(3);
+  });
+
+  // Detects: the absent-phase transient rule leaking onto a first request that
+  // never saw absence, which must stay terminal as before.
+  it('keeps a first-request transient failure terminal', async () => {
+    queue(() => Promise.reject(new TypeError('Failed to fetch')));
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe("Couldn't load the conversation."));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    expect(urls()).toHaveLength(1);
+  });
+
+  // Detects: an account-scoped viewer's outline missing a message the reader
+  // delivered through a non-reconciliation read (the post-recovery catch-up).
+  it.each([
+    ['scoped', { source: 'claude' as const, key: 'v1.q', account_key: 'acct-1' }, 1],
+    ['unscoped', { source: 'claude' as const, key: 'v1.q' }, 0],
+  ])('reports catch-up growth to the outline only for a scoped live ref: %s', async (_label, ref, calls) => {
+    const retry = held();
+    queue(r404, retry.responder, ok(qDetail(['q1', 'q2'])));
+    const onReconciledGrowth = vi.fn();
+    const { result, rerender } = renderHook(({ nonce }) => useConversation(ref, { growthNonce: nonce, live: true, onReconciledGrowth }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await act(async () => { retry.release(qDetail(['q1'])); await flush(); });
+    await waitFor(() => expect(keys(result)).toEqual(['q1', 'q2']));
+    await act(async () => { await flush(); });
+    expect(urls()).toHaveLength(3);
+    expect(onReconciledGrowth).toHaveBeenCalledTimes(calls);
+  });
+
+  // Detects: a recovered viewer re-running the initial (window-resetting) load
+  // on every later signal instead of appending through pollTail.
+  it('routes growth through pollTail after success', async () => {
+    queue(r404, ok(tailPage([it1], false)), ok(detail([it1, it2], null)));
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce, openIntent: { kind: 'tail' } }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error).toBe('Conversation not found.'));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1]));
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await waitFor(() => expect(rows(result)).toEqual([1, 2]));
+    expect(urls()).toHaveLength(3);
+    expect(urls()[2]).not.toContain('tail=1');
+  });
+
+  // Detects: a terminal failure (server error, store degradation) being
+  // hammered with retries meant only for an absent conversation.
+  it.each([
+    ['a 500', () => respond({}, 500)],
+    ['a degraded store', () => respond({ status: 'degraded', degraded_reason: 'maintenance', items: [] })],
+  ])('never retries a terminal non-404 failure: %s', async (_label, failure) => {
+    queue(failure);
+    const { result, rerender } = renderHook(({ nonce }) => useConversation('s', { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.error != null || result.current.degraded != null).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await act(async () => { acceptEnvelope(() => rerender({ nonce: 1 })); await flush(); });
+    expect(urls()).toHaveLength(1);
   });
 });

@@ -171,8 +171,19 @@ def _env(tmp_path, extra=None):
         "TZ": "Etc/UTC",
         "CCTALLY_TEST_JOBS": "1",
     }, tmp_path)
+    # #1122: the run directory is pinned to the child's own TMPDIR, never the
+    # outer run's, so the host running pytest cannot choose whether the
+    # child's evidence reads as temporary: an evidence root outside
+    # `child_run_dir(tmp_path)` is kept, one inside it is temporary. The
+    # macOS private-tree admission still holds, since TMPDIR lies inside it.
+    env["CCTALLY_RUNNER_RUN_DIR"] = str(child_run_dir(tmp_path))
     env.update(extra or {})
     return env
+
+
+def child_run_dir(tmp_path):
+    """The run directory `_env` pins: the child's TMPDIR."""
+    return tmp_path / "child-tmp"
 
 
 def _drive(est, tmp_path, extra=None, timeout=240):
@@ -1531,19 +1542,23 @@ def validate_export(lines, roots=None):
 
 
 def _scrub_log(tmp_path, log_lines, reason, kernel=EVIDENCE_KERNEL,
-               subject="alpha"):
+               subject="alpha", log_name=None, extra_env=None):
     """Run the aggregator's embedded `scrub-log` mode over one subject log.
 
     `kernel` is the module the shim re-exports, so a case that needs a broken
     transformer rather than an injected violation supplies a mangled copy.
-    `subject` names the log and the bridge's subject argument.
+    `subject` is the bridge's subject argument and `log_name` the log file's
+    name (default `<subject>.log`), so a case can name the log the way the
+    aggregator does (`pytest-benchmark.log` for `benchmark`). The retention
+    disposition is never inherited from the host (#1122): `EV_LOGS_DISCARDED`
+    is dropped unless `extra_env` sets it.
     """
     source = RUNNER.read_text(encoding="utf-8")
     bridge = _aggregator_bridge(source)
 
     shim = tmp_path / "_lib_test_evidence_shim.py"
     shim.write_text(_VALIDATOR_SHIM, encoding="utf-8")
-    logfile = tmp_path / ("%s.log" % subject)
+    logfile = tmp_path / (log_name or "%s.log" % subject)
     logfile.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     env = dict(
@@ -1555,6 +1570,8 @@ def _scrub_log(tmp_path, log_lines, reason, kernel=EVIDENCE_KERNEL,
         EV_SHIM_REAL_KERNEL=str(kernel),
         EV_SHIM_REASON=reason,
     )
+    env.pop("EV_LOGS_DISCARDED", None)
+    env.update(extra_env or {})
     return subprocess.run(
         [
             sys.executable,
@@ -1653,8 +1670,8 @@ def test_the_console_stays_raw_without_an_evidence_root(tmp_path):
 def test_ci_alone_does_not_turn_sanitization_on(tmp_path):
     """Sanitization is gated on an explicit root, never inferred from CI.
 
-    Sanitizing is only information-preserving because the raw log is retained
-    beside the sanitized copy. Deriving a root from `GITHUB_ACTIONS` and
+    Sanitizing preserves information only where the raw log is written
+    beside the sanitized copy and someone collects it. Deriving a root from `GITHUB_ACTIONS` and
     `RUNNER_TEMP` broke that: `$RUNNER_TEMP` is destroyed when the job ends and
     no workflow uploads the directory, so the sanitized console was the only
     surviving copy and CI failure diagnosis got worse, not better. The gate is
@@ -1843,17 +1860,23 @@ def test_an_undecodable_log_leaves_no_export_at_all(tmp_path):
     # told where they are — an observability refusal must never become an
     # outage or a silence.
     assert (run / "logs" / "alpha.log").read_bytes().count(b"\xff") == 1
-    assert "the complete unsanitized logs are retained" in res.stderr, res.stderr
+    assert (
+        "cctally-test-all: alpha's log is missing or could not be read as text, "
+        "so no export file was written; any other recorded unsanitized logs are "
+        "retained under logs/"
+    ) in res.stderr, res.stderr
 
 
 def _embedded_export(tmp_path, log_lines, extra_env=None,
-                     kernel=EVIDENCE_KERNEL, subject="alpha"):
+                     kernel=EVIDENCE_KERNEL, subject="alpha", log_name=None):
     """The aggregator's OWN export mode, over a log this test controls.
 
     `EV_COVERAGE_NOTE` reaches the extract HEADER unscrubbed — it is the
     aggregator's own sentence — and is validated rather than transformed, so
     it is the one place a test can put a line the validator refuses without
-    also mutating the transformer.
+    also mutating the transformer. `log_name` names the log file (default
+    `<subject>.log`). `EV_LOGS_DISCARDED` is never inherited from the host
+    (#1122): it is dropped unless `extra_env` sets it.
     """
     source = RUNNER.read_text(encoding="utf-8")
     bridge = _aggregator_bridge(source)
@@ -1861,11 +1884,12 @@ def _embedded_export(tmp_path, log_lines, extra_env=None,
     (evidence / "export").mkdir(parents=True)
     logs = tmp_path / "logs"
     logs.mkdir()
-    log = logs / ("%s.log" % subject)
+    log = logs / (log_name or "%s.log" % subject)
     log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     listing = tmp_path / "failed-subjects"
     listing.write_text("%s\t%s\n" % (subject, log), encoding="utf-8")
     env = dict(os.environ, LC_ALL="C", TZ="Etc/UTC")
+    env.pop("EV_LOGS_DISCARDED", None)
     env.update({
         "EV_FAILED_LIST": str(listing),
         "EV_RUN_ID": "r-1",
@@ -1878,6 +1902,511 @@ def _embedded_export(tmp_path, log_lines, extra_env=None,
         input=bridge, env=env, capture_output=True, text=True, check=False,
     )
     return evidence, result
+
+
+# #1122: the hosted failure shape of public run 44238504139 (spec E1). A `-q
+# -rfE` leg whose one failing section sits ahead of a long warnings summary,
+# so today's windows, opened only around the summary's `FAILED` row, never
+# reach the section or its locator. The planted values are synthetic markers,
+# never a real identity.
+_HOSTED_NODE = (
+    "tests/test_968_gate_reader_contracts.py::"
+    "test_codex_read_scope_resolution_freshness"
+)
+_HOSTED_LOCATOR = "tests/test_968_gate_reader_contracts.py:279: AssertionError"
+_HOSTED_SCRUBBED_LOCATOR = "<path>:279: AssertionError"
+_HOSTED_PLANTED = ("PLANTED-SECRET-7f3a", "/home/planted-user")
+
+
+def _hosted_section_log(warnings=2993):
+    """`(lines, section_start, section_stop)`: spec E1's log shape, with the
+    failing section at `lines[section_start:section_stop]`, header through
+    locator."""
+    progress = ["." * 72 + " [%3d%%]" % (i * 100 // 370) for i in range(370)]
+    progress[211] = "." * 40 + "F" + "." * 31 + " [ 57%]"
+    source = [
+        "    def test_codex_read_scope_resolution_freshness(tmp_path):",
+        '        home = "/home/planted-user/PLANTED-SECRET-7f3a"',
+    ] + [
+        "        step_%02d = resolve_step(tmp_path, %d)" % (i, i) for i in range(18)
+    ] + [
+        "        scope = resolve_scope(home, step_17)",
+    ]
+    assert len(source) == 21
+    section = [
+        "_" * 28 + " test_codex_read_scope_resolution_freshness " + "_" * 28,
+        "[gw3] linux -- Python 3.12.3 /usr/bin/python3",
+        "",
+    ] + source + [
+        ">       assert scope.sync_fresh is True",
+        "E       AssertionError: assert False is True",
+        "E        +  where False = <Scope home='/home/planted-user/"
+        "PLANTED-SECRET-7f3a'>.sync_fresh",
+        "",
+        _HOSTED_LOCATOR,
+    ]
+    entries = []
+    for i in range(warnings):
+        entries += [
+            "tests/test_w%04d.py::test_warns_%d" % (i, i),
+            "  tests/test_w%04d.py:%d: DeprecationWarning: deprecated call %d"
+            % (i, 10 + i % 90, i),
+            '    warnings.warn("deprecated", DeprecationWarning)',
+            "",
+        ]
+    head = progress + ["=" * 35 + " FAILURES " + "=" * 35]
+    lines = (
+        head
+        + section
+        + ["=" * 31 + " warnings summary " + "=" * 31]
+        + entries
+        + ["-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+           "=" * 27 + " short test summary info " + "=" * 28,
+           "FAILED %s - AssertionError: assert False is True" % _HOSTED_NODE,
+           "1 failed, 369 passed, %d warnings in 812.34s" % warnings]
+    )
+    return lines, len(head), len(head) + len(section)
+
+
+@pytest.mark.parametrize("surface", ["export", "console"])
+@pytest.mark.parametrize("subject,log_name", [
+    ("pytest", "pytest.log"), ("benchmark", "pytest-benchmark.log"),
+])
+def test_hosted_pytest_extract_keeps_failing_section_and_locator(
+    tmp_path, subject, log_name, surface,
+):
+    """#1122 A1/A2/A6. Failure it detects: a hosted pytest failure whose log
+    outgrows its extract allocation reaches the maintainer as a node name with
+    no location, because the failing section is never selected (the 46-line
+    artifact of public run 44238504139), or a fix that keeps it by publishing
+    an unscrubbed line, or a console notice naming a log that does not exist.
+    Closed context on both surfaces, as on the public mirror."""
+    lines, start, stop = _hosted_section_log()
+    if surface == "export":
+        evidence, res = _embedded_export(
+            tmp_path, lines, subject=subject, log_name=log_name)
+        env = dict(os.environ, EV_REPO_ROOT=str(tmp_path))
+    else:
+        res = _scrub_log(tmp_path, lines, "", subject=subject, log_name=log_name)
+        env = dict(os.environ, HOME=str(tmp_path / "home"),
+                   EV_REPO_ROOT=str(tmp_path / "repo"))
+    # 1. The bridge succeeded, so a missing locator below is the selection's.
+    assert res.returncode == 0, res.stdout + res.stderr
+    if surface == "export":
+        out = (evidence / "export" / "failure-context.txt").read_text(
+            encoding="utf-8").splitlines()
+    else:
+        out = res.stdout.splitlines()
+    # 2. The RED assertion: the failing node's locator, as the sanitizer
+    # renders it.
+    assert _HOSTED_SCRUBBED_LOCATOR in out, out
+    ev, ctx = _bridge_scrub_context(env, real=False)
+    # 3. The section, header through locator, contiguous, in order, each line
+    # exactly its scrubbed source.
+    expected = [ev.scrub_line(line, ctx) for line in lines[start:stop]]
+    assert expected[-1] == _HOSTED_SCRUBBED_LOCATOR, expected
+    assert any(out[at:at + len(expected)] == expected
+               for at in range(len(out) - len(expected) + 1)), (expected, out)
+    # 4. The summary row and the counts line.
+    assert ev.scrub_line(lines[-2], ctx) in out, out[-6:]
+    assert ev.scrub_line(lines[-1], ctx) in out, out[-6:]
+    # 5. No planted value anywhere.
+    text = "\n".join(out)
+    for planted in _HOSTED_PLANTED:
+        assert planted not in text, planted
+    # 6. The notice names the log that exists.
+    notices = [line for line in out if line.startswith("[OMITTED: ")]
+    assert len(notices) == 1, notices
+    assert "logs/%s" % log_name in notices[0], notices
+    # 7. The export's validator record is clean.
+    if surface == "export":
+        sidecar = json.loads((evidence / "validator-redactions.json").read_text())
+        assert sidecar["redacted"] == 0 and not sidecar["refused"], sidecar
+
+
+@pytest.mark.skipif(not VOCABULARY_AVAILABLE, reason="no disclosure vocabulary producer")
+def test_hosted_pytest_extract_keeps_verbatim_locator_with_vocabulary(tmp_path):
+    """#1122 P7. Failure it detects: with the repository's disclosure
+    vocabulary, the hosted section's public locator is retained but not
+    legible."""
+    lines, _start, _stop = _hosted_section_log()
+    evidence, res = _embedded_export(
+        tmp_path, lines, extra_env={"EV_REPO_ROOT": str(REPO)}, subject="pytest",
+        log_name="pytest.log")
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = (evidence / "export" / "failure-context.txt").read_text(
+        encoding="utf-8").splitlines()
+    assert _HOSTED_LOCATOR in out, out
+    text = "\n".join(out)
+    for planted in _HOSTED_PLANTED:
+        assert planted not in text, planted
+
+
+def _embedded_export_many(tmp_path, subjects, extra_env=None,
+                          kernel=EVIDENCE_KERNEL):
+    """`_embedded_export` over several subjects: `subjects` maps a subject
+    name to `(log_name, lines)`, listed in that order."""
+    bridge = _aggregator_bridge(RUNNER.read_text(encoding="utf-8"))
+    evidence = tmp_path / "run"
+    (evidence / "export").mkdir(parents=True)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    rows = []
+    for name, (log_name, log_lines) in subjects.items():
+        log = logs / log_name
+        log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        rows.append("%s\t%s\n" % (name, log))
+    listing = tmp_path / "failed-subjects"
+    listing.write_text("".join(rows), encoding="utf-8")
+    env = dict(os.environ, LC_ALL="C", TZ="Etc/UTC")
+    env.pop("EV_LOGS_DISCARDED", None)
+    env.update({
+        "EV_FAILED_LIST": str(listing), "EV_RUN_ID": "r-1",
+        "EV_REPO_ROOT": str(tmp_path), "EV_COVERAGE_NOTE": "",
+    })
+    env.update(extra_env or {})
+    result = subprocess.run(
+        [sys.executable, "-", str(kernel), "export", str(evidence)],
+        input=bridge, env=env, capture_output=True, text=True, check=False,
+    )
+    return evidence, env, result
+
+
+def _byte_counterexample_pytest_log():
+    """A parsed pytest failure whose traceback holds 175 lines of 3,000
+    hyphens (bare rules survive the scrub verbatim), far from its summary
+    row: the new selection keeps them and reaches the byte ceiling, today's
+    window around the row never does (round 2, R2-1)."""
+    return (["." * 72 + " [ 50%]"] * 10
+            + ["=" * 35 + " FAILURES " + "=" * 35,
+               "_" * 20 + " test_rules " + "_" * 20]
+            + ["-" * 3000] * 175
+            + [">       assert rules", "E       assert False", "",
+               "tests/test_rules.py:9: AssertionError",
+               "=" * 31 + " warnings summary " + "=" * 31]
+            + ["  tests/test_w.py:3: UserWarning: w%d" % i for i in range(500)]
+            + ["=" * 27 + " short test summary info " + "=" * 28,
+               "FAILED tests/test_rules.py::test_rules - assert False",
+               "1 failed, 9 passed in 1.00s"])
+
+
+def test_a_byte_cut_section_selection_publishes_todays_export(tmp_path):
+    """#1122 T6 (A5). Failure it detects: a pytest block grown by its
+    sections reaching the byte ceiling, so the cut removes the `reconcile`
+    block rendered after it (subjects render in sorted order) and a harness
+    pays for the pytest evidence."""
+    reconcile = (["reconcile: checking invariants"]
+                 + ["  invariant %03d ok" % i for i in range(60)]
+                 + ["RECONCILE FAIL I7: weekly totals diverge", "  expected 3"])
+    pytest_log = _byte_counterexample_pytest_log()
+    evidence, env, res = _embedded_export_many(tmp_path, {
+        "reconcile": ("reconcile.log", reconcile),
+        "pytest": ("pytest.log", pytest_log),
+    })
+    assert res.returncode == 0, res.stderr
+    out = (evidence / "export" / "failure-context.txt").read_text(
+        encoding="utf-8").splitlines()
+    ev, ctx = _bridge_scrub_context(env, real=False)
+    subject_lines = {"reconcile": reconcile, "pytest": pytest_log}
+    log_names = {"reconcile": "logs/reconcile.log", "pytest": "logs/pytest.log"}
+    demand = {name: ev.subject_failure_windows(name, lines)
+              for name, lines in subject_lines.items()}
+    clusters = {name: d[0] for name, d in demand.items()}
+
+    def render(extra, sections):
+        alloc = ev.allocate_budget([
+            dict({"name": name, "hard": d[1] + 2, "supplemental": d[2]},
+                 **({"extra": d[3]} if extra else {}))
+            for name, d in demand.items()])
+        return ev.build_scrubbed_extract(
+            subject_lines, ctx, alloc, log_names=log_names, clusters=clusters,
+            sections=sections)
+
+    header = out[:2]
+    assert header[0].startswith("[cctally-test-all] run r-1: "), header
+    new = render(True, True)
+    assert ev.bound_extract_lines(header + new)[1]["truncated"]  # non-vacuity
+    assert "-" * 3000 in new
+    legacy = render(False, False)
+    assert out == ev.bound_extract_lines(header + legacy)[0]
+    assert "---- reconcile ----" in out
+    assert ev.scrub_line(reconcile[-2], ctx) in out
+    sidecar = json.loads((evidence / "validator-redactions.json").read_text())
+    assert sidecar["redacted"] == 0 and not sidecar["refused"], sidecar
+
+
+def test_a_byte_cut_section_selection_prints_todays_console_block(tmp_path):
+    """#1122 T6 (A5), the console twin of the export case above. Failure it
+    detects: the console bridge dropping its legacy rendering or its
+    `guard_extract` call, so a pytest block whose section lines pass the byte
+    ceiling is cut there and loses the FAILED row and the counts line that
+    close it, where today's block keeps both."""
+    pytest_log = _byte_counterexample_pytest_log()
+    res = _scrub_log(tmp_path, pytest_log, "", subject="pytest",
+                     log_name="pytest.log")
+    assert res.returncode == 0, res.stderr
+    out = res.stdout.splitlines()
+    env = dict(os.environ, HOME=str(tmp_path / "home"),
+               EV_REPO_ROOT=str(tmp_path / "repo"))
+    ev, ctx = _bridge_scrub_context(env, real=False)
+    windows, hard, supplemental, extra = ev.subject_failure_windows(
+        "pytest", pytest_log)
+
+    def render(with_extra, sections):
+        demand = {"name": "pytest", "hard": hard + 2,
+                  "supplemental": supplemental}
+        if with_extra:
+            demand["extra"] = extra
+        body = ev.build_scrubbed_extract(
+            {"pytest": pytest_log}, ctx, ev.allocate_budget([demand]),
+            log_names={"pytest": "logs/pytest.log"},
+            clusters={"pytest": windows}, sections=sections)
+        assert body[0] == "---- pytest ----", body[:2]
+        return body[1:]  # the console strips the block label
+
+    new = render(True, True)
+    assert ev.bound_extract_lines(new)[1]["truncated"]  # non-vacuity
+    assert "-" * 3000 in new
+    assert out == ev.bound_extract_lines(render(False, False))[0]
+    assert ev.scrub_line(pytest_log[-2], ctx) in out  # the FAILED row
+    assert ev.scrub_line(pytest_log[-1], ctx) in out  # the counts line
+
+
+# Refuses (as a content leg) any line equal to EV_SHIM_TRIP, so a case can
+# make the NEW selection alone trip the validator.
+_TRIP_SHIM = _VALIDATOR_SHIM + '''
+_TRIP = _os.environ.get("EV_SHIM_TRIP", "")
+_shim_validate = validate_export
+
+
+def validate_export(lines, roots=None):
+    violations = list(_shim_validate(lines, roots))
+    flagged = {v["index"] for v in violations}
+    for index, line in enumerate(lines):
+        if _TRIP and line == _TRIP and index not in flagged:
+            violations.append(
+                {"index": index, "reason": "email", "excerpt": line[:120]})
+    violations.sort(key=lambda v: v["index"])
+    return violations
+'''
+
+
+def test_a_refused_section_selection_is_never_swapped_for_todays(tmp_path):
+    """#1122 T6 (A5, round 3 R3-1). Failure it detects: the byte guard
+    validating both renderings and publishing today's when the new one is
+    refused, so a transformer leak in the new selection is hidden instead of
+    withholding the export."""
+    shim = tmp_path / "_lib_test_evidence_shim.py"
+    shim.write_text(_TRIP_SHIM, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    lines, _start, _stop = _hosted_section_log()
+    evidence, res = _embedded_export(
+        work, lines, subject="pytest", log_name="pytest.log", kernel=shim,
+        extra_env={"EV_SHIM_REAL_KERNEL": str(EVIDENCE_KERNEL),
+                   "EV_SHIM_REASON": "", "EV_SHIM_TRIP": _HOSTED_SCRUBBED_LOCATOR})
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert not (evidence / "export" / "failure-context.txt").exists()
+    sidecar = json.loads((evidence / "validator-redactions.json").read_text())
+    assert sidecar["refused"] and sidecar["refusal"] == "email", sidecar
+    assert "refused by the validator" in res.stderr, res.stderr
+    # Non-vacuity: today's rendering of the same log carries no tripping line,
+    # so it would have been published.
+    ev, ctx = _bridge_scrub_context(dict(os.environ, EV_REPO_ROOT=str(work)),
+                                    real=False)
+    windows, hard, supplemental, _extra = ev.subject_failure_windows("pytest", lines)
+    legacy = ev.build_scrubbed_extract(
+        {"pytest": lines}, ctx,
+        ev.allocate_budget([{"name": "pytest", "hard": hard + 2,
+                             "supplemental": supplemental}]),
+        log_names={"pytest": "logs/pytest.log"}, clusters={"pytest": windows},
+        sections=False)
+    assert _HOSTED_SCRUBBED_LOCATOR not in legacy
+
+
+# --- #1122 T7: the retention disposition -------------------------------------
+#
+# Section 8's wording, as the operator approved it on 2026-11-21.
+R1_KEPT = "full log retained at %s]"
+R1_TEMPORARY = "the full log, %s, may not outlive this run]"
+R2_KEPT = "[cctally-test-all] recorded unsanitized logs are retained under logs/"
+R2_TEMPORARY = (
+    "[cctally-test-all] recorded unsanitized logs under logs/ may not outlive "
+    "this run"
+)
+R3_HEAD = ("cctally-test-all: %s's log is missing or could not be read as text, "
+           "so no export file was written; ")
+R3_KEPT = "any other recorded unsanitized logs are retained under logs/"
+R3_TEMPORARY = "any other recorded unsanitized logs under logs/ may not outlive this run"
+R4_KEPT = ("[REDACTED: the sanitizer failed for %s; its raw log, if recorded, is "
+           "retained under logs/]")
+R4_TEMPORARY = ("[REDACTED: the sanitizer failed for %s; its raw log, if recorded, "
+                "may not outlive this run]")
+R5_KEPT = ("evidence: the sanitized failure extract was not published for run %s "
+           "— any recorded unsanitized logs are retained at %s/logs")
+R5_TEMPORARY = ("evidence: the sanitized failure extract was not published for run "
+                "%s — any recorded unsanitized logs at %s/logs may not outlive this "
+                "run")
+R6_R7 = ("refusing to upload the failure extract; this hosted job's raw logs are "
+         "deleted when the job ends")
+
+_LONG_HARNESS_LOG = (["case %03d ok" % i for i in range(300)]
+                     + ["FAIL alpha: rows diverged", "  expected 3"]
+                     + ["case %03d ok" % i for i in range(300, 600)])
+
+
+@pytest.mark.parametrize("discarded", [True, False])
+def test_the_bridge_words_r1_and_r2_by_the_disposition(tmp_path, discarded):
+    """#1122 T7 (A7, A2). Failure it detects: an extract from a run whose
+    evidence is temporary promising that the full log is retained (R1 on the
+    console and in the export, R2 in the export header), or a disposition
+    the bridge ignores, or a wording the validator refuses."""
+    flag = {"EV_LOGS_DISCARDED": "1"} if discarded else {}
+    console_dir = tmp_path / "console"
+    console_dir.mkdir()
+    res = _scrub_log(console_dir, _LONG_HARNESS_LOG, "", extra_env=flag)
+    assert res.returncode == 0, res.stderr
+    r1 = (R1_TEMPORARY if discarded else R1_KEPT) % "logs/alpha.log"
+    notices = [line for line in res.stdout.splitlines() if line.startswith("[OMITTED: ")]
+    assert len(notices) == 1 and notices[0].endswith(r1), notices
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    evidence, res = _embedded_export(export_dir, _LONG_HARNESS_LOG, extra_env=flag)
+    assert res.returncode == 0, res.stderr
+    out = (evidence / "export" / "failure-context.txt").read_text(
+        encoding="utf-8").splitlines()
+    assert out[1] == (R2_TEMPORARY if discarded else R2_KEPT), out[:3]
+    notices = [line for line in out if line.startswith("[OMITTED: ")]
+    assert len(notices) == 1 and notices[0].endswith(r1), notices
+    sidecar = json.loads((evidence / "validator-redactions.json").read_text())
+    assert sidecar["redacted"] == 0 and not sidecar["refused"], sidecar
+    ev = _ev_kernel()
+    assert ev.validate_export([out[1], notices[0]]) == []
+
+
+@pytest.mark.parametrize("discarded", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+def test_the_bridge_words_r3_by_the_disposition(tmp_path, discarded, missing):
+    """#1122 T7 (A7). Failure it detects: the unreadable-log refusal promising
+    logs that may be missing (a missing log reaches it too) or that are not
+    guaranteed to outlive the run, or a refusal that writes a sidecar."""
+    bridge = _aggregator_bridge(RUNNER.read_text(encoding="utf-8"))
+    evidence = tmp_path / "run"
+    (evidence / "export").mkdir(parents=True)
+    log = tmp_path / "alpha.log"
+    if not missing:
+        log.write_bytes(b"FAIL alpha: stdout diverged\n\xff\n")
+    listing = tmp_path / "failed-subjects"
+    listing.write_text("alpha\t%s\n" % log, encoding="utf-8")
+    env = dict(os.environ, LC_ALL="C", TZ="Etc/UTC", EV_FAILED_LIST=str(listing),
+               EV_RUN_ID="r-1", EV_REPO_ROOT=str(tmp_path), EV_COVERAGE_NOTE="")
+    env.pop("EV_LOGS_DISCARDED", None)
+    if discarded:
+        env["EV_LOGS_DISCARDED"] = "1"
+    res = subprocess.run(
+        [sys.executable, "-", str(EVIDENCE_KERNEL), "export", str(evidence)],
+        input=bridge, env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 1, res.stdout + res.stderr
+    expected = R3_HEAD % "alpha" + (R3_TEMPORARY if discarded else R3_KEPT)
+    assert res.stderr == expected + "\n", res.stderr
+    assert not (evidence / "validator-redactions.json").exists()
+    assert not (evidence / "export" / "failure-context.txt").exists()
+
+
+def test_the_bridge_classifies_its_evidence_directory(tmp_path):
+    """#1122 T7 (5.8). Failure it detects: the bridge mode the aggregator
+    resolves the disposition through reading the wrong variables, or
+    printing anything but `1` or `0`."""
+    bridge = _aggregator_bridge(RUNNER.read_text(encoding="utf-8"))
+    temp = tmp_path / "runner-temp"
+    inside = temp / "ev"
+    outside = tmp_path / "durable" / "ev"
+    for path in (inside, outside):
+        path.mkdir(parents=True)
+    env = dict(os.environ, LC_ALL="C")
+    env.pop("RUNNER_TEMP", None)
+    env.pop("CCTALLY_RUNNER_RUN_DIR", None)
+    for evidence, extra, expected in (
+            (inside, {"RUNNER_TEMP": str(temp)}, "1\n"),
+            (inside, {"CCTALLY_RUNNER_RUN_DIR": str(temp)}, "1\n"),
+            (outside, {"RUNNER_TEMP": str(temp)}, "0\n"),
+            (inside, {}, "0\n")):
+        res = subprocess.run(
+            [sys.executable, "-", str(EVIDENCE_KERNEL), "logs-discarded",
+             str(evidence)],
+            input=bridge, env=dict(env, **extra), capture_output=True, text=True,
+            check=False)
+        assert (res.returncode, res.stdout) == (0, expected), (evidence, extra, res)
+
+
+def _disposition_drive(tmp_path, temporary, est):
+    """One failing run with its evidence root inside the pinned run
+    directory (`temporary`) or outside it, the kept case started with a stale
+    `EV_LOGS_DISCARDED=1` the aggregator must not inherit."""
+    root = (child_run_dir(tmp_path) / "ev") if temporary else (tmp_path / "ev")
+    extra = {"CCTALLY_TEST_EVIDENCE_ROOT": str(root)}
+    if not temporary:
+        extra["EV_LOGS_DISCARDED"] = "1"
+    res = _drive(est, tmp_path, extra)
+    return root, res
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_the_aggregator_passes_the_disposition_to_both_bridge_calls(
+        tmp_path, temporary):
+    """#1122 T7 (A7). Failure it detects: either real bridge call site
+    omitting its per-call disposition (the console R1 or the export R2 then
+    falls back to the kept wording on a temporary run), or a stale
+    `EV_LOGS_DISCARDED` inherited from the caller choosing the wording."""
+    est = _estate(tmp_path, harnesses={"alpha": _LONG_HARNESS_LOG},
+                  exits={"alpha": 1})
+    root, res = _disposition_drive(tmp_path, temporary, est)
+    assert res.returncode == 1, res.stdout + res.stderr
+    r1 = (R1_TEMPORARY if temporary else R1_KEPT) % "logs/alpha.log"
+    notices = [line for line in res.stderr.splitlines()
+               if line.startswith("[OMITTED: ")]
+    assert notices and all(line.endswith(r1) for line in notices), notices
+    out = (_run_dirs(root)[0] / "export" / "failure-context.txt").read_text(
+        encoding="utf-8").splitlines()
+    assert out[1] == (R2_TEMPORARY if temporary else R2_KEPT), out[:3]
+
+
+_BROKEN_EXTRACT = (
+    "\n\ndef build_scrubbed_extract(*_args, **_kwargs):\n"
+    "    raise RuntimeError('forced by #1122 T7')\n"
+)
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_the_aggregator_words_r4_and_r5_by_the_disposition(tmp_path, temporary):
+    """#1122 T7 (A7). Failure it detects: the console sanitizer fallback (R4)
+    or the unpublished-extract note (R5) promising logs that may be missing or
+    are not guaranteed to outlive the run, or R5 naming a path other than the
+    one the disposition classified."""
+    est = _estate(tmp_path, harnesses={"alpha": _LONG_HARNESS_LOG},
+                  exits={"alpha": 1})
+    kernel = est / "bin" / "_lib_test_evidence.py"
+    kernel.write_text(kernel.read_text(encoding="utf-8") + _BROKEN_EXTRACT,
+                      encoding="utf-8")
+    root, res = _disposition_drive(tmp_path, temporary, est)
+    assert res.returncode == 1, res.stdout + res.stderr
+    run = _run_dirs(root)[0]
+    r4 = (R4_TEMPORARY if temporary else R4_KEPT) % "alpha"
+    assert r4 in res.stderr.splitlines(), res.stderr
+    r5 = (R5_TEMPORARY if temporary else R5_KEPT) % (run.name, run)
+    assert r5 in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("workflow", ["ci-linux-matrix.yml", "ci.yml"])
+def test_the_hosted_workflows_word_their_refusal_truthfully(workflow):
+    """#1122 T7 (R6, R7). Failure it detects: a hosted job's validator step
+    telling its reader the unsanitized logs stay on a runner that is deleted
+    when the job ends."""
+    text = (REPO / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+    assert "stay on the runner" not in text
+    # Adjacent Python string literals joined, whatever the line split.
+    flat = " ".join(text.split()).replace('" "', "")
+    assert 'print("::error::%s")' % R6_R7 in flat, workflow
 
 
 # Refused by the validator's counters leg, and NOT produced by the
@@ -2262,8 +2791,7 @@ def test_the_export_states_its_run_and_where_the_full_logs_are(tmp_path):
     # because it once read "the 1 complete unsanitized log set" — a stray
     # numeral in the artifact's second line, with no assertion over it.
     assert head[1] == (
-        "[cctally-test-all] the complete unsanitized logs are retained "
-        "under logs/ on the runner"
+        "[cctally-test-all] recorded unsanitized logs are retained under logs/"
     ), head
 
 

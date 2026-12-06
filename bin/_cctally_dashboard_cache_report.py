@@ -394,6 +394,93 @@ def _cache_report_empty(
     )
 
 
+def _rm_cache_report_days(*, since, now_utc, bucket_tz, conn=None):
+    """#862 T9: every display-tz day's ``CachedCacheReportDay`` over
+    ``[since, now_utc]`` (``get_claude_session_entries``' inclusive text
+    range) from the build's matching Claude cut, or ``MISS``.
+
+    The day rows read each day's raw models from the rollup (``<synthetic>``
+    kept, the day-row contract) and the project partials each day's raw
+    ``session_files.project_path`` totals from the per raw-project slot
+    rollup (``<synthetic>`` dropped), so the read is bounded by the
+    published days, models and raw projects, never by the paths behind them
+    (#862 F3, Amendment R5a).
+    Every published money node keeps the kernel's arithmetic bit for bit:
+    a (day, model) cache-dollar node and a (day, project) net are
+    ``stable_sum``s of per-entry values, which the exact sum reproduces
+    rounded with ``fsum`` semantics, and the row sums those rounded values
+    with ``stable_sum`` as ``_aggregate_cache_by_day`` does. The unpublished
+    ``cost`` fields round their exact sums once (census row 18 publishes no
+    cost)."""
+    import _cctally_read_model_query as rmq
+    crk = _cache_report_load_kernel()
+
+    def read(cut):
+        first = since.astimezone(bucket_tz).date()
+        last = now_utc.astimezone(bucket_tz).date()
+        days = [first + dt.timedelta(days=i)
+                for i in range((last - first).days + 1)]
+        pieces = rmq.day_intervals(days, bucket_tz, lo=since, hi=now_utc)
+        nodes = rmq.claude_intervals(cut, pieces, group="model",
+                                     skip_synthetic=False, conn=conn)
+        by_raw_project = rmq.claude_project_intervals(
+            cut, pieces, conn=conn).totals
+        rows = []
+        partials: dict = {}
+        for day in days:
+            key = day.isoformat()
+            node = nodes.get(key)
+            if node is None or not node.count:
+                continue
+            by_model: dict = {}
+            by_project: dict = {}
+            for model, totals in node.models:
+                by_model.setdefault(model, []).append(totals)
+            for project, totals in by_raw_project.get(key, {}).items():
+                by_project.setdefault(project or "(unknown)", []).append(
+                    totals)
+            row = crk.CacheRow(date=key)
+            for model in sorted(by_model):
+                t = rmq.merge_totals(by_model[model])
+                mb = crk.CacheModelBreakdown(
+                    model_name=model,
+                    input_tokens=t.token("input"),
+                    output_tokens=t.token("output"),
+                    cache_creation_tokens=t.token("cache_create"),
+                    cache_read_tokens=t.token("cache_read"),
+                    cache_hit_percent=crk._compute_cache_hit_percent(
+                        t.token("input"), t.token("cache_create"),
+                        t.token("cache_read")),
+                    cost=t.cost("auto", "ieee"),
+                    saved_usd=t.cost("cache_saved", "fsum"),
+                    wasted_usd=t.cost("cache_wasted", "fsum"),
+                    net_usd=t.cost("cache_net", "fsum"),
+                )
+                row.model_breakdowns.append(mb)
+                row.input_tokens += mb.input_tokens
+                row.output_tokens += mb.output_tokens
+                row.cache_creation_tokens += mb.cache_creation_tokens
+                row.cache_read_tokens += mb.cache_read_tokens
+                row.cost += mb.cost
+            row.saved_usd = stable_sum(
+                mb.saved_usd for mb in row.model_breakdowns)
+            row.wasted_usd = stable_sum(
+                mb.wasted_usd for mb in row.model_breakdowns)
+            row.net_usd = stable_sum(
+                mb.net_usd for mb in row.model_breakdowns)
+            rows.append(row)
+            for project, group in by_project.items():
+                t = rmq.merge_totals(group)
+                partials.setdefault(key, {})[project] = crk._ProjectPartial(
+                    net_usd=t.cost("cache_net", "fsum"),
+                    input_tokens=t.token("input"),
+                    cache_creation_tokens=t.token("cache_create"),
+                    cache_read_tokens=t.token("cache_read"),
+                )
+        return crk.freeze_cached_days(rows, partials)
+    return rmq.read_through("claude", read)
+
+
 def build_cache_report_snapshot(
     *,
     now_utc: dt.datetime,
@@ -479,12 +566,39 @@ def build_cache_report_snapshot(
     # fetch only the current day (the warm win); else one full-window fetch
     # (re)populates the closed days + recomputes today.
     needed_closed = _cache_report_needed_closed_dates(since, now_utc, bucket_tz)
-    have_all = use_cache_report_cache and all(
-        _sc.cache_report_day_get(d) is not None for d in needed_closed
+    # #862 T9: inside a build with a matching Claude cut the whole window
+    # comes from the projections. The per-day cache is then neither read nor
+    # kept: it is cleared once, so a later build without a cut (a provider
+    # rebuilding, a cut lost mid-build) refetches the full window instead of
+    # serving days whose deletes the seq-gated reconcile never saw.
+    projected = (
+        _rm_cache_report_days(since=since, now_utc=now_utc,
+                              bucket_tz=bucket_tz)
+        if use_cache_report_cache else None
     )
+    if projected is not None and projected is not \
+            sys.modules["_cctally_read_model_query"].MISS:
+        if needed_closed and any(
+                _sc.cache_report_day_get(d) is not None
+                for d in needed_closed):
+            _sc.reset_cache_report_state()
+        if not projected:
+            return _cache_report_empty(
+                today_iso=today_iso, window_days=window_days,
+                anomaly_threshold_pp=anomaly_threshold_pp,
+                anomaly_window_days=anomaly_window_days,
+            )
+        have_all = False
+    else:
+        projected = None
+        have_all = use_cache_report_cache and all(
+            _sc.cache_report_day_get(d) is not None for d in needed_closed
+        )
 
     cached_days: dict = {}  # date_key -> CachedCacheReportDay
-    if have_all:
+    if projected is not None:
+        cached_days = dict(projected)
+    elif have_all:
         # Steady-state warm: recompute ONLY the open bucket; reuse cached closed.
         # late-binding: tests patch this on the dashboard module object (rebuild_parity :3803,:4031)
         raw_today = list(sys.modules["_cctally_dashboard"].get_claude_session_entries(

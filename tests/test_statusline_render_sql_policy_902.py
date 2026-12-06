@@ -116,7 +116,10 @@ def _assert_recurring_plans(recorder):
         "_lib_five_hour.latest_five_hour_reading",
         "_cctally_statusline._read_db_projection_once",
         "_cctally_forecast._fetch_current_week_snapshots",
-        "_cctally_cache.iter_entries",
+        # #1157 §3.1: the cached-entry SELECT runs in the streaming
+        # generator that `iter_entries` materializes, so the generator (the
+        # innermost frame) owns that SQL; `iter_entries` itself runs none.
+        "_cctally_cache._iter_usage_entries",
         "_cctally_cache.sync_cache",
         "_cctally_record.maybe_update_five_hour_block",
         "_cctally_record.detect_reset_and_credit",
@@ -124,11 +127,28 @@ def _assert_recurring_plans(recorder):
         "_cctally_journal._usage_snapshot_fold_decision",
     }
     ordinary = [s for s in recorder.statements
-                if s.call_sites and s.call_sites[0] in ordinary_owners]
+                if _sql_owner(s) in ordinary_owners]
     assert ordinary, "non-vacuity: ordinary render/ingest SQL executed"
     assert {s.temp_store for s in ordinary} == {2}, "\n".join(
-        f"temp_store={s.temp_store} owner={s.call_sites[0]} sql={s.sql}"
+        f"temp_store={s.temp_store} owner={_sql_owner(s)} sql={s.sql}"
         for s in ordinary if s.temp_store != 2)
+    return {_sql_owner(s) for s in ordinary}
+
+
+# #787 / #861 AD21: a per-statement query reader is connection-shaped
+# transport. The SQL it runs belongs to the kernel that called it, so the
+# owner is the first frame past it (otherwise every query-session read
+# silently drops out of the memory-policy judgement above).
+_SQL_TRANSPORT_FRAMES = frozenset({
+    "_cctally_store_access.StatementReader.execute",
+    # The paged sibling of `execute` (#862 F2.4): same pass-through shape.
+    "_cctally_store_access.StatementReader.stream",
+})
+
+
+def _sql_owner(statement):
+    return next((site for site in statement.call_sites
+                 if site not in _SQL_TRANSPORT_FRAMES), None)
 
 
 @pytest.mark.parametrize("temp_store", ["MEMORY", "FILE"])
@@ -183,7 +203,12 @@ def test_forecast_status_line_no_sync_keeps_ordinary_memory_policy(
     assert "tracking" not in first.lower()
     assert not any("_cctally_cache.sync_cache" in s.call_sites
                    for s in recorder.statements), "--no-sync must skip ingestion"
-    _assert_recurring_plans(recorder)
+    owners = _assert_recurring_plans(recorder)
+    # #902 / #1180: the forecast render's own reads must stay under judgement.
+    # A refactor that moves their SQL to an unlisted frame would otherwise
+    # leave the memory policy unchecked on exactly this path.
+    assert {"_cctally_forecast._fetch_current_week_snapshots",
+            "_cctally_cache._iter_usage_entries"} <= owners, sorted(owners)
 
 
 def test_caught_up_foreground_claude_hook_keeps_memory_policy(

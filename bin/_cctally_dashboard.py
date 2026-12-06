@@ -91,7 +91,6 @@ exposure:
   ``_build_sessions_share_panel_data`` produce the
   panel-specific dict the share kernel renders.
 - Project-side share helpers: ``_share_top_projects_for_range`` /
-  ``_share_all_projects_for_range`` /
   ``_share_per_day_per_project_for_range`` /
   ``_share_per_block_per_project`` aggregate ``session_entries``
   joined to ``session_files`` for the per-project rows; cap at
@@ -261,6 +260,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import _lib_exact_sum
 import copy
 import contextlib
 import dataclasses
@@ -283,6 +283,7 @@ import socketserver
 import select
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -775,8 +776,15 @@ from _lib_blocks import _group_entries_into_blocks
 # the real log_error override below (leaf import, no cycle).
 import _lib_log
 from _lib_dashboard_json import (
+    DELIVERY_GATE,
+    DeliveryContext,
+    VisibleValue,
+    dashboard_wire_bound,
+    delivery_checkpoint,
     encode_dashboard_json,
     encode_dashboard_json_bytes,
+    encode_delivery_template,
+    iter_dashboard_json_segments,
 )
 # #513 S1: the one map that says which settings leaves this endpoint writes,
 # which it accepts and ignores, and which it rejects. Pure and import-free, so
@@ -795,7 +803,7 @@ from _cctally_cache import (
     get_entries as _facade_get_entries, iter_entries, iter_entries_with_id,
     open_cache_db as _raw_open_cache_db,
     open_conversations_db, sync_cache, sync_claude_conversations,
-    sync_claude_rollup,
+    sync_claude_rollup, discovery_sync, CodexRollupAttributionClock,
     sync_codex_conversations, read_codex_startup_deferral_facts,
     # #780 read-route admission. Imported here so the conversation route module
     # reaches them the same way it reaches `open_conversations_db` — through
@@ -817,6 +825,8 @@ from _lib_snapshot_cache import (
     _max_id as _snapshot_max_id,
     _reset_sig as _snapshot_reset_sig,
 )
+# #862 Task B: the owner threads' process-wide CPU pacer.
+import _lib_cpu_pacer
 import _lib_tick_stats
 import _lib_write_io
 
@@ -924,17 +934,26 @@ def _reads_through_query() -> bool:
 
 
 def get_entries(range_start, range_end, *, project=None, skip_sync=False,
-                account_key=None):
+                account_key=None, consume=None):
     """The dashboard's entry read. Inside a query scope (a request route; a
     snapshot build once it is narrowed) it is a pure query read that never
     syncs (`query_entries`, spec 5.11); in an owner phase it is the owner
-    facade, unchanged."""
+    facade, unchanged.
+
+    ``consume`` (#1157 §3.1, internal): fold the entries through this reducer
+    inside the read's query session and return its value."""
+    cache = _cctally()._load_sibling("_cctally_cache")
     if _reads_through_query():
-        return _cctally()._load_sibling("_cctally_cache").query_entries(
+        return cache.query_entries(
             "entries", range_start, range_end, project=project,
-            account_key=account_key)
-    return _facade_get_entries(range_start, range_end, project=project,
-                               skip_sync=skip_sync, account_key=account_key)
+            account_key=account_key, consume=consume)
+    if consume is None:
+        return _facade_get_entries(range_start, range_end, project=project,
+                                   skip_sync=skip_sync,
+                                   account_key=account_key)
+    return cache.consume_owner_read(
+        _facade_get_entries, consume, range_start, range_end,
+        project=project, skip_sync=skip_sync, account_key=account_key)
 
 
 # === #279 S5: consumer-only dashboard siblings ============================
@@ -1787,7 +1806,8 @@ def _source_safe_claude_block_detail(detail: Mapping, *, key: str) -> dict[str, 
         "start_at", "end_at", "actual_end_at", "anchor", "is_active",
         "entries_count", "cost_usd", "total_tokens", "input_tokens",
         "output_tokens", "cache_creation_tokens", "cache_read_tokens",
-        "cache_hit_pct", "models", "burn_rate", "projection", "samples",
+        "cache_hit_pct", "facts_source", "models", "burn_rate", "projection",
+        "samples",
     )
     return {
         "detail_kind": "claude_block",
@@ -1802,6 +1822,21 @@ def _owner_resolved_refusal(exc: BaseException) -> bool:
     `_cctally_core.OWNER_RESOLVED_REASONS`)."""
     return (isinstance(exc, _cctally_core.StoreUnavailable)
             and exc.reason in _cctally_core.OWNER_RESOLVED_REASONS)
+
+
+def _send_source_rebuilding(handler) -> None:
+    """#862 §5.6: the answer of a route whose provider is being refilled —
+    the detail-unavailable shape (503, ``Retry-After``) carrying the
+    existing source-availability reason, so a client neither treats the
+    row as gone nor shows a partial detail."""
+    import _cctally_read_model_serving as serving
+    body = encode_dashboard_json_bytes(serving.rebuilding_body())
+    handler.send_response(503)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Retry-After", "1")
+    handler.end_headers()
+    handler.wfile.write(body)
 
 
 def _send_detail_unavailable(handler, what: str) -> None:
@@ -2070,19 +2105,101 @@ def _claude_project_key_for_source_key(snapshot, key: str) -> str | None:
     return None
 
 
-def _claude_block_start_for_source_key(snapshot, key: str) -> dt.datetime | None:
-    for row in getattr(snapshot, "blocks_panel", ()) or ():
-        raw_start = getattr(row, "start_at", None)
-        if not isinstance(raw_start, str):
-            continue
-        try:
-            start_at = parse_iso_datetime(raw_start, "source.block.start_at")
-        except ValueError:
-            continue
-        identities = (raw_start, start_at.astimezone(dt.timezone.utc).isoformat(), start_at)
-        if any(dashboard_resource_key("block", "claude", value) == key for value in identities):
-            return start_at.astimezone(dt.timezone.utc)
-    return None
+def _claude_block_start_for_published_row(row: Mapping, key: str) -> dt.datetime | None:
+    """The start of the Claude block that the published row ``row`` names.
+
+    #1153: ``source_detail_lookup`` has already matched ``row`` to ``key``,
+    its provider and its account, so the published row is the authority for
+    which block the key names. The detail therefore no longer scans
+    ``snapshot.blocks_panel``: that scan passed a parsed datetime to the
+    key builder, which refuses one, so every block after the first answered
+    400; and a panel rebuilt beside a retained earlier bundle need not hold
+    every published row's block.
+
+    The key was minted from the row's published start string
+    (``_tui_project_claude_source_data``). Re-deriving it confirms the row
+    was minted from that start, not from the ordinal fallback a row without
+    a start carries.
+    """
+    raw_start = row.get("start_at") if isinstance(row, Mapping) else None
+    if not isinstance(raw_start, str) or not raw_start:
+        return None
+    if dashboard_resource_key("block", "claude", raw_start) != key:
+        return None
+    try:
+        start_at = parse_iso_datetime(raw_start, "source.block.start_at")
+    except ValueError:
+        return None
+    return start_at.astimezone(dt.timezone.utc)
+
+
+def _block_detail_anchor_range(snapshot, start_at: dt.datetime,
+                               end_at: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """The interval a Claude block detail selects its recorded 5h anchors over.
+
+    ``_load_recorded_five_hour_windows`` resolves conflicting recorded resets
+    with a weighted non-overlap selection over the interval it is given, so
+    the selection is not local: resets outside a block can change which
+    anchor wins inside it, and with it which window owns an entry. The
+    Blocks panel selects over its week widened by one block
+    (`_dashboard_build_blocks_view`); a detail that selected over only the
+    block widened by one block could choose differently and fail to regroup
+    a block the panel lists (#1153 review P1-1: the listed block answered
+    404 on both `/api/block` and the qualified route). A block the
+    snapshot's current panel lists therefore selects over that panel's
+    interval (`_current_panel_week_bounds`), so the detail regroups what the
+    panel shows. Every other start keeps one block on each side, as before:
+    a historical block, a deep link, an alert's old block, or a row a
+    retained source bundle still shows after the panel lost it. Widening by
+    a predicate on the nominal ``start + 5h`` end would hand a historical
+    block the next week's anchors, and re-reading a retained bundle's
+    published week against today's reset evidence can regroup a block the
+    narrow lookup still serves (#1153 reviews of revisions 4 and 6). The
+    loader binds the bounds in UTC, so the host zone the week was parsed
+    into does not change the selection.
+    """
+    bounds = _current_panel_week_bounds(snapshot, start_at)
+    if bounds is None:
+        return start_at - BLOCK_DURATION, end_at + BLOCK_DURATION
+    week_start, week_end = bounds
+    return week_start - BLOCK_DURATION, week_end + BLOCK_DURATION
+
+
+def _current_panel_week_bounds(snapshot, start_at: dt.datetime
+                               ) -> tuple[dt.datetime, dt.datetime] | None:
+    """``snapshot.current_week``'s bounds when the snapshot's current Blocks
+    panel has a row starting at ``start_at`` (the panel and the week it was
+    built over are carried together), else None."""
+    current_week = getattr(snapshot, "current_week", None)
+    week = (getattr(current_week, "week_start_at", None),
+            getattr(current_week, "week_end_at", None))
+    if not all(isinstance(value, dt.datetime) for value in week):
+        return None
+    if not any(
+            _utc_instant_or_none(getattr(row, "start_at", None)) == start_at
+            for row in getattr(snapshot, "blocks_panel", ()) or ()):
+        return None
+    return week
+
+
+def _utc_instant_or_none(raw: object) -> dt.datetime | None:
+    """``raw`` parsed as an instant in UTC (naive read as UTC, not as the
+    host zone), or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        value = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=dt.timezone.utc)
+    return value.astimezone(dt.timezone.utc)
+
+
+def _held_snapshot_or_none(handler):
+    """The handler's current snapshot, or None when none is installed."""
+    ref = getattr(handler, "snapshot_ref", None)
+    return ref.get() if ref is not None else None
 
 
 def _build_claude_source_detail(
@@ -2136,14 +2253,17 @@ def _build_claude_source_detail(
         try:
             conn.execute("CREATE TEMP VIEW session_entries AS SELECT * FROM cache_db.session_entries")
             conn.execute("CREATE TEMP VIEW session_files AS SELECT * FROM cache_db.session_files")
-            detail = _project_detail_for_window(
-                conn,
-                project_key=project_key,
-                weeks_back=window_weeks,
-                now_utc=now_utc,
-                current_week=getattr(snapshot, "current_week", None),
-                projects_envelope=getattr(snapshot, "projects_envelope", None),
-            )
+            # #862 T12 (§5.8): the route's own matching Claude cut.
+            with _rm_query().route_cut(("claude",)):
+                detail = _project_detail_for_window(
+                    conn,
+                    project_key=project_key,
+                    weeks_back=window_weeks,
+                    now_utc=now_utc,
+                    current_week=getattr(snapshot, "current_week", None),
+                    projects_envelope=getattr(
+                        snapshot, "projects_envelope", None),
+                )
         finally:
             conn.close()
         if detail is None:
@@ -2152,7 +2272,7 @@ def _build_claude_source_detail(
             detail, key=key, label=project_key,
         )
 
-    start_at = _claude_block_start_for_source_key(snapshot, key)
+    start_at = _claude_block_start_for_published_row(row, key)
     if start_at is None:
         raise SourceResourceNotFound()
     end_at = start_at + BLOCK_DURATION
@@ -2162,7 +2282,9 @@ def _build_claude_source_detail(
     finally:
         cache_conn.close()
     recorded_windows, block_start_overrides, canonical_intervals = (
-        _load_recorded_five_hour_windows(start_at - BLOCK_DURATION, end_at + BLOCK_DURATION)
+        _load_recorded_five_hour_windows(
+            *_block_detail_anchor_range(snapshot, start_at, end_at),
+        )
     )
     entry_membership: dict[int, list[UsageEntry]] = {}
     blocks = _group_entries_into_blocks(
@@ -2181,8 +2303,15 @@ def _build_claude_source_detail(
     if target is None:
         raise SourceResourceNotFound()
     block_entries = entry_membership[id(target)]
+    # #1153: the same retained facts `/api/block` serves, so a frozen block's
+    # issued key answers the accounting its panel row and modal show rather
+    # than a recomputation over cache contents that grew after the close.
     return _source_safe_claude_block_detail(
-        _build_block_detail(target, block_entries), key=key,
+        _build_block_detail(
+            target, block_entries,
+            frozen_facts=_retained_block_facts_or_none(target),
+        ),
+        key=key,
     )
 
 
@@ -2262,7 +2391,6 @@ from _cctally_dashboard_share import (
     _share_apply_period_override,
     _share_apply_content_toggles,
     _share_top_projects_for_range,
-    _share_all_projects_for_range,
     _share_per_day_per_project_for_range,
     _share_per_block_per_project,
     _build_share_panel_data,
@@ -2342,16 +2470,23 @@ def load_config(*args, **kwargs):
 
 
 def get_claude_session_entries(range_start, range_end, *, project=None,
-                               skip_sync=False, account_key=None):
+                               skip_sync=False, account_key=None,
+                               consume=None):
     """The joined Claude entry read; a pure query read inside a query scope
-    (spec 5.11), the owner facade in an owner phase (see `get_entries`)."""
+    (spec 5.11), the owner facade in an owner phase (see `get_entries`,
+    including its internal ``consume``)."""
+    cache = _cctally()._load_sibling("_cctally_cache")
     if _reads_through_query():
-        return _cctally()._load_sibling("_cctally_cache").query_entries(
+        return cache.query_entries(
             "claude_session_entries", range_start, range_end,
-            project=project, account_key=account_key)
-    return sys.modules["cctally"].get_claude_session_entries(
-        range_start, range_end, project=project, skip_sync=skip_sync,
-        account_key=account_key)
+            project=project, account_key=account_key, consume=consume)
+    facade = sys.modules["cctally"].get_claude_session_entries
+    if consume is None:
+        return facade(range_start, range_end, project=project,
+                      skip_sync=skip_sync, account_key=account_key)
+    return cache.consume_owner_read(
+        facade, consume, range_start, range_end, project=project,
+        skip_sync=skip_sync, account_key=account_key)
 
 
 def _warn_alerts_bad_config_once(*args, **kwargs):
@@ -2451,7 +2586,14 @@ def _make_dashboard_run_iteration(
     def run_iteration(batch=None) -> dict:
         warnings: list = []
         if batch is not None and batch[1] and not skip_sync:
-            with sync_lock:
+            # #862 Task B (Codex Q2, I8y): queue in the owner class before
+            # taking sync_lock; holding it is a store scope for the CPU
+            # arbiter (no admission queues inside it).
+            predict = getattr(run_sync_now_locked, "_ingest_prediction", None)
+            _lib_cpu_pacer.admit_owner(
+                predict(skip_sync) if predict is not None else 0.0,
+                "refresh")
+            with sync_lock, _lib_cpu_pacer.store_scope():
                 result = _refresh_usage_inproc()
                 if result.status != "ok":
                     warnings.append({"code": result.status})
@@ -2545,8 +2687,58 @@ def _dashboard_sync_loop(
     settle=None,
     mark_rebuilding=None,
     attention=None,
+    between_ticks=None,
+    between_ticks_spacing: float = 1.0,
+    conversation_duty=None,
+    initial_population=None,
+    next_due=None,
 ) -> None:
     """Periodic rebuild loop with a #313-preserving request floor (#583 S2).
+
+    #789 spec 5.9. ``initial_population`` answers, after a successful
+    iteration, whether its final publication completed the process's initial
+    population (a fully hydrated, coherent frame). The first iteration that
+    does is not charged to the cooldown: ``deadline = returned + interval``
+    and ``floor = returned``, once per process; a failed iteration stays
+    charged. ``next_due``, called after every iteration, returns the next
+    time-driven due instant on this loop's monotonic clock (or None). Once
+    reached it is latched until an iteration starts, and admits one through
+    the duty floor like attention. Catch-up is admitted and funded against
+    ``next_start = min(deadline, max(floor, wake_at))``, and every sleep
+    target is a future instant. Without either collaborator the loop is
+    unchanged.
+
+    ``between_ticks`` (#862 M1 D3) runs in the cooldown; it decides itself
+    whether it has work (the read-model catch-up step does nothing outside a
+    bootstrap or a backlog). #862 §1 F1.4 schedules it from actual returns:
+    the first step comes ``between_ticks_spacing`` after ``run_iteration``
+    returned (pacer pauses included), also when the work reached the
+    interval, and each later step that spacing after the previous step
+    returned. A due refresh has priority: a step starts only when its whole
+    window (``_CATCH_UP_STEP_WINDOW_SECONDS``: the 250 ms owner tick plus the
+    0.5 s pause budget, which caps the admission wait before ``sync_lock``
+    too) ends by the next due refresh, the duty floor while a request or
+    owner attention is pending and the automatic deadline otherwise. It is
+    also funded: the slot's allowance is ``_CATCH_UP_DUTY_CEILING`` of the
+    slot (``t0`` to the deadline), less the refresh's thread CPU and the
+    conversation loop's share (``conversation_duty()``, a fraction of one
+    core), and each step's actual thread CPU is spent from it; a step starts
+    only while ``_CATCH_UP_STEP_CPU_SECONDS`` of it is left.
+
+    #862 §1 F3.10 (Q11): while the backlog is *progressing* the spacing is
+    ``_CATCH_UP_PROGRESS_SPACING_SECONDS`` (250 ms) instead: after the
+    refresh's return when ``between_ticks.progressing()`` holds (the last
+    owner tick left work and advanced it), and after a step's return when
+    the step returned True (it advanced a backlog that is still pending).
+    Such a step is *accelerated* and is called ``between_ticks(accelerated=
+    True)``: it runs only on a funded pacer grant. A step that returned
+    anything else (False: contended, unfunded or no progress; None: nothing
+    to do) is followed by the ``between_ticks_spacing`` retry, counted for a
+    yielded accelerated attempt from the return of the refresh or step it
+    followed, so a yield never delays the next step past the unaccelerated
+    cadence. The window,
+    the due refresh and the allowance govern accelerated steps exactly as
+    the others, so acceleration spends only the slot's funded headroom.
 
     ``attention`` (#787 / #861 spec 5.5) is the owner-attention event a query
     sets for a stats state or an obligation the owner drains; like a queued
@@ -2583,6 +2775,9 @@ def _dashboard_sync_loop(
     from ``capture_batch``/``settle`` on purpose: those two also move the
     settlement counters, which must not advance for a batch that never existed.
     """
+    exempted = False
+    due_at = None
+    due_latched = False
     while not stop.is_set():
         prepare = None
         if (pending_request is not None and capture_batch is not None
@@ -2592,10 +2787,18 @@ def _dashboard_sync_loop(
         # algebra, but the shared guard begins before capture_batch because that
         # preparation also claims this thread's owner id.
         with _rebuilding_claim(mark_rebuilding, prepare=prepare) as batch:
+            due_at, due_latched = None, False   # an iteration starts
             t0 = monotonic()
+            cpu_t0 = time.thread_time()
             status, warnings = "ok", ()
             if attention is not None:
                 attention.clear()   # this iteration's owner phase drains it
+            # #862 Task B: the iteration is one paced owner unit. The time it
+            # slept for CPU is not work, so the cooldown below measures work
+            # exactly as an unpaced iteration's: pacing spreads a burst
+            # within the tick without lengthening the cadence.
+            paced = _lib_cpu_pacer.owner_unit("refresh")
+            unit = paced.__enter__()
             try:
                 with _cctally_core.operation_boundary("snapshot-build"):
                     result = (run_iteration(batch=batch) if batch is not None
@@ -2608,26 +2811,229 @@ def _dashboard_sync_loop(
                 status = "failed"
                 _log_sync_iteration_failure()
             finally:
+                paced.__exit__(None, None, None)
                 # Failure time is charged to the cooldown exactly like success
                 # time, so a crash loop cannot busy-spin.
-                work = monotonic() - t0
+                returned = monotonic()
+                work = max(0.0, returned - t0 - unit.paused)
+                refresh_cpu = max(0.0, time.thread_time() - cpu_t0)
                 if batch is not None and settle is not None:
                     settle(batch[0], status, warnings)
 
         deadline = _next_deadline(t0, interval, work)
         floor = t0 + 2.0 * work
+        if (not exempted and status == "ok"
+                and initial_population is not None):
+            try:
+                completed = bool(initial_population())
+            except Exception:  # noqa: BLE001 — unknown: charged as today
+                completed = False
+            if completed:
+                # #789 spec 5.9 (A15): the startup floor, once per process.
+                exempted = True
+                deadline = returned + interval
+                floor = returned
+        if next_due is not None:
+            try:
+                due_at = next_due()
+            except Exception:  # noqa: BLE001 — no instant: today's cadence
+                due_at = None
+        # #862 §1 F1.4: catch-up starts one spacing after the ACTUAL return.
+        # Before, the first step waited for the duty floor, which equals the
+        # deadline once work >= interval, so a long refresh starved it.
+        # #862 §1 F3.10 (Q11): the shorter spacing while the backlog
+        # progresses (D-R3B: the 1 s spacing, not the allowance, bounded
+        # catch-up at 2.40 steps per 5.42 s slot and 5.3 % duty).
+        fast_spacing = min(_CATCH_UP_PROGRESS_SPACING_SECONDS,
+                           between_ticks_spacing)
+        accelerate = False
+        progressing = getattr(between_ticks, "progressing", None)
+        if progressing is not None:
+            try:
+                accelerate = bool(progressing())
+            except Exception:  # noqa: BLE001 — unknown progress: the retry
+                accelerate = False
+        next_between = returned + (fast_spacing if accelerate
+                                   else between_ticks_spacing)
+        # The return the 1 s cadence counts from: the refresh's, then each
+        # step's that advanced or was not accelerated. A yielded accelerated
+        # attempt (contended, unfunded, no progress) does not move it, so
+        # its retry comes when the unaccelerated cadence would have run.
+        anchor = returned
+        share = spent = 0.0
+        if between_ticks is not None and conversation_duty is not None:
+            try:
+                share = max(0.0, float(conversation_duty()))
+            except Exception:  # noqa: BLE001 — unknown share funds nothing
+                share = _CATCH_UP_DUTY_CEILING
+
+        def wake_pending():
+            return ((pending_request is not None and capture_batch is not None
+                     and pending_request())
+                    or (attention is not None and attention.is_set())
+                    or due_latched)
+
         while not stop.is_set():
             now = monotonic()
+            if due_at is not None and not due_latched and now >= due_at:
+                due_latched = True       # held until an iteration starts
             ready = (pending_request is not None and capture_batch is not None
                      and now >= floor and pending_request())
-            if (not ready and attention is not None and now >= floor
-                    and attention.is_set()):
+            if (not ready and now >= floor
+                    and ((attention is not None and attention.is_set())
+                         or due_latched)):
                 ready = True
             if ready or now >= deadline:
                 break
             if take_sync_request is not None and take_sync_request():
                 break            # legacy test-and-clear path, unchanged
-            sleep(min(0.1, max(0.0, deadline - now)))
+            # #789 spec 5.9: the earliest admissible start of the next
+            # iteration. Catch-up is admitted and funded against it, so it
+            # never spends past an earlier admissible iteration, including
+            # one a scheduled instant will admit.
+            if wake_pending():
+                wake_at = now
+            elif due_at is not None:
+                wake_at = due_at
+            else:
+                wake_at = float("inf")
+            next_start = min(deadline, max(floor, wake_at))
+            if between_ticks is not None and now >= next_between:
+                allowance = ((_CATCH_UP_DUTY_CEILING - share)
+                             * (next_start - t0) - refresh_cpu)
+                if (allowance - spent >= _CATCH_UP_STEP_CPU_SECONDS
+                        and now + _CATCH_UP_STEP_WINDOW_SECONDS
+                        <= next_start):
+                    # #862 Task B: the step's projector ticks are owner work
+                    # on this thread; unenrolled they ran unpaced (the
+                    # refresh thread alone read 51-58 % between ticks at
+                    # full size). Its pauses are capped so it delays the
+                    # next iteration by at most the cap.
+                    step_cpu0 = time.thread_time()
+                    with _lib_cpu_pacer.owner_unit("catch-up"), \
+                            _lib_cpu_pacer.bounded(
+                                _CATCH_UP_PAUSE_BUDGET_SECONDS):
+                        outcome = (between_ticks(accelerated=True)
+                                   if accelerate else between_ticks())
+                    spent += max(0.0, time.thread_time() - step_cpu0)
+                    # #862 §1 F3.10 (Q11): only a step that advanced a
+                    # still-pending backlog earns the shorter spacing; an
+                    # accelerated attempt that did not keeps the cadence of
+                    # the return before it.
+                    stepped = monotonic()
+                    if outcome is True or not accelerate:
+                        anchor = stepped
+                        next_between = stepped + (
+                            fast_spacing if outcome is True
+                            else between_ticks_spacing)
+                    else:
+                        next_between = max(stepped,
+                                           anchor + between_ticks_spacing)
+                    accelerate = outcome is True
+                    continue
+            # Every target is a FUTURE instant (#789 spec 5.9): one already
+            # past is never slept toward, so an unfunded step cannot spin.
+            target = deadline
+            if between_ticks is not None and now < next_between:
+                target = min(target, next_between)
+            if now < floor and (pending_request is not None
+                                or attention is not None or due_latched):
+                target = min(target, floor)
+            if due_at is not None and not due_latched:
+                due_target = max(floor, due_at)
+                if due_target > now:
+                    target = min(target, due_target)
+            sleep(min(0.1, max(0.0, target - now)))
+
+
+#: #862 Task B: the most the CPU pacer may sleep inside one read-model
+#: catch-up step (each step is one bounded 250 ms owner tick).
+_CATCH_UP_PAUSE_BUDGET_SECONDS = 0.5
+
+#: #862 §1 F1.4: one catch-up step's projection budget, the read-model owner
+#: tick (``_cctally_read_model_owner.OWNER_TICK_SECONDS``). It is also the
+#: CPU a step is assumed to cost when it is funded: thread CPU cannot exceed
+#: the wall time the tick may project for.
+_CATCH_UP_STEP_CPU_SECONDS = 0.25
+
+#: #862 §1 F1.4: the wall time one step may take before the next due
+#: refresh: its owner tick plus every pacer pause it may take, the
+#: admission wait before ``sync_lock`` included (``bounded`` caps both).
+_CATCH_UP_STEP_WINDOW_SECONDS = (_CATCH_UP_STEP_CPU_SECONDS
+                                 + _CATCH_UP_PAUSE_BUDGET_SECONDS)
+
+#: #862 §1 F3.10 (Q11): the return-to-start spacing while a projector
+#: backlog is progressing (the refresh's or the preceding step's actual
+#: return to the next step), in place of the 1 s retry that follows
+#: contention, no progress or an idle step. One ordinary 250 ms owner tick
+#: still runs at a time, and each step is still funded and windowed.
+_CATCH_UP_PROGRESS_SPACING_SECONDS = 0.25
+
+#: #862 §1 F1.4 / Amendment C1: the combined-duty ceiling (main plus
+#: conversation, a fraction of one core) that funds catch-up. Refresh and
+#: conversation CPU are charged first; a step is admitted only from what
+#: they leave of it in the slot.
+_CATCH_UP_DUTY_CEILING = 0.25
+
+
+def _make_read_model_catch_up_step(*, sync_lock):
+    """The dashboard sync loop's ``between_ticks`` (#862 M1 D3).
+
+    While the last owner tick left projection work (``catch_up_pending``: a
+    bootstrap or an event backlog), one more bounded owner tick (250 ms, each
+    transaction within D4), under ``sync_lock`` so it never overlaps an
+    iteration or a requested rebuild; a held lock skips the step without
+    waiting. Outside catch-up it does nothing, so steady-state duty is
+    unchanged.
+
+    #862 §1 F1.4: the step's thread CPU, admission included, is charged to
+    main duty through ``_lib_tick_stats.charge_catch_up_cpu``; the next tick
+    record, whose backward period spans the step, carries it.
+
+    #862 §1 F3.10 (Q11): the step returns True when its owner tick advanced
+    a backlog that is still pending (the loop's shorter spacing follows),
+    False when it was contended (a held lock, an accelerated step's
+    unfunded grant) or made no progress, and None when there was nothing to
+    do. ``step.progressing()`` tells the loop, after a refresh, whether the
+    backlog is progressing. An accelerated step (``accelerated=True``) runs
+    only on a funded pacer grant: an admission its deadline ended unfunded
+    yields without taking the lock.
+    """
+    last_cpu = [0.0]
+
+    def progressing() -> bool:
+        import _cctally_read_model_owner as _rm
+        return bool(_rm.catch_up_pending() and _rm.last_tick_advanced())
+
+    def step(*, accelerated: bool = False) -> "bool | None":
+        import _cctally_read_model_owner as _rm
+        if not _rm.catch_up_pending():
+            return None
+        step_cpu0 = time.thread_time()
+        try:
+            # #862 Task B (Codex Q2, I8y): queue in the owner class before
+            # the lock, booking the last step's thread CPU; inside the lock
+            # nothing waits for admission.
+            _lib_cpu_pacer.admit_owner(last_cpu[0], "catch-up")
+            if accelerated and not _lib_cpu_pacer.owner_grant_funded():
+                return False
+            if not sync_lock.acquire(blocking=False):
+                return False
+            try:
+                cpu0 = time.thread_time()
+                with _cctally_core.operation_boundary("read-model-catch-up"), \
+                        _lib_cpu_pacer.store_scope():
+                    _rm.owner_tick()
+                last_cpu[0] = max(0.0, time.thread_time() - cpu0)
+            finally:
+                sync_lock.release()
+            return progressing()
+        finally:
+            _lib_tick_stats.charge_catch_up_cpu(
+                round(max(0.0, time.thread_time() - step_cpu0) * 1e9))
+
+    step.progressing = progressing
+    return step
 
 
 def _frozen_deferral_settle_loop(
@@ -2670,7 +3076,13 @@ def _frozen_deferral_settle_loop(
             return
         if not is_deferred(ref.get()):
             return   # settled elsewhere (a manual sync): no extra build
+        # #862 Task B (Codex Q2, I8y): the attempt is an owner admission,
+        # queued before the lock and held across the build it guards.
+        admission = _lib_cpu_pacer.admit("frozen-settle",
+                                         cls=_lib_cpu_pacer.OWNER)
+        admission.__enter__()
         if not sync_lock.acquire(blocking=False):
+            admission.__exit__(None, None, None)
             deadline = monotonic() + interval
             continue
         try:
@@ -2679,7 +3091,8 @@ def _frozen_deferral_settle_loop(
             t0 = monotonic()
             try:
                 with _rebuilding_claim(mark_rebuilding), \
-                        _cctally_core.operation_boundary("snapshot-build"):
+                        _cctally_core.operation_boundary("snapshot-build"), \
+                        _lib_cpu_pacer.store_scope():
                     run_locked(skip_sync=True)
             except _cctally_core.QueryAuthorityViolation:
                 # Logged, that publication skipped; the next cadence retries
@@ -2694,6 +3107,7 @@ def _frozen_deferral_settle_loop(
             still_deferred = is_deferred(ref.get())
         finally:
             sync_lock.release()
+            admission.__exit__(None, None, None)
         if not still_deferred:
             return
         deadline = _next_deadline(t0, interval, work)
@@ -2739,7 +3153,9 @@ def _retire_frozen_deferral_settle(*, stop, sync_lock, thread) -> None:
     thread.join()
 
 
-def _dashboard_startup_schema_migration(*, run_derivations: bool = True) -> None:
+def _dashboard_startup_schema_migration(
+        *, run_derivations: "bool | None" = True,
+        derivations_child: bool = False) -> None:
     """Advance both stores to head once, at startup, in EVERY mode (#780).
 
     Under `--no-sync` nothing else will: `_dashboard_self_heal_orphans` is a
@@ -2765,6 +3181,12 @@ def _dashboard_startup_schema_migration(*, run_derivations: bool = True) -> None
     this open to what the docstring already claimed. The caller ALSO sets the
     process-level policy, because the read-route fallback and the live-tail
     opener each reach the same full opener from a request thread.
+
+    #1157 spec §3.2: the dashboard suppresses the derivations in both modes
+    and passes ``run_derivations=None`` (follow that policy), so no dashboard
+    thread derives. ``derivations_child`` (the sync-mode schema writer) then
+    admits a derivations-only child when `pending_conversation_derivations`
+    reports owed work; under `--no-sync` none runs and the marker survives.
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("STARTUP", entry="_dashboard_startup_schema_migration")
@@ -2774,10 +3196,24 @@ def _dashboard_startup_schema_migration(*, run_derivations: bool = True) -> None
     except Exception as exc:  # noqa: BLE001
         eprint(f"[conversations] startup schema migration skipped: {exc}")
         return
+    owed = False
     try:
-        conn.close()
-    except Exception:  # noqa: BLE001
-        pass
+        if derivations_child:
+            owed = _cctally()._load_sibling(
+                "_cctally_cache").pending_conversation_derivations(conn)
+    except Exception:  # noqa: BLE001 — undecidable: the next pass decides
+        owed = False
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if owed:
+        try:
+            import _lib_bulk_operations
+            _lib_bulk_operations.run_derivations_child()
+        except Exception as exc:  # noqa: BLE001 — the pass's child retries
+            eprint(f"[conversations] derivations child failed: {exc}")
 
 
 #: The one-shot wake-up dispatch state. `_SCHEMA_WAKE_THREAD` is the migration
@@ -2804,10 +3240,14 @@ def _join_schema_wake_thread(timeout: float = 30.0) -> None:
 
 
 #: #787 / #861 spec 5.5: the derivation policy a wake-up open runs with.
-#: `cmd_dashboard` sets it to ``not --no-sync`` before the first route can
-#: serve, so a `--no-sync` wake never runs the legacy bridge or the Codex
-#: contract rebuild (the frozen dashboard ingests nothing).
-_SCHEMA_WAKE_RUN_DERIVATIONS = True
+#: #1157 spec §3.2: False in both modes, so no dashboard thread derives; in
+#: sync mode `_SCHEMA_WAKE_DERIVATIONS_CHILD` admits a derivations-only child
+#: instead, and under `--no-sync` nothing derives.
+_SCHEMA_WAKE_RUN_DERIVATIONS = False
+#: #1157 spec §3.2: whether a wake-up's schema-only open is followed by the
+#: derivations-only child when derivations are owed (`cmd_dashboard` sets it
+#: to ``not --no-sync``).
+_SCHEMA_WAKE_DERIVATIONS_CHILD = False
 
 
 def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
@@ -2849,10 +3289,12 @@ def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
             return
         derivations = (_SCHEMA_WAKE_RUN_DERIVATIONS if run_derivations is None
                        else bool(run_derivations))
+        child = _SCHEMA_WAKE_DERIVATIONS_CHILD and not derivations
         thread = threading.Thread(
             target=_owner_thread_target(
                 lambda: _dashboard_startup_schema_migration(
-                    run_derivations=derivations)),
+                    run_derivations=derivations,
+                    derivations_child=child)),
             name="cctally-schema-wake",
             daemon=True,
         )
@@ -2870,6 +3312,607 @@ def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
 #: that debt can ingest, V1). `_OWNER_ATTENTION_DEBT_DEFERRED` counts the
 #: notifications recorded and not acted on, for tests and diagnostics.
 _OWNER_ATTENTION_EVENT = threading.Event()
+
+#: #789 spec 5.9: the conversation loop's own wake. A discovery record (the
+#: producer's write, or an observer's wake-only stream) sets it beside
+#: `_OWNER_ATTENTION_EVENT`; each loop clears only its own event, so one
+#: consumer never consumes the other's wake.
+_CONVERSATION_WAKE_EVENT = threading.Event()
+
+
+#: #789 spec 5.11: every reason the `discovery` diagnostics block (and the
+#: dashboard's plan trace) may name. Closed: anything else is ``other``.
+def _discovery_wake() -> None:
+    """A discovery record arrived: wake both consumer loops (§5.9)."""
+    _OWNER_ATTENTION_EVENT.set()
+    _CONVERSATION_WAKE_EVENT.set()
+
+
+def _initial_population_signal(ref):
+    """The accounting loop's completion signal (#789 spec 5.9, A15): the
+    latest publication is a fully hydrated, coherent frame. The sync-mode
+    seed, a deferral frame and an A2 partial copy are hydrating; a frame kept
+    over the seed or a refused store leg is not coherent."""
+    def signal() -> bool:
+        snapshot = ref.get()
+        if snapshot is None or getattr(snapshot, "hydrating", False):
+            return False
+        tui = sys.modules.get("_cctally_tui") or _cctally()._cctally_tui
+        return bool(tui._tui_dashboard_frame_is_coherent(snapshot))
+    return signal
+
+
+def _conversation_initial_population(status) -> bool:
+    """The conversation loop's completion signal: an ``ok`` pass whose drain
+    evidence is census-complete (a deferral or an error is not)."""
+    if str(status) != "ok":
+        return False
+    drain = getattr(status, "drain", None) or {}
+    return bool(drain.get("census_complete"))
+
+
+#: #789 spec 5.9: the rolling windows whose membership changes with time
+#: alone (the budgets' trailing day).
+_ROLLING_MEMBERSHIP_WINDOW = dt.timedelta(hours=24)
+
+
+def _snapshot_rolling_exits(source_bundle):
+    """When a retained cost event leaves a rolling window: each
+    ``*_cost_events`` carrier in a source state's server-private
+    ``clock_data`` (per account too), plus the window length."""
+    sources = getattr(source_bundle, "sources", None)
+    if not isinstance(sources, dict):
+        return
+    for state in sources.values():
+        clock = getattr(state, "clock_data", None)
+        if not isinstance(clock, dict):
+            continue
+        for key, value in clock.items():
+            if not str(key).endswith(("_cost_events",
+                                      "_cost_events_by_account")):
+                continue
+            groups = (value.values() if isinstance(value, dict)
+                      else (value,))
+            for events in groups:
+                if not isinstance(events, (list, tuple)):
+                    continue
+                for event in events:
+                    instant = (event[0] if isinstance(event, (list, tuple))
+                               and event else None)
+                    if isinstance(instant, dt.datetime):
+                        yield instant + _ROLLING_MEMBERSHIP_WINDOW
+
+
+def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
+                          freshness=None) -> "float | None":
+    """The earliest FUTURE wall-clock instant (epoch seconds) at which
+    ``snapshot`` goes stale with no source change (#789 spec 5.9, D8), or
+    None: the idle gate's period boundaries and evidence maturity (the same
+    helpers `_snapshot_period_rolled_over` and `_tui_evidence_matured` read),
+    the Codex decision deadline, rolling-membership exits and the
+    reading-freshness label thresholds."""
+    if snapshot is None:
+        return None
+    tui = sys.modules.get("_cctally_tui") or _cctally()._cctally_tui
+    candidates = []
+    day_start = tui._snapshot_next_day_start(snapshot, display_tz)
+    if day_start is not None:
+        candidates.append(day_start)
+    candidates.extend(tui._snapshot_forward_boundaries(snapshot))
+    eligible = getattr(snapshot, "evidence_eligible_at", None)
+    if eligible is not None:
+        candidates.append(eligible)
+    bundle = getattr(snapshot, "source_bundle", None)
+    for state in (getattr(bundle, "sources", None) or {}).values():
+        clock = getattr(state, "clock_data", None)
+        if isinstance(clock, dict):
+            decision = clock.get("codex_next_decision_at")
+            if isinstance(decision, dt.datetime):
+                candidates.append(decision)
+    candidates.extend(_snapshot_rolling_exits(bundle))
+    reading = getattr(getattr(snapshot, "current_week", None),
+                      "latest_weekly_reading_at", None)
+    if isinstance(reading, dt.datetime):
+        cfg = freshness
+        if cfg is None:
+            try:
+                c = _cctally()
+                cfg = c._get_oauth_usage_config(c.load_config())
+            except Exception:  # noqa: BLE001 — no thresholds known
+                cfg = None
+        if cfg:
+            for key in ("fresh_threshold_seconds", "stale_after_seconds"):
+                try:
+                    candidates.append(
+                        reading + dt.timedelta(seconds=float(cfg[key])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+    best = None
+    for instant in candidates:
+        if not isinstance(instant, dt.datetime) or instant.tzinfo is None:
+            continue
+        wall = instant.timestamp()
+        if wall > now_wall and (best is None or wall < best):
+            best = wall
+    return best
+
+
+def _make_sync_loop_schedule(*, ref, monotonic=time.monotonic,
+                             wall=time.time) -> dict:
+    """The dashboard sync loop's #789 spec 5.9 collaborators: the startup
+    floor's completion signal and the deadline scheduler. A due instant is
+    recomputed after every publication and converted to the loop's monotonic
+    clock at that moment, so a wall-clock step moves it only at the next
+    recomputation."""
+    def next_due():
+        try:
+            c = _cctally()
+            override = getattr(DashboardHTTPHandler,
+                               "display_tz_pref_override", None)
+            display_tz = _resolve_display_tz_obj(
+                _apply_display_tz_override(c.load_config(), override))
+        except Exception:  # noqa: BLE001 — host-local, as the gate's fallback
+            display_tz = None
+        now_wall = wall()
+        due = _snapshot_next_due_at(ref.get(), now_wall,
+                                    display_tz=display_tz)
+        if due is None:
+            return None
+        return monotonic() + (due - now_wall)
+
+    return {"initial_population": _initial_population_signal(ref),
+            "next_due": next_due}
+
+
+def _discovery_reason_codes() -> frozenset:
+    import _lib_discovery_producer as _dp
+    import _lib_ingest_frontier as _fr
+    return frozenset(
+        {"none", "covered", "other", "pricing_changed", "source_truncated",
+         "targeted_uncertified", "outstanding_full", "explicit",
+         "no_baseline", "unseeded", "maintenance_pending",
+         "incomplete_store", "source_removed", "source_replaced",
+         "alias_changed",
+         "cursor_gap", "debt_hold", "certificate_expired",
+         "ledger_epoch_changed", "ledger_cursor_beyond_tail",
+         "ledger_tail_missing", "ledger_damaged", "ledger_sequence_gap",
+         "ledger_sequence_duplicated", "ledger_sequence_regressed",
+         "ledger_legacy_record", "ledger_acknowledgements_irreconcilable",
+         "activity", "ambiguous_activity", "recent_activity",
+         "configuration_generation_changed", "target_outside_scope",
+         "unchanged", "codex_cursor_unavailable", "filesystem_changed",
+         "identity_torn", "truncation", "generation_changed",
+         "generation_disagreement", "publication_backlog",
+         "rebuild_pending", "schema_ahead", "schema_behind", "root_drift",
+         "inventory_pending", "finalization_debt", "replay_pending",
+         "cache_replay_pending", "cache_heal_pending",
+         "rollup_traversal_pending", "rollup_traversal_incomplete",
+         "legacy_bridge_pending", "stamp_backfill_pending",
+         "quota_index_pending", "barrier_unavailable",
+         "insufficient_free_space", "pricing_write_refused",
+         "pending_global_flags", "requalification", "targeted_clean"}
+        | {f"discovery_rescan:{r}" for r in _fr.RESCAN_REASONS}
+        | set(_fr.CONVERSATION_REFUSAL_REASONS)
+        | set(_dp.UNPROVEN_REASONS))
+
+
+#: #789 spec 5.8: this process's discovery producer (`_DiscoveryProducer`),
+#: or None (``--no-sync``, or not started yet).
+_DISCOVERY_PRODUCER = None
+
+
+class _DiscoveryProducer:
+    """The dashboard's discovery producer (#789 spec 5.3, 5.8, 5.9).
+
+    Holder: it holds the lease (`discovery-producer.lock`), pumps the
+    streams, runs upkeep and the binding watchdog on their cadences, and
+    wakes both consumer loops after any record it writes. Observer: another
+    process holds the lease; wake-only streams over the roots and this
+    store's directory (the registry journal) wake both loops on any event,
+    and the lease is retried every `LEASE_RETRY_SECONDS`. With the mechanism
+    unavailable it holds nothing and arms nothing (role ``none``). It touches
+    only registry files, never a store (§5.10), so it needs no authority.
+
+    `step()` is one iteration; `run()` loops it until ``stop`` is set and
+    releases on exit. Every failure is logged as its type only and the loop
+    continues (consumers then plan their fallback).
+
+    #789 fix8 R-DURABLE: a stream delivery wakes the loop at once
+    (`_lib_fsevents.set_delivery_notify`), so a record lands as soon as its
+    event is delivered (§9's durable bound). ``STEP_SECONDS`` is only the
+    longest wait, for upkeep, the lease retry and the watchdog, so an idle
+    producer costs what it did; a burst coalesces into the pumps that drain
+    it, never one per event.
+    """
+
+    LEASE_RETRY_SECONDS = 5.0
+    STEP_SECONDS = 0.25
+
+    def __init__(self, *, producer_factory=None, clock=time.monotonic,
+                 wake=None):
+        self._factory = producer_factory or self._default_factory
+        self._clock = clock
+        self._wake = wake or _discovery_wake
+        self._producer = None
+        self._candidate = None
+        self._observer_streams: list = []
+        self._next_lease_at = None
+        self._last_bindings = None
+        #: Set by a stream delivery (on its run-loop thread) or `wake()`.
+        self._delivered = threading.Event()
+        self.role = "none"
+        self.last_failure = None
+        import _lib_ingest_frontier as _fr
+        #: Rescans this process requested, by closed reason (§5.11).
+        self.rescans_by_reason = {r: 0 for r in _fr.RESCAN_REASONS}
+        #: The holder's acquisition replay: outcome, seconds, events.
+        self.last_replay = None
+
+    @staticmethod
+    def _default_factory():
+        import _lib_discovery_producer as _dp
+        cache_mod = _cctally()._load_sibling("_cctally_cache")
+        return _dp.Producer(_cctally_core.APP_DIR,
+                            root_specs=cache_mod.discovery_root_specs,
+                            role=_dp.ROLE_HOLDER)
+
+    def holding(self) -> bool:
+        return self._producer is not None
+
+    def wake(self) -> None:
+        """End the loop's current wait now (a delivery, or a stop)."""
+        self._delivered.set()
+
+    def producer(self):
+        return self._producer
+
+    def _records_written(self) -> int:
+        counts = self._producer.diagnostics()
+        return int(counts.get("changes", 0)) + int(counts.get("rescans", 0))
+
+    def step(self) -> None:
+        import _lib_fsevents as _fse
+        now = self._clock()
+        if not _fse.available():
+            self._stop_observer()
+            self.role = "none"
+            return
+        if self._producer is None and (self._next_lease_at is None
+                                       or now >= self._next_lease_at):
+            self._next_lease_at = now + self.LEASE_RETRY_SECONDS
+            candidate = self._factory()
+            self._count_rescans(candidate)
+            started = time.monotonic()
+            if candidate.acquire():
+                self._stop_observer()
+                self._producer = candidate
+                self._last_bindings = now
+                self.role = "holder"
+                candidate.pump()
+                self.last_replay = self._replay_outcome(
+                    candidate, time.monotonic() - started)
+                self._wake()        # coverage may hold now: plan again
+            else:
+                self.role = "observer"
+                if not self._observer_streams:
+                    self._arm_observer()
+        if self._producer is not None:
+            import _lib_discovery_producer as _dp
+            before = self._records_written()
+            self._producer.pump()
+            if self._producer.upkeep_due():
+                self._producer.upkeep()
+            if now - self._last_bindings >= _dp.WATCHDOG_INTERVAL_S:
+                self._last_bindings = now
+                self._producer.check_bindings()
+            if self._records_written() != before:
+                self._wake()
+            return
+        woke = False
+        for stream in self._observer_streams:
+            while stream.drain(1024):
+                woke = True
+        if woke:
+            self._wake()
+
+    def _count_rescans(self, candidate) -> None:
+        real = getattr(candidate, "_rescan", None)
+        if not callable(real):
+            return
+        counts = self.rescans_by_reason
+
+        def counting(provider, reason):
+            if reason in counts:
+                counts[reason] += 1
+            return real(provider, reason)
+
+        candidate._rescan = counting
+
+    @staticmethod
+    def _replay_outcome(producer, seconds: float) -> dict:
+        """The acquisition replay's closed outcome (§5.11)."""
+        unproven = set(getattr(producer, "unproven", {}).values())
+        if "uncovered_root" in unproven:
+            outcome = "uncovered_root"
+        elif "no_history" in unproven:
+            outcome = "no_history"
+        elif "budget" in unproven:
+            outcome = "budget"
+        elif unproven or getattr(producer, "rescanned", None):
+            outcome = "loss"
+        else:
+            outcome = "complete"
+        try:
+            events = int(producer.diagnostics().get("events", 0))
+        except Exception:  # noqa: BLE001
+            events = 0
+        return {"outcome": outcome, "seconds": round(max(0.0, seconds), 3),
+                "events": events}
+
+    def observer_stream_counts(self) -> "tuple[int, int]":
+        streams = list(self._observer_streams)
+        return (len(streams),
+                sum(1 for st in streams
+                    if getattr(st.binding, "history_uuid", None)))
+
+    def _arm_observer(self) -> None:
+        """Wake-only streams (spec 5.4): one per root, filtered by the
+        producer's own relevance and source predicates, and one on the data directory
+        that wakes only on the registry journal (a holder's append) or a
+        loss flag. The observer's own store commits, WAL writes and logs
+        never wake it (#789 CR4)."""
+        import _lib_discovery_producer as _dp
+        import _lib_fsevents as _fse
+        import _lib_ingest_frontier as _fr
+        cache_mod = _cctally()._load_sibling("_cctally_cache")
+        app_dir = _cctally_core.APP_DIR
+        journal = os.path.join(os.path.realpath(os.fspath(app_dir)),
+                               _fr.activity_marker_path(app_dir).name)
+        loss = frozenset({"user_dropped", "kernel_dropped", "ids_wrapped"})
+
+        def journal_only(path, flags):
+            return path == journal or bool(flags & loss)
+
+        # #789 fix12: no Codex-only stream (Codex is never covered).
+        # #789 fix13: a root's file event wakes only when the Claude source
+        # predicate the holder maps with names it a source.
+        targets = [(spec.path, _dp.observer_event_filter(spec, app_dir))
+                   for spec in _dp.covered_specs(
+                       cache_mod.discovery_root_specs())]
+        targets.append((str(app_dir), journal_only))
+        for target, keep in targets:
+            try:
+                stream = _fse.Stream(_fse.root_binding(target),
+                                     _fse.SINCE_NOW, keep=keep)
+                if stream.start():
+                    self._observer_streams.append(stream)
+            except OSError:
+                continue
+
+    def _stop_observer(self) -> None:
+        streams, self._observer_streams = self._observer_streams, []
+        for stream in streams:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close(self) -> None:
+        self._stop_observer()
+        producer, self._producer = self._producer, None
+        self.role = "none"
+        if producer is not None:
+            producer.release()
+
+    def run(self, stop) -> None:
+        import _lib_fsevents as _fse
+        _fse.set_delivery_notify(self.wake)
+        try:
+            while not stop.is_set():
+                # Cleared before the step, so a delivery during it ends the
+                # next wait at once (its events may be queued after the
+                # step's pump drained).
+                self._delivered.clear()
+                try:
+                    self.step()
+                except Exception as exc:  # noqa: BLE001 — never the loop's
+                    self.last_failure = type(exc).__name__
+                    eprint(f"[discovery] producer step failed: "
+                           f"{type(exc).__name__}")
+                if stop.is_set():
+                    break
+                self._delivered.wait(self.STEP_SECONDS)
+        finally:
+            _fse.set_delivery_notify(None)
+            try:
+                self.close()
+            except Exception as exc:  # noqa: BLE001
+                eprint(f"[discovery] producer release failed: "
+                       f"{type(exc).__name__}")
+
+
+def _debug_discovery_defaults() -> dict:
+    import _lib_ingest_frontier as _fr
+    return {
+        "mechanism": "unavailable", "role": "none",
+        "coverage": {"state": "absent", "streams": 0, "historyStreams": 0,
+                     "rootsCovered": 0, "incompleteProviders": 0,
+                     "secondsSinceHeartbeat": None},
+        "lastReplay": None,
+        "counts": {"recordsWritten": 0,
+                   "rescans": {r: 0 for r in _fr.RESCAN_REASONS},
+                   "directoryExpansions": 0, "rotationsDeferred": 0,
+                   "repairs": 0, "rearms": 0, "orphanCandidates": 0},
+        "consumers": [],
+        "work": {"dirEnumerations": {"claude": 0, "codex": 0},
+                 "scopeEnumerations": {"codex": 0},
+                 "sourceStats": {"claude": 0, "codex": 0},
+                 "cursorRows": {}, "rollupChecks": 0},
+    }
+
+
+def _debug_discovery() -> dict:
+    """The `/api/debug/backend` ``discovery`` block (#789 spec 5.11, §11).
+
+    Every string comes from a closed enum and every other value is a count,
+    a duration or a boolean: no path, root identifier, volume label, account
+    or transcript content, and a reason outside the closed set is ``other``.
+    Each section fails closed to its defaults."""
+    import _lib_discovery_producer as _dp
+    import _lib_fsevents as _fse
+    import _lib_ingest_frontier as _fr
+    import _lib_work_counters as _work
+    block = _debug_discovery_defaults()
+    producer = _DISCOVERY_PRODUCER
+    holder = producer.producer() if producer is not None else None
+    try:
+        block["mechanism"] = "fsevents" if _fse.available() else "unavailable"
+        role = getattr(producer, "role", "none")
+        block["role"] = role if role in ("holder", "observer") else "none"
+    except Exception:  # noqa: BLE001 -- diagnostics fail closed.
+        pass
+    try:
+        cov = _dp._read_coverage(_cctally_core.APP_DIR)
+        coverage = block["coverage"]
+        state = cov.get("state")
+        coverage["state"] = (state if state in ("live", "released")
+                             else "absent")
+        roots = [r for r in (cov.get("roots") or ()) if isinstance(r, dict)]
+        coverage["rootsCovered"] = len(roots)
+        incomplete = cov.get("incomplete")
+        listed = {entry.get("provider") for entry in (incomplete or ())
+                  if isinstance(entry, dict)}
+        # #789 fix9 (spec 5.5): a transcripts pass refused at the pass level
+        # lists its provider incomplete until a later pass certifies.
+        cache_mod = _cctally()._load_sibling("_cctally_cache")
+        listed |= cache_mod.discovery_refused_providers()
+        # #789 fix12 (spec 5.5, 5.11): a provider coverage never proves
+        # (Codex, ``incomplete:held_open_writers``) is always incomplete
+        # while the mechanism is available.
+        if _fse.available():
+            listed |= {spec.provider
+                       for spec in cache_mod.discovery_root_specs()
+                       if not _fr.discovery_covers(spec.provider)}
+        coverage["incompleteProviders"] = len(listed)
+        beat = _dp._parse_iso(cov.get("heartbeat_at"))
+        if beat is not None:
+            coverage["secondsSinceHeartbeat"] = round(
+                max(0.0, time.time() - beat), 3)
+        if holder is not None:
+            diag = holder.diagnostics()
+            coverage["streams"] = int(diag.get("streams_live", 0))
+            coverage["historyStreams"] = sum(
+                1 for r in holder.roots.values()
+                if r.stream is not None and r.binding is not None
+                and r.binding.history_uuid)
+        elif producer is not None:
+            streams, history = producer.observer_stream_counts()
+            coverage["streams"], coverage["historyStreams"] = streams, history
+    except Exception:  # noqa: BLE001 -- diagnostics fail closed.
+        pass
+    try:
+        counts = block["counts"]
+        if producer is not None:
+            block["lastReplay"] = (dict(producer.last_replay)
+                                   if producer.last_replay else None)
+            counts["rescans"] = {r: int(producer.rescans_by_reason.get(r, 0))
+                                 for r in _fr.RESCAN_REASONS}
+        if holder is not None:
+            diag = holder.diagnostics()
+            counts["recordsWritten"] = (int(diag.get("changes", 0))
+                                        + int(diag.get("rescans", 0)))
+            counts["directoryExpansions"] = int(diag.get("expansions", 0))
+            counts["rearms"] = int(diag.get("rearms", 0))
+        registry = _fr.registry_counters()
+        counts["rotationsDeferred"] = int(registry.get(
+            "rotations_deferred", 0))
+        counts["repairs"] = int(registry.get("repairs", 0))
+        cache_mod = _cctally()._load_sibling("_cctally_cache")
+        counts["orphanCandidates"] = int(
+            cache_mod._DISCOVERY_ORPHAN_CANDIDATES[0])
+        consumers = []
+        for entry in cache_mod.discovery_consumer_states():
+            if (entry.get("store") not in ("cache", "conversations")
+                    or entry.get("provider") not in ("claude", "codex")
+                    or entry.get("lastPlan") not in (
+                        "full", "targeted", "caught_up")):
+                continue
+            consumers.append({
+                "store": entry["store"], "provider": entry["provider"],
+                "lagRecords": int(entry.get("lagRecords", 0)),
+                "lastPlan": entry["lastPlan"],
+                "reason": discovery_reason_code(entry.get("reason")),
+                "outstanding": int(entry.get("outstanding", 0)),
+                "polled": int(entry.get("polled", 0))})
+        block["consumers"] = consumers
+    except Exception:  # noqa: BLE001 -- diagnostics fail closed.
+        pass
+    try:
+        snap = _work.snapshot()
+        work = block["work"]
+        for provider in ("claude", "codex"):
+            work["dirEnumerations"][provider] = int(
+                snap.get(_work.DIR_ENUMERATIONS, {}).get(provider, 0))
+            work["sourceStats"][provider] = int(
+                snap.get(_work.SOURCE_STATS, {}).get(provider, 0))
+        work["scopeEnumerations"]["codex"] = int(
+            snap.get(_work.SCOPE_ENUMERATIONS, {}).get("codex", 0))
+        # Cursor tables are code-defined names, never data.
+        work["cursorRows"] = {
+            str(table): int(n)
+            for table, n in sorted(snap.get(_work.CURSOR_ROWS, {}).items())
+            if str(table).replace("_", "").isalnum()}
+        work["rollupChecks"] = int(sum(
+            snap.get(_work.ROLLUP_CHECKS, {}).values()))
+    except Exception:  # noqa: BLE001 -- diagnostics fail closed.
+        pass
+    return block
+
+
+def _discovery_producer_thread(stop_event) -> None:
+    """The producer thread's body (#789 spec 5.8): started with the sync
+    thread, never under ``--no-sync``."""
+    global _DISCOVERY_PRODUCER
+    producer = _DiscoveryProducer()
+    _DISCOVERY_PRODUCER = producer
+    producer.run(stop_event)
+
+
+def _make_discovery_producer_thread(*, stop, no_sync):
+    """The producer thread, or None under ``--no-sync`` (no producer and no
+    stream: a passive dashboard stays unchanged)."""
+    if no_sync:
+        return None
+    return threading.Thread(target=_discovery_producer_thread, args=(stop,),
+                            daemon=True, name="dashboard-discovery-producer")
+
+
+def _discovery_current_role() -> str:
+    """``holder`` while this process's producer holds the lease, otherwise
+    ``observer`` (another process may hold it; with none, coverage is
+    unproven and the plans fall back)."""
+    producer = _DISCOVERY_PRODUCER
+    try:
+        if producer is not None and producer.holding():
+            return "holder"
+    except Exception:  # noqa: BLE001
+        pass
+    return "observer"
+
+
+def discovery_reason_code(reason) -> str:
+    """``reason`` when it is in the closed set of spec 5.11 (§6's reasons and
+    today's frontier reasons), otherwise ``other``: a fallback reason can
+    carry an exception's text, which may name a path."""
+    if reason is None:
+        return "none"
+    text = str(reason)
+    try:
+        codes = _discovery_reason_codes()
+    except Exception:  # noqa: BLE001
+        return "other"
+    return text if text in codes else "other"
+
 _OWNER_ATTENTION_NO_SYNC = False
 _OWNER_ATTENTION_DEBT_DEFERRED = 0
 #: Not-readable reasons no owner work resolves: contention ends by itself, and
@@ -3163,7 +4206,10 @@ def _dashboard_doctor_recovery(*, ref, hub, sync_lock, runtime_bind) -> bool:
         return False
     payload = tui._tui_precompute_doctor_payload(
         dt.datetime.now(dt.timezone.utc), runtime_bind, use_memo=False)
-    with sync_lock:
+    # #862 Task B (Codex Q2, I8y): queued in the owner class before the lock;
+    # holding it is a store scope (nothing waits for admission inside).
+    with _lib_cpu_pacer.admit("doctor-recovery", cls=_lib_cpu_pacer.OWNER), \
+            sync_lock, _lib_cpu_pacer.store_scope():
         if not tui._tui_doctor_payload_needs_owner(ref.get()):
             return False   # a publisher replaced it meanwhile
         fresh = ref.replace_fields(doctor_payload=payload)
@@ -3256,7 +4302,10 @@ def _dashboard_maybe_prune_retention() -> None:
     independent conversation sync thread. Opens a dedicated transcript
     connection (no provider flock, no open transaction) for the orchestrator.
     No-op when retention is disabled; never raises (a prune failure must not
-    crash the sync thread)."""
+    crash the sync thread). In the dashboard this visit is what services the
+    forced-retention debt (#1157 spec §3.8 rule 6): armed debt makes it due,
+    and the visit completing an enumeration started under the current debt
+    generation settles it."""
     try:
         c = sys.modules["cctally"]
         from _cctally_config import resolve_prune_retention_days
@@ -3266,12 +4315,20 @@ def _dashboard_maybe_prune_retention() -> None:
             return
         conn = c.open_conversations_db(attach_cache=False)
         try:
-            retention._maybe_prune_conversation_retention(
-                conn,
-                now_utc=dt.datetime.now(dt.timezone.utc),
-                retention_days=retention_days,
-                record_phase=_lib_tick_stats.record_maintenance_phase,
-            )
+            # #862 Task B: the enumeration of expired groups is bounded per
+            # pass and resumed on the next (a cold full enumeration held this
+            # thread ~27 s at full size), and paced between groups within the
+            # bound a held provider flock allows.
+            with _lib_cpu_pacer.bounded(
+                    _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+                retention._maybe_prune_conversation_retention(
+                    conn,
+                    now_utc=dt.datetime.now(dt.timezone.utc),
+                    retention_days=retention_days,
+                    record_phase=_lib_tick_stats.record_maintenance_phase,
+                    scan_budget_s=retention.SCAN_SLICE_SECONDS,
+                    scan_checkpoint=_lib_cpu_pacer.pace,
+                )
         finally:
             conn.close()
     except Exception:
@@ -3351,16 +4408,45 @@ def _conversation_frontier_plans(conn):
             frontier = frontier_mod.ConversationSyncFrontier(app_dir)
             _conversation_sync_pass._frontier = frontier
         cutoff = frontier.capture_cutoff()
-        plans = {
-            provider: frontier.plan_provider(
-                provider, conn, roots=roots, guard_paths=guards)
-            for provider, (roots, guards, _trusted) in context.items()
-        }
+        cache_mod = _cctally()._load_sibling("_cctally_cache")
+        role = _discovery_current_role()
+        plans = {}
+        engaged = {}
+        for provider, (roots, guards, _trusted) in context.items():
+            # #789 spec 5.8: covered or fallback while discovery is engaged
+            # (whenever the mechanism is available, spec D11); otherwise
+            # today's planner unchanged.
+            try:
+                engaged[provider] = bool(
+                    cache_mod._discovery_engaged(conn, provider))
+            except Exception:  # noqa: BLE001 — unreadable: today's planner
+                engaged[provider] = False
+            if engaged[provider]:
+                plans[provider] = cache_mod.discovery_plan(
+                    frontier, provider, "transcripts", conn, role=role,
+                    fallback=(lambda provider=provider, roots=roots,
+                              guards=guards: frontier.plan_provider(
+                                  provider, conn, roots=roots,
+                                  guard_paths=guards)))
+            else:
+                plans[provider] = frontier.plan_provider(
+                    provider, conn, roots=roots, guard_paths=guards)
+        _CONVERSATION_DISCOVERY_ENGAGED.clear()
+        _CONVERSATION_DISCOVERY_ENGAGED.update(engaged)
         return frontier_mod, frontier, cutoff, context, plans
     except Exception:
         # Missing/malformed evidence is not a background-worker failure.  It is
         # authorization for the original exhaustive pass.
         return None
+
+
+#: #789 spec 5.8: per provider, whether the conversation pass's latest plan
+#: went through discovery (read by the pass on the same thread).
+_CONVERSATION_DISCOVERY_ENGAGED: "dict[str, bool]" = {}
+
+
+def _covered(plan) -> bool:
+    return bool(getattr(getattr(plan, "discovery", None), "covered", False))
 
 
 class _ConversationPassStatus(str):
@@ -3571,11 +4657,43 @@ def _conversation_drain_info(conn, status, modes, plans, results,
             "providers": providers, "deferrals": deferrals, "facts": facts}
 
 
+def _bulk_shutdown_fence() -> None:
+    try:
+        import _lib_bulk_pass
+        import _lib_child_admission
+        _lib_bulk_pass.shutdown_fence()
+        _lib_child_admission.admission().close()
+    except Exception as exc:  # noqa: BLE001 — teardown continues
+        eprint(f"[dashboard] bulk-pass shutdown fence failed: {exc}")
+
+
+def _install_bulk_coordinator() -> None:
+    """Enable the admission point and install the bulk coordinator, with
+    the build identity computed once at boot (#1157 §3.3, §3.5)."""
+    import _lib_bulk_pass
+    import _lib_child_admission
+    adm = _lib_child_admission.admission()
+    adm.enable()
+    if _lib_bulk_pass.coordinator() is not None:
+        return
+    bin_dir = _lib_bulk_pass.BIN_DIR
+    _lib_bulk_pass.install_coordinator(_lib_bulk_pass.BulkCoordinator(
+        admission=adm, build=_lib_bulk_pass.build_identity(bin_dir),
+        bin_dir=bin_dir, pacer=_lib_cpu_pacer.PACER))
+
+
 def _codex_worker_in_progress() -> bool:
     """Whether a detached Codex worker is requested or running (#939 D5); an
     unknown worker state counts as one (it keeps the hold)."""
     import _lib_codex_worker_lifecycle as lifecycle
     try:
+        # #1157 §3.5: a Codex worker the admission point holds (queued,
+        # starting, live, or a drain that exec'd into its verify and is not
+        # yet reaped) is in progress even before its attempt record exists.
+        import _lib_child_admission
+        if _lib_child_admission.admission().held(
+                {"replay-drain", "prune-drain", "inventory-bootstrap"}):
+            return True
         return bool(lifecycle.any_in_progress(
             _cctally_core.APP_DIR, now=time.time()))
     except Exception:  # noqa: BLE001 — unknown worker state: keep the hold
@@ -3619,6 +4737,157 @@ def _conversation_failed_drain(status: str, error_name: str, *,
                 "residual": (("status", status),
                              ("exception", error_name))}},
             "deferrals": None, "facts": {}}
+
+
+#: #862 Task B: the CPU each conversation provider's last sync of a plan mode
+#: spent (the conversation thread's own), reserved before the next one; a
+#: mode not measured yet in this process reserves its cold cost
+#: (`_lib_cpu_pacer.cold_cost`, I8z), never nothing.
+_CONVERSATION_SYNC_COSTS: "dict[tuple[str, str], float]" = {}
+
+
+#: #789 spec 5.7: when the covered conversation owner runs the Codex
+#: rollup-attribution detector.
+_CONVERSATION_ROLLUP_CLOCK = CodexRollupAttributionClock()
+
+
+def _conversation_rollup_clock():
+    return _CONVERSATION_ROLLUP_CLOCK
+
+
+def _conversation_rollup_attribution(conn) -> None:
+    """A covered caught-up pass's due rollup-attribution detector (#789 spec
+    5.7): a reconcile-only Codex conversation sync, under its own lock. A
+    transient store error is logged and retried at the next due pass."""
+    clock = _conversation_rollup_clock()
+    now = time.monotonic()
+    if not clock.due(conn, now=now):
+        return
+    try:
+        # #789/#863 D12: through the one sync adapter.
+        discovery_sync(conn, "codex", "transcripts", role="holder",
+                       sync_fn=sync_codex_conversations, only_paths=set(),
+                       reconcile_rollups=True)
+    except (OSError, sqlite3.OperationalError) as exc:
+        eprint(f"[conversations] codex rollup attribution deferred: "
+               f"{type(exc).__name__}")
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    clock.ran(conn, now=now)
+
+
+@contextlib.contextmanager
+def _conversation_walk_report(provider, plan, reports):
+    """A full discovery-engaged walk's report (#789 spec 5.5)."""
+    if not (_CONVERSATION_DISCOVERY_ENGAGED.get(provider)
+            and plan.mode == "full"):
+        yield None
+        return
+    with _cctally()._load_sibling("_cctally_cache").collect_walk_report(
+            provider) as report:
+        reports[provider] = report
+        yield report
+
+
+#: #1157 spec §3.4: this pass's bulk children's committed change counts,
+#: summed; None once any child's outcome is unknown (possibly changed). Reset
+#: at each pass's start, read in its `finally` with the connection's own.
+_CONVERSATION_CHILD_CHANGES = threading.local()
+
+
+def _http_refresh_scope(handler_cls):
+    """#1157 spec §3.2: an HTTP request thread's locked refresh never starts
+    a bulk child. Inside this scope a bulk pass is handed to the periodic
+    owner (`request_sync(refresh=False)` plus the owner wake) and the
+    provider is treated as ``lock_contended``; the scope's ``request_id`` is
+    then set. A null scope when no coordinator is installed."""
+    bulk_pass = sys.modules.get("_lib_bulk_pass")
+    if bulk_pass is None or bulk_pass.coordinator() is None:
+        return contextlib.nullcontext()
+    import _lib_bulk_operations
+
+    def hand_off():
+        request_id = handler_cls.snapshot_ref.request_sync(refresh=False)
+        _OWNER_ATTENTION_EVENT.set()
+        return request_id
+
+    return _lib_bulk_operations.http_refresh_scope(hand_off)
+
+
+def _conversation_child_changes() -> "int | None":
+    return getattr(_CONVERSATION_CHILD_CHANGES, "value", 0)
+
+
+def _conversation_provider_sync(conn, provider, sync_fn, *, mode,
+                                report=None, **sync_kwargs):
+    """One provider's transcript sync (#1157 spec §3.2): a bulk pass runs in
+    an exiting child this thread waits for, any other in-process exactly as
+    before. Records the pass's CPU (the child's actual CPU when it ran) as
+    this mode's learned cost, and the child's change evidence."""
+    cpu0 = time.thread_time()
+    routed = None
+    bulk_pass = sys.modules.get("_lib_bulk_pass")
+    if bulk_pass is not None and bulk_pass.coordinator() is not None:
+        import _lib_bulk_operations
+        routed = _lib_bulk_operations.dispatch(
+            conn, f"{provider}-conversations",
+            only_paths=sync_kwargs.get("only_paths"),
+            rebuild=bool(sync_kwargs.get("rebuild")),
+            args={"reconcile_rollups":
+                  bool(sync_kwargs.get("reconcile_rollups"))},
+            report=report)
+    if routed is None:
+        # #789/#863 D12: through the one sync adapter.
+        stats = discovery_sync(
+            conn, provider, "transcripts", role="holder",
+            sync_fn=sync_fn, **sync_kwargs).stats
+        _CONVERSATION_SYNC_COSTS[(provider, mode)] = max(
+            0.0, time.thread_time() - cpu0)
+        if provider == "codex":
+            # #1157 spec §3.2: an in-process pass's decode-error skips feed
+            # the bulk predicate's memo, as a child's reply does.
+            import _lib_bulk_predicate
+            _lib_bulk_predicate.remember_decode_errors(stats)
+        return stats
+    previous = _conversation_child_changes()
+    _CONVERSATION_CHILD_CHANGES.value = (
+        None if previous is None or routed.changes is None
+        else previous + routed.changes)
+    if not (routed.failed or routed.handed_off):
+        _CONVERSATION_SYNC_COSTS[(provider, mode)] = max(0.0, routed.cpu_s)
+    return routed.stats
+
+
+def _codex_owed_plan(conn, plan):
+    """The caught-up Codex plan, or a whole-scope plan when the store still
+    owes one (#1157 spec §3.8 rule 5): an armed slice fence, which the
+    whole-scope pass clears (in-process when the predicate finds no bulk
+    work). Armed forced-retention debt is not owed pass work (rule 6): the
+    ordinary budgeted visit after this pass services it. The plan's reason
+    names what was owed."""
+    try:
+        owed = _cctally()._load_sibling(
+            "_cctally_cache").codex_conversation_owed(conn)
+    except Exception:  # noqa: BLE001 — the planner's answer stands
+        return plan
+    if owed is None:
+        return plan
+    try:
+        return replace(plan, mode="full", paths=frozenset(), reason=owed)
+    except TypeError:
+        return plan
+
+
+def _codex_rollups_reconciled(stats) -> bool:
+    """Whether a Codex conversation pass ran its rollup reconciliation to
+    the end: not a stopped slice, not contended or failed, not deferred."""
+    return (stats is not None
+            and not getattr(stats, "slice_stopped", False)
+            and not getattr(stats, "lock_contended", False)
+            and not getattr(stats, "deferred_reason", None))
 
 
 def _conversation_sync_pass() -> str:
@@ -3686,12 +4955,27 @@ def _conversation_sync_pass() -> str:
     certifiable = False
     drain = None
     fts_eligible = None
+    _CONVERSATION_CHILD_CHANGES.value = 0
     try:
+        # #789: this pass's engagement only; the planner records it.
+        _CONVERSATION_DISCOVERY_ENGAGED.clear()
         planned = _conversation_frontier_plans(conn)
         if planned is None:
             modes = {"claude": "full", "codex": "full"}
-            results["claude"] = sync_claude_conversations(conn)
-            results["codex"] = sync_codex_conversations(conn)
+            # #862 Task B: each locked sync's pauses share one bound (below),
+            # and (Codex Q2, I8y) each queues its expected CPU in the owner
+            # class before its writer flock, outside any transaction, as the
+            # targeted branch does.
+            for provider, sync_fn in (
+                    ("claude", sync_claude_conversations),
+                    ("codex", sync_codex_conversations)):
+                if _lib_cpu_pacer.outside_transaction(conn):
+                    _lib_cpu_pacer.reserve(_CONVERSATION_SYNC_COSTS.get(
+                        (provider, "full"), _lib_cpu_pacer.cold_cost("full")))
+                with _lib_cpu_pacer.bounded(
+                        _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+                    results[provider] = _conversation_provider_sync(
+                        conn, provider, sync_fn, mode="full")
             import _lib_ingest_frontier as frontier_lib
             certifiable = all(
                 frontier_lib.conversation_sync_certifiable(
@@ -3699,6 +4983,7 @@ def _conversation_sync_pass() -> str:
                 for provider in ("claude", "codex"))
         else:
             frontier_mod, frontier, cutoff, context, plans = planned
+            walk_reports = {}
             modes = {
                 provider: plans[provider].mode
                 for provider in ("claude", "codex")
@@ -3708,6 +4993,11 @@ def _conversation_sync_pass() -> str:
                 ("codex", sync_codex_conversations),
             ):
                 plan = plans[provider]
+                if provider == "codex" and plan.mode == "caught_up":
+                    # #1157 spec §3.8 rule 5: an armed slice fence is
+                    # serviced past the shortcut (armed debt is not, rule 6).
+                    plan = plans[provider] = _codex_owed_plan(conn, plan)
+                    modes[provider] = plan.mode
                 if plan.mode == "caught_up":
                     if provider == "claude":
                         # #1072 §4.12: accounting changes and durable rollup
@@ -3730,24 +5020,96 @@ def _conversation_sync_pass() -> str:
                                 conn.rollback()
                             except Exception:  # noqa: BLE001 — best effort
                                 pass
+                    elif (getattr(plan, "reason", None)
+                          == _cctally()._load_sibling(
+                              "_lib_ingest_frontier").DEBT_HOLD_REASON):
+                        # #862 §1 F2.4(d), FIX14 item 2: the conversation
+                        # frontier holds a debt-only store, whose hold read
+                        # pending `codex_conversation_prune_debt`, without
+                        # the walk that asked for its drain, and no hook
+                        # writes conversations.db, so the request (dropped
+                        # while the first build ran, or throttled) is
+                        # re-derived here, in the order that lets the
+                        # drain's settlement run (the inventory bootstrap
+                        # while the identity inventory is pending). The
+                        # drain's spawn throttle bounds it.
+                        try:
+                            _cctally()._load_sibling(
+                                "_cctally_cache"
+                            ).request_codex_prune_drain_in_order()
+                        except Exception as exc:  # noqa: BLE001
+                            eprint("[conversations] codex prune drain "
+                                   f"request failed: {exc}")
+                    if (provider == "codex"
+                            and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
+                            and _covered(plan)):
+                        _conversation_rollup_attribution(conn)
                     results[provider] = None
                     continue
                 sync_kwargs = {}
+                rollup_due = False
                 if plan.mode == "targeted":
                     sync_kwargs["only_paths"] = set(plan.paths)
+                    if (provider == "codex"
+                            and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
+                            and _covered(plan)
+                            and _CONVERSATION_ROLLUP_CLOCK.due(
+                                conn, now=time.monotonic())):
+                        # #789 spec 5.7: the detector, due by cadence or a
+                        # thread-metadata revision, under this sync's lock.
+                        sync_kwargs["reconcile_rollups"] = True
+                        rollup_due = True
                 elif plan.reason == "source_replaced":
                     # Conversation ingesters deliberately size-skip ordinary
                     # same-length files. A ticketed mtime change at the stored
                     # size is therefore replacement evidence and needs the
                     # provider's from-zero replay before it can be certified.
                     sync_kwargs["rebuild"] = True
-                results[provider] = sync_fn(conn, **sync_kwargs)
+                # #862 Task B: a provider's sync holds the conversations
+                # writer lock throughout, where the CPU pacer may not sleep,
+                # so its expected CPU (its last sync of this mode) is reserved
+                # first, outside any transaction.
+                if _lib_cpu_pacer.outside_transaction(conn):
+                    _lib_cpu_pacer.reserve(_CONVERSATION_SYNC_COSTS.get(
+                        (provider, plan.mode),
+                        _lib_cpu_pacer.cold_cost(plan.mode)))
+                # #862 Task B (M7's "conversation alone" peaks): the locked
+                # walk past discovery checkpoints between files and
+                # conversations with no transaction open
+                # (`_lib_cpu_pacer.locked_checkpoint`); every pause under the
+                # provider's writer flock, discovery's included, shares this
+                # one bound.
+                with _lib_cpu_pacer.bounded(
+                        _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS), \
+                        _conversation_walk_report(
+                            provider, plan, walk_reports) as walk_report:
+                    results[provider] = _conversation_provider_sync(
+                        conn, provider, sync_fn, mode=plan.mode,
+                        report=walk_report, **sync_kwargs)
+                if (provider == "codex"
+                        and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
+                        and (rollup_due or plan.mode == "full")
+                        and _codex_rollups_reconciled(results[provider])):
+                    # A full walk reconciles every rollup itself; a stopped
+                    # slice, a contended or failed pass, or a deferral
+                    # reconciled nothing (#1157 spec §3.8 rule 7).
+                    _CONVERSATION_ROLLUP_CLOCK.ran(conn, now=time.monotonic())
 
             files = {
                 provider: int(getattr(results.get(provider), "files_total", 0) or 0)
                 for provider in ("claude", "codex")
             }
 
+            cache_mod = _cctally()._load_sibling("_cctally_cache")
+            for provider in ("claude", "codex"):
+                if _CONVERSATION_DISCOVERY_ENGAGED.get(provider):
+                    # #789 spec 5.5: completion before acknowledgement,
+                    # per provider (an uncertifiable covered result arms
+                    # its own escalation, F11).
+                    cache_mod.discovery_complete(
+                        frontier, provider, "transcripts", conn,
+                        plans[provider], results.get(provider),
+                        walk_report=walk_reports.get(provider))
             certifiable = all(
                 frontier_mod.conversation_sync_certifiable(
                     plans[provider].mode, results.get(provider),
@@ -3758,6 +5120,14 @@ def _conversation_sync_pass() -> str:
                 for provider in ("claude", "codex"):
                     roots, guards, trusted = context[provider]
                     plan = plans[provider]
+                    if (_CONVERSATION_DISCOVERY_ENGAGED.get(provider)
+                            and _covered(plan) and plan.mode != "full"):
+                        continue        # a covered plan's certificate is its ack
+                    # #862 Task B: the seed walks the source directories
+                    # (40-75 ms at full size, right after the Codex sync's
+                    # locked tail); no lock and no transaction is held here.
+                    if _lib_cpu_pacer.outside_transaction(conn):
+                        _lib_cpu_pacer.pace()
                     if plan.mode == "full":
                         frontier.seed_provider(
                             provider, conn, roots=roots,
@@ -3792,11 +5162,16 @@ def _conversation_sync_pass() -> str:
         error_name = type(exc).__name__
     finally:
         changes = _connection_changes(conn)
-        changed_rows = changes is None or changes > 0
+        # #1157 spec §3.4: a bulk child's committed changes count with the
+        # connection's own; an unknown child outcome counts as changed.
+        child_changes = _conversation_child_changes()
+        changed_rows = (changes is None or changes > 0
+                        or child_changes is None or child_changes > 0)
         try:
             conn.close()
         except Exception:  # noqa: BLE001
             pass
+    _lib_cpu_pacer.pace()
     _dashboard_maybe_prune_retention()
     for provider in ("claude", "codex"):
         if provider in results:
@@ -3827,6 +5202,8 @@ def _conversation_sync_loop(
     wait=None,
     record=None,
     fts_step=None,
+    wake=None,
+    initial_population=None,
 ) -> None:
     """Transcript ingest loop, bounded like the main one (#583 S4 / F5).
 
@@ -3855,14 +5232,15 @@ def _conversation_sync_loop(
         _conversation_sync_loop_body(
             stop=stop, interval=interval, run_iteration=run_iteration,
             monotonic=monotonic, thread_time_ns=thread_time_ns, wait=wait,
-            record=record, fts_step=fts_step)
+            record=record, fts_step=fts_step, wake=wake,
+            initial_population=initial_population)
     finally:
         _lib_write_io.release_admission("loopExit")
 
 
 def _conversation_sync_loop_body(
     *, stop, interval, run_iteration, monotonic, thread_time_ns, wait, record,
-    fts_step=None,
+    fts_step=None, wake=None, initial_population=None,
 ) -> None:
     if thread_time_ns is None:
         thread_time_ns = time.thread_time_ns
@@ -3870,18 +5248,32 @@ def _conversation_sync_loop_body(
         wait = stop.wait
     seq = 0
     evaluator_failed = False
+    exempted = False
     while not stop.is_set():
+        if wake is not None:
+            wake.clear()        # this pass consumes only its own wake (§5.9)
         t0 = monotonic()
         cpu0 = thread_time_ns()
         written = _lib_write_io.begin_interval("conversation")
+        # #862 Task B: one paced owner unit; its CPU sleep is not work (as in
+        # `_dashboard_sync_loop`).
+        paced = _lib_cpu_pacer.owner_unit("conversation")
+        unit = paced.__enter__()
         try:
             with _cctally_core.operation_boundary("conversation-sync"):
                 status = run_iteration() or "ok"
         except (Exception, _cctally_core.QueryAuthorityViolation):  # noqa: BLE001 — the worker must outlive one bad pass
             _log_sync_iteration_failure()
             status = "error"
+        finally:
+            paced.__exit__(None, None, None)
         observation = _lib_write_io.end_interval(written)
-        work = max(0.0, monotonic() - t0)
+        elapsed = max(0.0, monotonic() - t0)
+        # #1157 §3.4: a bulk child's admission wait and its own pauses are
+        # paused time too (`external_paused`), so the duty floor measures
+        # this loop's work, not its waiting for the shared slot.
+        work = max(0.0, elapsed - unit.paused
+                   - getattr(unit, "external_paused", 0.0))
         cpu_ns = max(0, thread_time_ns() - cpu0)
         seq += 1
         drain = getattr(status, "drain", None)
@@ -3906,8 +5298,8 @@ def _conversation_sync_loop_body(
             record(
                 seq=seq,
                 started_ns=int(t0 * 1e9),
-                ended_ns=int((t0 + work) * 1e9),
-                duration_ns=int(work * 1e9),
+                ended_ns=int((t0 + elapsed) * 1e9),
+                duration_ns=int(elapsed * 1e9),
                 cpu_ns=cpu_ns,
                 # No period is passed: `period_ns` is the FORWARD interval, so
                 # the recorder stamps it onto the PREVIOUS record when this
@@ -3929,16 +5321,39 @@ def _conversation_sync_loop_body(
                 write_overlap=observation.overlap,
             )
         deadline = _conversation_next_deadline(t0, interval, work)
+        floor = t0 + 2.0 * work
+        if not exempted and initial_population is not None:
+            try:
+                completed = bool(initial_population(status))
+            except Exception:  # noqa: BLE001 — unknown: charged as today
+                completed = False
+            if completed:
+                # #789 spec 5.9 (A15): the conversation loop's own one-time
+                # startup floor, with its own completion signal.
+                exempted = True
+                deadline = t0 + elapsed + interval
+                floor = t0 + elapsed
         if fts_step is not None and not stop.is_set():
             # #1094 D6: the step runs after the pass's interval, in its own
             # maintenance interval, and is not `work`: the next pass starts
             # one bound after the step's END, not one step-duration later.
             step_end = fts_step.maybe_run(status, monotonic)
             if step_end is not None:
-                deadline += max(0.0, step_end - (t0 + work))
-        remaining = deadline - monotonic()
-        if remaining > 0:
-            wait(remaining)
+                deadline += max(0.0, step_end - (t0 + elapsed))
+                floor += max(0.0, step_end - (t0 + elapsed))
+        if wake is None:
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                wait(remaining)
+            continue
+        # #789 spec 5.9: a record wake starts the next pass early, never
+        # before the duty floor; otherwise the cadence is unchanged.
+        while not stop.is_set():
+            now = monotonic()
+            if now >= deadline or (wake.is_set() and now >= floor):
+                break
+            target = min(deadline, floor) if wake.is_set() else deadline
+            wait(min(0.1, target - now))
 
 
 def _make_conversation_sync_thread(*, stop, sync_interval, no_sync):
@@ -3959,10 +5374,23 @@ def _make_conversation_sync_thread(*, stop, sync_interval, no_sync):
             run_iteration=_conversation_sync_pass,
             record=_lib_tick_stats.record_conversation_pass,
             fts_step=_ConversationFtsStep(),
+            wake=_CONVERSATION_WAKE_EVENT,
+            initial_population=_conversation_initial_population,
         )),
         daemon=True,
         name="dashboard-conversations-sync",
     )
+
+
+def _pacer_safe_region() -> bool:
+    """The CPU pacer's automatic checkpoints (phase entries, the query
+    connections' progress handler) pace a thread only at ``query`` authority:
+    the snapshot build narrows to it, and a query scope can take no write, so
+    no writer transaction or writer flock is open across the pause (#862
+    Task B). Owner work at ``process`` authority paces at its explicit
+    boundaries only."""
+    authority = _cctally_core.current_authority()
+    return authority is not None and authority.kind == "query"
 
 
 def _owner_thread_target(body):
@@ -4016,7 +5444,15 @@ def _dashboard_self_heal_orphans(*, skip_sync):
     try:
         conn = open_cache_db_owner()
         try:
-            result = _prune_orphaned_cache_entries(conn, lock_timeout=None)
+            # #789 spec 5.7: under coverage, the accounting consumer's
+            # candidates through the named-path gates (none: no work at all);
+            # without coverage or past the cap, today's census.
+            scope = _cctally()._load_sibling(
+                "_cctally_cache").orphan_heal_scope(conn)
+            if scope is not None and not scope:
+                return None
+            result = _prune_orphaned_cache_entries(
+                conn, lock_timeout=None, candidates=scope)
         finally:
             conn.close()
     except Exception:
@@ -4674,6 +6110,194 @@ class _SnapshotRef:
 _SSE_DELIVERY_MAX_ENTRIES = 4
 _SSE_DELIVERY_MAX_BYTES = 32 * 1024 * 1024
 
+# #862 §5.11, §1 Amendment F1 (F1.1): the delivery admission. Each published
+# snapshot carries its wire bound (`_snapshot_wire_bound`, computed once at
+# publication). A delivery whose bound is unknown or above the admission is
+# never constructed, encoded, compressed or cached whole: its source trees are
+# walked in place and streamed in segments of at most 64 KiB, into a spool
+# (memory up to the spool bound, then a temporary file in the data directory)
+# for `/api/data`'s Content-Length framing, or into the connection's
+# compressor for SSE. At or under it delivery is unchanged.
+_DELIVERY_ADMISSION_BYTES = 32 * 1024 * 1024
+_DELIVERY_SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
+_DELIVERY_COPY_BYTES = 64 * 1024
+
+#: The request-local overlay `dashboard_wire_bound` cannot count from the
+#: publication's own envelope: the `current_week.freshness.label` chosen by
+#: the connection's oauth_usage thresholds (one of `fresh`, `aging`, `stale`,
+#: five bytes each). The clocks are covered by its integer widening, the
+#: transcript gate by sizing the open variant and `transcriptsEnabled` as
+#: `false`, the longer of its two values.
+_DELIVERY_OVERLAY_MARGIN_BYTES = 64
+
+
+def _snapshot_wire_bound(snapshot, *, now_utc, monotonic_now) -> "int | None":
+    """An upper bound of every delivery's body for ``snapshot``, or None when
+    none can be stated from the snapshot (#862 §1 Amendment F1, F1.1).
+
+    Computed ONCE, when the snapshot is published, and carried on its
+    delivery, so `/api/data`, every SSE subscriber and every reconnect admit
+    from it without sizing anything. The bound walks the publication's own
+    envelope with the transcript gate open (every title at every site it can
+    occupy, the frozen source trees walked in place, never copied, with their
+    sizes kept across the snapshots that share them), counts each integer at
+    its widest encoding so no request clock can exceed it, and adds the
+    oauth_usage label margin.
+
+    Unknown (None, which streams) when the projection is not a function of the
+    snapshot: no `envelope_precompute` (configuration read per call) or no
+    `doctor_payload` (the doctor gathered per call). A live tick carries both.
+    """
+    if (not _delivery_is_shareable(snapshot)
+            or getattr(snapshot, "doctor_payload", None) is None):
+        return None
+    handler = DashboardHTTPHandler
+    # The envelope module's own function: this is the publication's sizing
+    # pass, not a delivery's projection. #862 §1 F3.2 (Q2b): it is the
+    # publication's envelope, every delivery-specific value a typed slot
+    # counted at its widest, kept for `_publication_template`.
+    constants = (handler.display_tz_pref_override, handler.cctally_host)
+    env = sys.modules["_cctally_dashboard_envelope"].snapshot_to_envelope(
+        snapshot,
+        now_utc=now_utc,
+        monotonic_now=monotonic_now,
+        oauth_usage_cfg=None,
+        display_tz_pref_override=constants[0],
+        runtime_bind=constants[1],
+        transcripts_visible=True,
+        lazy_sources=True,
+        delivery_slots=True,
+    )
+    env["transcriptsEnabled"] = VisibleValue(True, False)
+    limit = _DELIVERY_ADMISSION_BYTES
+    bound = dashboard_wire_bound(env, limit) + _DELIVERY_OVERLAY_MARGIN_BYTES
+    _PUBLICATION_ENVELOPE.last = (snapshot, env, constants)
+    return bound
+
+
+#: The publication envelope `_snapshot_wire_bound` built on this thread,
+#: handed to `_publication_template` by the same publication.
+_PUBLICATION_ENVELOPE = threading.local()
+
+
+def _publication_template(snapshot, bound):
+    """The publication's `DeliveryTemplate` (#862 §1 F3.2, Q2b): its
+    envelope encoded once, on the publishing thread and outside every lock,
+    into fixed fragments and delivery slots, or None when the publication
+    has none (an unknown bound, a bound over the admission, which streams,
+    or a shape the template does not split, which is delivered eagerly)."""
+    last = getattr(_PUBLICATION_ENVELOPE, "last", None)
+    _PUBLICATION_ENVELOPE.last = None
+    if last is None or last[0] is not snapshot:
+        return None
+    if bound is None or bound > _DELIVERY_ADMISSION_BYTES:
+        return None
+    try:
+        return encode_delivery_template(last[1], constants=last[2])
+    except Exception:  # noqa: BLE001 — the delivery falls back, never fails
+        return None
+
+
+def _usable_template(delivery, handler_cls):
+    """``delivery``'s template when it was encoded for this handler's
+    process constants (the display-tz override and the bind), else None."""
+    template = getattr(delivery, "template", None)
+    if template is None or template.constants != (
+            handler_cls.display_tz_pref_override, handler_cls.cctally_host):
+        return None
+    return template
+
+
+def _delivery_clock():
+    """A delivery's pinned clocks: UTC wall time and the monotonic clock."""
+    return dt.datetime.now(dt.timezone.utc), time.monotonic()
+
+
+def _monotonic() -> float:
+    """`/api/data`'s monotonic clock (a seam for the byte oracle)."""
+    return time.monotonic()
+
+
+def _gzip_chunks(chunks) -> "list[bytes]":
+    """``chunks`` as one gzip member, compressed chunk by chunk (a handoff
+    check between chunks) and never joined whole (#862 §1 F3.2)."""
+    comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    out = []
+    for index, chunk in enumerate(chunks):
+        if index:
+            delivery_checkpoint()
+        data = comp.compress(chunk)
+        if data:
+            out.append(data)
+    out.append(comp.flush())
+    return out
+
+
+def _segmented_body(value, *, prefix: bytes = b"",
+                    suffix: bytes = b"") -> "list[bytes]":
+    """``value``'s strict ``ensure_ascii=False`` body in bounded segments
+    (an admitted delivery without a template)."""
+    out = [prefix] if prefix else []
+    out.extend(iter_dashboard_json_segments(value, ensure_ascii=False))
+    if suffix:
+        out.append(suffix)
+    return out
+
+
+class _SegmentedFrame(tuple):
+    """An admitted SSE ``update`` frame as its bounded segments, from the
+    publication's template; cached like a whole frame."""
+
+    __slots__ = ()
+
+
+def _delivery_streams(delivery) -> bool:
+    """Whether ``delivery`` is above the admission or has no known bound."""
+    bound = getattr(delivery, "wire_bound", None)
+    return bound is None or bound > _DELIVERY_ADMISSION_BYTES
+
+
+class _StreamedFrame:
+    """An SSE ``update`` frame over the delivery admission: its envelope,
+    encoded lazily per connection in bounded segments, never cached."""
+
+    __slots__ = ("envelope",)
+
+    def __init__(self, envelope) -> None:
+        self.envelope = envelope
+
+    def segments(self):
+        yield b"event: update\ndata: "
+        yield from iter_dashboard_json_segments(
+            self.envelope, ensure_ascii=False)
+        yield b"\n\n"
+
+
+def _spool_dashboard_json(value, *, gzip_on: bool):
+    """``value``'s strict ``ensure_ascii=False`` body, gzip-wrapped when
+    negotiated, written segment by segment into a spool positioned at its
+    start (#862 §5.11). Returns ``(spool, length)``; the caller closes it."""
+    spool = tempfile.SpooledTemporaryFile(
+        max_size=_DELIVERY_SPOOL_MEMORY_BYTES, dir=str(_cctally_core.APP_DIR))
+    try:
+        comp = (zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                if gzip_on else None)
+        for segment in iter_dashboard_json_segments(value, ensure_ascii=False):
+            data = segment if comp is None else comp.compress(segment)
+            # #862 §1 F3.2: file I/O is outside the delivery unit.
+            with DELIVERY_GATE.outside():
+                spool.write(data)
+        if comp is not None:
+            data = comp.flush()
+            with DELIVERY_GATE.outside():
+                spool.write(data)
+        length = spool.tell()
+        spool.seek(0)
+    except BaseException:
+        spool.close()
+        raise
+    return spool, length
+
 
 class _SSEFrameCache:
     """One aggregate retained-frame owner for every delivery in an SSE hub.
@@ -4713,11 +6337,19 @@ class _SSEFrameCache:
         hit = self._cache.get(cache_key)
         if hit is not None:
             return hit
-        with self._lock:
+        # #862 §1 F3.2: a blocking lock acquisition is outside the delivery
+        # unit, so a thread parked while building a frame here never holds
+        # the drain through a second thread waiting for it.
+        with DELIVERY_GATE.outside():
+            self._lock.acquire()
+        try:
             hit = self._cache.get(cache_key)
             if hit is not None:
                 return hit
             built = project_fn(cache_key[1])
+            if isinstance(built, _StreamedFrame):
+                self._fallbacks += 1
+                return built
             entry_bytes = retained_size_bytes(
                 (cache_key, built), stop_after=_SSE_DELIVERY_MAX_BYTES)
             if entry_bytes > _SSE_DELIVERY_MAX_BYTES:
@@ -4734,6 +6366,8 @@ class _SSEFrameCache:
             self._sizes[cache_key] = entry_bytes
             self._bytes += entry_bytes
             return built
+        finally:
+            self._lock.release()
 
 
 class _SSEDelivery:
@@ -4764,14 +6398,21 @@ class _SSEDelivery:
     """
 
     __slots__ = ("snapshot", "pinned_now_utc", "pinned_monotonic",
-                 "_frame_cache", "_cache_token")
+                 "wire_bound", "template", "_frame_cache", "_cache_token")
 
     def __init__(
         self, snapshot, pinned_now_utc, pinned_monotonic, *, frame_cache=None,
+        wire_bound=None, template=None,
     ) -> None:
         self.snapshot = snapshot
         self.pinned_now_utc = pinned_now_utc
         self.pinned_monotonic = pinned_monotonic
+        # #862 §1 F1.1: the snapshot's delivery bound, computed once at
+        # publication (`SSEHub.publish`) and shared by every delivery of it.
+        self.wire_bound = wire_bound
+        # #862 §1 F3.2 (Q2b): the publication's fragments and slots, encoded
+        # once at publication and filled by every delivery of it.
+        self.template = template
         self._frame_cache = frame_cache or _SSEFrameCache()
         self._cache_token = object()
 
@@ -4957,11 +6598,17 @@ class SSEHub:
                 # clock sampled NOW. Handing out `self._last` would render this
                 # client's ages frozen at the previous publication, which for a
                 # tab opened late in a publish period is visibly wrong.
+                pinned_now_utc, pinned_monotonic = _delivery_clock()
                 seed = _SSEDelivery(
                     snapshot=self._last.snapshot,
-                    pinned_now_utc=dt.datetime.now(dt.timezone.utc),
-                    pinned_monotonic=time.monotonic(),
+                    pinned_now_utc=pinned_now_utc,
+                    pinned_monotonic=pinned_monotonic,
                     frame_cache=self._frame_cache,
+                    # #862 §1 F1.1: the publication's bound, not a new walk.
+                    wire_bound=self._last.wire_bound,
+                    # #862 §1 F3.2: and its template, filled with the seed's
+                    # fresh clocks.
+                    template=self._last.template,
                 )
                 try:
                     q.put_nowait(seed)
@@ -5025,11 +6672,40 @@ class SSEHub:
         # #583 S3 §5: wrap ONCE, outside the hub lock, so every queue and
         # `_last` share one projection cache for this tick. Built before the
         # lock because construction must not run under it.
+        pinned_now_utc, pinned_monotonic = _delivery_clock()
+        # #862 §1 F1.1: the one sizing walk of this snapshot, published with
+        # it. A failure leaves the bound unknown, which streams.
+        #
+        # F1.4: a publish outside an open tick record on an owner thread
+        # (the activity, rebuilding, settle and capture-batch publishes)
+        # charges the walk's thread CPU to main duty through the catch-up
+        # charge, which the next tick record takes as `catch_up_cpu_ns`. A
+        # publish inside a tick is already in that tick's `cpu_ns`, and a
+        # request thread's CPU is its route's (`requestCpu`).
+        charge_walk = (_lib_tick_stats.current() is None
+                       and getattr(_REQUEST_CPU_LOCAL, "route", None) is None)
+        walk_cpu0 = time.thread_time() if charge_walk else 0.0
+        # #862 §1 F3.2 (Q2b): the sizing walk and the template's encoding
+        # are this publication's delivery units, in bounded steps outside
+        # every lock; their CPU is charged with the walk's.
+        with DELIVERY_GATE.unit():
+            try:
+                wire_bound = _snapshot_wire_bound(
+                    snapshot, now_utc=pinned_now_utc,
+                    monotonic_now=pinned_monotonic)
+            except Exception:  # noqa: BLE001 — never fail a publication on it
+                wire_bound = None
+            template = _publication_template(snapshot, wire_bound)
+        if charge_walk:
+            _lib_tick_stats.charge_catch_up_cpu(
+                round(max(0.0, time.thread_time() - walk_cpu0) * 1e9))
         delivery = _SSEDelivery(
             snapshot=snapshot,
-            pinned_now_utc=dt.datetime.now(dt.timezone.utc),
-            pinned_monotonic=time.monotonic(),
+            pinned_now_utc=pinned_now_utc,
+            pinned_monotonic=pinned_monotonic,
             frame_cache=self._frame_cache,
+            wire_bound=wire_bound,
+            template=template,
         )
         with self._lock:
             if self._closed:
@@ -5126,13 +6802,103 @@ class _StartupHeapFreeze:
         if self._stopped:
             return
         perf = _cctally()._load_sibling("_lib_perf")
-        with perf.phase("dashboard.heap_freeze"):
+        # #862 §1 F3.2 (Q2c): coordinated with the owner's installs — it
+        # waits for the install in progress, and installs defer while it is
+        # pending or running.
+        with DELIVERY_GATE.collection(), perf.phase("dashboard.heap_freeze"):
             (self._collect or gc.collect)()
             (self._freeze or gc.freeze)()
 
     def stop(self) -> None:
         self._stopped = True
         self._wake.set()
+
+
+class _StartupMaintenanceRelease:
+    """No Codex maintenance child before the first full build attempt has
+    exited (#862 §1 F2.4(d), revision 5).
+
+    At full size the first build peaks at 1.25-1.32 GB around 200 s, and the
+    prune drain it requested 34 s in, with the verify that drain spawned,
+    put the process tree at 2.24 GB against R6's 1.5 GiB. Constructing this
+    defers every Codex maintenance spawn in the process
+    (`_cctally_cache.defer_codex_maintenance_spawns`): until the release, a
+    requester returns ``deferred`` and spawns, stamps and keeps nothing,
+    and each request is re-derived from durable debt after it. The release
+    is the actual exit of the first full build attempt, whatever its
+    outcome (published, degraded, failed or raised): `iteration_exited` runs
+    in the sync thread's iteration ``finally``
+    (`_startup_maintenance_iteration`), so no publication has to be
+    recognized. The 3,600 s safety cap from construction is evaluated by
+    the requester itself when it asks, so a first build that never exits
+    needs no timer to end it. Every iteration also reaps the detached
+    children this process spawned (`_cctally_update.reap_detached_children`,
+    ``waitpid(WNOHANG)`` on their pids), so none stays a zombie past one
+    tick.
+
+    `close` (the exit cleanup) ends the deferral only when no sync owner is
+    running: the sync thread starts before the HTTP bind, so a bind that
+    fails (or a shutdown whose bounded join returns first) runs the cleanup
+    while the first build may still be in flight, and opening admission
+    then would let a request spawn beside its peak (final recheck P2 on
+    revision 4). The owner announces itself (`owner_starting`, on the
+    starting thread before `start`) and its exit (`owner_exited`, in its
+    thread's ``finally``) releases instead."""
+
+    def __init__(self, *, monotonic=time.monotonic) -> None:
+        self._cache = _cctally()._load_sibling("_cctally_cache")
+        self._lock = threading.Lock()
+        self._owner_running = False
+        self._cache.defer_codex_maintenance_spawns(monotonic=monotonic)
+
+    def owner_starting(self) -> None:
+        """The sync owner thread is about to start: from now until
+        `owner_exited`, `close` leaves the deferral to the owner."""
+        with self._lock:
+            self._owner_running = True
+
+    def owner_exited(self) -> None:
+        """The sync owner thread ended (or never started): release."""
+        with self._lock:
+            self._owner_running = False
+        self._cache.release_codex_maintenance_spawns()
+
+    def iteration_exited(self) -> None:
+        """One sync iteration ended: release (idempotent: only the first
+        does anything) and reap the exited children."""
+        self._cache.release_codex_maintenance_spawns()
+        try:
+            _cctally()._load_sibling("_cctally_update").reap_detached_children()
+        except Exception as exc:  # noqa: BLE001 - the next tick reaps
+            eprint(f"[dashboard] maintenance child reaping failed: {exc}")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._owner_running:
+                return          # the owner's exit releases (`owner_exited`)
+        self._cache.release_codex_maintenance_spawns()
+
+
+def _startup_maintenance_iteration(build_iteration, maintenance_release):
+    """The sync thread's iteration with the startup maintenance release
+    (#862 §1 F2.4(d), (e)): ``build_iteration`` itself without a release (a
+    ``--no-sync`` dashboard), else wrapped so that every iteration's exit,
+    whatever its outcome, reaches the release on this owner thread: the
+    first one's exit is the first full build attempt's, which ends the
+    deferral, and every one reaps the exited children."""
+    if maintenance_release is None:
+        return build_iteration
+
+    def run_iteration(**kwargs):
+        try:
+            return build_iteration(**kwargs)
+        finally:
+            try:
+                maintenance_release.iteration_exited()
+            except Exception:  # noqa: BLE001 - never the loop's
+                _log_sync_iteration_failure()
+
+    return run_iteration
 
 
 def _format_url(host: str, port: int) -> str:
@@ -5201,6 +6967,140 @@ def _discover_lan_ip() -> "str | None":
         return None
     finally:
         s.close()
+
+
+# ── #862 T9: the period panels from the read-model projections ───────────────
+#
+# Inside a build that captured a matching Claude cut
+# (`_cctally_read_model_query.read_through`) the daily, monthly and weekly
+# panels take their per-bucket `BucketUsage` lists from the projections instead
+# of re-folding the bucket's entries: complete slots from `accounting_rollup`,
+# the partial slot at `now` from base rows. Each bucket's set is exactly the
+# Group A fetch's (`iter_entries`' inclusive text range, the display-zone day
+# or month, and for weeks `_aggregate_weekly`'s first-match-wins ownership), the
+# `<synthetic>` skip and the `-fast` model key are `_fold_entry`'s, and models
+# keep their first-seen order. Census row 15 (spec §4.2 item 1): each bucket's
+# and each model's cost was a left fold and is now its exact sum rounded once.
+# Outside such a build (CLI, share overrides, `--no-sync` without a cut) the
+# Group A / wide-fetch paths below run unchanged.
+
+def _rm_query():
+    import _cctally_read_model_query
+    return _cctally_read_model_query
+
+
+def _rm_bucket_usage(totals, labels) -> "tuple":
+    """``BucketUsage`` rows, in ``labels`` order, from projected per-key
+    totals (a label with no admitted entry has no row, as in Group A)."""
+    import _lib_aggregators
+    out = []
+    for label in labels:
+        node = totals.get(label)
+        if node is None or not node.count:
+            continue
+        breakdowns = [
+            {
+                "modelName": model,
+                "inputTokens": t.token("input"),
+                "outputTokens": t.token("output"),
+                "cacheCreationTokens": t.token("cache_create"),
+                "cacheReadTokens": t.token("cache_read"),
+                "cost": t.cost("auto", "ieee"),
+            }
+            for model, t in node.models
+        ]
+        breakdowns.sort(key=lambda m: m["cost"], reverse=True)
+        out.append(_lib_aggregators.BucketUsage(
+            bucket=label,
+            input_tokens=node.token("input"),
+            output_tokens=node.token("output"),
+            cache_creation_tokens=node.token("cache_create"),
+            cache_read_tokens=node.token("cache_read"),
+            total_tokens=node.total_tokens,
+            cost_usd=node.cost("auto", "ieee"),
+            models=[model for model, _t in node.models],
+            model_breakdowns=breakdowns,
+        ))
+    return tuple(out)
+
+
+def _rm_daily_buckets(now_utc, *, n, display_tz, conn=None):
+    """The daily panel's ``BucketUsage`` list from the build's cut, or
+    ``MISS`` (``_group_a_daily_buckets``' labels and windows)."""
+    rmq = _rm_query()
+
+    def read(cut):
+        range_start = now_utc - dt.timedelta(days=n + 1)
+        today = rmq.local_date(now_utc, display_tz)
+        days = [today - dt.timedelta(days=i) for i in range(n - 1, -1, -1)]
+        pieces = rmq.day_intervals(days, display_tz, lo=range_start,
+                                   hi=now_utc)
+        return _rm_bucket_usage(
+            rmq.claude_intervals(cut, pieces, conn=conn),
+            [d.isoformat() for d in days])
+    return rmq.read_through("claude", read)
+
+
+def _rm_monthly_buckets(now_utc, *, range_start, display_tz, conn=None):
+    """The monthly panel's ``BucketUsage`` list from the build's cut, or
+    ``MISS`` (``_group_a_monthly_buckets``' labels and windows, the
+    boundary-spillover month included)."""
+    rmq = _rm_query()
+
+    def read(cut):
+        first = rmq.local_date(range_start, display_tz)
+        last = rmq.local_date(now_utc, display_tz)
+        months = []
+        y, m = first.year, first.month
+        while (y, m) <= (last.year, last.month):
+            months.append((y, m))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        pieces = rmq.month_intervals(months, display_tz, lo=range_start,
+                                     hi=now_utc)
+        return _rm_bucket_usage(
+            rmq.claude_intervals(cut, pieces, conn=conn),
+            [f"{yy:04d}-{mm:02d}" for yy, mm in months])
+    return rmq.read_through("claude", read)
+
+
+def _rm_weekly_buckets(now_utc, *, weeks, conn=None):
+    """The weekly panel's ``BucketUsage`` list from the build's cut, or
+    ``MISS``: each SubWeek's ``[start, min(end, now)]`` fetch, restricted to
+    the entries ``_aggregate_weekly`` assigns to it (first match wins where
+    reset-day drift makes two weeks overlap)."""
+    rmq = _rm_query()
+
+    def read(cut):
+        bounds = [
+            (parse_iso_datetime(w.start_ts, "week.start_ts"),
+             parse_iso_datetime(w.end_ts, "week.end_ts"), w.segment_key)
+            for w in weeks
+        ]
+        starts = [b[0] for b in bounds]
+
+        def owner(ts):
+            idx = bisect.bisect_right(starts, ts) - 1
+            if idx < 0:
+                return None
+            while idx > 0 and bounds[idx - 1][0] <= ts < bounds[idx - 1][1]:
+                idx -= 1
+            s_dt, e_dt, key = bounds[idx]
+            return key if s_dt <= ts < e_dt else None
+
+        text = {
+            key: (s.astimezone(dt.timezone.utc).isoformat(),
+                  min(e, now_utc).astimezone(dt.timezone.utc).isoformat())
+            for s, e, key in bounds
+        }
+        pieces = rmq.owned_intervals(
+            [(key, s, e) for s, e, key in bounds], owner,
+            lo=min(starts), hi=now_utc, text=text)
+        return _rm_bucket_usage(
+            rmq.claude_intervals(cut, pieces, conn=conn),
+            [w.segment_key for w in weeks])
+    if not weeks:
+        return rmq.MISS
+    return rmq.read_through("claude", read)
 
 
 def _group_a_monthly_buckets(now_utc, *, n, range_start, display_tz):
@@ -5302,6 +7202,7 @@ def _group_a_monthly_buckets(now_utc, *, n, range_start, display_tz):
             return [] if hi <= lo else iter_entries_with_id(
                 cache_conn, lo, hi, after_seq=after_seq, after_ts=after_ts)
 
+        _RM_COLD_CACHES_DROPPED.discard("group_a")  # #862 T11
         buckets = build_cached_group_a(
             "monthly",
             cache_conn=cache_conn,
@@ -5365,21 +7266,31 @@ def _dashboard_build_monthly_periods(conn: "sqlite3.Connection",
     # a partial past-month bucket — see ``_dashboard_build_daily_panel``). Every
     # non-sync-thread caller falls through to the from-scratch wide fetch. Also
     # falls back when disabled / cache DB unavailable.
-    aggregated_override = (
-        _group_a_monthly_buckets(
+    # #862 T9: a build's matching cut serves the buckets from the
+    # projections; without one, Group A as before. #862 T12 (§5.8): a share
+    # period override's route cut serves them the same way, at its instant.
+    aggregated_override = None
+    projected = _rm_monthly_buckets(
+        now_utc, range_start=range_start, display_tz=display_tz)
+    if projected is not _rm_query().MISS:
+        aggregated_override = projected
+    elif use_group_a_cache:
+        aggregated_override = _group_a_monthly_buckets(
             now_utc, n=n, range_start=range_start, display_tz=display_tz,
         )
-        if use_group_a_cache else None
-    )
     c = _cctally()
     if aggregated_override is None:
-        entries = get_entries(range_start, range_end, skip_sync=skip_sync)
-        view = c.build_monthly_view(entries, now_utc=now_utc, n=n,
-                                    display_tz=display_tz)
-    else:
-        view = c.build_monthly_view((), now_utc=now_utc, n=n,
-                                    display_tz=display_tz,
-                                    aggregated_override=aggregated_override)
+        # #1157 §3.1: the wide window is folded into its monthly buckets
+        # inside the read's query session (no materialized entry list); the
+        # view's reverse, cap and deltas then run over those buckets, exactly
+        # as ``build_monthly_view`` runs them over its own aggregation.
+        aggregated_override = get_entries(
+            range_start, range_end, skip_sync=skip_sync,
+            consume=lambda entries: _aggregate_monthly(
+                entries, tz=display_tz))
+    view = c.build_monthly_view((), now_utc=now_utc, n=n,
+                                display_tz=display_tz,
+                                aggregated_override=aggregated_override)
     return list(view.rows)
 
 
@@ -5512,6 +7423,7 @@ def _group_a_weekly_buckets(stats_conn, now_utc, *, weeks):
             return [] if hi <= s else iter_entries_with_id(
                 cache_conn, s, hi, after_seq=after_seq, after_ts=after_ts)
 
+        _RM_COLD_CACHES_DROPPED.discard("group_a")  # #862 T11
         buckets = build_cached_group_a(
             "weekly",
             cache_conn=cache_conn,
@@ -5595,10 +7507,16 @@ def _dashboard_build_weekly_periods(conn: "sqlite3.Connection",
     # wide fetch, as does the cache-disabled / cache-unavailable case. The
     # overlay + delta + is_current presentation always reruns fresh over the
     # assembled list.
-    aggregated_override = (
-        _group_a_weekly_buckets(conn, now_utc, weeks=weeks)
-        if use_group_a_cache else None
-    )
+    # #862 T9: a build's matching cut serves the buckets from the
+    # projections; without one, Group A as before. #862 T12 (§5.8): a share
+    # period override's route cut serves them the same way, at its instant.
+    aggregated_override = None
+    projected = _rm_weekly_buckets(now_utc, weeks=weeks)
+    if projected is not _rm_query().MISS:
+        aggregated_override = projected
+    elif use_group_a_cache:
+        aggregated_override = _group_a_weekly_buckets(conn, now_utc,
+                                                      weeks=weeks)
     c = _cctally()
     if aggregated_override is None:
         entries = get_entries(fetch_start, range_end, skip_sync=skip_sync)
@@ -5834,6 +7752,25 @@ def _retained_block_facts(conn, block: "Block") -> "dict[str, Any] | None":
     return _retained_block_facts_many(conn, [block]).get(id(block))
 
 
+def _retained_block_facts_or_none(block: "Block") -> "dict[str, Any] | None":
+    """One block detail's retained facts, read through a held stats query.
+
+    A journal-stamped closed block is frozen, so a detail reads its facts
+    rather than recomputing them from cache contents that may have grown
+    since the close (#399, #751a). ``None`` (compute instead) when the block
+    is not frozen or stats.db cannot be opened for the read. Shared by
+    `/api/block` and the qualified Claude block detail (#1153).
+    """
+    try:
+        stats = _query_held("stats")
+    except Exception:
+        return None
+    try:
+        return _retained_block_facts(stats, block)
+    finally:
+        stats.close()
+
+
 def _build_block_detail(block: "Block",
                         entries: "list[UsageEntry]",
                         *,
@@ -5857,18 +7794,26 @@ def _build_block_detail(block: "Block",
     # Per-entry cumulative samples (sorted by timestamp).
     sorted_entries = sorted(entries, key=lambda e: e.timestamp)
     samples: list[dict[str, Any]] = []
-    running = 0.0
-    per_model_cost: dict[str, float] = {}
+    # #862 F10: the cumulative samples and the per-model costs are money
+    # nodes (former left folds); on the block route (exact money) each is
+    # its exact sum rounded once, as the published block's are.
+    running = _lib_exact_sum.money_zero()
+    per_model_acc: dict[str, Any] = {}
     for e in sorted_entries:
         c = _calculate_entry_cost(
             e.model, e.usage, mode="auto", cost_usd=e.cost_usd,
         )
-        running += c
-        per_model_cost[e.model] = per_model_cost.get(e.model, 0.0) + c
+        running = _lib_exact_sum.money_add(running, c)
+        per_model_acc[e.model] = _lib_exact_sum.money_add(
+            per_model_acc.get(e.model, _lib_exact_sum.money_zero()), c)
         samples.append({
             "t":   e.timestamp.astimezone(dt.timezone.utc).isoformat(),
-            "cum": running,
+            "cum": _lib_exact_sum.money_value(running),
         })
+    running = _lib_exact_sum.money_value(running)
+    per_model_cost: dict[str, float] = {
+        name: _lib_exact_sum.money_value(acc)
+        for name, acc in per_model_acc.items()}
 
     # Reconcile invariant: per-entry sum equals Block.cost_usd within
     # 1e-9. Off only if pricing-dict drifted between block aggregation
@@ -6031,11 +7976,22 @@ def _dashboard_build_blocks_view(conn: "sqlite3.Connection",
     # the boundary still picks up its entries.
     fetch_start = week_start_at - BLOCK_DURATION
     fetch_end = week_end_at + BLOCK_DURATION
-    entries = get_entries(fetch_start, fetch_end, skip_sync=skip_sync)
-
     recorded_windows, block_start_overrides, canonical_intervals = (
         _load_recorded_five_hour_windows(fetch_start, fetch_end)
     )
+    # #862 T9: a build with a matching Claude cut groups the blocks from the
+    # projections (`_rm_blocks`); otherwise the entries are fetched.
+    projected = _rm_blocks(
+        now_utc, fetch_start=fetch_start, fetch_end=fetch_end,
+        recorded_windows=recorded_windows,
+        block_start_overrides=block_start_overrides,
+        canonical_intervals=canonical_intervals)
+    if projected is _rm_query().MISS:
+        entries = get_entries(fetch_start, fetch_end, skip_sync=skip_sync)
+        precomputed = {}
+    else:
+        entries = ()
+        precomputed = {"blocks": projected[0], "model_costs": projected[1]}
     c = _cctally()
     view = c.build_blocks_view(
         entries,
@@ -6047,11 +8003,119 @@ def _dashboard_build_blocks_view(conn: "sqlite3.Connection",
         range_end=week_end_at,
         display_tz=display_tz,
         mode="auto",
+        **precomputed,
     )
     view = _blocks_view_with_retained_facts(conn, view)
     return _blocks_view_overlapping_week(
         view, week_start_at=week_start_at, week_end_at=week_end_at,
     )
+
+
+#: A projection slot is 15 minutes; a heuristic block starts on an hour.
+_RM_SLOT_US = 900 * 1_000_000
+
+
+def _rm_blocks(now_utc, *, fetch_start, fetch_end, recorded_windows,
+               block_start_overrides, canonical_intervals, conn=None):
+    """#862 T9: the Blocks panel's grouped blocks and per-block model costs
+    from the build's matching Claude cut, or ``MISS``.
+
+    Ownership is ``_lib_blocks``' own (#751a): ``owned_intervals`` evaluates
+    ``resolve_owning_window`` once per elementary interval between window
+    bounds, so each recorded window's owned region is one key and the
+    leftover region is split at every 15-minute slot. A heuristic block
+    starts at the hour of its first leftover entry and spans whole hours,
+    so it never splits a slot: grouping one pseudo-entry at each key's
+    first and last ``(ts_us, id)`` witness through
+    ``_group_entries_into_blocks`` reproduces the cold grouping, clamps and
+    gap rows exactly. Each block's aggregates are then the exact union of
+    its keys' totals: tokens and counts as integers, ``models`` the sorted
+    raw-model set (``<synthetic>`` included, as the cold fold keeps it),
+    ``actual_end_time`` the last witness. Census rows 6-7 (spec 4.2 item
+    1): a block's cost and each model's cost are exact sums rounded once."""
+    import types
+    import _lib_blocks
+    rmq = _rm_query()
+
+    def read(cut):
+        windows = _lib_blocks.recorded_owned_windows(
+            recorded_windows, block_start_overrides, canonical_intervals)
+
+        def owner(ts):
+            window = _lib_blocks.resolve_owning_window(ts, windows)
+            return ("leftover",) if window is None else ("recorded",
+                                                         window.key)
+
+        coarse = rmq.owned_intervals(
+            [(("recorded", w.key), w.start, w.reset) for w in windows],
+            owner, lo=fetch_start, hi=fetch_end)
+        pieces = []
+        for piece in coarse:
+            if piece.key[0] == "recorded":
+                pieces.append(piece)
+                continue
+            cut_at = piece.start_us
+            while cut_at < piece.end_us:
+                nxt = min(piece.end_us,
+                          (cut_at // _RM_SLOT_US + 1) * _RM_SLOT_US)
+                pieces.append(piece._replace(
+                    key=("leftover", cut_at), start_us=cut_at, end_us=nxt))
+                cut_at = nxt
+        nodes = rmq.claude_intervals(cut, pieces, group="model",
+                                     skip_synthetic=False, conn=conn)
+        pseudo = []
+        for key, node in nodes.items():
+            if not node.count:
+                continue
+            for witness in dict.fromkeys((node.first, node.last)):
+                pseudo.append(types.SimpleNamespace(
+                    timestamp=rmq.rm.ts_from_us(witness[0]), model="",
+                    usage={}, cost_usd=0.0, rm_key=key))
+        membership: dict = {}
+        grouped = _lib_blocks._group_entries_into_blocks(
+            pseudo, mode="auto", recorded_windows=recorded_windows,
+            block_start_overrides=block_start_overrides,
+            canonical_intervals=canonical_intervals, now=now_utc,
+            _entry_membership=membership)
+        blocks = []
+        model_costs: dict = {}
+        for block in grouped:
+            if block.is_gap:
+                blocks.append(block)
+                continue
+            keys = dict.fromkeys(e.rm_key for e in membership[id(block)])
+            total = rmq.merge_totals(nodes[k].totals for k in keys)
+            per_model: dict = {}
+            for k in keys:
+                for model, totals in nodes[k].models:
+                    per_model.setdefault(model, []).append(totals)
+            merged = sorted(
+                ((model, rmq.merge_totals(group))
+                 for model, group in per_model.items()),
+                key=lambda kv: (kv[1].first, kv[0]))
+            cost = total.cost("auto", "ieee")
+            burn_rate, projection = _lib_blocks.block_burn_and_projection(
+                total.total_tokens, cost, block.start_time, block.end_time,
+                now_utc)
+            rebuilt = dataclasses.replace(
+                block,
+                actual_end_time=rmq.rm.ts_from_us(total.last[0]),
+                entries_count=total.count,
+                input_tokens=total.token("input"),
+                output_tokens=total.token("output"),
+                cache_creation_tokens=total.token("cache_create"),
+                cache_read_tokens=total.token("cache_read"),
+                total_tokens=total.total_tokens,
+                cost_usd=cost,
+                models=sorted(per_model),
+                burn_rate=burn_rate,
+                projection=projection,
+            )
+            model_costs[id(rebuilt)] = [
+                (model, t.cost("auto", "ieee")) for model, t in merged]
+            blocks.append(rebuilt)
+        return blocks, model_costs
+    return rmq.read_through("claude", read)
 
 
 def _blocks_view_with_retained_facts(conn, view):
@@ -6137,7 +8201,7 @@ def _blocks_view_overlapping_week(view, *, week_start_at, week_end_at):
     set that disagrees with ``rows``.
     """
     kept_blocks = []
-    total_cost = 0.0
+    total_cost = _lib_exact_sum.money_zero()
     total_tokens = 0
     kept_starts = set()
     for b in view.aggregated:
@@ -6159,7 +8223,7 @@ def _blocks_view_overlapping_week(view, *, week_start_at, week_end_at):
         # and this function exists to publish the SAME totals that view
         # publishes. A different fold here could disagree with it in the last
         # ULP, which is the divergence the function was written to remove.
-        total_cost += b.cost_usd
+        total_cost = _lib_exact_sum.money_add(total_cost, b.cost_usd)
         total_tokens += b.total_tokens
         kept_starts.add(start.astimezone(dt.timezone.utc).isoformat())
     rows = tuple(r for r in view.rows if r.start_at in kept_starts)
@@ -6167,7 +8231,7 @@ def _blocks_view_overlapping_week(view, *, week_start_at, week_end_at):
         view,
         rows=rows,
         aggregated=tuple(kept_blocks),
-        total_cost_usd=total_cost,
+        total_cost_usd=_lib_exact_sum.money_value(total_cost),
         total_tokens=total_tokens,
     )
 
@@ -6295,6 +8359,7 @@ def _group_a_daily_buckets(now_utc, *, n, display_tz):
             return [] if hi <= lo else iter_entries_with_id(
                 cache_conn, lo, hi, after_seq=after_seq, after_ts=after_ts)
 
+        _RM_COLD_CACHES_DROPPED.discard("group_a")  # #862 T11
         buckets = build_cached_group_a(
             "daily",
             cache_conn=cache_conn,
@@ -6453,10 +8518,16 @@ def _dashboard_build_daily_panel(conn: "sqlite3.Connection",
     # non-sync-thread caller (default ``use_group_a_cache=False``) takes the
     # original from-scratch wide fetch. Also falls back when the cache is
     # disabled (parity tests) or the cache DB can't be opened.
-    aggregated_override = (
-        _group_a_daily_buckets(now_utc, n=n, display_tz=display_tz)
-        if use_group_a_cache else None
-    )
+    # #862 T9: a build's matching cut serves the buckets from the
+    # projections; without one, Group A as before. #862 T12 (§5.8): a share
+    # period override's route cut serves them the same way, at its instant.
+    aggregated_override = None
+    projected = _rm_daily_buckets(now_utc, n=n, display_tz=display_tz)
+    if projected is not _rm_query().MISS:
+        aggregated_override = projected
+    elif use_group_a_cache:
+        aggregated_override = _group_a_daily_buckets(now_utc, n=n,
+                                                     display_tz=display_tz)
 
     c = _cctally()
     if aggregated_override is None:
@@ -6667,25 +8738,28 @@ def _projects_week_grid(
     function was written for and what every anchorless fixture already
     exercises byte-identically.
 
-    Cost: one grouped read of ``weekly_usage_snapshots`` plus the reset-event
+    Cost: a presence probe that stops at the first anchored row, one
+    grouped read of ``weekly_usage_snapshots`` plus the reset-event
     join `_compute_subscription_weeks` already performs. It adds no walk over
     ``session_entries`` and nothing per entry, so this does not re-open the
     per-tick rescan #583 owns.
     """
     acct_pred = "" if account_key is None else " AND account_key = ?"
     acct_params: tuple = () if account_key is None else (account_key,)
+    # #862 F3: a presence probe, bounded by its answer rather than by the
+    # retained status-line history (it runs on every envelope memo miss).
     try:
         row = conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots "
+            "SELECT 1 FROM weekly_usage_snapshots "
             "WHERE week_start_at IS NOT NULL "
             "  AND week_end_at IS NOT NULL "
             "  AND week_start_date IS NOT NULL"
-            f"{acct_pred}",
+            f"{acct_pred} LIMIT 1",
             acct_params,
         ).fetchone()
     except sqlite3.OperationalError:
         return None
-    if not row or not row[0]:
+    if not row:
         return None
 
     # A generous provisional range, defined once in `_lib_subscription_weeks`
@@ -7216,7 +9290,8 @@ def _fold_projects_entry(
     a = mut.get(bp)
     if a is None:
         a = {
-            "cost_usd": 0.0,
+            # #862 §5.3a: an exact sum inside a build, else the left fold.
+            "cost_usd": _lib_exact_sum.money_zero(),
             "sessions": set(),
             "first_seen": ts,
             "last_seen": ts,
@@ -7225,7 +9300,7 @@ def _fold_projects_entry(
             "first_key": pkey,
         }
         mut[bp] = a
-    a["cost_usd"] += entry_cost
+    a["cost_usd"] = _lib_exact_sum.money_add(a["cost_usd"], entry_cost)
     if session_id:
         a["sessions"].add(session_id)
     elif source_path:
@@ -7421,7 +9496,7 @@ def _project_aggregate_rows_from_folded(folded, legacy_labels):
             # NOT rounded, for the same reason `current_week.rows` is not:
             # `round(..., 6)` introduces ~1e-6 error that breaks the 1e-9
             # reconcile tolerance.
-            "cost_usd": accumulator["cost_usd"],
+            "cost_usd": _lib_exact_sum.money_value(accumulator["cost_usd"]),
             "sessions_count": len(accumulator["sessions"]),
         })
     # Desc by cost, ties broken by label so the ranking is byte-stable.
@@ -7432,9 +9507,32 @@ def _project_aggregate_rows_from_folded(folded, legacy_labels):
 _CLAUDE_RANGE_AGGREGATE_MEMO: dict[str, object] = {"state": None}
 
 
+#: #862 T9: the source generation under which the build's matching cut last
+#: served both All-only Claude legs from the projections (``None`` once the
+#: cold accumulator is in use again). With `_CLAUDE_RANGE_AGGREGATE_MEMO`'s
+#: ``base[3]`` it is what `committed_range_aggregate_generation` reports.
+_RM_RANGE_SERVED: dict[str, object] = {"generation": None}
+
+
 def reset_claude_range_aggregate_memo() -> None:
     """Drop the process-local #567 range-fold accumulator."""
     _CLAUDE_RANGE_AGGREGATE_MEMO["state"] = None
+    _RM_RANGE_SERVED["generation"] = None
+
+
+def committed_range_aggregate_generation() -> "int | None":
+    """The source generation the All-only Claude range legs last committed
+    under: the projection-served generation when the build's cut served them
+    (#862 T9), else the #567 accumulator's ``base[3]``. ``None`` when
+    neither committed. The regroup acknowledgement's (b3) check."""
+    served = _RM_RANGE_SERVED.get("generation")
+    if served is not None:
+        return int(served)
+    state = _CLAUDE_RANGE_AGGREGATE_MEMO.get("state")
+    base = state.get("base") if isinstance(state, dict) else None
+    if not isinstance(base, tuple) or len(base) < 4:
+        return None
+    return int(base[3])
 
 
 def _shared_range_store_identity(conn):
@@ -7557,6 +9655,107 @@ class ClaudeRangeAggregateCapture:
     full_rows: tuple | None
 
 
+#: The withheld-leg outcome `_tui_build_claude_aggregates_from_capture`
+#: publishes (`_cctally_tui._AGGREGATE_FOLD_FAILED`).
+_RM_AGGREGATE_FOLD_FAILED = {"state": "failed", "code": "claude_fold_failed"}
+
+
+def _rm_claude_range_aggregates(*, shared_start, shared_end_exclusive,
+                                now_utc, display_tz, legacy_labels,
+                                generation=None, conn=None):
+    """#862 T9: the All-only Claude legs ``(payload, outcomes)`` over
+    ``[shared_start, shared_end_exclusive)`` from the build's matching
+    Claude cut, or ``MISS``.
+
+    The range is ``iter_shared_range_entries``' half-open interval on the
+    parsed instant (no text predicate). The daily leg is
+    ``fold_daily_over_range``'s per display-zone day ``BucketUsage`` (the
+    ``<synthetic>`` skip and ``-fast`` key of ``_fold_entry``) through the
+    same calendar materialisation; the projects leg is
+    ``fold_projects_over_range``'s per bucket accumulator (the per raw
+    project totals and session identities of ``claude_project_intervals``,
+    the project and session identity rules of ``_rm_projects_buckets``)
+    through the same labelling. A missing
+    projects envelope withholds the projects leg exactly as the cold build
+    does. Spec 4.2 item 1 (the ``projects.aggregate`` and ``daily_aggregate``
+    census rows): row and per-model costs are exact sums rounded once.
+    Serving both legs records ``generation`` (the source generation the
+    cold accumulator would stamp as ``base[3]``) for
+    `committed_range_aggregate_generation`; a withheld projects leg records
+    nothing, as a cold build with a failed fold commits no memo."""
+    rmq = _rm_query()
+    c = _cctally()
+    lo_us, hi_us = rmq.to_us(shared_start), rmq.to_us(shared_end_exclusive)
+
+    def read(cut):
+        payload: dict = {}
+        outcomes: dict = {"projects": {"state": "ok"},
+                          "daily": {"state": "ok"}}
+        first = rmq.local_date(shared_start, display_tz)
+        last = rmq.local_date(
+            shared_end_exclusive - dt.timedelta(microseconds=1), display_tz)
+        days = [first + dt.timedelta(days=i)
+                for i in range(max(0, (last - first).days + 1))]
+        pieces = []
+        for day in days:
+            s_us = max(lo_us, rmq.to_us(rmq.local_midnight(day, display_tz)))
+            e_us = min(hi_us, rmq.to_us(rmq.local_midnight(
+                day + dt.timedelta(days=1), display_tz)))
+            if s_us < e_us:
+                pieces.append(rmq.Interval(day.isoformat(), s_us, e_us))
+        buckets = _rm_bucket_usage(
+            rmq.claude_intervals(cut, pieces, conn=conn),
+            [d.isoformat() for d in days])
+        if legacy_labels is None:
+            outcomes["projects"] = dict(_RM_AGGREGATE_FOLD_FAILED)
+        else:
+            found = rmq.claude_project_intervals(
+                cut, [rmq.Interval("range", lo_us, hi_us)] if lo_us < hi_us
+                else [], members=True, conn=conn)
+            members = found.members.get("range", {})
+            resolver_cache: dict = {}
+            grouped: dict = {}
+            for project, totals in found.totals.get("range", {}).items():
+                pkey = c._resolve_project_key(project, "git-root",
+                                              resolver_cache)
+                grouped.setdefault(pkey.bucket_path, []).append(
+                    (project, totals, pkey))
+            folded: dict = {}
+            for bucket_path, group in grouped.items():
+                merged = rmq.merge_totals(t for _p, t, _k in group)
+                earliest = min(group, key=lambda g: g[1].first)
+                sessions = set()
+                for project, _t, _k in group:
+                    sessions.update(members.get(project, ()))
+                first_seen = rmq.rm.ts_from_us(merged.first[0])
+                folded[bucket_path] = {
+                    "cost_usd": merged.cost("auto", "ieee"),
+                    "sessions": sessions,
+                    "first_seen": first_seen,
+                    "last_seen": rmq.rm.ts_from_us(merged.last[0]),
+                    "first_order": first_seen.isoformat(),
+                    "first_id": merged.first[1],
+                    "first_key": earliest[2],
+                }
+            payload["projects"] = _project_aggregate_rows_from_folded(
+                folded, legacy_labels)
+        payload["daily"] = [
+            c.daily_panel_row_to_wire(row)
+            for row in _build_daily_aggregate_rows_from_buckets(
+                buckets, now_utc=now_utc, display_tz=display_tz, n=30,
+                mode="auto")
+        ]
+        return payload, outcomes
+    projected = rmq.read_through("claude", read)
+    if projected is not rmq.MISS:
+        _rm_drop_cold_cache(
+            "range_aggregates",
+            lambda: _CLAUDE_RANGE_AGGREGATE_MEMO.__setitem__("state", None))
+        if "projects" in projected[0]:
+            _RM_RANGE_SERVED["generation"] = generation
+    return projected
+
+
 def capture_cached_claude_range_aggregates(
     conn,
     *,
@@ -7574,6 +9773,10 @@ def capture_cached_claude_range_aggregates(
     or memo mutation. The returned rows are ordinary immutable SQLite tuples,
     so the caller can end the read transaction before consuming them.
     """
+    # #862 T9: the memo is in use again; a later projection-served build
+    # drops it once more (`_rm_drop_cold_cache`).
+    _RM_COLD_CACHES_DROPPED.discard("range_aggregates")
+    _RM_RANGE_SERVED["generation"] = None
     if max_entry_id is None or entry_mutation_seq is None:
         observed_id, observed_seq = _shared_range_entry_signature(conn)
         if max_entry_id is None:
@@ -7845,7 +10048,7 @@ def _aggregate_projects_week_raw(
     ``week_total`` left-fold.
     """
     mut: "dict[str, dict]" = {}
-    week_total = 0.0
+    week_total = _lib_exact_sum.money_zero()
     tail: "tuple | None" = None
     for row in _projects_iter_session_entries(
         conn, since=week_start, until=week_end,
@@ -7856,7 +10059,7 @@ def _aggregate_projects_week_raw(
         )
         if entry_cost is None:
             continue
-        week_total += entry_cost
+        week_total = _lib_exact_sum.money_add(week_total, entry_cost)
         tail = (row[1], row[0])  # (ts_iso, id)
     return mut, week_total, tail
 
@@ -7869,7 +10072,7 @@ def _finalize_projects_mut(mut: dict) -> "dict[str, _ProjWeekBucket]":
     """
     return {
         bp: _ProjWeekBucket(
-            cost_usd=a["cost_usd"],
+            cost_usd=_lib_exact_sum.money_value(a["cost_usd"]),
             sessions_count=len(a["sessions"]),
             first_seen=a["first_seen"],
             last_seen=a["last_seen"],
@@ -7910,7 +10113,119 @@ def _aggregate_projects_week(
         conn, week_start=week_start, week_end=week_end,
         resolver_cache=resolver_cache,
     )
-    return _finalize_projects_mut(mut), week_total
+    return _finalize_projects_mut(mut), _lib_exact_sum.money_value(week_total)
+
+
+#: #862 T9: the snapshot caches a projection-served build has cleared once.
+#: A served value never reads or keeps its seq-gated cold cache, so that cache
+#: is dropped the first time the projections serve after a cold build used it;
+#: a later build without a cut (a provider rebuilding, a cut lost mid-build)
+#: then rebuilds from scratch instead of serving rows whose deletes the
+#: reconcile never saw.
+_RM_COLD_CACHES_DROPPED: "set[str]" = set()
+
+
+def _rm_drop_cold_cache(name: str, reset) -> None:
+    # #862 §5.8: a request route's cut serves only that request; the cold
+    # caches belong to the owner's builds, which retire them themselves.
+    if _rm_query().in_route():
+        return
+    if name not in _RM_COLD_CACHES_DROPPED:
+        reset()
+        _RM_COLD_CACHES_DROPPED.add(name)
+
+
+def _rm_projects_buckets(*, week_bounds, since_dt, until_dt, grid,
+                         resolver_cache, conn=None):
+    """#862 T9: ``(buckets, total_cost_by_week, key_by_bucket)`` in the
+    full-window walk's shape, from the build's matching Claude cut, or
+    ``MISS``.
+
+    Membership is the walk's own: the instant's week under the grid's
+    first-match ``week_for`` (or the Monday fallback), kept only when it is
+    one of ``week_bounds`` (the SQL bounds are a widened candidate filter, so
+    no text predicate applies). ``claude_project_intervals`` totals each week
+    per raw project (``<synthetic>`` skipped) from the per raw-project slot
+    rollup, and reads its session identities from the project session
+    membership (``session_files.session_id`` when the file row carries one,
+    else the path itself), so the read is bounded by the published projects,
+    weeks and membership incidences, never by the paths behind them (#862
+    F3, Amendment R5a). Each raw project resolves through the production
+    resolver (#1059's live mapping); a ProjectKey depends on the raw project
+    alone, so ``key_by_bucket`` takes the ProjectKey of the bucket's
+    earliest raw project (first ``(ts_us, id)`` witness), the walk's
+    first-seen row. Spec 4.2 item 1 (the Projects rows, totals and
+    attributed-% census nodes): a bucket's and a week's cost are exact sums
+    rounded once instead of left folds.
+
+    A path whose ``session_files`` row has no ``session_id`` (the lazy
+    backfill window) counts as its own session, by path, as the walk counts
+    it (#862 F8)."""
+    rmq = _rm_query()
+    c = _cctally()
+    end_by_week = {s: e for s, e in week_bounds}
+
+    def owner(ts):
+        if grid is not None:
+            wstart = grid.week_for(ts)
+            if wstart is None:
+                return None
+        else:
+            wstart = _projects_week_start_monday_utc(ts)
+        return wstart if wstart in end_by_week else None
+
+    def read(cut):
+        pieces = [
+            piece._replace(text=None)
+            for piece in rmq.owned_intervals(
+                [(s, s, e) for s, e in week_bounds], owner,
+                lo=since_dt, hi=until_dt)
+        ]
+        found = rmq.claude_project_intervals(cut, pieces, members=True,
+                                             conn=conn)
+        pkeys = {}
+        for by_project in found.totals.values():
+            for project in by_project:
+                if project not in pkeys:
+                    pkeys[project] = c._resolve_project_key(
+                        project, "git-root", resolver_cache)
+        first_by_project: dict = {}
+        buckets: dict = {}
+        total_cost_by_week: dict = {}
+        for wstart in sorted(found.totals):
+            by_project = found.totals[wstart]
+            week = rmq.merge_totals(by_project.values())
+            if not week.count:
+                continue
+            total_cost_by_week[wstart] = week.cost("auto", "ieee")
+            week_members = found.members.get(wstart, {})
+            grouped: dict = {}
+            for project, totals in by_project.items():
+                previous = first_by_project.get(project)
+                if previous is None or totals.first < previous:
+                    first_by_project[project] = totals.first
+                grouped.setdefault(pkeys[project].bucket_path, []).append(
+                    (project, totals))
+            for bucket_path, members in grouped.items():
+                merged = rmq.merge_totals(t for _p, t in members)
+                sessions = set()
+                for project, _t in members:
+                    sessions.update(week_members.get(project, ()))
+                earliest = min(members, key=lambda m: m[1].first)[0]
+                buckets[(bucket_path, wstart)] = {
+                    "key": pkeys[earliest],
+                    "cost_usd": merged.cost("auto", "ieee"),
+                    "sessions": sessions,
+                    "first_seen": rmq.rm.ts_from_us(merged.first[0]),
+                    "last_seen": rmq.rm.ts_from_us(merged.last[0]),
+                }
+        key_by_bucket: dict = {}
+        for project in sorted(first_by_project,
+                              key=lambda p: first_by_project[p]):
+            key_by_bucket.setdefault(pkeys[project].bucket_path,
+                                     pkeys[project])
+        return buckets, total_cost_by_week, key_by_bucket
+    return rmq.read_through("claude", read)
 
 
 def _assemble_projects_via_cache(
@@ -8118,8 +10433,13 @@ def _build_projects_envelope(
     content_revision_leg: "str | None" = None,
     project_resolver_cache: "dict | None" = None,
     use_envelope_memo: bool = True,
+    stats_legs: "tuple | None" = None,
 ) -> dict:
     """Build the ``projects.{current_week, trend}`` envelope block.
+
+    ``stats_legs`` (#862): the dispatch signature's stats legs the build
+    read (``_tui_week_index_legs``), which let the per-cycle capture bounds
+    be reused while they hold; ``None`` recomputes them.
 
     Reuses ``cmd_project``'s identity model — per-(``ProjectKey``, week)
     rollup over ``session_entries`` with display-key disambiguation via
@@ -8213,8 +10533,22 @@ def _build_projects_envelope(
     cw_key: "dt.datetime | None" = None
     if current_week is not None:
         cw_key = getattr(current_week, "week_start_at", None)
+    # #862 T9: a build whose matching Claude cut will serve the buckets keys
+    # the memo on that cut too. The probes above cannot see an interior
+    # delete (it moves neither MAX(id) nor MAX(mutation_seq)), but every
+    # source change advances the feed the cut reflects, so a projection-served
+    # envelope never outlives the state it was read from; a key without a cut
+    # never matches one with one, so a later cold build recomputes.
+    rm_cut = (_rm_query().build_cut("claude")
+              if use_projects_env_cache else None)
+    rm_leg = None
+    if rm_cut is not None:
+        rm_pc = rm_cut.of("claude")
+        rm_leg = (rm_cut.incarnation, rm_pc.generation, rm_pc.applied_seq,
+                  rm_pc.feed_epoch)
     memo_key = (max_id, max_wus_id, entry_mutation_seq, cw_key, weeks_back,
-                content_revision_leg)
+                content_revision_leg, rm_leg,
+                __import__("_lib_exact_sum").exact_money())
     cached = _PROJECTS_ENV_MEMO.get("value") if use_envelope_memo else None
     if cached is not None and _PROJECTS_ENV_MEMO.get("key") == memo_key:
         return cached
@@ -8277,7 +10611,23 @@ def _build_projects_envelope(
     # fresh each warm tick; CLOSED weeks are served from the per-(project, week)
     # cache (hit) or recomputed-and-populated (miss). Flag OFF (CLI / tests /
     # HTTP-drill): the original single full-window walk, byte-unchanged.
+    projected = _rm_query().MISS
     if use_projects_env_cache:
+        # #862 T9: the build's matching cut serves the buckets from the
+        # projections; without one, the per-(project, week) cache as before.
+        projected = _rm_projects_buckets(
+            week_bounds=week_bounds, since_dt=since_dt, until_dt=until_dt,
+            grid=grid,
+            resolver_cache=(
+                {} if project_resolver_cache is None
+                else project_resolver_cache))
+    if projected is not _rm_query().MISS:
+        buckets, total_cost_by_week, key_by_bucket = projected
+        _rm_drop_cold_cache(
+            "projects",
+            c._load_sibling("_lib_snapshot_cache").reset_projects_env_state)
+    elif use_projects_env_cache:
+        _RM_COLD_CACHES_DROPPED.discard("projects")
         buckets, total_cost_by_week, key_by_bucket = _assemble_projects_via_cache(
             conn, week_bounds=week_bounds, cw_start=cw_start, cw_end=cw_end,
             cur_max_id=max_id, cur_max_seq=entry_mutation_seq,
@@ -8355,13 +10705,13 @@ def _build_projects_envelope(
             if b is None:
                 b = {
                     "key": pkey,
-                    "cost_usd": 0.0,
+                    "cost_usd": _lib_exact_sum.money_zero(),
                     "sessions": set(),
                     "first_seen": ts,
                     "last_seen": ts,
                 }
                 buckets[bkey] = b
-            b["cost_usd"] += entry_cost
+            b["cost_usd"] = _lib_exact_sum.money_add(b["cost_usd"], entry_cost)
             if session_id:
                 b["sessions"].add(session_id)
             elif source_path:
@@ -8372,13 +10722,21 @@ def _build_projects_envelope(
                 b["first_seen"] = ts
             if ts > b["last_seen"]:
                 b["last_seen"] = ts
-            total_cost_by_week[wstart] = (
-                total_cost_by_week.get(wstart, 0.0) + entry_cost
+            total_cost_by_week[wstart] = _lib_exact_sum.money_add(
+                total_cost_by_week.get(wstart, _lib_exact_sum.money_zero()),
+                entry_cost,
             )
             # Remember first-seen ProjectKey for each bucket_path so the
             # disambiguator pass below sees consistent ProjectKey instances.
             if pkey.bucket_path not in key_by_bucket:
                 key_by_bucket[pkey.bucket_path] = pkey
+        # #862 §5.3a: each bucket and each week total is rounded once.
+        for b in buckets.values():
+            b["cost_usd"] = _lib_exact_sum.money_value(b["cost_usd"])
+        total_cost_by_week = {
+            w: _lib_exact_sum.money_value(total)
+            for w, total in total_cost_by_week.items()
+        }
 
     # ---- Load weekly_usage_snapshots for attribution --------------------
     # weekly_percent keyed by week_start (UTC datetime, Monday). We
@@ -8493,6 +10851,7 @@ def _build_projects_envelope(
     if reducer_rows and grid is not None and grid.segments:
         for segment_key, pct in c.latest_usage_by_segment(
             conn, grid.segments, account_key=None, rows=reducer_rows,
+            memo_legs=stats_legs,
         ).items():
             wstart = start_by_segment_key.get(segment_key)
             if wstart is not None and pct is not None:
@@ -8656,6 +11015,40 @@ def _build_projects_envelope(
         _PROJECTS_ENV_MEMO["key"] = memo_key
         _PROJECTS_ENV_MEMO["value"] = result
     return result
+
+
+def _rm_project_detail_rows(bucket_path: str, bounds, resolver_cache: dict):
+    """#862 T12 (§5.8): the entry rows of ``bucket_path`` inside the
+    half-open ``bounds`` (the cold walk's columns, unordered) over a request
+    route's (or a build's) matching Claude cut; ``MISS`` without one. The
+    raw projects present in the window's slots are resolved through the
+    production resolver (#1059's live mapping, as the Projects panel groups
+    them), and only those of this bucket are read. When the window names
+    none of them, no rows (``[]``) if some path of the bucket holds entries
+    at all (decided over the distinct raw projects, ``claude_path_projects``,
+    never every ``session_files`` row), else None: the cold walk then
+    decides between the empty drill and a zero one."""
+    rmq = _rm_query()
+    c = _cctally()
+    spans = [(rmq.to_us(start), rmq.to_us(end)) for start, end in bounds]
+
+    def read(cut):
+        projects = [
+            project for project in sorted(
+                rmq.claude_window_projects(cut, spans),
+                key=lambda p: (p is None, p or ""))
+            if c._resolve_project_key(
+                project, "git-root", resolver_cache).bucket_path == bucket_path
+        ]
+        if not projects:
+            if any(c._resolve_project_key(
+                    project, "git-root", resolver_cache).bucket_path
+                    == bucket_path
+                    for project in rmq.claude_path_projects(cut)):
+                return []
+            return None
+        return rmq.claude_project_detail_rows(cut, projects, spans)
+    return rmq.read_through("claude", read)
 
 
 def _project_detail_for_window(
@@ -8825,107 +11218,127 @@ def _project_detail_for_window(
     since_sql_iso = (
         since_dt.astimezone(dt.timezone.utc) - dt.timedelta(seconds=1)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    # ---- Build bucket → source_paths map for SQL-side scoping ----------
-    # Walk session_files (~8k rows) once instead of session_entries
-    # (~150k+ rows). _resolve_project_key gets called at most ~distinct-
-    # project_paths times (~127 on real DBs) instead of once per entry,
-    # and most of that is hashmap lookups via resolver_cache.
+    # #862 T12 (§5.8): over a request route's matching Claude cut, the
+    # window's entry rows come from the projections by windowed identity
+    # enumeration (`_rm_project_detail_rows`): neither expired paths nor rows
+    # outside the requested window are read. Without a cut the cold walk
+    # below runs.
     resolver_cache: dict = {}
-    _resolve_project_key_fn = c._resolve_project_key
-    unknown_bucket = bucket_path == "(unknown)"
-    bucket_source_paths: set[str] = set()
-    sf_cur = conn.execute(
-        "SELECT path, project_path FROM session_files"
-    )
-    for sf_path, sf_project_path in sf_cur:
-        pkey = _resolve_project_key_fn(
-            sf_project_path, "git-root", resolver_cache,
+    projected = _rm_project_detail_rows(
+        bucket_path, detail_bounds_utc, resolver_cache)
+    # None: no path holding entries resolves to the bucket the published
+    # envelope named (its entries were all removed since, or a regroup moved
+    # them). Whether a `session_files` row without entries still does is
+    # the cold walk's to decide (an empty drill or a zero one), so it runs.
+    if projected is not None and projected is not _rm_query().MISS:
+        entries_cur = sorted(
+            (row for row in projected
+             if since_sql_iso <= str(row[1]) <= until_iso),
+            key=lambda row: (str(row[1]), int(row[0])))
+    else:
+        # ---- Build bucket → source_paths map for SQL-side scoping ----------
+        # Walk session_files (~8k rows) once instead of session_entries
+        # (~150k+ rows). _resolve_project_key gets called at most ~distinct-
+        # project_paths times (~127 on real DBs) instead of once per entry,
+        # and most of that is hashmap lookups via resolver_cache.
+        _resolve_project_key_fn = c._resolve_project_key
+        unknown_bucket = bucket_path == "(unknown)"
+        bucket_source_paths: set[str] = set()
+        sf_cur = conn.execute(
+            "SELECT path, project_path FROM session_files"
         )
-        if pkey.bucket_path == bucket_path:
-            bucket_source_paths.add(sf_path)
-    if unknown_bucket:
-        # session_entries rows whose source_path has no session_files
-        # row at all LEFT-JOIN to NULL project_path → resolve to
-        # ``(unknown)`` via _resolve_project_key. session_files-only
-        # scan misses those.
-        #
-        # This explicit orphan scan is the drill-down's mirror of the
-        # envelope's implicit orphan path: the envelope walk in
-        # `_build_projects_envelope` (see the `_projects_iter_session_entries`
-        # loop above) routes the same orphan source_paths through the
-        # LEFT-JOIN→NULL→`_resolve_project_key(None, ...)` chain into the
-        # ``(unknown)`` bucket. Both surfaces converge on the same
-        # source_path set so envelope row counts/costs and drill row
-        # counts/costs reconcile.
-        orphan_cur = conn.execute(
-            "SELECT DISTINCT e.source_path "
+        for sf_path, sf_project_path in sf_cur:
+            pkey = _resolve_project_key_fn(
+                sf_project_path, "git-root", resolver_cache,
+            )
+            if pkey.bucket_path == bucket_path:
+                bucket_source_paths.add(sf_path)
+        if unknown_bucket:
+            # session_entries rows whose source_path has no session_files
+            # row at all LEFT-JOIN to NULL project_path → resolve to
+            # ``(unknown)`` via _resolve_project_key. session_files-only
+            # scan misses those.
+            #
+            # This explicit orphan scan is the drill-down's mirror of the
+            # envelope's implicit orphan path: the envelope walk in
+            # `_build_projects_envelope` (see the `_projects_iter_session_entries`
+            # loop above) routes the same orphan source_paths through the
+            # LEFT-JOIN→NULL→`_resolve_project_key(None, ...)` chain into the
+            # ``(unknown)`` bucket. Both surfaces converge on the same
+            # source_path set so envelope row counts/costs and drill row
+            # counts/costs reconcile.
+            orphan_cur = conn.execute(
+                "SELECT DISTINCT e.source_path "
+                "FROM session_entries e "
+                "LEFT JOIN session_files sf ON sf.path = e.source_path "
+                "WHERE sf.path IS NULL AND e.source_path IS NOT NULL"
+            )
+            for (sp,) in orphan_cur:
+                bucket_source_paths.add(sp)
+
+        if not bucket_source_paths:
+            # Project visible in envelope but no contributing source_paths
+            # for this conn (rare edge — e.g. an envelope built off a
+            # different conn). Emit an empty drill so the 404 path stays
+            # reserved for "key unknown."
+            return {
+                "key":                    project_key,
+                "bucket_path":            bucket_path,
+                "window_weeks":           weeks_back,
+                "window_start_at":        since_iso,
+                "window_end_at":          until_iso,
+                "window_intervals":       window_intervals,
+                "window_cost_usd":        0.0,
+                "window_attributed_pct":  None,
+                "models":                 [],
+                "sessions":               [],
+                "models_total":           0,
+                "sessions_total":         0,
+            }
+
+        # Stage bucket source_paths into a TEMP TABLE so the entries walk
+        # can INNER JOIN an indexed lookup. ``IN (?, ?, ?, ...)`` would
+        # collide with SQLite's parameter cap (~999 bindings) on heavy
+        # multi-cwd projects. DROP-then-CREATE makes the function
+        # re-entrant on a reused conn (the HTTP handler closes the conn
+        # per request, but tests share conns across calls).
+        conn.execute("DROP TABLE IF EXISTS temp._drill_paths")
+        conn.execute(
+            "CREATE TEMP TABLE _drill_paths(path TEXT PRIMARY KEY)"
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO _drill_paths(path) VALUES (?)",
+            [(p,) for p in bucket_source_paths],
+        )
+
+        # ---- Walk session_entries (project-scoped) once -------------------
+        # INNER JOIN to _drill_paths drops every row whose source_path
+        # doesn't belong to this bucket. The Python-side filter that
+        # previously discarded ~99% of rows post-resolve is gone.
+        entries_cur = conn.execute(
+            "SELECT e.id, e.timestamp_utc, e.model, e.input_tokens, "
+            "       e.output_tokens, e.cache_create_tokens, "
+            "       e.cache_read_tokens, e.cost_usd_raw, e.source_path, "
+            "       sf.session_id, sf.project_path, e.cache_create_1h_tokens, "
+            "       e.speed "
             "FROM session_entries e "
+            "INNER JOIN _drill_paths dp ON dp.path = e.source_path "
             "LEFT JOIN session_files sf ON sf.path = e.source_path "
-            "WHERE sf.path IS NULL AND e.source_path IS NOT NULL"
+            "WHERE e.timestamp_utc >= ? AND e.timestamp_utc <= ? "
+            "ORDER BY e.timestamp_utc ASC, e.id ASC",
+            (since_sql_iso, until_iso),
         )
-        for (sp,) in orphan_cur:
-            bucket_source_paths.add(sp)
-
-    if not bucket_source_paths:
-        # Project visible in envelope but no contributing source_paths
-        # for this conn (rare edge — e.g. an envelope built off a
-        # different conn). Emit an empty drill so the 404 path stays
-        # reserved for "key unknown."
-        return {
-            "key":                    project_key,
-            "bucket_path":            bucket_path,
-            "window_weeks":           weeks_back,
-            "window_start_at":        since_iso,
-            "window_end_at":          until_iso,
-            "window_intervals":       window_intervals,
-            "window_cost_usd":        0.0,
-            "window_attributed_pct":  None,
-            "models":                 [],
-            "sessions":               [],
-            "models_total":           0,
-            "sessions_total":         0,
-        }
-
-    # Stage bucket source_paths into a TEMP TABLE so the entries walk
-    # can INNER JOIN an indexed lookup. ``IN (?, ?, ?, ...)`` would
-    # collide with SQLite's parameter cap (~999 bindings) on heavy
-    # multi-cwd projects. DROP-then-CREATE makes the function
-    # re-entrant on a reused conn (the HTTP handler closes the conn
-    # per request, but tests share conns across calls).
-    conn.execute("DROP TABLE IF EXISTS temp._drill_paths")
-    conn.execute(
-        "CREATE TEMP TABLE _drill_paths(path TEXT PRIMARY KEY)"
-    )
-    conn.executemany(
-        "INSERT OR IGNORE INTO _drill_paths(path) VALUES (?)",
-        [(p,) for p in bucket_source_paths],
-    )
-
-    # ---- Walk session_entries (project-scoped) once -------------------
-    # INNER JOIN to _drill_paths drops every row whose source_path
-    # doesn't belong to this bucket. The Python-side filter that
-    # previously discarded ~99% of rows post-resolve is gone.
-    entries_cur = conn.execute(
-        "SELECT e.id, e.timestamp_utc, e.model, e.input_tokens, "
-        "       e.output_tokens, e.cache_create_tokens, "
-        "       e.cache_read_tokens, e.cost_usd_raw, e.source_path, "
-        "       sf.session_id, sf.project_path, e.cache_create_1h_tokens, "
-        "       e.speed "
-        "FROM session_entries e "
-        "INNER JOIN _drill_paths dp ON dp.path = e.source_path "
-        "LEFT JOIN session_files sf ON sf.path = e.source_path "
-        "WHERE e.timestamp_utc >= ? AND e.timestamp_utc <= ? "
-        "ORDER BY e.timestamp_utc ASC, e.id ASC",
-        (since_sql_iso, until_iso),
-    )
 
     # Per-model rollup: {model -> {cost_usd, sessions, in, out, cache_*}}
     models: dict[str, dict] = {}
     # Per-session rollup: {session_id -> {cost_usd, last_activity,
     #                                     started_at, primary_model}}
     sessions: dict[str, dict] = {}
-    # Aggregate scalars across the window.
-    window_cost = 0.0
+    # Aggregate scalars across the window. #862 F10: the window, per-model
+    # and per-session costs are money nodes (former left folds); on the
+    # project route (exact money) each is its exact sum rounded once.
+    _money_add = _lib_exact_sum.money_add
+    window_cost = _lib_exact_sum.money_zero()
     window_input_t = 0
     window_output_t = 0
 
@@ -8963,7 +11376,7 @@ def _project_detail_for_window(
             mode="auto",
             cost_usd=cost_raw,
         )
-        window_cost += entry_cost
+        window_cost = _money_add(window_cost, entry_cost)
         window_input_t += int(input_tok or 0)
         window_output_t += int(output_tok or 0)
 
@@ -8972,13 +11385,13 @@ def _project_detail_for_window(
         if m is None:
             m = {
                 "model":          model,
-                "cost_usd":       0.0,
+                "cost_usd":       _lib_exact_sum.money_zero(),
                 "sessions":       set(),
                 "tokens_input":   0,
                 "tokens_output":  0,
             }
             models[model] = m
-        m["cost_usd"] += entry_cost
+        m["cost_usd"] = _money_add(m["cost_usd"], entry_cost)
         m["tokens_input"] += int(input_tok or 0)
         m["tokens_output"] += int(output_tok or 0)
         if session_id:
@@ -8997,7 +11410,7 @@ def _project_detail_for_window(
                 "started_at":       ts,
                 "last_activity_at": ts,
                 "primary_model":    model,
-                "cost_usd":         0.0,
+                "cost_usd":         _lib_exact_sum.money_zero(),
             }
             sessions[sid] = s
         else:
@@ -9005,7 +11418,11 @@ def _project_detail_for_window(
                 s["started_at"] = ts
             if ts > s["last_activity_at"]:
                 s["last_activity_at"] = ts
-        s["cost_usd"] += entry_cost
+        s["cost_usd"] = _money_add(s["cost_usd"], entry_cost)
+
+    window_cost = _lib_exact_sum.money_value(window_cost)
+    for _node in (*models.values(), *sessions.values()):
+        _node["cost_usd"] = _lib_exact_sum.money_value(_node["cost_usd"])
 
     # Models desc by cost (ties broken by model name for stability).
     models_list = sorted(
@@ -9148,14 +11565,16 @@ def _handle_get_project_detail_impl(handler, *,
     projects_envelope = getattr(snap, "projects_envelope", None) if snap else None
 
     try:
-        detail = _project_detail_for_window(
-            conn,
-            project_key=project_key,
-            weeks_back=weeks,
-            now_utc=now_utc,
-            current_week=current_week,
-            projects_envelope=projects_envelope,
-        )
+        # #862 T12 (§5.8): the route's own matching Claude cut.
+        with _rm_query().route_cut(("claude",)):
+            detail = _project_detail_for_window(
+                conn,
+                project_key=project_key,
+                weeks_back=weeks,
+                now_utc=now_utc,
+                current_week=current_week,
+                projects_envelope=projects_envelope,
+            )
     except Exception as exc:
         handler.log_error("/api/project failed: %r", exc)
         body = encode_dashboard_json_bytes(
@@ -9321,6 +11740,47 @@ class _DiagnosisSelectorError(Exception):
 
 # ── /api/debug/backend on-demand cache-state helpers (issue #276, Session A) ──
 
+# #862 I8d: request-thread CPU per routed handler, a debug-only counter.
+# `_dispatch` opens a span on the request's thread and closes it when the
+# handler returns; a long-lived stream (the SSE routes) also adds what it has
+# spent at each loop iteration through `_request_cpu_checkpoint`, so a
+# connection that never ends is still visible. CPU is the calling thread's
+# (`time.thread_time_ns`), so the figure excludes the server's accept loop
+# and the request-line parse before dispatch. Reported as
+# `/api/debug/backend` `requestCpu`: handler name -> completed requests and
+# cumulative nanoseconds. Names only; never paths or parameters.
+_REQUEST_CPU_LOCK = threading.Lock()
+_REQUEST_CPU: "dict[str, list[int]]" = {}
+_REQUEST_CPU_LOCAL = threading.local()
+
+
+def _request_cpu_begin(name: str) -> None:
+    _REQUEST_CPU_LOCAL.route = name
+    _REQUEST_CPU_LOCAL.mark = time.thread_time_ns()
+
+
+def _request_cpu_checkpoint(*, finished: bool = False) -> None:
+    route = getattr(_REQUEST_CPU_LOCAL, "route", None)
+    if route is None:
+        return
+    now = time.thread_time_ns()
+    spent = max(0, now - _REQUEST_CPU_LOCAL.mark)
+    _REQUEST_CPU_LOCAL.mark = now
+    with _REQUEST_CPU_LOCK:
+        row = _REQUEST_CPU.setdefault(route, [0, 0])
+        row[1] += spent
+        if finished:
+            row[0] += 1
+    if finished:
+        _REQUEST_CPU_LOCAL.route = None
+
+
+def _debug_request_cpu() -> dict:
+    with _REQUEST_CPU_LOCK:
+        return {route: {"requests": count, "cpuNs": cpu}
+                for route, (count, cpu) in sorted(_REQUEST_CPU.items())}
+
+
 def _debug_write_io() -> dict:
     """`writeIo` for the debug surfaces (#901 §5.5). A telemetry fault never
     takes the diagnostic down, and is never reported as a zero."""
@@ -9343,19 +11803,72 @@ _DEBUG_CACHE_TABLES = (
 )
 
 
+def _debug_counter_reader(cache_conn):
+    """#862 §5.10: a row-count reader for the debug surfaces. Once the 054
+    feed is armed, a table with a seeded ``read_model_counts`` row is served
+    from that row (kept by the triggers in each writer's own transaction, so
+    a commit on any connection is visible at once); an unseeded count, a
+    disarmed feed or a pre-054 store falls back to a live ``COUNT(*)``."""
+    import _cctally_db
+    keys = {table.table: table.count_key
+            for table in _cctally_db.ACCOUNTING_FED_TABLES
+            if table.count_key is not None}
+    try:
+        armed = bool(_cctally_db.accounting_feed_armed(cache_conn))
+    except sqlite3.Error:
+        armed = False
+
+    def count(table: str, where: "str | None" = None) -> int:
+        key = keys.get(table)
+        if armed and key is not None:
+            try:
+                row = cache_conn.execute(
+                    "SELECT n FROM read_model_counts WHERE count_key = ?"
+                    " AND seeded = 1", (key,)).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row is not None:
+                return int(row[0])
+        predicate = f" WHERE {where}" if where else ""
+        row = cache_conn.execute(
+            f"SELECT COUNT(*) FROM {table}{predicate}"  # noqa: S608 -- fixed allowlist
+        ).fetchone()
+        return int(row[0])
+
+    return count
+
+
 def _debug_cache_table_counts(cache_conn) -> dict:
     """Row counts per known cache table. Absent tables (partially-migrated /
     fresh cache) are omitted rather than erroring."""
     counts: dict = {}
+    count = _debug_counter_reader(cache_conn)
     for table in _DEBUG_CACHE_TABLES:
         try:
-            row = cache_conn.execute(
-                f"SELECT COUNT(*) FROM {table}"  # noqa: S608 — fixed allowlist
-            ).fetchone()
-            counts[table] = int(row[0])
+            counts[table] = count(table)
         except sqlite3.Error:
             pass
     return counts
+
+
+def _debug_read_models(cache_conn) -> dict:
+    """#862 T7: each provider's serving read-model generation and applied
+    sequence (both None when none is served), opaque integers only."""
+    out = {provider: {"generation": None, "appliedSeq": None}
+           for provider in ("claude", "codex")}
+    if cache_conn is None:
+        return out
+    import _cctally_read_model_owner
+    for provider in out:
+        try:
+            generation = _cctally_read_model_owner.serving_generation(
+                cache_conn, provider)
+        except sqlite3.Error:
+            generation = None
+        if generation is not None:
+            out[provider] = {"generation": int(generation.generation),
+                             "appliedSeq": int(generation.applied_seq)}
+    return out
 
 
 _DEBUG_SOURCE_CACHE_TABLES = {
@@ -9431,7 +11944,49 @@ def _debug_stats_fault(exc: BaseException, leg: str) -> dict:
     }
 
 
-def _debug_source_counts(cache_conn, bundle, *, faults=None) -> dict:
+class _DebugStatsSession:
+    """One stats session shared by a debug request's two stats readers.
+
+    #862 I8d: `_debug_cache_state` and `_debug_source_counts` each opened
+    their own diagnostic stats session (~1.5 ms apiece at full size). The
+    request now opens one, lazily, and hands both readers the same outcome:
+    the connection, or the open error each reader reports under its own leg
+    exactly as before.
+
+    #862 I8p: ``replay`` (a `_DebugStoreReplay` for stats.db) answers the
+    readers from the previous request's reads while stats.db is unchanged,
+    and opens the store only when it is not; the connection the readers get
+    is that replay either way."""
+
+    def __init__(self, replay: "_DebugStoreReplay | None" = None) -> None:
+        self._opened = False
+        self.conn = None
+        self.error: "BaseException | None" = None
+        self._replay = replay
+
+    def connection(self):
+        if not self._opened:
+            self._opened = True
+            try:
+                if self._replay is None:
+                    self.conn = _stats_ro_guarded()
+                else:
+                    self._replay.open_unless_replayable()
+                    self.conn = self._replay
+            except sqlite3.Error as exc:
+                self.error = exc
+        if self.error is not None:
+            raise self.error
+        return self.conn
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+
+def _debug_source_counts(cache_conn, bundle, *, faults=None,
+                         stats_session=None) -> dict:
     """Bounded, source-owned counts and opaque state for the debug endpoint.
 
     Every table and predicate is fixed here.  This deliberately reports no
@@ -9448,19 +12003,17 @@ def _debug_source_counts(cache_conn, bundle, *, faults=None) -> dict:
     }
     if cache_conn is None:
         return result
+    count = _debug_counter_reader(cache_conn)
     for source, tables in _DEBUG_SOURCE_CACHE_TABLES.items():
         for table, where in tables:
             try:
-                predicate = f" WHERE {where}" if where else ""
-                row = cache_conn.execute(
-                    f"SELECT COUNT(*) FROM {table}{predicate}"  # noqa: S608 -- fixed allowlist
-                ).fetchone()
-                result[source]["tables"][table] = int(row[0])
+                result[source]["tables"][table] = count(table, where)
             except sqlite3.Error:
                 pass
     stats_conn = None
     try:
-        stats_conn = _stats_ro_guarded()
+        stats_conn = (_stats_ro_guarded() if stats_session is None
+                      else stats_session.connection())
         for source, tables in _DEBUG_SOURCE_STATS_TABLES.items():
             for table, where in tables:
                 try:
@@ -9474,7 +12027,7 @@ def _debug_source_counts(cache_conn, bundle, *, faults=None) -> dict:
         if faults is not None:
             faults.append(_debug_stats_fault(exc, "debug-source-counts"))
     finally:
-        if stats_conn is not None:
+        if stats_conn is not None and stats_session is None:
             stats_conn.close()
     return result
 
@@ -9509,7 +12062,7 @@ def _stats_ro_guarded():
         raise mapped from exc
 
 
-def _debug_cache_state(cache_conn, *, faults=None) -> dict:
+def _debug_cache_state(cache_conn, *, faults=None, stats_session=None) -> dict:
     """On-demand signature legs + pending-reingest flags + generation.
 
     The signature legs are the canonical ``compute_signature`` fields (ints /
@@ -9522,7 +12075,8 @@ def _debug_cache_state(cache_conn, *, faults=None) -> dict:
     state: dict = {"generation": sc.current_generation()}
     stats_conn = None
     try:
-        stats_conn = _stats_ro_guarded()
+        stats_conn = (_stats_ro_guarded() if stats_session is None
+                      else stats_session.connection())
     except sqlite3.Error as exc:
         stats_conn = None
         if faults is not None:
@@ -9548,7 +12102,7 @@ def _debug_cache_state(cache_conn, *, faults=None) -> dict:
     except sqlite3.Error:
         state["signature"] = {"status": "unavailable"}
     finally:
-        if stats_conn is not None:
+        if stats_conn is not None and stats_session is None:
             stats_conn.close()
     # Pending reingest / backfill flag NAMES (never values) set in cache_meta.
     try:
@@ -9569,14 +12123,448 @@ def _debug_cache_state(cache_conn, *, faults=None) -> dict:
     return state
 
 
+#: #862 I8p: the debug route's store reads, recorded per store. The soak
+#: harness polls `/api/debug/backend` in a closed loop (a blocking GET, then
+#: 50 ms) inside the gated sustained run, where it cost 0.080 core at full
+#: size (M5: 15.7 GETs/s at 5.14 ms). I8d's one memo was keyed on both
+#: stores together and on their shared directory's stat, so a commit to
+#: either store, or any file created, replaced or removed in the data
+#: directory (the ingest-activity ledger, stats.db's rollback journal),
+#: re-opened BOTH stores and re-ran every read, counting four tables twice.
+#: Now each store's reads are a recording, ``{(sql, params): rows}``, reused
+#: while that store's key (`_debug_store_keys`) is unchanged.
+_DEBUG_RECORDINGS_LOCK = threading.Lock()
+_DEBUG_RECORDINGS: "dict[str, tuple]" = {}
+
+
+def _debug_store_keys() -> dict:
+    """``{store: key}`` for cache.db and stats.db: what a debug read of
+    each is a function of, or None for a store whose key cannot be read.
+
+    The stat identity (device, inode, size, mtime and ctime in nanoseconds)
+    of the store's main file, WAL and rollback journal: a commit writes the
+    WAL (cache) or the main file and its journal (stats, which never runs in
+    WAL); a checkpoint, a truncation, a replacement or a rebuild rewrites a
+    file or renames one. Then the names in the data directory that begin
+    with the store's file name, which is every artifact a session's
+    pre-check consults (`_cctally_store_access._precheck`): the repair
+    marker, the quarantine-pending record, the side files, the stats
+    rebuild artifacts and publication marker. And the directory's identity,
+    mode and owner, which `_private_data_dir_ok` checks. Not the
+    directory's mtime: a file replaced beside the stores is not a store
+    change. The keys are taken BEFORE the reads, so a commit racing them
+    can only leave a newer result under an older key, which no later
+    request presents. Any error returns None for that store: read
+    directly."""
+    keys: dict = {}
+    listings: dict = {}
+    for store in ("cache", "stats"):
+        try:
+            path = str(_store_access()._store_db_path(store))
+            legs: list = []
+            for leg in (path, path + "-wal", path + "-journal"):
+                try:
+                    st = os.stat(leg)
+                except FileNotFoundError:
+                    legs.append(None)
+                    continue
+                legs.append((st.st_dev, st.st_ino, st.st_size,
+                             st.st_mtime_ns, st.st_ctime_ns))
+            parent, name = os.path.split(path)
+            if parent not in listings:
+                directory = os.stat(parent)
+                listings[parent] = ((directory.st_dev, directory.st_ino,
+                                     directory.st_mode, directory.st_uid),
+                                    sorted(os.listdir(parent)))
+            identity, names = listings[parent]
+            legs.append(identity)
+            legs.append(tuple(n for n in names if n.startswith(name)))
+            keys[store] = (path, tuple(legs))
+        except Exception:  # noqa: BLE001 — a diagnostic reads directly
+            keys[store] = None
+    return keys
+
+
+class _DebugReplayMiss(BaseException):
+    """A replayed request asked for a read the recording does not hold.
+    BaseException, so no reader's error handling can mistake it for a store
+    fault; the request is read again from the stores."""
+
+
+class _DebugStoreReplay:
+    """One store's connection for one debug request.
+
+    With ``recording`` (the previous request's reads, valid for the store's
+    unchanged key) every read is answered from it and the store is never
+    opened; a read it does not hold raises `_DebugReplayMiss`. Without one,
+    the store is opened (``opener``, whose errors propagate exactly as the
+    readers expect) and each read runs once: a read repeated within the
+    request (the dataset and the per-source counts read the same four
+    tables, and both feed-armed checks are one statement) returns the rows
+    the first one returned. ``recorded`` is this request's recording; it is
+    ``clean`` when no read raised."""
+
+    def __init__(self, opener, recording: "dict | None") -> None:
+        self._opener = opener
+        self._replay = recording
+        self._conn = None
+        self.opened = False
+        self.clean = True
+        self.recorded: dict = {} if recording is None else recording
+
+    def open_unless_replayable(self) -> None:
+        if self._replay is None and self._conn is None:
+            self._conn = self._opener()
+            self.opened = True
+
+    def execute(self, sql, params=()):
+        try:
+            key = (sql, (("named", tuple(sorted(params.items())))
+                         if isinstance(params, Mapping) else tuple(params)))
+            hash(key)
+        except TypeError:
+            key = None
+        if key is not None and key in self.recorded:
+            return _DebugRows(self.recorded[key])
+        if self._replay is not None:
+            raise _DebugReplayMiss(sql)
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except BaseException:
+            self.clean = False
+            raise
+        if key is None:
+            self.clean = False
+        else:
+            self.recorded[key] = rows
+        return _DebugRows(rows)
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+
+class _DebugRows:
+    """The cursor surface the debug readers use, over recorded rows."""
+
+    __slots__ = ("_rows", "_next")
+
+    def __init__(self, rows) -> None:
+        self._rows = rows
+        self._next = 0
+
+    def fetchone(self):
+        if self._next >= len(self._rows):
+            return None
+        self._next += 1
+        return self._rows[self._next - 1]
+
+    def fetchall(self):
+        rest = self._rows[self._next:]
+        self._next = len(self._rows)
+        return list(rest)
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+def _debug_recording(store: str, key):
+    """The recording kept for ``store`` at ``key``, or None."""
+    if key is None:
+        return None
+    with _DEBUG_RECORDINGS_LOCK:
+        hit = _DEBUG_RECORDINGS.get(store)
+    return hit[1] if hit is not None and hit[0] == key else None
+
+
+def _debug_recording_put(store: str, key, replay: _DebugStoreReplay) -> None:
+    """Keep ``replay``'s reads for ``store`` at ``key``: only a complete,
+    clean recording of a store that was actually read."""
+    if key is None or not replay.opened or not replay.clean:
+        return
+    with _DEBUG_RECORDINGS_LOCK:
+        _DEBUG_RECORDINGS[store] = (key, replay.recorded)
+
+
+def _debug_store_reads(source_bundle, keys=None) -> tuple:
+    """``(dataset, cache_state, sources, read_models, stats_faults,
+    recordings)`` for one debug request: each store's reads replayed while
+    that store is unchanged, else read (the stats store lazily, as before).
+    ``recordings`` is the pair of recording objects the values were
+    computed from, or None when they were not both clean replays."""
+    if keys is None:
+        keys = _debug_store_keys()
+    for replaying in (True, False):
+        recordings = {store: (_debug_recording(store, keys[store])
+                              if replaying else None)
+                      for store in keys}
+        dataset: dict = {}
+        cache_state: dict = {}
+        stats_faults: list = []
+        sources = _debug_source_counts(None, source_bundle,
+                                       faults=stats_faults)
+        read_models = _debug_read_models(None)
+        cache = _DebugStoreReplay(
+            lambda: open_cache_query_counted(policy="diagnostic"),
+            recordings["cache"])
+        stats = _DebugStoreReplay(_stats_ro_guarded, recordings["stats"])
+        try:
+            # #787 / #861 spec 5.12: a diagnostic session, never the owner
+            # opener (which may create, migrate or recover from a request).
+            cache.open_unless_replayable()
+            stats_session = _DebugStatsSession(stats)
+            try:
+                dataset = _debug_cache_table_counts(cache)
+                cache_state = _debug_cache_state(
+                    cache, faults=stats_faults, stats_session=stats_session)
+                sources = _debug_source_counts(
+                    cache, source_bundle, faults=stats_faults,
+                    stats_session=stats_session,
+                )
+                read_models = _debug_read_models(cache)
+            finally:
+                try:
+                    stats_session.close()
+                finally:
+                    cache.close()
+        except _DebugReplayMiss:
+            continue
+        except Exception:  # noqa: BLE001 -- a diagnostic must not expose raw errors.
+            return (dataset, {"status": "unavailable"}, sources, read_models,
+                    stats_faults, None)
+        if not stats_faults:
+            _debug_recording_put("cache", keys["cache"], cache)
+            _debug_recording_put("stats", keys["stats"], stats)
+        replayed = (None if cache.opened or stats.opened or stats_faults
+                    else (recordings["cache"], recordings["stats"]))
+        return (dataset, cache_state, sources, read_models, stats_faults,
+                replayed)
+    raise AssertionError("unreachable: a cold read never replays")
+
+
+#: #862 I8g: each tick ring's encoded JSON, kept per ring state. A ring is an
+#: immutable tuple of frozen records that `_lib_tick_stats` rebinds only when a
+#: record lands, so the tuple's identity is its state; the memo holds the tuple,
+#: so that identity cannot be reused while it is a key.
+_DEBUG_RING_MEMO_LOCK = threading.Lock()
+_DEBUG_RING_MEMO: "dict[str, tuple]" = {}
+#: Placeholders spliced out of the encoded body; NUL never occurs unescaped in
+#: an encoded value and the token is per process, so nothing else matches.
+_DEBUG_RING_TOKEN = secrets.token_hex(16)
+
+
+def _debug_ring_placeholder(name: str) -> str:
+    return f"\x00{_DEBUG_RING_TOKEN}:{name}\x00"
+
+
+#: The placeholder's encoded halves around its name.
+_DEBUG_PLACEHOLDER_LEAD = encode_dashboard_json(
+    _debug_ring_placeholder("|")).split("|")[0]
+_DEBUG_PLACEHOLDER_TAIL = encode_dashboard_json(
+    _debug_ring_placeholder("|")).split("|")[1]
+
+
+def _debug_ring_json(name: str, ring) -> str:
+    """The encoded ``[r.as_wire() for r in ring]``, once per ring state."""
+    with _DEBUG_RING_MEMO_LOCK:
+        hit = _DEBUG_RING_MEMO.get(name)
+        if hit is not None and hit[0] is ring:
+            return hit[1]
+    encoded = encode_dashboard_json([r.as_wire() for r in ring])
+    with _DEBUG_RING_MEMO_LOCK:
+        _DEBUG_RING_MEMO[name] = (ring, encoded)
+    return encoded
+
+
+#: #862 I8p: encoded response fragments, each kept against the objects it was
+#: built from (compared by identity; the memo holds them, so no identity can
+#: be reused while it is a key) and any values (compared by equality).
+_DEBUG_FRAGMENT_LOCK = threading.Lock()
+_DEBUG_FRAGMENTS: "dict[str, tuple]" = {}
+
+
+def _debug_fragment_get(name: str, objects: tuple, values: tuple):
+    """The fragment kept under ``name`` for these objects and values, or
+    None."""
+    with _DEBUG_FRAGMENT_LOCK:
+        hit = _DEBUG_FRAGMENTS.get(name)
+    if (hit is not None and len(hit[0]) == len(objects)
+            and all(a is b for a, b in zip(hit[0], objects))
+            and hit[1] == values):
+        return hit[2]
+    return None
+
+
+def _debug_fragment_put(name: str, objects: tuple, values: tuple,
+                        fragment) -> None:
+    with _DEBUG_FRAGMENT_LOCK:
+        _DEBUG_FRAGMENTS[name] = (objects, values, fragment)
+
+
+def _debug_fragment(name: str, objects: tuple, render) -> str:
+    """``render()`` (encoded JSON text), reused while ``objects`` are the
+    same objects."""
+    hit = _debug_fragment_get(name, objects, ())
+    if hit is None:
+        hit = render()
+        _debug_fragment_put(name, objects, (), hit)
+    return hit
+
+
+def _debug_reuse_reset() -> None:
+    """Forget every reused read and fragment (a cold next request)."""
+    with _DEBUG_RECORDINGS_LOCK:
+        _DEBUG_RECORDINGS.clear()
+    with _DEBUG_RING_MEMO_LOCK:
+        _DEBUG_RING_MEMO.clear()
+    with _DEBUG_FRAGMENT_LOCK:
+        _DEBUG_FRAGMENTS.clear()
+
+
+def _encode_debug_text(value, rings: dict, fragments=None) -> str:
+    """Encode ``value`` with each ``rings`` entry's placeholder replaced by
+    its ring's memoized encoding and each ``fragments`` entry's placeholder
+    by that encoded text (a fragment may itself hold a later placeholder):
+    the same text as encoding the values inline, because the default
+    encoder writes a nested value exactly as it writes that value alone.
+    One split and one join, so each byte of the body is copied once."""
+    pieces = {name: _debug_ring_json(name, ring) for name, ring in rings.items()}
+    pieces.update(fragments or {})
+    text = encode_dashboard_json(value)
+    lead = _DEBUG_PLACEHOLDER_LEAD
+    parts = text.split(lead)
+    out = [parts[0]]
+    pending = list(parts[1:])
+    while pending:
+        part = pending.pop(0)
+        name, _sep, rest = part.partition(_DEBUG_PLACEHOLDER_TAIL)
+        if name not in pieces:
+            # Not this call's to fill (the tick fragment's clock).
+            out.append(lead + part)
+            continue
+        inner = pieces[name].split(lead)
+        out.append(inner[0])
+        if len(inner) > 1:
+            # The fragment holds placeholders: resolve them before `rest`.
+            inner[-1] += rest
+            pending[:0] = inner[1:]
+        else:
+            out.append(rest)
+    return "".join(out)
+
+
+def _encode_debug_body(body: dict, rings: dict, fragments=None) -> bytes:
+    return _encode_debug_text(body, rings, fragments).encode("utf-8")
+
+
+def _debug_tick_fragment(tick_state) -> str:
+    """The encoded ``tick`` object, once per tick-stats state (a whole-state
+    object `_lib_tick_stats` rebinds on every change, never mutates), with
+    its ``conversation_sync_clock`` left as a placeholder: the clock is
+    read on every GET."""
+    def render() -> str:
+        tick = {
+            "dispatch_counts": dict(tick_state.dispatch_counts),
+            "cache_open_failures": dict(tick_state.cache_open_failures),
+            "tick_seq": tick_state.tick_seq,
+            # #862 I8g: the three rings are spliced in encoded, once per
+            # ring state.
+            "records": _debug_ring_placeholder("records"),
+            "standalone": (
+                tick_state.standalone.as_wire()
+                if tick_state.standalone is not None else None
+            ),
+            # #583 S4: the SECOND work loop's ring, published under the
+            # same object and behind the same loopback gate. An empty list
+            # is a reachable steady state (`--no-sync` never starts the
+            # thread), so the key is always present.
+            "conversation_sync": _debug_ring_placeholder("conversation_sync"),
+            # #939 D5: the records' `started_ns`/`ended_ns` clock (the
+            # process monotonic clock) anchored to wall time in this
+            # response, so a harness can place its own judgements before
+            # or after a pass. One pair, not a field per record: the ring
+            # sits at the frozen 65,536-byte state budget.
+            "conversation_sync_clock": _debug_ring_placeholder(
+                "conversation_sync_clock"),
+            # #780: the maintenance phases, published beside the sync ring
+            # rather than inside it. A reclaim that ran for its whole budget
+            # used to be indistinguishable from a fast one, because both
+            # were one `conversation_sync` record reporting `ok`. Empty is
+            # a reachable steady state, so the key is always present.
+            "maintenance": _debug_ring_placeholder("maintenance"),
+        }
+        return _encode_debug_text(tick, {
+            "records": tick_state.records,
+            "conversation_sync": tick_state.conversation_records,
+            "maintenance": tick_state.maintenance_records,
+        })
+    return _debug_fragment("tick", (tick_state,), render)
+
+
+#: The store-derived fields, in body order.
+_DEBUG_STORE_FIELDS = ("dataset", "cache_state", "sources", "stats_faults",
+                       "readModels")
+
+
+def _debug_store_fragments(source_bundle) -> dict:
+    """The encoded store-derived fields of one debug request. While both
+    stores are unchanged (each replays its recording) and the publication
+    is the same, the texts built from those recordings are reused without
+    running the readers; ``cache_state.generation`` is a key value."""
+    generation = _cctally()._load_sibling(
+        "_lib_snapshot_cache").current_generation()
+    keys = _debug_store_keys()
+    recordings = (_debug_recording("cache", keys["cache"]),
+                  _debug_recording("stats", keys["stats"]))
+    if None not in recordings:
+        hit = _debug_fragment_get(
+            "store", (*recordings, source_bundle), (generation,))
+        if hit is not None:
+            return hit
+    (dataset, cache_state, sources, read_models, stats_faults,
+     replayed) = _debug_store_reads(source_bundle, keys)
+    texts = {
+        "dataset": encode_dashboard_json(dataset),
+        "cache_state": encode_dashboard_json(cache_state),
+        "sources": encode_dashboard_json(sources),
+        "stats_faults": encode_dashboard_json(stats_faults),
+        "readModels": encode_dashboard_json(read_models),
+    }
+    if replayed is not None:
+        _debug_fragment_put(
+            "store", (*replayed, source_bundle), (generation,), texts)
+    return texts
+
+
+_DEBUG_TOOL_VERSION_MEMO: "list[tuple]" = []
+
+
 def _debug_tool_version() -> str:
     """The running tool version (latest stamped CHANGELOG header), or
-    ``"unknown"``. Safe to expose (already on the public update surface)."""
+    ``"unknown"``. Safe to expose (already on the public update surface).
+
+    #862 I8d: re-read only when the CHANGELOG file's identity, size or mtime
+    changed (the parse cost ~0.9 ms on every debug request at full size)."""
     try:
+        path = _cctally_core.CHANGELOG_PATH
+        try:
+            st = os.stat(path)
+            key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            key = None
+        memo = _DEBUG_TOOL_VERSION_MEMO[:1]
+        if key is not None and memo and memo[0][0] == key:
+            return memo[0][1]
         v = _cctally()._load_sibling(
             "_lib_changelog"
         )._read_latest_changelog_version()
-        return v[0] if v else "unknown"
+        version = v[0] if v else "unknown"
+        if key is not None:
+            _DEBUG_TOOL_VERSION_MEMO[:] = [(key, version)]
+        return version
     except Exception:  # noqa: BLE001 — diagnostic must never raise
         return "unknown"
 
@@ -9624,6 +12612,74 @@ def _debug_project_identity() -> dict:
         return {}
 
 
+_FRONTIER_MEMORY_MEMO_LOCK = threading.Lock()
+_FRONTIER_MEMORY_MEMO: "dict[int, tuple]" = {}
+
+
+def _frontier_memory_key(frontier, states):
+    """``(pinned objects, identity key)`` of a frontier's certificates, or
+    ``None`` when they do not have the reusable shape. ``dict.copy()`` takes
+    the states in one C call, so a concurrent admit or pop cannot change the
+    table's size during the read."""
+    if not isinstance(states, dict):
+        return None
+    try:
+        pinned = tuple(
+            (provider, state, tuple(vars(state).values()))
+            for provider, state in states.copy().items())
+    except TypeError:
+        return None
+    key = (id(states), getattr(frontier, "_fallback_count", None), tuple(
+        (provider, id(state), tuple(map(id, values)))
+        for provider, state, values in pinned))
+    return pinned, key
+
+
+def _frontier_memory_stats(frontier) -> dict:
+    """``frontier.memory_stats()``, recomputed only when its state changed.
+
+    #862 I8d. The estimate walks every retained object of the frontier's
+    per-provider certificates (`retained_size_bytes`), which at full size
+    took ~14 ms per frontier on every `/api/debug/backend` request, about two
+    thirds of the endpoint's CPU, while the states change only when an
+    ingest seeds or commits. The walk's result is a function of the objects
+    it reaches, so it is reused while the frontier holds the same objects:
+    the key is the identity of the states dict, of each provider's state and
+    of each of that state's attribute values, plus the fallback counter.
+    Every writer of a certificate replaces a state or rebinds an attribute
+    (`_admit_frontier_state`, `commit_provider`, the pops); none mutates an
+    attribute's container in place, so an unchanged key is an unchanged
+    walk. The memo holds the keyed objects, so no identity can be reused by
+    a new object while it is the key. Anything that does not have that shape
+    is measured directly, every call.
+
+    #862 I8f: the ingest thread can commit while the walk runs, so the walk
+    may measure objects the pre-walk key does not name. Its result is kept
+    only when the key read again after the walk is unchanged; otherwise it
+    is returned for this request and not reused."""
+    states = getattr(frontier, "_states", None)
+    if not isinstance(states, dict):
+        return frontier.memory_stats()
+    pinned_key = _frontier_memory_key(frontier, states)
+    if pinned_key is None:
+        return frontier.memory_stats()
+    pinned, key = pinned_key
+    with _FRONTIER_MEMORY_MEMO_LOCK:
+        hit = _FRONTIER_MEMORY_MEMO.get(id(frontier))
+        if hit is not None and hit[0] is frontier and hit[1] == key:
+            return dict(hit[3])
+    stats = frontier.memory_stats()
+    if stats is None:
+        return stats
+    after = _frontier_memory_key(frontier, getattr(frontier, "_states", None))
+    if after is None or after[1] != key:
+        return dict(stats)
+    with _FRONTIER_MEMORY_MEMO_LOCK:
+        _FRONTIER_MEMORY_MEMO[id(frontier)] = (
+            frontier, key, (states, pinned), dict(stats))
+    return dict(stats)
+
+
 def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
     """Numeric retained-owner ceilings; never values, keys or source paths."""
     owners: dict[str, dict] = {}
@@ -9652,6 +12708,20 @@ def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
                 source_stats.get("admissionRefusalCount", 0)),
             "workerAlive": int(source_stats.get("workerAlive", 0)),
         })
+        # #862 §1 Amendment F1 (F1.5): the retained legacy source graph a
+        # published snapshot holds (an uncovered provider's cold build, or
+        # F1.3's per-provider fallback). Counters maintained at charge and
+        # release; this read walks nothing.
+        legacy_stats = getattr(sources, "legacy_source_graph_memory_stats",
+                               None)
+        if callable(legacy_stats):
+            legacy = dict(legacy_stats())
+            owners["legacySourceGraph"] = _debug_memory_owner(legacy)
+            owners["legacySourceGraph"].update({
+                "holderCount": int(legacy.get("holderCount", 0)),
+                "chargeWalkCount": int(legacy.get("chargeWalkCount", 0)),
+                "releaseCount": int(legacy.get("releaseCount", 0)),
+            })
 
     cctally = sys.modules.get("cctally")
     loader = getattr(cctally, "_load_sibling", None)
@@ -9688,8 +12758,21 @@ def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
         except Exception:
             pass
         try:
+            # #862 I8q (§5.11): the Codex browse page-cost reuse (I8o).
+            owners["codexPageCost"] = _debug_memory_owner(
+                loader("_lib_codex_conversation_query").page_cost_cache_stats(),
+                prefix="pageCost")
+        except Exception:
+            pass
+        try:
             owners["outlineTransfers"] = _debug_memory_owner(
                 loader("_cctally_dashboard_conversation").outline_transfer_cache_stats())
+        except Exception:
+            pass
+        try:
+            # #862 I8g: the browse rail's reuse of unchanged-store reads.
+            owners["conversationBrowse"] = _debug_memory_owner(
+                loader("_cctally_dashboard_conversation").browse_reuse_cache_stats())
         except Exception:
             pass
 
@@ -9714,8 +12797,24 @@ def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
     conversation_frontier = getattr(_conversation_sync_pass, "_frontier", None)
     if conversation_frontier is not None:
         owners["conversationIngestFrontier"] = _debug_memory_owner(
-            conversation_frontier.memory_stats())
+            _frontier_memory_stats(conversation_frontier))
+    # #862 §5.11: the read models' closed-window LRU, charged on admission.
+    try:
+        closed = _rm_query().closed_window_stats()
+        owners["closedWindows"] = _debug_memory_owner({
+            "estimatedBytes": closed["bytes"],
+            "maxBytes": closed["maxBytes"],
+            "entryCount": closed["entries"],
+            "maxEntries": closed["maxEntries"],
+            "evictionCount": closed["evictions"],
+            "fallbackCount": closed["rejections"],
+        })
+    except Exception:
+        pass
 
+    process_memory = sys.modules.get("_lib_process_memory")
+    if process_memory is None:
+        import _lib_process_memory as process_memory
     return {
         "ownerEstimatedBytes": sum(
             row["estimatedBytes"] for row in owners.values()),
@@ -9724,7 +12823,25 @@ def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
         "threadCount": threading.active_count(),
         "maxThreadCount": 64,
         "owners": owners,
+        # #862 §5.11: reported beside the process-tree series, never for it.
+        "allocationHighWater": process_memory.allocation_high_water(),
+        "childLifecycle": process_memory.child_lifecycle(),
+        # #1157 §5: the high-memory admission point's launch-and-reap ledger
+        # and state, and the bulk coordinator's lifecycle (additive).
+        "childAdmission": _debug_child_admission(),
     }
+
+
+def _debug_child_admission() -> dict:
+    try:
+        import _lib_child_admission
+        import _lib_bulk_pass
+        adm = _lib_child_admission.admission()
+        coord = _lib_bulk_pass.coordinator()
+        return {"state": adm.snapshot(), "ledger": adm.ledger(),
+                "bulkPasses": [] if coord is None else coord.lifecycle()}
+    except Exception:  # noqa: BLE001 — a diagnostic never fails the payload
+        return {"state": None, "ledger": [], "bulkPasses": []}
 
 
 # === Table-driven route dispatch (#279 S5 F5, spec §7) =====================
@@ -9811,6 +12928,72 @@ _GET_ROUTES = (
 #: The snapshot routes render the owner's published Doctor block; one with
 #: none renders the deferred placeholder and notifies the owner, and never
 #: gathers (AD28, which supersedes AD27's `diagnostic` ceiling here).
+def _route_source_detail_providers(_handler, path: str) -> tuple:
+    source = path[len("/api/source/"):].split("/", 1)[0]
+    return (source,) if source in ("claude", "codex") else ()
+
+
+def _route_milestones_providers(_handler, path: str) -> tuple:
+    # Claude's milestone history reads stats.db only; a Codex cycle's spend
+    # reads its accounting.
+    source = path[len("/api/milestones/"):].split("/week/", 1)[0]
+    return ("codex",) if source == "codex" else ()
+
+
+def _route_diagnosis_providers(handler, _path: str) -> tuple:
+    import urllib.parse as _urlparse
+    query = _urlparse.parse_qs(_urlparse.urlparse(handler.path).query)
+    source = (query.get("source") or ["claude"])[0] or "claude"
+    return (source,) if source in ("claude", "codex", "all") else ()
+
+
+#: #862 §5.6 (R4): the routes that read a provider's accounting from the
+#: store (not from the published snapshot), and which providers a request
+#: of each reads. ``_dispatch`` answers 503 while one of them is being
+#: refilled. Share render/compose decide inside the share builder (only a
+#: period override reads the store); the conversation routes read the
+#: conversations store, which a refill does not touch.
+_ROUTE_ACCOUNTING_PROVIDERS = {
+    "_handle_get_session_detail": lambda _h, _p: ("claude",),
+    "_handle_get_block_detail": lambda _h, _p: ("claude",),
+    "_handle_get_project_detail": lambda _h, _p: ("claude",),
+    "_handle_get_source_detail": _route_source_detail_providers,
+    "_handle_get_milestones_week": _route_milestones_providers,
+    "_handle_get_diagnosis": _route_diagnosis_providers,
+}
+
+
+#: #862 F10 (spec §4.2 items 1 and 3, §5.8): the request routes that compute
+#: accounting money on the request thread — session, block, project and
+#: source detail, the milestone week and cycle detail, and share render and
+#: compose (a period override rebuilds panels; the share data digest, version
+#: 3, hashes their values) — publish exact sums rounded once, as the build
+#: does, so a detail equals its published row and one digest version names
+#: one arithmetic. The diagnosis keeps the `explain` kernel's own arithmetic
+#: (§5.8), and every CLI command keeps its folds.
+_EXACT_MONEY_ROUTES = frozenset({
+    "_handle_get_session_detail", "_handle_get_block_detail",
+    "_handle_get_project_detail", "_handle_get_source_detail",
+    "_handle_get_milestones_week", "_handle_share_render_post",
+    "_handle_share_compose_post",
+})
+
+
+@contextlib.contextmanager
+def _route_money(name: str):
+    """Exact money arithmetic for the block when ``name`` is one of
+    ``_EXACT_MONEY_ROUTES`` (a context variable: this request's thread
+    only)."""
+    if name not in _EXACT_MONEY_ROUTES:
+        yield
+        return
+    token = _lib_exact_sum.set_exact_money(True)
+    try:
+        yield
+    finally:
+        _lib_exact_sum.reset_exact_money(token)
+
+
 _ROUTE_CEILINGS = {
     # Diagnostics: diagnostic sessions and the metadata reader, recovery
     # suppressed (spec 5.12).
@@ -9982,15 +13165,45 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 continue
             fn = getattr(self, name)
             args = (path,) if wants_path else ()
-            with self._route_ceiling(name):
-                if perf is None:
-                    fn(*args)
-                elif perf[0] == "scope":
-                    with self._perf_scope(perf[1]):
+            _request_cpu_begin(name)
+            try:
+                with self._route_ceiling(name), _route_money(name):
+                    if self._refuse_rebuilding_route(name, path):
+                        return True
+                    if perf is None:
                         fn(*args)
-                else:  # "phase"
-                    with self._perf_gate().phase(perf[1]):
-                        fn(*args)
+                    elif perf[0] == "scope":
+                        with self._perf_scope(perf[1]):
+                            fn(*args)
+                    else:  # "phase"
+                        with self._perf_gate().phase(perf[1]):
+                            fn(*args)
+            finally:
+                _request_cpu_checkpoint(finished=True)
+            return True
+        return False
+
+    @staticmethod
+    def _request_cpu_checkpoint() -> None:
+        """A long-lived stream's per-iteration CPU checkpoint (#862 I8d)."""
+        _request_cpu_checkpoint()
+
+    def _refuse_rebuilding_route(self, name: str, path: str) -> bool:
+        """#862 §5.6 (R4): a detail route that reads a provider's accounting
+        from the store answers the existing source-availability reason with
+        a retryable 503 while that provider's base rows are being refilled,
+        instead of reading the partial refill (a detail of a row the frozen
+        publication shows would otherwise be "not found" or partial). True
+        when it answered."""
+        reader = _ROUTE_ACCOUNTING_PROVIDERS.get(name)
+        providers = reader(self, path) if reader is not None else ()
+        if not providers:
+            return False
+        import _cctally_read_model_serving as serving
+        try:
+            serving.refuse_rebuilding(providers)
+        except serving.SourceRebuilding:
+            _send_source_rebuilding(self)
             return True
         return False
 
@@ -10334,7 +13547,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                         if result.status != "ok":
                             warnings.append({"code": result.status})
                 try:
-                    cls.run_sync_now_locked()
+                    with _http_refresh_scope(cls) as handed:
+                        cls.run_sync_now_locked()
                 except Exception as exc:
                     self.log_error("/api/sync rebuild failed: %r", exc)
                     self.send_error(500, "sync failed")
@@ -10342,6 +13556,21 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         finally:
             sync_lock.release()
 
+        request_id = getattr(handed, "request_id", None)
+        if request_id is not None:
+            # #1157 spec §3.2: the refresh met a bulk pass and handed it to
+            # the periodic owner (no ingest here); answer with the existing
+            # queued shape, keeping any refresh warning gathered before it.
+            cls.publish_activity()
+            queued = {
+                "status": "queued",
+                "request_id": request_id,
+                "server_epoch": cls.snapshot_ref.server_epoch,
+            }
+            if warnings:
+                queued["warnings"] = warnings
+            self._respond_json(202, queued)
+            return
         if warnings:
             self._respond_json(200, {"status": "ok", "warnings": warnings})
         else:
@@ -10489,45 +13718,49 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         """
         if not self._require_debug_backend_allowed():
             return
-        last = self._perf_gate().last_backend_perf()
-        last_ingest = self._perf_gate().last_ingest_perf()
-        dataset: dict = {}
-        cache_state: dict = {}
+        perf = self._perf_gate()
+        last = perf.last_backend_perf()
+        last_ingest = perf.last_ingest_perf()
         try:
             source_bundle = self.snapshot_ref.get().source_bundle
         except Exception:  # noqa: BLE001 -- diagnostics fail closed.
             source_bundle = None
-        stats_faults: list[dict] = []
-        sources = _debug_source_counts(None, source_bundle, faults=stats_faults)
-        try:
-            # #787 / #861 spec 5.12: a diagnostic session, never the owner
-            # opener (which may create, migrate or recover from a request).
-            conn = open_cache_query_counted(policy="diagnostic")
-            try:
-                dataset = _debug_cache_table_counts(conn)
-                cache_state = _debug_cache_state(conn, faults=stats_faults)
-                sources = _debug_source_counts(
-                    conn, source_bundle, faults=stats_faults
-                )
-            finally:
-                conn.close()
-        except Exception:  # noqa: BLE001 -- a diagnostic must not expose raw errors.
-            cache_state = {"status": "unavailable"}
-        perf = self._perf_gate()
+        # #862 I8p: the store reads are replayed per store while that store
+        # is unchanged (`_debug_store_keys`), and every part of the body that
+        # is a function of a state object (the phase trees, the tick-stats
+        # state, the store recordings with the publication) is encoded once
+        # per state. Fresh on every GET: the conversation-sync clock,
+        # `writeIo`, `requestCpu`, and `memory` (its thread count and
+        # allocation high-water mark are read now; its owners' counters,
+        # `activity`, `tracing`, `projectWork` and `projectIdentity` are
+        # observed now).
+        fragments = dict(_debug_store_fragments(source_bundle))
+        fragments["phases"] = _debug_fragment(
+            "phases", (last,),
+            lambda: encode_dashboard_json((last or {}).get("phases")))
+        fragments["ingest_phases"] = _debug_fragment(
+            "ingest_phases", (last_ingest,),
+            lambda: encode_dashboard_json((last_ingest or {}).get("phases")))
         tick_state = _lib_tick_stats.snapshot()
+        fragments["tick"] = _debug_tick_fragment(tick_state)
+        fragments["conversation_sync_clock"] = encode_dashboard_json({
+            "monotonic_ns": time.monotonic_ns(),
+            "unix_ns": time.time_ns(),
+        })
         requested, applied = perf.pending_state()
         memory = _debug_retained_memory(
             type(self).hub,
             main_frontier_stats=getattr(
                 type(self), "ingest_frontier_stats", None),
         )
+        ph = _debug_ring_placeholder
         body = {
             "schemaVersion": 1,
             "version": _debug_tool_version(),
             "generated_at": (last or {}).get("generated_at"),
-            "dataset": dataset,
-            "phases": (last or {}).get("phases"),
-            "ingest_phases": (last_ingest or {}).get("phases"),
+            "dataset": ph("dataset"),
+            "phases": ph("phases"),
+            "ingest_phases": ph("ingest_phases"),
             "ingest_generated_at": (last_ingest or {}).get("generated_at"),
             # #583 S1 §3.1 asked for the stored tree's instant beside
             # `phases`, so a GET after `--trace off` cannot present an old tree
@@ -10536,54 +13769,21 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # tree's instant, read from the same slot. A `phases_generated_at`
             # key was added and measured byte-identical to it on a live
             # endpoint, so it is not repeated here.
-            "tick": {
-                "dispatch_counts": dict(tick_state.dispatch_counts),
-                "cache_open_failures": dict(tick_state.cache_open_failures),
-                "tick_seq": tick_state.tick_seq,
-                "records": [r.as_wire() for r in tick_state.records],
-                "standalone": (
-                    tick_state.standalone.as_wire()
-                    if tick_state.standalone is not None else None
-                ),
-                # #583 S4: the SECOND work loop's ring, published under the
-                # same object and behind the same loopback gate. An empty list
-                # is a reachable steady state (`--no-sync` never starts the
-                # thread), so the key is always present.
-                "conversation_sync": [
-                    r.as_wire() for r in tick_state.conversation_records
-                ],
-                # #939 D5: the records' `started_ns`/`ended_ns` clock (the
-                # process monotonic clock) anchored to wall time in this
-                # response, so a harness can place its own judgements before
-                # or after a pass. One pair, not a field per record: the ring
-                # sits at the frozen 65,536-byte state budget.
-                "conversation_sync_clock": {
-                    "monotonic_ns": time.monotonic_ns(),
-                    "unix_ns": time.time_ns(),
-                },
-                # #780: the maintenance phases, published beside the sync ring
-                # rather than inside it. A reclaim that ran for its whole budget
-                # used to be indistinguishable from a fast one, because both
-                # were one `conversation_sync` record reporting `ok`. Empty is
-                # a reachable steady state, so the key is always present.
-                "maintenance": [
-                    r.as_wire() for r in tick_state.maintenance_records
-                ],
-            },
+            "tick": ph("tick"),
             "tracing": {
                 "requested": requested,
                 "applied": applied,
                 "applies_at": perf.applies_at(),
             },
-            "cache_state": cache_state,
-            "sources": sources,
+            "cache_state": ph("cache_state"),
+            "sources": ph("sources"),
             "memory": memory,
             "activity": self.snapshot_ref.activity(),
             # Additive, and named rather than folded into `cache_state`: a
             # stats fault is not cache state, and #496 S3 §8 exists because a
             # stats failure reported as a cache one sends the user to
             # `cctally cache-sync --rebuild`.
-            "stats_faults": stats_faults,
+            "stats_faults": ph("stats_faults"),
             # #901 §5.5: kernel-accounted process writes, the trailing
             # five-minute statistic and its budget verdict. Additive camelCase.
             "writeIo": _debug_write_io(),
@@ -10594,10 +13794,26 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # #1059: the identity registry and sweep diagnostics, reported
             # separately from the accelerator memory budget.
             "projectIdentity": _debug_project_identity(),
+            # #862 T7: the serving read-model generation and applied sequence
+            # per provider. Additive camelCase, opaque integers.
+            "readModels": ph("readModels"),
+            # #862 I8d: request-thread CPU per routed handler. Additive
+            # camelCase; this request's own span is not yet in it.
+            "requestCpu": _debug_request_cpu(),
+            # #862 Task B: the owner threads' CPU pacer, including each
+            # recent walk extension and where it ran out. Additive camelCase.
+            "cpuPacer": _lib_cpu_pacer.PACER.stats(),
+            "discovery": _debug_discovery(),
         }
-        if body["phases"] is None:
+        if (last or {}).get("phases") is None:
             body["note"] = "tracing_disabled"
-        self._respond_json(200, body)
+        # Body order: each placeholder appears once; the clock sits inside
+        # the tick fragment, so it is spliced after it.
+        order = ("dataset", "phases", "ingest_phases", "tick",
+                 "conversation_sync_clock", "cache_state", "sources",
+                 "stats_faults", "readModels")
+        self._respond_encoded_json(200, _encode_debug_body(
+            body, {}, {name: fragments[name] for name in order}))
 
     def _handle_get_debug_backend_write_io(self) -> None:
         """GET ``/api/debug/backend/write-io`` — the ``writeIo`` object alone
@@ -11419,7 +14635,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         # outside the acquire because `run_sync_now` takes `sync_lock` itself;
         # a wait for a rebuild already in flight is honestly in-flight too.
         try:
-            with _rebuilding_claim(type(self).mark_rebuilding):
+            with _rebuilding_claim(type(self).mark_rebuilding), \
+                    _http_refresh_scope(type(self)):
                 type(self).run_sync_now()
         except Exception as exc:
             eprint(f"warning: settings broadcast failed: {exc!r}")
@@ -11688,7 +14905,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
     # ---- helpers ----
 
     def _respond_json(self, status: int, body: dict) -> None:
-        encoded = encode_dashboard_json_bytes(body)
+        self._respond_encoded_json(status, encode_dashboard_json_bytes(body))
+
+    def _respond_encoded_json(self, status: int, encoded: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
@@ -11865,32 +15084,62 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # in-envelope session `title` gate (#264 S3) and the `transcriptsEnabled`
             # client signal below — one predicate, two consumers, desync impossible.
             visible = self._transcripts_visible_to_request()
-            env = snapshot_to_envelope(
-                snap,
-                # `_now_utc()` honors CCTALLY_AS_OF for harness determinism;
-                # zero production impact (the env var is never set outside
-                # fixture tests). Without this, the doctor block's now_utc
-                # flows from wall clock and severity flips on borderline-age
-                # checks between parallel test runs, churning goldens.
-                now_utc=_now_utc(),
-                monotonic_now=time.monotonic(),
-                oauth_usage_cfg=cfg_oauth,
-                display_tz_pref_override=type(self).display_tz_pref_override,
-                runtime_bind=type(self).cctally_host,
-                transcripts_visible=visible,
-            )
-            # Conversation viewer (Plan 2, spec §5): inject the client signal
-            # PER-REQUEST and Host-aware — NOT inside snapshot_to_envelope (the
-            # request-independent SSE snapshot has no Host header). Routes through
-            # the SAME predicate as the transcript GET-route gate so a LAN-hostname
-            # request that the transcript GETs would 403 shows
-            # transcriptsEnabled=false, never enabled-then-403 (the pass-2 P2
-            # finding) — one predicate, two consumers, desync impossible.
-            env["transcriptsEnabled"] = visible
-            body = encode_dashboard_json_bytes(env, ensure_ascii=False)
+            # #862 §1 F1.1: admission from the published bound, decided
+            # before any envelope exists; an oversized or unknown one is
+            # built with its source trees in place and streamed.
+            streamed = _delivery_streams(delivery)
             gzip_on = _accepts_gzip(self.headers.get("Accept-Encoding"))
-            if gzip_on:
-                body = gzip.compress(body, 6)
+            # #862 §1 F3.2 (Q2b): an admitted publication's body is its
+            # template's fragments with this request's slots filled.
+            template = (None if streamed
+                        else _usable_template(delivery, type(self)))
+            spool = None
+            chunks = None
+            # `_now_utc()` honors CCTALLY_AS_OF for harness determinism;
+            # zero production impact (the env var is never set outside
+            # fixture tests). Without this, the doctor block's now_utc
+            # flows from wall clock and severity flips on borderline-age
+            # checks between parallel test runs, churning goldens.
+            now_utc, monotonic_now = _now_utc(), _monotonic()
+            # #862 §1 F3.2 (Q2a): the delivery's CPU is one gated unit with
+            # handoff checks inside it; the socket writes below are not.
+            with DELIVERY_GATE.unit():
+                if template is not None:
+                    chunks = template.chunks(DeliveryContext(
+                        now_utc=now_utc, monotonic_now=monotonic_now,
+                        oauth_usage_cfg=cfg_oauth, visible=visible))
+                else:
+                    env = snapshot_to_envelope(
+                        snap,
+                        now_utc=now_utc,
+                        monotonic_now=monotonic_now,
+                        oauth_usage_cfg=cfg_oauth,
+                        display_tz_pref_override=(
+                            type(self).display_tz_pref_override),
+                        runtime_bind=type(self).cctally_host,
+                        transcripts_visible=visible,
+                        **({"lazy_sources": True} if streamed else {}),
+                    )
+                    # Conversation viewer (Plan 2, spec §5): inject the client
+                    # signal PER-REQUEST and Host-aware — NOT inside
+                    # snapshot_to_envelope (the request-independent SSE
+                    # snapshot has no Host header). Routes through the SAME
+                    # predicate as the transcript GET-route gate so a
+                    # LAN-hostname request that the transcript GETs would 403
+                    # shows transcriptsEnabled=false, never enabled-then-403
+                    # (the pass-2 P2 finding) — one predicate, two consumers,
+                    # desync impossible. A template's slot is that predicate.
+                    env["transcriptsEnabled"] = visible
+                    if streamed:
+                        spool, length = _spool_dashboard_json(
+                            env, gzip_on=gzip_on)
+                    else:
+                        chunks = _segmented_body(env)
+                    env = None
+                if chunks is not None:
+                    if gzip_on:
+                        chunks = _gzip_chunks(chunks)
+                    length = sum(len(chunk) for chunk in chunks)
         except Exception as exc:  # noqa: BLE001
             # #279 S5 F6.1 (spec §8): a snapshot/envelope/dumps failure used to
             # escape to _QuietThreadingHTTPServer.handle_error (stdlib traceback +
@@ -11906,16 +15155,27 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             if gzip_on:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            self.wfile.write(body)
+            if spool is None:
+                for chunk in chunks:
+                    self.wfile.write(chunk)
+            else:
+                while True:
+                    chunk = spool.read(_DELIVERY_COPY_BYTES)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
         except Exception as exc:  # noqa: BLE001
             # Headers are committed, so no status code is available. Log and
             # close; NEVER `_respond_json` here — that appends a second HTTP
             # response onto a stream the client is already reading as one.
             self.log_error("api/data failed after commit: %r", exc)
             self.close_connection = True
+        finally:
+            if spool is not None:
+                spool.close()
 
     def _handle_get_doctor(self) -> None:
         """`GET /api/doctor` — full kernel-serialized doctor report (spec §5.6).
@@ -12477,9 +15737,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         return _parse_search_kind_impl(self, q, valid)
 
     def _run_conversation_query(self, kernel_call, log_label, *,
-                                cache_free=None):
+                                cache_free=None, admit=None):
         return _run_conversation_query_impl(self, kernel_call, log_label,
-                                            cache_free=cache_free)
+                                            cache_free=cache_free,
+                                            admit=admit)
 
     def _parse_conversation_filters(self, q):
         return _parse_conversation_filters_impl(self, q)
@@ -12610,11 +15871,13 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         end_at = start_at + BLOCK_DURATION
         try:
             now_utc = _command_as_of()
-            # Recorded-windows lookup widens by one block on each side so
-            # a recorded reset just outside the bounds can still anchor.
+            # The panel's anchor interval for a block the panel lists, else
+            # one block on each side (#1153, `_block_detail_anchor_range`).
             recorded_windows, block_start_overrides, canonical_intervals = (
                 _load_recorded_five_hour_windows(
-                    start_at - BLOCK_DURATION, end_at + BLOCK_DURATION,
+                    *_block_detail_anchor_range(
+                        _held_snapshot_or_none(self), start_at, end_at,
+                    ),
                 )
             )
             # Entries: only the window we care about. Mirrors the panel's
@@ -12670,19 +15933,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 # A journal-stamped closed block is frozen, so its detail
                 # is read rather than recomputed from cache contents that
                 # may have grown since the close (#399, #751a).
-                frozen_facts = None
-                try:
-                    _stats = _query_held("stats")
-                except Exception:
-                    _stats = None
-                if _stats is not None:
-                    try:
-                        frozen_facts = _retained_block_facts(_stats, target)
-                    finally:
-                        _stats.close()
                 detail = _build_block_detail(
                     target, block_entries, display_tz=_detail_tz,
-                    frozen_facts=frozen_facts,
+                    frozen_facts=_retained_block_facts_or_none(target),
                 )
                 status = 200
                 body = encode_dashboard_json_bytes(detail, ensure_ascii=False)
@@ -12933,17 +16186,51 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         _comp = (zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
                  if gzip_on else None)
 
+        # #862 §1 F3.2: the socket writes and flushes are outside the
+        # delivery unit (a slow client never holds the handoff's drain).
+        _outside = DELIVERY_GATE.outside
+
+        def _write(data: bytes) -> None:
+            with _outside():
+                self.wfile.write(data)
+
+        def _flush() -> None:
+            with _outside():
+                self.wfile.flush()
+
         def _emit(raw: bytes) -> None:
             if _comp is None:
-                self.wfile.write(raw)
+                _write(raw)
             else:
                 # Z_SYNC_FLUSH, not a bare compress(): zlib buffers a small
                 # frame entirely, so without the flush the client receives
                 # nothing at all until some later write happens to spill it.
                 chunk = _comp.compress(raw) + _comp.flush(zlib.Z_SYNC_FLUSH)
                 if chunk:
-                    self.wfile.write(chunk)
-            self.wfile.flush()
+                    _write(chunk)
+            _flush()
+
+        def _emit_segments(segments) -> None:
+            # #862 §5.11, §1 F3.2: one bounded segment at a time through the
+            # same stateful compressor, flushed only at the frame's end, so
+            # the decompressed bytes and the SSE framing equal `_emit`'s.
+            for index, segment in enumerate(segments):
+                if index:
+                    delivery_checkpoint()
+                if _comp is None:
+                    _write(segment)
+                else:
+                    chunk = _comp.compress(segment)
+                    if chunk:
+                        _write(chunk)
+            if _comp is not None:
+                chunk = _comp.flush(zlib.Z_SYNC_FLUSH)
+                if chunk:
+                    _write(chunk)
+            _flush()
+
+        def _emit_streamed(frame: "_StreamedFrame") -> None:
+            _emit_segments(frame.segments())
 
         # Resolve oauth_usage cfg once per SSE connection so the per-tick
         # envelope build stays free of FS reads. A config edit during the
@@ -12984,6 +16271,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         q = self.hub.subscribe()
         try:
             while True:
+                _request_cpu_checkpoint()
                 try:
                     delivery = q.get(timeout=_SSE_KEEPALIVE_SECONDS)
                 except _queue.Empty:
@@ -13001,6 +16289,22 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 delivery = _drain_to_newest(q, delivery)
 
                 def _project(_key, _d=delivery, _v=visible):
+                    # #862 §1 F1.1: admission from the published bound, before
+                    # any envelope exists.
+                    streamed = _delivery_streams(_d)
+                    # #862 §1 F3.2 (Q2b): an admitted publication's frame is
+                    # its template filled from this delivery's pinned clocks
+                    # and the connection's settings.
+                    template = (None if streamed
+                                else _usable_template(_d, type(self)))
+                    if template is not None:
+                        return _SegmentedFrame(template.chunks(
+                            DeliveryContext(
+                                now_utc=_d.pinned_now_utc,
+                                monotonic_now=_d.pinned_monotonic,
+                                oauth_usage_cfg=cfg_oauth, visible=_v),
+                            prefix=b"event: update\ndata: ",
+                            suffix=b"\n\n"))
                     env = snapshot_to_envelope(
                         _d.snapshot,
                         now_utc=_d.pinned_now_utc,
@@ -13012,26 +16316,39 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                         # same connection-scoped predicate that drives
                         # transcriptsEnabled.
                         transcripts_visible=_v,
+                        **({"lazy_sources": True} if streamed else {}),
                     )
                     # Part of the CACHED variant, not a post-projection
                     # mutation: the payload is shared across every client
                     # holding this delivery, so mutating it here would apply
                     # to all of them.
                     env["transcriptsEnabled"] = _v
-                    payload = encode_dashboard_json_bytes(
-                        env, ensure_ascii=False,
-                    )
-                    return b"event: update\ndata: " + payload + b"\n\n"
+                    # #862 §5.11: an envelope over the delivery admission is
+                    # streamed per connection, never built whole or cached.
+                    if streamed:
+                        return _StreamedFrame(env)
+                    return _SegmentedFrame(_segmented_body(
+                        env, prefix=b"event: update\ndata: ",
+                        suffix=b"\n\n"))
 
-                if _delivery_is_shareable(delivery.snapshot):
-                    frame = delivery.encoded(variant, _project)
-                else:
-                    # #583 S3 §5: this snapshot's projection is NOT a function
-                    # of the snapshot plus the key — `snapshot_to_envelope`
-                    # reads configuration inline and runs the real doctor
-                    # gather per call — so it must not be cached and shared.
-                    frame = _project(variant)
-                _emit(frame)
+                # #862 §1 F3.2 (Q2a): the frame's CPU is a gated unit; its
+                # socket writes leave it (`_write`).
+                with DELIVERY_GATE.unit():
+                    if _delivery_is_shareable(delivery.snapshot):
+                        frame = delivery.encoded(variant, _project)
+                    else:
+                        # #583 S3 §5: this snapshot's projection is NOT a
+                        # function of the snapshot plus the key —
+                        # `snapshot_to_envelope` reads configuration inline
+                        # and runs the real doctor gather per call — so it
+                        # must not be cached and shared.
+                        frame = _project(variant)
+                    if isinstance(frame, _StreamedFrame):
+                        _emit_streamed(frame)
+                    elif isinstance(frame, _SegmentedFrame):
+                        _emit_segments(frame)
+                    else:
+                        _emit(frame)
         except (BrokenPipeError, ConnectionResetError,
                 ConnectionAbortedError, socket.timeout):
             # #279 S1 F3: a stalled send past the handler timeout raises
@@ -13491,11 +16808,17 @@ def _dashboard_initial_snapshot_once(
         # Route _tui_build_snapshot through the cctally module (its re-export)
         # so ``monkeypatch.setitem(ns, "_tui_build_snapshot", spy)`` in tests
         # propagates — identical to the pre-change call form.
-        snapshot = c._tui_build_snapshot(
-            now_utc=pinned_now, skip_sync=True,
-            display_tz_pref_override=display_tz_pref_override,
-            precompute_envelope=True, runtime_bind=getattr(args, "host", None),
-        )
+        # #862 §5.5 amendment 5a: this is the frozen dashboard's only build
+        # (no next tick), so an expired cut-handle pin falls back to the
+        # cache-only cold initialization instead of keeping an unavailable
+        # provider for a tick that never comes.
+        with tui._tui_single_build():
+            snapshot = c._tui_build_snapshot(
+                now_utc=pinned_now, skip_sync=True,
+                display_tz_pref_override=display_tz_pref_override,
+                precompute_envelope=True,
+                runtime_bind=getattr(args, "host", None),
+            )
         # Frozen mode has no background publisher, so this initial full build
         # is also its only retained snapshot. Submit it explicitly to the same
         # asynchronous owner verifier used by ordinary publisher ticks.
@@ -13852,19 +17175,39 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # owner resolves notifies; this process's owners act on it. Set before any
     # route can serve; unregistered at shutdown.
     global _SCHEMA_WAKE_RUN_DERIVATIONS, _OWNER_ATTENTION_NO_SYNC
-    _SCHEMA_WAKE_RUN_DERIVATIONS = not bool(args.no_sync)
+    global _SCHEMA_WAKE_DERIVATIONS_CHILD
+    # #1157 spec §3.2: no dashboard thread derives, in either mode; a
+    # sync-mode wake admits the derivations-only child instead.
+    _SCHEMA_WAKE_RUN_DERIVATIONS = False
+    _SCHEMA_WAKE_DERIVATIONS_CHILD = not bool(args.no_sync)
     _OWNER_ATTENTION_NO_SYNC = bool(args.no_sync)
     _OWNER_ATTENTION_EVENT.clear()
     unregister_owner_attention = _cctally_core.register_owner_attention(
         _dashboard_owner_attention)
     _CMD_DASHBOARD_CLEANUPS.append(unregister_owner_attention)
+    # #862 §1 F2.4(d): before any startup work can request a Codex
+    # maintenance child; a `--no-sync` dashboard syncs nothing and has no
+    # sync thread to release it.
+    maintenance_release = (None if args.no_sync
+                           else _StartupMaintenanceRelease())
+    if maintenance_release is not None:
+        _CMD_DASHBOARD_CLEANUPS.append(maintenance_release.close)
     # #769 S6 / #802: set the PROCESS-level derivation policy before the first
     # open, so the read-route fallback and the live-tail opener inherit it.
     # A startup-only flag would freeze nothing, because both of those reach the
     # same full opener from a request thread and would consume the marker.
-    _cctally_cache_module.set_conversation_derivations_suppressed(
-        bool(args.no_sync))
-    _dashboard_startup_schema_migration(run_derivations=not bool(args.no_sync))
+    #
+    # #1157 spec §3.2: suppressed in BOTH modes. In sync mode the derivations
+    # run only in an authorized bulk child (the conversation pass treats owed
+    # derivations as bulk; the schema writer admits a derivations-only child);
+    # the startup open follows the policy (``run_derivations=None``).
+    _prior_derivations_suppressed = (
+        _cctally_cache_module.conversation_derivations_suppressed())
+    _cctally_cache_module.set_conversation_derivations_suppressed(True)
+    _CMD_DASHBOARD_CLEANUPS.append(
+        lambda: _cctally_cache_module.set_conversation_derivations_suppressed(
+            _prior_derivations_suppressed))
+    _dashboard_startup_schema_migration(run_derivations=None)
     # #868: in EVERY mode, because `--no-sync` disables both sync threads and a
     # long-lived read-only dashboard is still left behind by an install.
     _start_install_watch(_install_boot)
@@ -13941,11 +17284,24 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         # doctor precompute so `safety.dashboard_bind` reflects the running
         # bind and the envelope reads the precomputed doctor block.
         runtime_bind=args.host,
+        # #789 spec 5.8: the lease state at each tick (holder or observer).
+        discovery_role=_discovery_current_role,
     )
     _run_sync_now = _make_run_sync_now(
         sync_lock=sync_lock, ref=ref, hub=hub, pinned_now=pinned_now,
         display_tz_pref_override=display_tz_pref_override,
+        discovery_role=_discovery_current_role,
     )
+    # #862 §1 F3.10 (Q12): the first ingesting tick, the sync thread's or a
+    # requested one's, publishes a cache-only build before it refreshes,
+    # once per process (one flag for both publishers). `--no-sync` already
+    # built its single full snapshot before the bind.
+    if not args.no_sync:
+        startup_publication = [True]
+        _run_sync_now_locked.startup_publication = startup_publication
+        periodic_locked = getattr(_run_sync_now, "_locked_owner", None)
+        if periodic_locked is not None:
+            periodic_locked.startup_publication = startup_publication
 
     # Wire the class-level handles for the handler.
     DashboardHTTPHandler.hub = hub
@@ -13978,7 +17334,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         frontier = getattr(periodic_owner, "_ingest_frontier", None)
         if frontier is None:
             frontier = getattr(_run_sync_now_locked, "_ingest_frontier", None)
-        return None if frontier is None else frontier.memory_stats()
+        return None if frontier is None else _frontier_memory_stats(frontier)
 
     # Static callback preserves the exact closure that owns the frontier. A
     # plain function assigned to the handler class is a descriptor and may be
@@ -13997,17 +17353,26 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     class _DashboardSyncThread(_c_for_subclass._TuiSyncThread):
         def _run(self) -> None:
             # #787 / #861 spec 5.1: an owner thread establishes `process`.
-            with _cctally_core.establish_authority("process"):
-                self._run_owner()
+            try:
+                with _cctally_core.establish_authority("process"):
+                    self._run_owner()
+            finally:
+                # #862 §1 F2.4(d): this owner's exit, not the exit cleanup,
+                # opens launch admission (`_StartupMaintenanceRelease`).
+                if maintenance_release is not None:
+                    maintenance_release.owner_exited()
 
         def _run_owner(self) -> None:
-            run_iteration = _make_dashboard_run_iteration(
+            build_iteration = _make_dashboard_run_iteration(
                 sync_lock=sync_lock,
                 run_sync_now=_run_sync_now,
                 run_sync_now_locked=_run_sync_now_locked,
                 skip_sync=self._skip_sync,
                 monotonic=_time.monotonic,
             )
+
+            run_iteration = _startup_maintenance_iteration(
+                build_iteration, maintenance_release)
 
             # Work-proportional cooldown (F10): sleep to t0 + max(interval, work)
             # so a slow rebuild cannot peg a full core. #583 S2 adds the
@@ -14022,7 +17387,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
                 monotonic=_time.monotonic,
                 sleep=_time.sleep,
                 attention=_OWNER_ATTENTION_EVENT,
+                between_ticks=_make_read_model_catch_up_step(
+                    sync_lock=sync_lock),
+                conversation_duty=_lib_tick_stats.conversation_duty,
                 **_make_sync_loop_collaborators(ref=ref, hub=hub),
+                **_make_sync_loop_schedule(ref=ref),
             )
 
     # #901 §5.6: this process's write-telemetry identity, registered before
@@ -14037,6 +17406,26 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # conversation loop (which releases it) will run.
     if not args.no_sync:
         _lib_write_io.hold_admission()
+        # #862 Task B: arm the owner threads' CPU pacer before they start.
+        _lib_cpu_pacer.install(_pacer_safe_region)
+        # #1156 spec §5.7: the periodic publisher below retries a failed
+        # panel read by itself, so the envelope may tell the Projects panel to
+        # wait for it. Set before the thread starts and before the bind, so no
+        # periodic or requested publication precedes it; never in `--no-sync`,
+        # where nothing retries. Reset at exit for in-process callers.
+        _envelope_module = sys.modules["_cctally_dashboard_envelope"]
+        _envelope_module.set_panel_retry_scheduled(True)
+        _CMD_DASHBOARD_CLEANUPS.append(
+            lambda: _envelope_module.set_panel_retry_scheduled(False))
+    # #1157 §3.5: this process's high-memory children go through one FIFO
+    # admission point from here on, and its bulk coordinator (inert until an
+    # operation is routed through it) is the one the shutdown fences reach.
+    _install_bulk_coordinator()
+    # #1157 spec §3.8 rule 6: a Codex conversation pass in this process
+    # leaves the forced retention visit to a bulk child.
+    _cctally_core.set_dashboard_process(True)
+    _CMD_DASHBOARD_CLEANUPS.append(
+        lambda: _cctally_core.set_dashboard_process(False))
     sync_thread = (
         None if args.no_sync
         else _DashboardSyncThread(
@@ -14044,7 +17433,14 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         )
     )
     if sync_thread is not None:
-        sync_thread.start()
+        if maintenance_release is not None:
+            maintenance_release.owner_starting()
+        try:
+            sync_thread.start()
+        except BaseException:
+            if maintenance_release is not None:
+                maintenance_release.owner_exited()
+            raise
 
     # The loop, the pass and this thread's construction are module-level (see
     # `_conversation_sync_loop`): the extraction is what lets the duty bound be
@@ -14081,6 +17477,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         update_check_stop, hub=hub, snapshot_ref=ref, runtime_bind=args.host,
         # #932 §4.2: serialize its republish with every snapshot publisher.
         sync_lock=sync_lock,
+        # #789 fix round 1: the sync loop's read-scope owner, whose memoized
+        # Codex listing the republish's Doctor census reads (read-only).
+        codex_owner=lambda: getattr(
+            getattr(_run_sync_now, "_locked_owner", None),
+            "_codex_read_scope_owner", None),
     )
     update_check_thread.start()
 
@@ -14203,11 +17604,24 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # C-level signal trampoline writes to the pipe before (and independent
     # of) any Python-level handler running, so the wakeup can't be lost to
     # the Event.wait() entry race (#154). timeout=None → block forever.
+    # #789 spec 5.8: the discovery producer runs beside the sync threads,
+    # never under --no-sync (no producer, no stream). Started once the
+    # server is bound and serving, inside the region whose `finally` stops
+    # it, so a dashboard that fails to bind holds no lease and leaks no
+    # stream; bind-before-build and the first snapshot are unchanged.
+    discovery_stop = threading.Event()
+    discovery_thread = _make_discovery_producer_thread(
+        stop=discovery_stop, no_sync=args.no_sync)
     try:
+        if discovery_thread is not None:
+            discovery_thread.start()
         _dashboard_wait_for_signal((_signal.SIGINT, _signal.SIGTERM))
     finally:
         # First, so a shutdown can never be followed by an automatic restart.
         _stop_install_watch()
+        # #1157 §3.3: end every bulk child (and its process group) and admit
+        # no new high-memory child before the owner threads are torn down.
+        _bulk_shutdown_fence()
         if write_descriptor_written:
             try:
                 _lib_write_io.remove_instance_descriptor(
@@ -14226,6 +17640,15 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         conversation_sync_stop.set()
         if conversation_sync_thread is not None:
             conversation_sync_thread.join(timeout=2)
+        discovery_stop.set()
+        if _DISCOVERY_PRODUCER is not None:
+            _DISCOVERY_PRODUCER.wake()      # end its wait now (fix8)
+        if discovery_thread is not None:
+            # The producer's release flushes, drains and publishes within
+            # `RELEASE_BUDGET_S`; the join outlasts it (#789 CR14). A release
+            # cut off anyway never publishes past an undrained event.
+            import _lib_discovery_producer as _dp_shutdown
+            discovery_thread.join(timeout=_dp_shutdown.RELEASE_BUDGET_S + 2)
         unregister_owner_attention()
         obligation_stop.set()
         _OWNER_ATTENTION_EVENT.set()

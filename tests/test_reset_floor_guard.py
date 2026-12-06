@@ -105,7 +105,8 @@ ALLOWLIST: dict[tuple[str, str], tuple[str, str]] = {
                 "REPLACED (#750 S4 §2.1). The executable selection is "
                 "Python-side and latest-wins inside one billing cycle; its "
                 "lower bound comes from `segment_capture_bounds`, which "
-                "calls `_reset_aware_floor` per segment and is pinned in "
+                "(through `_segment_capture_bounds`) calls "
+                "`_reset_aware_floor` per segment; both are pinned in "
                 "MUST_CALL_FLOOR."),
 }
 
@@ -121,6 +122,9 @@ ALLOWLIST: dict[tuple[str, str], tuple[str, str]] = {
 #: here rather than silently unbounding a cycle.
 SEGMENT_REDUCER_NAMES = frozenset({"latest_usage_by_segment"})
 SEGMENT_BOUNDS_NAMES = frozenset({"segment_capture_bounds"})
+#: #862 T13: the bounds helper memoizes by its stats inputs, so its uncached
+#: computation moved one frame down; both frames are pinned.
+SEGMENT_BOUNDS_PASS_NAMES = frozenset({"_segment_capture_bounds"})
 #: #825/#832 fix round K14b (spec revision 6, section 4.7): the fold resolves its
 #: weekly floor through the shared post-floor helper that the statusline
 #: projection also uses, so the chain gained one frame. Both are pinned.
@@ -140,7 +144,9 @@ MUST_CALL_FLOOR: list[tuple[str, str, frozenset]] = [
     # The site therefore consults the reducer, and the reducer's bounds
     # helper is the row below that consults `_reset_aware_floor` itself.
     ("_cctally_project.py", "_load_week_snapshots", SEGMENT_REDUCER_NAMES),
-    ("_cctally_core.py", "segment_capture_bounds", FLOOR_NAMES),
+    ("_cctally_core.py", "segment_capture_bounds",
+     SEGMENT_BOUNDS_PASS_NAMES),
+    ("_cctally_core.py", "_segment_capture_bounds", FLOOR_NAMES),
     ("_cctally_core.py", "latest_usage_by_segment", SEGMENT_BOUNDS_NAMES),
     ("_cctally_core.py", "_floored_week_max", FLOOR_NAMES),
     ("_cctally_forecast.py", "_select_dollars_per_percent",

@@ -906,7 +906,7 @@ def test_scoped_codex_cli_export_refuses_ambiguous_path(
 
     args = SimpleNamespace(
         transcript_action="export", session_id=key, scope="all", raw=False,
-        output=None, speed=None, account=ACCOUNT_B,
+        transcript_output=None, speed=None, account=ACCOUNT_B,
     )
     assert ns["cmd_transcript"](args) == 3
     captured = capsysbinary.readouterr()

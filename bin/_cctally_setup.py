@@ -2903,9 +2903,13 @@ def _setup_install(args: argparse.Namespace) -> int:
                     stats, cache_conn = (
                         cache_mod._run_cache_operation_with_recovery(
                             cache_conn,
-                            lambda active_conn: c.sync_cache(
-                                active_conn, progress=progress.sync_callback
-                            ),
+                            lambda active_conn: cache_mod.discovery_sync(
+                                active_conn, "claude", "accounting",
+                                role="explicit",
+                                sync_fn=lambda conn, **kw: c.sync_cache(
+                                    conn, **kw),
+                                progress=progress.sync_callback,
+                            ).stats,
                             origin="setup.bootstrap.claude_sync",
                         )
                     )

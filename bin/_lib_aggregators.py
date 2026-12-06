@@ -92,6 +92,12 @@ stable_sum = _lib_fmt.stable_sum
 # import from _cctally_core. `CODEX_SESSIONS_DIR` (path constant) and
 # `_decode_escaped_cwd` (out-of-scope) stay on the _cctally() accessor.
 from _cctally_core import parse_iso_datetime
+# #862 spec §5.3a: inside a dashboard/TUI build every per-bucket, per-model
+# and per-session money node below is an exact sum rounded once
+# (``_lib_exact_sum.exact_money``); every other caller keeps the left fold.
+from _lib_exact_sum import money_add as _money_add
+from _lib_exact_sum import money_value as _money_value
+from _lib_exact_sum import money_zero as _money_zero
 
 
 @dataclass
@@ -122,7 +128,7 @@ def _new_bucket_acc() -> dict[str, Any]:
     """
     return {
         "input": 0, "output": 0, "cache_create": 0, "cache_read": 0,
-        "cost": 0.0, "models": {}, "models_order": [],
+        "cost": _money_zero(), "models": {}, "models_order": [],
     }
 
 
@@ -152,15 +158,15 @@ def _fold_entry(acc: dict[str, Any], entry: UsageEntry, mode: str = "auto") -> N
     acc["output"] += out
     acc["cache_create"] += cc
     acc["cache_read"] += cr
-    acc["cost"] += cost
+    acc["cost"] = _money_add(acc["cost"], cost)
     model_bucket = acc["models"].setdefault(display_model, {
-        "input": 0, "output": 0, "cache_create": 0, "cache_read": 0, "cost": 0.0,
+        "input": 0, "output": 0, "cache_create": 0, "cache_read": 0, "cost": _money_zero(),
     })
     model_bucket["input"] += inp
     model_bucket["output"] += out
     model_bucket["cache_create"] += cc
     model_bucket["cache_read"] += cr
-    model_bucket["cost"] += cost
+    model_bucket["cost"] = _money_add(model_bucket["cost"], cost)
     if display_model not in acc["models_order"]:
         acc["models_order"].append(display_model)
 
@@ -179,7 +185,7 @@ def _finalize_bucket(bucket_key: str, acc: dict[str, Any]) -> BucketUsage:
             "outputTokens": mb["output"],
             "cacheCreationTokens": mb["cache_create"],
             "cacheReadTokens": mb["cache_read"],
-            "cost": mb["cost"],
+            "cost": _money_value(mb["cost"]),
         }
         for model, mb in acc["models"].items()
     ]
@@ -194,7 +200,7 @@ def _finalize_bucket(bucket_key: str, acc: dict[str, Any]) -> BucketUsage:
         cache_creation_tokens=acc["cache_create"],
         cache_read_tokens=acc["cache_read"],
         total_tokens=total_tokens,
-        cost_usd=acc["cost"],
+        cost_usd=_money_value(acc["cost"]),
         models=list(acc["models_order"]),
         model_breakdowns=model_breakdowns,
     )
@@ -481,7 +487,7 @@ def _aggregate_codex_buckets(
         key = key_fn(entry)
         bucket = by_bucket.setdefault(key, {
             "input": 0, "cached_input": 0, "output": 0,
-            "reasoning": 0, "total": 0, "cost": 0.0, "models": {},
+            "reasoning": 0, "total": 0, "cost": _money_zero(), "models": {},
         })
         order = models_order.setdefault(key, [])
 
@@ -502,17 +508,17 @@ def _aggregate_codex_buckets(
         bucket["output"] += entry.output_tokens
         bucket["reasoning"] += entry.reasoning_output_tokens
         bucket["total"] += entry.total_tokens
-        bucket["cost"] += cost
+        bucket["cost"] = _money_add(bucket["cost"], cost)
 
         mb = bucket["models"].setdefault(entry.model, {
             "input": 0, "cached_input": 0, "output": 0,
-            "reasoning": 0, "cost": 0.0,
+            "reasoning": 0, "cost": _money_zero(),
         })
         mb["input"] += entry.input_tokens
         mb["cached_input"] += entry.cached_input_tokens
         mb["output"] += entry.output_tokens
         mb["reasoning"] += entry.reasoning_output_tokens
-        mb["cost"] += cost
+        mb["cost"] = _money_add(mb["cost"], cost)
 
         if entry.model not in order:
             order.append(entry.model)
@@ -528,7 +534,7 @@ def _aggregate_codex_buckets(
                 "outputTokens": mb["output"],
                 "reasoningOutputTokens": mb["reasoning"],
                 "totalTokens": mb["input"] + mb["output"],
-                "cost": mb["cost"],
+                "cost": _money_value(mb["cost"]),
                 "isFallback": _is_codex_fallback(model),
             }
             for model, mb in b["models"].items()
@@ -541,7 +547,7 @@ def _aggregate_codex_buckets(
             output_tokens=b["output"],
             reasoning_output_tokens=b["reasoning"],
             total_tokens=b["input"] + b["output"],
-            cost_usd=b["cost"],
+            cost_usd=_money_value(b["cost"]),
             models=models_order[key],
             model_breakdowns=model_breakdowns,
         ))
@@ -768,7 +774,7 @@ def _aggregate_codex_sessions_keyed(
             "directory": identity.directory,
             "codex_root": identity.codex_root,
             "input": 0, "cached_input": 0, "output": 0, "reasoning": 0,
-            "cost": 0.0, "models": {}, "models_order": [],
+            "cost": _money_zero(), "models": {}, "models_order": [],
             "last": entry.timestamp,
         })
         cost = (
@@ -782,16 +788,16 @@ def _aggregate_codex_sessions_keyed(
         sess["cached_input"] += entry.cached_input_tokens
         sess["output"] += entry.output_tokens
         sess["reasoning"] += entry.reasoning_output_tokens
-        sess["cost"] += cost
+        sess["cost"] = _money_add(sess["cost"], cost)
 
         mb = sess["models"].setdefault(entry.model, {
-            "input": 0, "cached_input": 0, "output": 0, "reasoning": 0, "cost": 0.0,
+            "input": 0, "cached_input": 0, "output": 0, "reasoning": 0, "cost": _money_zero(),
         })
         mb["input"] += entry.input_tokens
         mb["cached_input"] += entry.cached_input_tokens
         mb["output"] += entry.output_tokens
         mb["reasoning"] += entry.reasoning_output_tokens
-        mb["cost"] += cost
+        mb["cost"] = _money_add(mb["cost"], cost)
 
         if entry.model not in sess["models_order"]:
             sess["models_order"].append(entry.model)
@@ -808,7 +814,7 @@ def _aggregate_codex_sessions_keyed(
                 "outputTokens": mb["output"],
                 "reasoningOutputTokens": mb["reasoning"],
                 "totalTokens": mb["input"] + mb["output"],
-                "cost": mb["cost"],
+                "cost": _money_value(mb["cost"]),
                 "isFallback": _is_codex_fallback(model),
             }
             for model, mb in s["models"].items()
@@ -830,7 +836,7 @@ def _aggregate_codex_sessions_keyed(
             # session roll-up reaches via input+output+cache (issue #104).
             # Adding cache here would double-count. Matches upstream.
             total_tokens=s["input"] + s["output"],
-            cost_usd=s["cost"],
+            cost_usd=_money_value(s["cost"]),
             models=list(s["models_order"]),
             model_breakdowns=model_breakdowns,
             last_activity=s["last"],
@@ -866,7 +872,7 @@ def _aggregate_codex_sessions(entries: list[CodexEntry], speed: str = "standard"
 
 
 def _aggregate_claude_sessions(
-    entries: list["_JoinedClaudeEntry"],
+    entries: Iterable["_JoinedClaudeEntry"],
     mode: str = "auto",
 ) -> list[ClaudeSessionUsage]:
     """Group entries by session_id, collapsing resumed-across-files sessions.
@@ -874,6 +880,10 @@ def _aggregate_claude_sessions(
     Entries with session_id=None fall back to filename UUID (derived from
     source_path). Cost is computed fresh from CLAUDE_MODEL_PRICING.
     Returns descending-by-last_activity; caller reverses for --order asc.
+
+    ``entries`` may be a one-pass stream (#1157 §3.1): it is visited once,
+    and encounter order decides the first model and the project chosen on a
+    timestamp tie, so the caller supplies the ``(timestamp_utc, id)`` order.
     """
     _decode_escaped_cwd = _cctally()._decode_escaped_cwd
     by_session: dict[str, dict[str, Any]] = {}
@@ -901,7 +911,7 @@ def _aggregate_claude_sessions(
             "first": entry.timestamp,
             "last": entry.timestamp,
             "input": 0, "cache_create": 0, "cache_read": 0, "output": 0,
-            "cost": 0.0,
+            "cost": _money_zero(),
             "models_order": [],
             "models": {},
             "latest_source_path": entry.source_path,
@@ -934,20 +944,20 @@ def _aggregate_claude_sessions(
         sess["cache_create"] += entry.cache_creation_tokens
         sess["cache_read"] += entry.cache_read_tokens
         sess["output"] += entry.output_tokens
-        sess["cost"] += cost
+        sess["cost"] = _money_add(sess["cost"], cost)
 
         if entry.model not in sess["models"]:
             sess["models_order"].append(entry.model)
         mb = sess["models"].setdefault(entry.model, {
             "model": entry.model,
             "input": 0, "cache_create": 0, "cache_read": 0, "output": 0,
-            "cost": 0.0,
+            "cost": _money_zero(),
         })
         mb["input"] += entry.input_tokens
         mb["cache_create"] += entry.cache_creation_tokens
         mb["cache_read"] += entry.cache_read_tokens
         mb["output"] += entry.output_tokens
-        mb["cost"] += cost
+        mb["cost"] = _money_add(mb["cost"], cost)
 
     if warn_count:
         print(
@@ -959,6 +969,8 @@ def _aggregate_claude_sessions(
     # Materialize and sort.
     results: list[ClaudeSessionUsage] = []
     for sess in by_session.values():
+        for mb in sess["models"].values():
+            mb["cost"] = _money_value(mb["cost"])
         breakdowns = sorted(
             [sess["models"][m] for m in sess["models_order"]],
             key=lambda mb: -mb["cost"],
@@ -985,7 +997,7 @@ def _aggregate_claude_sessions(
             cache_read_tokens=sess["cache_read"],
             output_tokens=sess["output"],
             total_tokens=total_tokens,
-            cost_usd=sess["cost"],
+            cost_usd=_money_value(sess["cost"]),
             models=sess["models_order"],
             model_breakdowns=breakdowns,
         ))

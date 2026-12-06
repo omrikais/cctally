@@ -356,6 +356,53 @@ def test_invalid_share_flags_exit_before_every_provider_or_destination_io(
     assert captured.err.startswith("cctally: ") and "usage:" not in captured.err, captured.err
 
 
+def test_no_parser_binds_a_share_destination_without_format():
+    """No runnable command binds a share destination without ``--format``.
+
+    ``main`` runs ``_share_validate_args`` for every subcommand, and it refuses
+    a truthy ``output``/``copy``/``open_after_write`` whenever ``format`` is
+    unset. Detects (#1178): a command whose own destination flag lands on one
+    of those namespace attributes and is refused by the share validator before
+    the command runs (as ``transcript export -o`` was). Destinations decide,
+    not option strings, so ``db backup --output`` (``backup_output``) is fine;
+    flags declared on an ancestor parser count for its runnable leaves.
+    """
+    share_dests = {"output", "copy", "open_after_write"}
+    visited = []
+    offenders = []
+    share_leaves = []
+
+    def walk(parser, path, dests, has_format):
+        dests = dests | {a.dest for a in parser._actions}
+        has_format = has_format or any(
+            "--format" in a.option_strings and a.dest == "format"
+            for a in parser._actions
+        )
+        subactions = [
+            a for a in parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        ]
+        if not subactions:
+            visited.append(path)
+            if has_format:
+                share_leaves.append(path)
+            offending = dests & share_dests
+            if offending and not has_format:
+                offenders.append((" ".join(path), sorted(offending)))
+            return
+        for sub in subactions:
+            for name, child in sub.choices.items():
+                walk(child, path + (name,), dests, has_format)
+
+    walk(_parser(), (), set(), False)
+
+    assert offenders == [], (
+        f"commands bind a share destination without --format: {offenders}"
+    )
+    assert ("transcript", "export") in visited
+    assert share_leaves, "the walk found no share-capable leaf"
+
+
 @pytest.mark.parametrize(
     ("argv", "expected_source"),
     [

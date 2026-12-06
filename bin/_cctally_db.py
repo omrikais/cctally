@@ -3013,6 +3013,42 @@ _BANNER_SUPPRESSED_COMMANDS = frozenset({
 
 # === Region 6: _print_migration_error_banner_if_needed (was bin/cctally:11719-11760) ===
 
+def _migration_banner_reserves_stdout(args: argparse.Namespace) -> bool:
+    """True when this command's stdout is an artifact or a scripted value.
+
+    The migration-error banner then goes to stderr (as it does for JSON) so
+    it never lands inside a documented exact or one-line stdout (#1178):
+
+      - any share ``--format`` run: the rendered md/html/svg artifact
+        (``docs/commands/share.md``; md defaults to stdout, ``--output -``
+        too);
+      - ``transcript export``: "Emission is byte-exact", and with ``-o``
+        "nothing else is printed on stdout" (``docs/commands/transcript.md``);
+      - keyed ``config get``: "Pass a key to print just that one"
+        (``docs/commands/config.md``);
+      - ``range-cost --total-only``: "a single bare number suitable for
+        ``$(...)`` capture" (``docs/commands/range-cost.md``);
+      - ``alerts test``: "The first stdout line reports the resolved
+        notifier" (``docs/commands/alerts.md``).
+
+    Human report output, unkeyed ``config get``, ``statusline`` (its stdout
+    is the only place a Claude Code status-bar user sees a pending migration
+    failure) and every other command keep the banner on stdout.
+    """
+    cmd = getattr(args, "command", None)
+    if getattr(args, "format", None) is not None:
+        return True
+    if cmd == "transcript" and getattr(args, "transcript_action", None) == "export":
+        return True
+    if cmd == "config" and getattr(args, "action", None) == "get" and getattr(args, "key", None):
+        return True
+    if getattr(args, "total_only", False):
+        return True
+    if cmd == "alerts" and getattr(args, "alerts_command", None) == "test":
+        return True
+    return False
+
+
 def _print_migration_error_banner_if_needed(args) -> None:
     """Print a one-line warning banner if the migration error log has
     entries.
@@ -3029,6 +3065,10 @@ def _print_migration_error_banner_if_needed(args) -> None:
       - --json mode (any command exposing it, including diff's
         dest="emit_json") -> banner goes to STDERR instead of stdout to
         keep stdout JSON parsable.
+      - Artifact or scripted-value stdout (``_migration_banner_reserves_stdout``:
+        share ``--format``, ``transcript export``, keyed ``config get``,
+        ``range-cost --total-only``, ``alerts test``) ->
+        banner goes to STDERR (#1178).
     """
     c = _cctally()
     cmd = getattr(args, "command", None)
@@ -3054,9 +3094,10 @@ def _print_migration_error_banner_if_needed(args) -> None:
     if banner_msg is None:
         return
 
-    # JSON mode: banner goes to STDERR to keep stdout JSON parseable.
-    json_mode = c._args_emit_json(args)
-    print(banner_msg, file=sys.stderr if json_mode else sys.stdout)
+    # JSON mode: banner goes to STDERR to keep stdout JSON parseable. The
+    # same holds for an artifact or scripted-value stdout (#1178).
+    to_stderr = c._args_emit_json(args) or _migration_banner_reserves_stdout(args)
+    print(banner_msg, file=sys.stderr if to_stderr else sys.stdout)
 
 
 
@@ -5429,6 +5470,1233 @@ def _apply_codex_reset_anchor_evidence(conn: sqlite3.Connection) -> None:
         conn.execute("RELEASE codex_reset_anchor_evidence_apply")
 
 
+# === #862 §5.1-§5.2: migration 054 accounting read models ===
+#
+# DDL only (spec §5.13): the transactional multi-consumer change feed, its
+# readiness state, the leased consumers and generations, every projection
+# table (each carrying ``v_from``/``v_to`` version columns), and the triggers
+# that feed them. Nothing here scans or seeds: the 054 owner phase arms the
+# feed (``accounting_feed_armed``) in its own transaction once
+# ``user_version >= 54`` is committed, sets each provider's readiness, mints
+# epochs and seeds counts. Until then every trigger is inert.
+#
+# Arming (spec §5.1). Feed, scope and count triggers fire only when (a) the
+# marker row ``054_accounting_read_models`` is in ``schema_migrations``, (b)
+# the ``cache_meta`` row ``accounting_feed_armed`` exists, and (d) the
+# transaction-local suppression row ``accounting_feed_suppress`` is absent;
+# feed statements of the two entry tables additionally require (c) their
+# provider's ``accounting_provider_state.state = 'ready'``. Readiness triggers
+# on ``cache_meta`` require only (a) and (b), so a bulk operation's
+# suppression never hides its own readiness transition. Every condition is an
+# indexed read of a built-in table, so an older binary's writes keep the
+# triggers working, and a downgrade (which trims the marker) disarms them.
+#
+# Every trigger-body statement is a DELETE, a constraint-free INSERT (the
+# feed's only key is its AUTOINCREMENT ``seq``; the probe scratch table has
+# none) or an UPDATE that changes no key column, because an outer
+# ``OR IGNORE``/``OR REPLACE`` propagates into trigger bodies. Every body
+# statement reads base tables through an index only (the static plan test in
+# ``tests/test_cache_migration_054_accounting_read_models.py``). The one
+# exception to "constraint-free" is the DELETE-then-INSERT repair of
+# ``codex_cursor_facts``, whose INSERT cannot conflict after its DELETE.
+#
+# The triggers reference ``schema_migrations``. A trigger whose program names
+# a missing table makes every write to its table fail at prepare time, and a
+# fresh store runs ``_apply_cache_schema`` BEFORE the dispatcher creates
+# ``schema_migrations``, so the triggers are created only once that table
+# exists: by the schema apply of an existing store, by the 054 handler, and by
+# ``_run_pending_cache_migrations_under_writer_lock`` after every dispatch
+# (which is how a fresh install, stamped without running 054, gets them).
+
+ACCOUNTING_READ_MODELS_MIGRATION = "054_accounting_read_models"
+ACCOUNTING_FEED_ARMED_KEY = "accounting_feed_armed"
+ACCOUNTING_FEED_SUPPRESS_KEY = "accounting_feed_suppress"
+ACCOUNTING_WRITER_MARKER_KEY = "accounting_writer_054"
+ACCOUNTING_CODEX_CLEAR_KEY = "codex_accounting_bulk_clear"
+ACCOUNTING_CODEX_COMPLETION_KEY = "dashboard_codex_full_walk_complete"
+ACCOUNTING_CLAUDE_VERDICT_KEYS = (
+    "claude_ingest_walk_complete", "claude_ingest_walk_orphan_residual")
+#: The feed and the probe carry one positional, untyped column pair per
+#: operand (``o<i>``/``n<i>`` and ``c<i>``): untyped columns keep each value's
+#: own storage class, so a REAL cost, an INTEGER count and every NULL survive
+#: bit-exactly. ``ACCOUNTING_FED_TABLES[...].operands`` names the slots.
+ACCOUNTING_FEED_OPERAND_SLOTS = 16
+ACCOUNTING_FEED_FORMAT = 1
+#: ``accounting_provider_state.rebuild_origin`` values. ``fence`` marks a
+#: rebuild the conservative Claude fence started (an older writer's verdict
+#: deletion), which only the older-writer completion trigger may end.
+ACCOUNTING_REBUILD_ORIGINS = ("owner", "writer", "clear", "fence")
+
+
+class AccountingFedTable(NamedTuple):
+    """One base table the 054 triggers feed (spec §5.1).
+
+    ``kind`` is ``entry`` (row events ``insert``/``update``/``delete``, gated
+    on provider readiness, counted in ``retraction_seq``) or ``scope``
+    (``op='scope'`` rows with old/new identity, value-change guarded).
+    ``operands`` names the feed slots in order; ``unique_keys`` are the
+    table's unique keys besides the rowid, each probed for SQLite's implicit
+    REPLACE deletion; ``id_key`` says the rowid is an explicit INTEGER
+    PRIMARY KEY ``id`` a statement may bind. ``count_key`` names its
+    ``read_model_counts`` row; ``image_filter`` restricts the table to one
+    provider's rows (``{img}`` is ``NEW``/``OLD``/a probe-free alias).
+    """
+
+    table: str
+    provider: str
+    kind: str
+    stem: str
+    operands: "tuple[str, ...]"
+    unique_keys: "tuple[tuple[str, ...], ...]"
+    id_key: bool
+    count_key: "str | None"
+    image_filter: "str | None"
+
+
+ACCOUNTING_FED_TABLES: "tuple[AccountingFedTable, ...]" = (
+    AccountingFedTable(
+        "session_entries", "claude", "entry", "claude_entries",
+        ("source_path", "line_offset", "timestamp_utc", "msg_id", "req_id",
+         "model", "account_key", "input_tokens", "output_tokens",
+         "cache_read_tokens", "cache_create_tokens", "cache_create_5m_tokens",
+         "cache_create_1h_tokens", "speed", "cost_usd_raw"),
+        (("source_path", "line_offset"), ("msg_id", "req_id")),
+        True, "session_entries", None),
+    AccountingFedTable(
+        "codex_session_entries", "codex", "entry", "codex_entries",
+        ("source_root_key", "source_path", "line_offset", "conversation_key",
+         "session_id", "account_key", "timestamp_utc", "model",
+         "input_tokens", "cached_input_tokens", "output_tokens",
+         "reasoning_output_tokens", "total_tokens"),
+        (("source_path", "line_offset"),),
+        True, "codex_session_entries", None),
+    AccountingFedTable(
+        "session_files", "claude", "scope", "claude_files",
+        ("path", "session_id", "project_path", "account_key"),
+        (("path",),), False, "session_files", None),
+    AccountingFedTable(
+        "codex_session_files", "codex", "scope", "codex_files",
+        ("path", "source_root_key", "last_session_id",
+         "last_native_thread_id", "last_root_thread_id",
+         "last_parent_thread_id", "last_conversation_key", "account_key",
+         "device_id", "inode", "container_kind", "container_path"),
+        (("path",),), False, "codex_session_files", None),
+    AccountingFedTable(
+        "codex_conversation_threads", "codex", "scope", "codex_threads",
+        ("conversation_key", "source_root_key", "native_thread_id",
+         "root_thread_id", "parent_thread_id", "source_path", "cwd",
+         "git_json"),
+        (("conversation_key",),
+         ("source_root_key", "root_thread_id", "native_thread_id")),
+        False, None, None),
+    AccountingFedTable(
+        "codex_source_roots", "codex", "scope", "codex_roots",
+        ("source_root_key", "canonical_root_path"),
+        (("source_root_key",), ("canonical_root_path",)),
+        False, "codex_source_roots", None),
+    AccountingFedTable(
+        "codex_file_incarnations", "codex", "scope", "codex_incarnations",
+        ("file_identity", "incarnation"),
+        (("file_identity",),), False, None, None),
+    AccountingFedTable(
+        "codex_file_accounts", "codex", "scope", "codex_file_accounts",
+        ("file_identity", "incarnation", "from_offset", "root_scope",
+         "account_key"),
+        (("file_identity", "incarnation", "from_offset"),),
+        False, None, None),
+    AccountingFedTable(
+        "codex_window_attributions", "codex", "scope", "codex_window_attr",
+        ("op_id", "account_key", "source_root_key", "logical_limit_key",
+         "observed_slot", "window_minutes", "raw_resets_at_utc",
+         "canonical_resets_at_utc", "retracted_by_op_id"),
+        (("op_id",),), False, None, None),
+    AccountingFedTable(
+        "quota_window_snapshots", "codex", "scope", "codex_quota",
+        ("source", "source_root_key", "source_path", "line_offset",
+         "captured_at_utc", "observed_slot", "logical_limit_key", "limit_id",
+         "window_minutes", "used_percent", "resets_at_utc",
+         "canonical_resets_at_utc", "account_key", "observed_model"),
+        (("source", "source_path", "line_offset", "logical_limit_key"),),
+        True, "quota_window_snapshots:codex", "{img}.source = 'codex'"),
+)
+
+_RM_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+_RM_TOKEN = "lower(hex(randomblob(16)))"
+_RM_ARMED = (
+    "EXISTS (SELECT 1 FROM schema_migrations"
+    f" WHERE name = '{ACCOUNTING_READ_MODELS_MIGRATION}')"
+    " AND EXISTS (SELECT 1 FROM cache_meta"
+    f" WHERE key = '{ACCOUNTING_FEED_ARMED_KEY}')")
+_RM_UNSUPPRESSED = (
+    "NOT EXISTS (SELECT 1 FROM cache_meta"
+    f" WHERE key = '{ACCOUNTING_FEED_SUPPRESS_KEY}')")
+_RM_NO_WRITER_MARKER = (
+    "NOT EXISTS (SELECT 1 FROM cache_meta"
+    f" WHERE key = '{ACCOUNTING_WRITER_MARKER_KEY}')")
+
+
+def _rm_ready(provider: str) -> str:
+    return ("(SELECT state FROM accounting_provider_state"
+            f" WHERE provider = '{provider}') = 'ready'")
+
+
+def _rm_slots(prefix: str, count: int) -> str:
+    return ", ".join(f"{prefix}{i}" for i in range(count))
+
+
+def _rm_image(image: str, columns: "tuple[str, ...]") -> str:
+    return ", ".join(f"{image}.{column}" for column in columns)
+
+
+_ACCOUNTING_FEED_COLUMNS_DDL = ", ".join(
+    f"o{i}, n{i}" for i in range(ACCOUNTING_FEED_OPERAND_SLOTS))
+_ACCOUNTING_PROBE_COLUMNS_DDL = ", ".join(
+    f"c{i}" for i in range(ACCOUNTING_FEED_OPERAND_SLOTS))
+
+#: Contribution measures, shared by every table that carries a group's
+#: measures (``_lib_read_models.Measures``): entry count, first/last
+#: ``(ts_us, id)`` witnesses, integer token lanes (a lane reaching ``2**62``
+#: is stored as a BLOB-encoded integer for that row), raw-cost and fallback
+#: counts, and the exact money lanes as one ``encode_lanes`` BLOB.
+_RM_MEASURE_COLUMNS = (
+    " n INTEGER NOT NULL,"
+    " first_ts INTEGER NOT NULL, first_id INTEGER NOT NULL,"
+    " last_ts INTEGER NOT NULL, last_id INTEGER NOT NULL,"
+    " input_tokens INTEGER NOT NULL DEFAULT 0,"
+    " output_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cache_read_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cache_create_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cache_create_5m_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cached_input_tokens INTEGER NOT NULL DEFAULT 0,"
+    " reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,"
+    " reported_total_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cached_clamped_tokens INTEGER NOT NULL DEFAULT 0,"
+    " uncached_tokens INTEGER NOT NULL DEFAULT 0,"
+    " raw_cost_count INTEGER NOT NULL DEFAULT 0,"
+    " fallback_priced INTEGER NOT NULL DEFAULT 0,"
+    " money BLOB NOT NULL,")
+_RM_VERSION_COLUMNS = " v_from INTEGER NOT NULL, v_to INTEGER,"
+
+#: Tables and indexes, in creation order (drops run in reverse).
+_ACCOUNTING_READ_MODEL_TABLE_DDL: "tuple[str, ...]" = (
+    # ── the feed (§5.1) ──
+    "CREATE TABLE IF NOT EXISTS accounting_feed_state ("
+    " provider TEXT PRIMARY KEY CHECK (provider IN ('claude', 'codex')),"
+    " format INTEGER NOT NULL,"
+    " feed_epoch TEXT NOT NULL,"
+    " head_seq INTEGER NOT NULL DEFAULT 0,"
+    " floor_seq INTEGER NOT NULL DEFAULT 0,"
+    " retraction_seq INTEGER NOT NULL DEFAULT 0,"
+    " pruned_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS accounting_provider_state ("
+    " provider TEXT PRIMARY KEY CHECK (provider IN ('claude', 'codex')),"
+    " state TEXT NOT NULL CHECK (state IN ('ready', 'rebuilding')),"
+    " rebuild_token TEXT,"
+    " rebuild_origin TEXT"
+    " CHECK (rebuild_origin IS NULL"
+    " OR rebuild_origin IN ('owner', 'writer', 'clear', 'fence')),"
+    " changed_at TEXT NOT NULL)",
+    # Constraint-free by design (trigger bodies insert into it): op is one of
+    # insert/update/delete/scope/full; row_id/old_row_id are the base rowids.
+    "CREATE TABLE IF NOT EXISTS accounting_change_feed ("
+    " seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " captured_at, provider, source_table, op, row_id, old_row_id, "
+    + _ACCOUNTING_FEED_COLUMNS_DDL + ")",
+    "CREATE INDEX IF NOT EXISTS idx_accounting_change_feed_provider"
+    " ON accounting_change_feed (provider, seq)",
+    # Keyless scratch: old images an in-flight INSERT or key UPDATE conflicts
+    # with, read only by the same statement's AFTER trigger.
+    "CREATE TABLE IF NOT EXISTS accounting_insert_probe ("
+    " source_table, kind, subject, row_id, "
+    + _ACCOUNTING_PROBE_COLUMNS_DDL + ")",
+    "CREATE TABLE IF NOT EXISTS accounting_feed_consumers ("
+    " name TEXT PRIMARY KEY,"
+    " provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),"
+    " format INTEGER NOT NULL,"
+    " kernel_version INTEGER NOT NULL,"
+    " store_incarnation TEXT NOT NULL,"
+    " feed_epoch TEXT NOT NULL,"
+    " acknowledged_seq INTEGER NOT NULL DEFAULT 0,"
+    " staged_through_seq INTEGER NOT NULL DEFAULT 0,"
+    " page_seq INTEGER NOT NULL DEFAULT 0,"
+    " lease_owner TEXT,"
+    " lease_token TEXT,"
+    " lease_until TEXT,"
+    " state TEXT NOT NULL CHECK (state IN ('live', 'rebuild_required')),"
+    # A persistent applier failure (§5.5): the rebuild token it happened
+    # under, the failing feed sequence and the reason. While the token is the
+    # provider's current one the consumer neither projects nor re-bootstraps
+    # (the consumer row outlives its generations, keyed by digest, format and
+    # kernel); a new token, digest or kernel clears it.
+    " failed_token TEXT,"
+    " failed_seq INTEGER,"
+    " failed_reason TEXT)",
+    # ── generations (§5.6) ──
+    "CREATE TABLE IF NOT EXISTS read_model_generations ("
+    " generation INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),"
+    " projection_format INTEGER NOT NULL,"
+    " feed_format INTEGER NOT NULL,"
+    " kernel_version INTEGER NOT NULL,"
+    " pricing_digest TEXT NOT NULL,"
+    " speed_policy_version INTEGER NOT NULL,"
+    " store_identity TEXT NOT NULL,"
+    " store_incarnation TEXT NOT NULL,"
+    " feed_epoch TEXT NOT NULL,"
+    " producer_version TEXT NOT NULL,"
+    " parent_generation INTEGER,"
+    " target_seq INTEGER NOT NULL DEFAULT 0,"
+    " applied_seq INTEGER NOT NULL DEFAULT 0,"
+    " state TEXT NOT NULL CHECK (state IN ('bootstrap_pending', 'building',"
+    " 'active', 'superseded', 'retiring', 'failed')),"
+    " page_progress TEXT,"
+    " created_at TEXT NOT NULL,"
+    " updated_at TEXT NOT NULL)",
+    # The active pointer: one active generation per (incarnation, format,
+    # kernel, provider, pricing digest).
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_read_model_generations_active"
+    " ON read_model_generations (store_incarnation, projection_format,"
+    " kernel_version, provider, pricing_digest) WHERE state = 'active'",
+    "CREATE TABLE IF NOT EXISTS read_model_generation_leases ("
+    " generation INTEGER NOT NULL,"
+    " holder TEXT NOT NULL,"
+    " pid INTEGER NOT NULL,"
+    " process_start_time TEXT NOT NULL,"
+    " purpose TEXT NOT NULL CHECK (purpose IN ('reader', 'builder')),"
+    " lease_until TEXT NOT NULL,"
+    " PRIMARY KEY (generation, holder)) WITHOUT ROWID",
+    # ── projections (§5.2) ──
+    "CREATE TABLE IF NOT EXISTS accounting_contrib ("
+    " generation INTEGER NOT NULL, provider TEXT NOT NULL,"
+    " root_key TEXT NOT NULL, path_absolute INTEGER NOT NULL,"
+    " source_path TEXT NOT NULL, conversation_key TEXT NOT NULL,"
+    " slot INTEGER NOT NULL, account_key TEXT NOT NULL,"
+    " model TEXT NOT NULL, speed TEXT NOT NULL,"
+    + _RM_VERSION_COLUMNS + _RM_MEASURE_COLUMNS +
+    " PRIMARY KEY (generation, provider, root_key, path_absolute,"
+    " source_path, conversation_key, slot, account_key, model, speed,"
+    " v_from)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_accounting_contrib_first"
+    " ON accounting_contrib (generation, provider, account_key, slot, model,"
+    " speed, root_key, path_absolute, first_ts, first_id)",
+    "CREATE INDEX IF NOT EXISTS idx_accounting_contrib_last"
+    " ON accounting_contrib (generation, provider, account_key, slot, model,"
+    " speed, root_key, path_absolute, last_ts, last_id)",
+    "CREATE TABLE IF NOT EXISTS accounting_rollup ("
+    " generation INTEGER NOT NULL, provider TEXT NOT NULL,"
+    " account_key TEXT NOT NULL, slot INTEGER NOT NULL,"
+    " model TEXT NOT NULL, speed TEXT NOT NULL,"
+    " root_key TEXT NOT NULL, path_absolute INTEGER NOT NULL,"
+    + _RM_VERSION_COLUMNS + _RM_MEASURE_COLUMNS +
+    " PRIMARY KEY (generation, provider, account_key, slot, model, speed,"
+    " root_key, path_absolute, v_from)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS claude_entry_order ("
+    " generation INTEGER NOT NULL, source_path TEXT NOT NULL,"
+    " account_key TEXT NOT NULL, model TEXT NOT NULL, speed TEXT NOT NULL,"
+    " ts_us INTEGER NOT NULL, id INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, source_path, account_key, model, speed,"
+    " ts_us, id, v_from)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS codex_entry_order ("
+    " generation INTEGER NOT NULL, root_key TEXT NOT NULL,"
+    " source_path TEXT NOT NULL, conversation_key TEXT NOT NULL,"
+    " account_key TEXT NOT NULL, model TEXT NOT NULL, speed TEXT NOT NULL,"
+    " ts_us INTEGER NOT NULL, line_offset INTEGER NOT NULL,"
+    " id INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, root_key, source_path, conversation_key,"
+    " account_key, model, speed, ts_us, line_offset, id, v_from))"
+    " WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_codex_entry_order_root_time"
+    " ON codex_entry_order (generation, root_key, ts_us, source_path,"
+    " line_offset, id)",
+    "CREATE INDEX IF NOT EXISTS idx_codex_entry_order_account_time"
+    " ON codex_entry_order (generation, root_key, account_key, ts_us,"
+    " source_path, line_offset, id)",
+    "CREATE TABLE IF NOT EXISTS claude_session_proj ("
+    " generation INTEGER NOT NULL, session_key TEXT NOT NULL,"
+    " project_path TEXT, project_ts INTEGER,"
+    + _RM_VERSION_COLUMNS + _RM_MEASURE_COLUMNS +
+    " PRIMARY KEY (generation, session_key, v_from)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_claude_session_proj_last"
+    " ON claude_session_proj (generation, last_ts)",
+    "CREATE TABLE IF NOT EXISTS codex_session_proj ("
+    " generation INTEGER NOT NULL, root_key TEXT NOT NULL,"
+    " source_path TEXT NOT NULL, native_session_id TEXT,"
+    " conversation_key TEXT, last_activity INTEGER NOT NULL,"
+    + _RM_VERSION_COLUMNS + _RM_MEASURE_COLUMNS +
+    " PRIMARY KEY (generation, root_key, source_path, v_from))"
+    " WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_codex_session_proj_last"
+    " ON codex_session_proj (generation, last_activity)",
+    # One row per Claude source path with entries (#862 T6): the attribution
+    # under which the path's contributions are applied to the derived
+    # session, project, membership and orphan projections (``session_key`` is
+    # ``session_files.session_id`` or the filename stem, ``project_path`` the
+    # file's project, ``has_file`` whether a ``session_files`` row exists),
+    # the path's entry count ``n_all``, and its non-synthetic count and
+    # ``(ts_us, id)`` extremes, which serve the session and project witness
+    # re-seeks through the two pairs of indexes below.
+    "CREATE TABLE IF NOT EXISTS claude_path_state ("
+    " generation INTEGER NOT NULL, source_path TEXT NOT NULL,"
+    " session_key TEXT NOT NULL, project_path TEXT,"
+    " has_file INTEGER NOT NULL, n_all INTEGER NOT NULL,"
+    " n INTEGER NOT NULL,"
+    " first_ts INTEGER NOT NULL, first_id INTEGER NOT NULL,"
+    " last_ts INTEGER NOT NULL, last_id INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, source_path, v_from)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_claude_path_state_session_first"
+    " ON claude_path_state (generation, session_key, first_ts, first_id)",
+    "CREATE INDEX IF NOT EXISTS idx_claude_path_state_session_last"
+    " ON claude_path_state (generation, session_key, last_ts, last_id)",
+    "CREATE INDEX IF NOT EXISTS idx_claude_path_state_project_first"
+    " ON claude_path_state (generation, project_path, first_ts)",
+    "CREATE INDEX IF NOT EXISTS idx_claude_path_state_project_last"
+    " ON claude_path_state (generation, project_path, last_ts)",
+    "CREATE TABLE IF NOT EXISTS accounting_membership ("
+    " generation INTEGER NOT NULL, kind TEXT NOT NULL,"
+    " scope_key TEXT NOT NULL, member_key TEXT NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " n INTEGER NOT NULL,"
+    " PRIMARY KEY (generation, kind, scope_key, member_key, v_from))"
+    " WITHOUT ROWID",
+    # Written by the project-identity sweep, not by a generation.
+    "CREATE TABLE IF NOT EXISTS claude_path_bucket ("
+    " project_path TEXT PRIMARY KEY, bucket_path TEXT NOT NULL,"
+    " resolver_revision TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_claude_path_bucket_reverse"
+    " ON claude_path_bucket (bucket_path, project_path)",
+    "CREATE TABLE IF NOT EXISTS claude_project_activity ("
+    " generation INTEGER NOT NULL, bucket_path TEXT NOT NULL,"
+    " project_path TEXT NOT NULL,"
+    " first_ts_us INTEGER NOT NULL, last_ts_us INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, bucket_path, project_path, v_from))"
+    " WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_claude_project_activity_window"
+    " ON claude_project_activity (generation, bucket_path, last_ts_us,"
+    " first_ts_us, project_path)",
+    "CREATE INDEX IF NOT EXISTS idx_claude_project_activity_path"
+    " ON claude_project_activity (generation, project_path)",
+    "CREATE TABLE IF NOT EXISTS claude_orphan_paths ("
+    " generation INTEGER NOT NULL, source_path TEXT NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " n INTEGER NOT NULL,"
+    " PRIMARY KEY (generation, source_path, v_from)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS codex_metadata_class ("
+    " generation INTEGER NOT NULL, root_key TEXT NOT NULL,"
+    " conversation_key TEXT NOT NULL, source_path TEXT NOT NULL,"
+    " health_class TEXT NOT NULL CHECK (health_class IN ('healthy',"
+    " 'partial', 'malformed', 'missing', 'inherited')),"
+    " project_key TEXT NOT NULL, label_inputs BLOB,"
+    " first_ts_us INTEGER NOT NULL, last_ts_us INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, root_key, conversation_key, source_path,"
+    " v_from)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_codex_metadata_class_project"
+    " ON codex_metadata_class (generation, project_key, last_ts_us,"
+    " first_ts_us, root_key, conversation_key)",
+    # How many aliases share each (root, native id): thread aliases from
+    # ``codex_conversation_threads`` and file aliases from
+    # ``codex_session_files`` (ruling 1 of #862 I3). The alias-recency
+    # triggers probe it by primary key (``n > 1``) instead of seeking the
+    # base table by root. Maintained by the scope triggers of both tables
+    # (implicit-REPLACE displacement included) and seeded by the owner phase
+    # in the arming transaction.
+    "CREATE TABLE IF NOT EXISTS codex_alias_count ("
+    " kind TEXT NOT NULL CHECK (kind IN ('thread', 'file')),"
+    " root_key TEXT NOT NULL, native_id TEXT NOT NULL,"
+    " n INTEGER NOT NULL,"
+    " PRIMARY KEY (kind, root_key, native_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS codex_alias_winner ("
+    " generation INTEGER NOT NULL, root_key TEXT NOT NULL,"
+    " native_id TEXT NOT NULL,"
+    " qualification_thread TEXT, presentation_thread TEXT, file_path TEXT,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, root_key, native_id, v_from)) WITHOUT ROWID",
+    # One row per retired-root cursor whose basename the read-scope verdict
+    # compares (§5.4); the per-basename maximum is read over these rows.
+    "CREATE TABLE IF NOT EXISTS codex_retired_copies ("
+    " generation INTEGER NOT NULL, basename TEXT NOT NULL,"
+    " path TEXT NOT NULL, root_key TEXT,"
+    " last_byte_offset INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL DEFAULT 0, v_to INTEGER,"
+    " PRIMARY KEY (generation, basename, path)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_codex_retired_copies_basename"
+    " ON codex_retired_copies (basename)",
+    "CREATE INDEX IF NOT EXISTS idx_codex_retired_copies_path"
+    " ON codex_retired_copies (path)",
+    "CREATE TABLE IF NOT EXISTS codex_cursor_facts ("
+    " generation INTEGER NOT NULL, basename TEXT NOT NULL,"
+    " path TEXT NOT NULL, root_key TEXT,"
+    " last_byte_offset INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL DEFAULT 0, v_to INTEGER,"
+    " PRIMARY KEY (generation, basename, path)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_codex_cursor_facts_path"
+    " ON codex_cursor_facts (basename, path)",
+    "CREATE TABLE IF NOT EXISTS codex_crossing_marginals ("
+    " generation INTEGER NOT NULL, block_key TEXT NOT NULL,"
+    " partition_key TEXT NOT NULL, crossing_key TEXT NOT NULL,"
+    " end_ts_us INTEGER NOT NULL, end_source_path TEXT NOT NULL,"
+    " end_line_offset INTEGER NOT NULL,"
+    " input_tokens INTEGER NOT NULL DEFAULT 0,"
+    " cached_input_tokens INTEGER NOT NULL DEFAULT 0,"
+    " output_tokens INTEGER NOT NULL DEFAULT 0,"
+    " reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,"
+    " reported_total_tokens INTEGER NOT NULL DEFAULT 0,"
+    " money BLOB NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, block_key, partition_key, crossing_key,"
+    " v_from)) WITHOUT ROWID",
+    # The interval containing a physical tuple (§5.4): the first crossing of
+    # a block and partition whose end tuple is at or after it.
+    "CREATE INDEX IF NOT EXISTS idx_codex_crossing_marginals_end"
+    " ON codex_crossing_marginals (generation, block_key, partition_key,"
+    " end_ts_us, end_source_path, end_line_offset)",
+    # The blocks an entry can fall in (P2-4): a canonical block spans at most
+    # 10,080 minutes from its opening tuple, so an entry seeks the open
+    # ``OPENING`` rows whose opening lies in ``[t - span, t]`` instead of
+    # enumerating every block of its root.
+    "CREATE INDEX IF NOT EXISTS idx_codex_crossing_marginals_open"
+    " ON codex_crossing_marginals (generation, crossing_key, end_ts_us,"
+    " block_key, partition_key) WHERE v_to IS NULL",
+    "CREATE TABLE IF NOT EXISTS read_model_scope_revisions ("
+    " generation INTEGER NOT NULL, scope_kind TEXT NOT NULL,"
+    " scope_key TEXT NOT NULL, last_seq INTEGER NOT NULL,"
+    " v_from INTEGER NOT NULL, v_to INTEGER,"
+    " PRIMARY KEY (generation, scope_kind, scope_key, v_from))"
+    " WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS read_model_fences ("
+    " generation INTEGER NOT NULL, provider TEXT NOT NULL,"
+    " kind TEXT NOT NULL CHECK (kind IN ('page', 'scope')),"
+    " fence_key TEXT NOT NULL, lo_id INTEGER NOT NULL, hi_id INTEGER NOT NULL,"
+    " fence_seq INTEGER NOT NULL,"
+    " PRIMARY KEY (generation, provider, kind, fence_key, lo_id))"
+    " WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS read_model_frozen_publication ("
+    " store_incarnation TEXT NOT NULL,"
+    " provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),"
+    " rebuild_token TEXT NOT NULL, projection_format INTEGER NOT NULL,"
+    " kernel_version INTEGER NOT NULL, pricing_digest TEXT NOT NULL,"
+    " payload BLOB NOT NULL, observed_at TEXT NOT NULL,"
+    " persisted_at TEXT NOT NULL,"
+    " PRIMARY KEY (store_incarnation, provider, rebuild_token,"
+    " projection_format, kernel_version, pricing_digest)) WITHOUT ROWID",
+    # §5.10 debug counts. A row exists only once seeded by the owner phase;
+    # ``seeded = 0`` (a clear) makes the reader fall back to a live COUNT(*).
+    "CREATE TABLE IF NOT EXISTS read_model_counts ("
+    " count_key TEXT PRIMARY KEY,"
+    " provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),"
+    " n INTEGER NOT NULL,"
+    " seeded INTEGER NOT NULL CHECK (seeded IN (0, 1)),"
+    " seeded_at TEXT) WITHOUT ROWID",
+)
+
+
+#: The versioned projection tables (``v_from``/``v_to``). Closed versions
+#: are collected every owner tick (§5.6), so each carries a partial index on
+#: its closed rows: the probe for "anything to collect" and the delete are
+#: seeks, however large the generation's open rows grow.
+ACCOUNTING_VERSIONED_TABLES: "tuple[str, ...]" = (
+    "accounting_contrib", "accounting_rollup", "claude_entry_order",
+    "codex_entry_order", "claude_session_proj", "codex_session_proj",
+    "claude_path_state", "accounting_membership", "claude_project_activity",
+    "claude_orphan_paths", "codex_metadata_class", "codex_alias_winner",
+    "codex_crossing_marginals", "read_model_scope_revisions")
+_ACCOUNTING_READ_MODEL_TABLE_DDL += tuple(
+    f"CREATE INDEX IF NOT EXISTS idx_{table}_closed ON {table}"
+    " (generation, v_to) WHERE v_to IS NOT NULL"
+    for table in ACCOUNTING_VERSIONED_TABLES)
+
+
+def _rm_feed_insert(table: AccountingFedTable, *, op: str,
+                    old: "str | None", new: "str | None",
+                    row_id: str, old_row_id: str, where: str) -> str:
+    """One feed row from the OLD/NEW images (``old``/``new`` are images)."""
+    n = len(table.operands)
+    columns = ["captured_at", "provider", "source_table", "op", "row_id",
+               "old_row_id"]
+    values = [_RM_NOW, f"'{table.provider}'", f"'{table.table}'", f"'{op}'",
+              row_id, old_row_id]
+    if old is not None:
+        columns.append(_rm_slots("o", n))
+        values.append(_rm_image(old, table.operands))
+    if new is not None:
+        columns.append(_rm_slots("n", n))
+        values.append(_rm_image(new, table.operands))
+    return (f"INSERT INTO accounting_change_feed ({', '.join(columns)})"
+            f" SELECT {', '.join(values)} WHERE {where};")
+
+
+def _rm_displaced(table: AccountingFedTable, kind: str,
+                  extra: str) -> str:
+    """Probe rows of this statement that SQLite's implicit REPLACE removed.
+
+    A probed row was displaced when its id no longer exists or equals
+    ``NEW.rowid`` (an ``UPDATE OR REPLACE`` that takes another row's id).
+    """
+    subject = " AND probe.subject = OLD.rowid" if kind == "update" else ""
+    return (
+        f"probe.kind = '{kind}' AND probe.source_table = '{table.table}'"
+        f"{subject}"
+        " AND (probe.row_id = NEW.rowid OR NOT EXISTS (SELECT 1 FROM"
+        f" {table.table} AS live WHERE live.rowid = probe.row_id))"
+        f"{extra}")
+
+
+def _rm_probe_filter(table: AccountingFedTable) -> str:
+    """``image_filter`` evaluated on a probe row's operand slots."""
+    if table.image_filter is None:
+        return ""
+    index = table.operands.index("source")
+    return " AND probe.c%d = 'codex'" % index
+
+
+def _rm_after_body(table: AccountingFedTable, kind: str) -> "list[str]":
+    """Displacement statements shared by the AFTER INSERT/UPDATE bodies."""
+    n = len(table.operands)
+    entry = table.kind == "entry"
+    ready = _rm_ready(table.provider) if entry else "1"
+    key_changed = ""
+    if kind == "update":
+        changed = [f"OLD.{c} IS NOT NEW.{c}" for key in table.unique_keys
+                   for c in key]
+        if table.id_key:
+            changed.append("OLD.id IS NOT NEW.id")
+        key_changed = f" AND ({' OR '.join(dict.fromkeys(changed))})"
+    displaced = _rm_displaced(table, kind,
+                              key_changed + _rm_probe_filter(table))
+    op = "delete" if entry else "scope"
+    body = [
+        "INSERT INTO accounting_change_feed (captured_at, provider,"
+        f" source_table, op, row_id, old_row_id, {_rm_slots('o', n)})"
+        f" SELECT {_RM_NOW}, '{table.provider}', '{table.table}', '{op}',"
+        f" probe.row_id, probe.row_id, {_rm_slots('probe.c', n)}"
+        f" FROM accounting_insert_probe AS probe WHERE {displaced}"
+        f" AND {ready};",
+    ]
+    if entry:
+        body.append(
+            "UPDATE accounting_feed_state SET retraction_seq ="
+            " retraction_seq + (SELECT COUNT(*) FROM accounting_insert_probe"
+            f" AS probe WHERE {displaced})"
+            f" WHERE provider = '{table.provider}' AND {ready}"
+            " AND EXISTS (SELECT 1 FROM accounting_insert_probe AS probe"
+            f" WHERE {displaced});")
+    if table.count_key is not None:
+        counted = displaced
+        body.append(
+            "UPDATE read_model_counts SET n = n - (SELECT COUNT(*) FROM"
+            f" accounting_insert_probe AS probe WHERE {counted})"
+            f" WHERE count_key = '{table.count_key}' AND seeded = 1"
+            " AND EXISTS (SELECT 1 FROM accounting_insert_probe AS probe"
+            f" WHERE {counted});")
+    return body
+
+
+def _rm_filter(table: AccountingFedTable, *images: str) -> str:
+    if table.image_filter is None:
+        return ""
+    clauses = " OR ".join(
+        table.image_filter.format(img=image) for image in images)
+    return f" AND ({clauses})"
+
+
+def _rm_head(table: AccountingFedTable, where: str) -> str:
+    return ("UPDATE accounting_feed_state SET head_seq = last_insert_rowid()"
+            f" WHERE provider = '{table.provider}' AND {where};")
+
+
+def _rm_trigger(name: str, head: str, when: str,
+                body: "list[str]") -> "list[str]":
+    """DROP IF EXISTS then CREATE one per-table trigger. ``name`` is always
+    ``trg_rm_<ACCOUNTING_FED_TABLES stem>_<suffix>``, never caller input."""
+    return [f"DROP TRIGGER IF EXISTS {name}",
+            f"CREATE TRIGGER {name}\n {head}\n WHEN {when}\n BEGIN\n "
+            + "\n ".join(body) + "\n END"]
+
+
+#: The alias groups ``codex_alias_count`` keeps: (fed table stem, kind, root
+#: operand, native-id operand).
+_RM_ALIAS_GROUPS = {
+    "codex_threads": ("thread", "source_root_key", "native_thread_id"),
+    "codex_files": ("file", "source_root_key", "last_native_thread_id"),
+}
+
+
+def _rm_alias_key(kind: str, root: str, native: str) -> str:
+    return (f"kind = '{kind}' AND root_key = {root}"
+            f" AND native_id = {native}")
+
+
+def _rm_alias_inc(table: AccountingFedTable, image: str) -> "list[str]":
+    """Count ``image``'s alias group up by one (a guarded insert that cannot
+    conflict, then an update of a non-key column)."""
+    kind, root_col, native_col = _RM_ALIAS_GROUPS[table.stem]
+    root, native = f"{image}.{root_col}", f"{image}.{native_col}"
+    valid = (f"{root} IS NOT NULL AND {native} IS NOT NULL"
+             f" AND {native} != ''")
+    key = _rm_alias_key(kind, root, native)
+    return [
+        "INSERT INTO codex_alias_count (kind, root_key, native_id, n)"
+        f" SELECT '{kind}', {root}, {native}, 0 WHERE {valid}"
+        f" AND NOT EXISTS (SELECT 1 FROM codex_alias_count WHERE {key});",
+        f"UPDATE codex_alias_count SET n = n + 1 WHERE {key};",
+    ]
+
+
+def _rm_alias_dec(table: AccountingFedTable, image: str) -> "list[str]":
+    kind, root_col, native_col = _RM_ALIAS_GROUPS[table.stem]
+    key = _rm_alias_key(kind, f"{image}.{root_col}", f"{image}.{native_col}")
+    return [f"UPDATE codex_alias_count SET n = n - 1 WHERE {key};",
+            f"DELETE FROM codex_alias_count WHERE {key} AND n <= 0;"]
+
+
+def _rm_alias_displaced(table: AccountingFedTable, kind: str) -> "list[str]":
+    """Count down the alias groups of rows this statement's implicit REPLACE
+    displaced (the probe rows ``_rm_after_body`` retracts)."""
+    group, root_col, native_col = _RM_ALIAS_GROUPS[table.stem]
+    root = f"probe.c{table.operands.index(root_col)}"
+    native = f"probe.c{table.operands.index(native_col)}"
+    key_changed = ""
+    if kind == "update":
+        changed = [f"OLD.{c} IS NOT NEW.{c}" for key in table.unique_keys
+                   for c in key]
+        key_changed = f" AND ({' OR '.join(dict.fromkeys(changed))})"
+    displaced = _rm_displaced(table, kind, key_changed)
+    members = (f"SELECT '{group}', {root}, {native} FROM accounting_insert_probe"
+               f" AS probe WHERE {displaced}")
+    return [
+        "UPDATE codex_alias_count SET n = n - (SELECT COUNT(*) FROM"
+        f" accounting_insert_probe AS probe WHERE {displaced}"
+        f" AND {root} = codex_alias_count.root_key"
+        f" AND {native} = codex_alias_count.native_id)"
+        f" WHERE (kind, root_key, native_id) IN ({members});",
+        "DELETE FROM codex_alias_count WHERE n <= 0"
+        f" AND (kind, root_key, native_id) IN ({members});",
+    ]
+
+
+def _rm_entry_triggers(table: AccountingFedTable) -> "list[str]":
+    """The five triggers of one fed table (spec §5.1 "Entry triggers")."""
+    t = table.table
+    n = len(table.operands)
+    gate = f"{_RM_ARMED} AND {_RM_UNSUPPRESSED}"
+    entry = table.kind == "entry"
+    ready = _rm_ready(table.provider) if entry else "1"
+    event = (lambda op: op) if entry else (lambda _op: "scope")
+    count = table.count_key
+    key_columns = tuple(dict.fromkeys(
+        (*(("id",) if table.id_key else ()),
+         *(c for key in table.unique_keys for c in key))))
+    stem = f"trg_rm_{table.stem}"
+
+    def probe_select(kind: str, where: str) -> str:
+        subject = "OLD.rowid" if kind == "update" else "NULL"
+        return (f"SELECT '{t}', '{kind}', {subject}, cand.rowid,"
+                f" {_rm_image('cand', table.operands)} FROM {t} AS cand"
+                f" WHERE {where}")
+
+    def probes(kind: str) -> str:
+        image = "NEW"
+        other = " AND cand.rowid IS NOT OLD.rowid" if kind == "update" else ""
+        arms = []
+        if table.id_key:
+            changed = " AND OLD.id IS NOT NEW.id" if kind == "update" else ""
+            arms.append(probe_select(
+                kind, f"cand.id = {image}.id AND {image}.id > 0"
+                f"{other}{changed}"))
+        for key in table.unique_keys:
+            match = " AND ".join(f"cand.{c} = {image}.{c}" for c in key)
+            changed = ""
+            if kind == "update":
+                changed = " AND (" + " OR ".join(
+                    f"OLD.{c} IS NOT NEW.{c}" for c in key) + ")"
+            arms.append(probe_select(kind, f"{match}{other}{changed}"))
+        return (f"INSERT INTO accounting_insert_probe (source_table, kind,"
+                f" subject, row_id, {_rm_slots('c', n)}) "
+                + " UNION ".join(arms) + ";")
+
+    statements = []
+    # BEFORE INSERT: probe every unique key the new row holds.
+    statements += _rm_trigger(
+        f"{stem}_bi", f"BEFORE INSERT ON {t}",
+        f"{gate}{_rm_filter(table, 'NEW')}",
+        ["DELETE FROM accounting_insert_probe;", probes("insert")])
+    # AFTER INSERT: displaced images, counts, the insert event.
+    body = _rm_after_body(table, "insert")
+    alias = table.stem in _RM_ALIAS_GROUPS
+    if alias:
+        body += _rm_alias_displaced(table, "insert")
+        body += _rm_alias_inc(table, "NEW")
+    if count is not None:
+        body.append(
+            "UPDATE read_model_counts SET n = n + 1"
+            f" WHERE count_key = '{count}' AND seeded = 1"
+            f"{_rm_filter(table, 'NEW')};")
+    body.append(_rm_feed_insert(
+        table, op=event("insert"), old=None, new="NEW", row_id="NEW.rowid",
+        old_row_id="NULL", where=f"{ready}{_rm_filter(table, 'NEW')}"))
+    body.append(_rm_head(table, f"{ready}{_rm_filter(table, 'NEW')}"))
+    body.append("DELETE FROM accounting_insert_probe;")
+    statements += _rm_trigger(
+        f"{stem}_ai", f"AFTER INSERT ON {t}",
+        f"{gate}{_rm_filter(table, 'NEW')}", body)
+    # AFTER DELETE.
+    body = [_rm_feed_insert(
+        table, op=event("delete"), old="OLD", new=None, row_id="OLD.rowid",
+        old_row_id="OLD.rowid", where=ready)]
+    if entry:
+        body.append(
+            "UPDATE accounting_feed_state SET head_seq = last_insert_rowid(),"
+            " retraction_seq = retraction_seq + 1"
+            f" WHERE provider = '{table.provider}' AND {ready};")
+    else:
+        body.append(_rm_head(table, "1"))
+    if alias:
+        body += _rm_alias_dec(table, "OLD")
+    if count is not None:
+        body.append(
+            "UPDATE read_model_counts SET n = n - 1"
+            f" WHERE count_key = '{count}' AND seeded = 1;")
+    statements += _rm_trigger(
+        f"{stem}_ad", f"AFTER DELETE ON {t}",
+        f"{gate}{_rm_filter(table, 'OLD')}", body)
+    # BEFORE UPDATE OF a unique key: probe NEW's changed key values held by
+    # another row (the subject is never its own victim).
+    key_changed = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in key_columns)
+    statements += _rm_trigger(
+        f"{stem}_bu", f"BEFORE UPDATE OF {', '.join(key_columns)} ON {t}",
+        f"{gate} AND ({key_changed}){_rm_filter(table, 'OLD', 'NEW')}",
+        ["DELETE FROM accounting_insert_probe;", probes("update")])
+    # AFTER UPDATE OF an operand, value-change guarded (a stamp-only or an
+    # unchanged identity rewrite writes nothing).
+    update_of = tuple(dict.fromkeys(
+        (*(("id",) if table.id_key else ()), *table.operands)))
+    changed = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in update_of)
+    body = _rm_after_body(table, "update")
+    if alias:
+        kind_, root_col, native_col = _RM_ALIAS_GROUPS[table.stem]
+        moved = (f"OLD.{root_col} IS NOT NEW.{root_col}"
+                 f" OR OLD.{native_col} IS NOT NEW.{native_col}")
+        body += _rm_alias_displaced(table, "update")
+        body += [statement.replace(" WHERE ", f" WHERE ({moved}) AND ", 1)
+                 for statement in _rm_alias_dec(table, "OLD")]
+        body += [statement.replace(" WHERE ", f" WHERE ({moved}) AND ", 1)
+                 for statement in _rm_alias_inc(table, "NEW")]
+    if count is not None and table.image_filter is not None:
+        body.append(
+            "UPDATE read_model_counts SET n = n + (NEW.source = 'codex')"
+            " - (OLD.source = 'codex')"
+            f" WHERE count_key = '{count}' AND seeded = 1"
+            " AND OLD.source IS NOT NEW.source;")
+    body.append(_rm_feed_insert(
+        table, op=event("update"), old="OLD", new="NEW", row_id="NEW.rowid",
+        old_row_id="OLD.rowid", where=ready))
+    body.append(_rm_head(table, ready))
+    body.append("DELETE FROM accounting_insert_probe;")
+    statements += _rm_trigger(
+        f"{stem}_au", f"AFTER UPDATE OF {', '.join(update_of)} ON {t}",
+        f"{gate} AND ({changed}){_rm_filter(table, 'OLD', 'NEW')}", body)
+    return statements
+
+
+def _rm_basename(image: str) -> str:
+    """The text after the last ``/`` of ``{image}.path``, in SQL."""
+    return (f"substr({image}.path, length(rtrim({image}.path,"
+            f" replace({image}.path, '/', ''))) + 1)")
+
+
+def _rm_rebuild_transition(provider: str, origin: str) -> str:
+    """Set ``rebuilding`` with a fresh token, re-mint the epoch, write one
+    ``full`` row, count the bulk clear once and unseed the counts."""
+    keys = ", ".join(
+        f"'{table.count_key}'" for table in ACCOUNTING_FED_TABLES
+        if table.provider == provider and table.count_key is not None)
+    return (
+        "UPDATE accounting_provider_state SET state = 'rebuilding',"
+        f" rebuild_token = {_RM_TOKEN}, rebuild_origin = '{origin}',"
+        f" changed_at = {_RM_NOW} WHERE provider = '{provider}';\n"
+        f" UPDATE accounting_feed_state SET feed_epoch = {_RM_TOKEN},"
+        " retraction_seq = retraction_seq + 1"
+        f" WHERE provider = '{provider}';\n"
+        " INSERT INTO accounting_change_feed (captured_at, provider,"
+        f" source_table, op) SELECT {_RM_NOW}, '{provider}', 'cache_meta',"
+        " 'full';\n"
+        " UPDATE accounting_feed_state SET head_seq = last_insert_rowid()"
+        f" WHERE provider = '{provider}';\n"
+        " UPDATE read_model_counts SET seeded = 0"
+        f" WHERE count_key IN ({keys});")
+
+
+def _rm_readiness_triggers() -> "list[str]":
+    """Codex clear/completion and the conservative Claude fence (§5.1)."""
+    verdicts = ", ".join(f"'{key}'" for key in ACCOUNTING_CLAUDE_VERDICT_KEYS)
+    claude_fenced = (
+        "(SELECT state FROM accounting_provider_state"
+        " WHERE provider = 'claude') = 'rebuilding'"
+        " AND (SELECT rebuild_origin FROM accounting_provider_state"
+        " WHERE provider = 'claude') = 'fence'")
+    claude_ready = (
+        "UPDATE accounting_provider_state SET state = 'ready',"
+        f" changed_at = {_RM_NOW} WHERE provider = 'claude';")
+    statements = []
+    for suffix, event in (("ins", "INSERT"), ("upd", "UPDATE")):
+        statements.append(f"DROP TRIGGER IF EXISTS trg_rm_codex_clear_{suffix}")
+        statements.append(
+            f"CREATE TRIGGER trg_rm_codex_clear_{suffix}\n"
+            f" AFTER {event} ON cache_meta\n"
+            f" WHEN NEW.key = '{ACCOUNTING_CODEX_CLEAR_KEY}' AND {_RM_ARMED}\n"
+            f" BEGIN\n {_rm_rebuild_transition('codex', 'clear')}\n END")
+    statements.append("DROP TRIGGER IF EXISTS trg_rm_codex_complete")
+    statements.append(
+        "CREATE TRIGGER trg_rm_codex_complete\n AFTER INSERT ON cache_meta\n"
+        f" WHEN NEW.key = '{ACCOUNTING_CODEX_COMPLETION_KEY}' AND {_RM_ARMED}"
+        " AND (SELECT state FROM accounting_provider_state"
+        " WHERE provider = 'codex') = 'rebuilding'\n BEGIN\n"
+        " UPDATE accounting_provider_state SET state = 'ready',"
+        f" changed_at = {_RM_NOW} WHERE provider = 'codex';\n END")
+    statements.append("DROP TRIGGER IF EXISTS trg_rm_claude_fence")
+    statements.append(
+        "CREATE TRIGGER trg_rm_claude_fence\n AFTER DELETE ON cache_meta\n"
+        f" WHEN OLD.key IN ({verdicts}) AND {_RM_ARMED}"
+        f" AND {_RM_NO_WRITER_MARKER}\n"
+        f" BEGIN\n {_rm_rebuild_transition('claude', 'fence')}\n END")
+    for suffix, event in (("ins", "INSERT"), ("upd", "UPDATE")):
+        statements.append(
+            f"DROP TRIGGER IF EXISTS trg_rm_claude_fence_complete_{suffix}")
+        statements.append(
+            f"CREATE TRIGGER trg_rm_claude_fence_complete_{suffix}\n"
+            f" AFTER {event} ON cache_meta\n"
+            f" WHEN NEW.key IN ({verdicts}) AND {_RM_ARMED}"
+            f" AND {_RM_NO_WRITER_MARKER} AND {claude_fenced}\n"
+            f" BEGIN\n {claude_ready}\n END")
+    return statements
+
+
+def _rm_guarded_triggers() -> "list[str]":
+    """Alias-recency and cursor-fact triggers (spec §5.1 "two bounded
+    exceptions"). Each costs one indexed probe when it has nothing to do."""
+    gate = f"{_RM_ARMED} AND {_RM_UNSUPPRESSED}"
+    head = ("UPDATE accounting_feed_state SET head_seq = last_insert_rowid()"
+            " WHERE provider = 'codex';")
+    basename = _rm_basename("NEW")
+    return [
+        # A thread with more than one alias changed recency: its two winners
+        # may change, which the projector recomputes (the presentation order
+        # decodes project metadata, which SQL cannot). "More than one alias"
+        # is one primary-key probe of ``codex_alias_count`` (ruling 1).
+        "DROP TRIGGER IF EXISTS trg_rm_codex_thread_alias",
+        "CREATE TRIGGER trg_rm_codex_thread_alias\n"
+        " AFTER UPDATE OF last_seen_utc ON codex_conversation_threads\n"
+        f" WHEN {gate} AND OLD.last_seen_utc IS NOT NEW.last_seen_utc"
+        " AND (SELECT n FROM codex_alias_count WHERE kind = 'thread'"
+        " AND root_key = NEW.source_root_key"
+        " AND native_id = NEW.native_thread_id) > 1\n BEGIN\n"
+        " INSERT INTO accounting_change_feed (captured_at, provider,"
+        " source_table, op, row_id, n0, n1, n2)"
+        f" SELECT {_RM_NOW}, 'codex', 'codex_alias_winner', 'scope',"
+        " NEW.rowid, NEW.source_root_key, NEW.native_thread_id,"
+        " NEW.conversation_key;\n"
+        f" {head}\n END",
+        "DROP TRIGGER IF EXISTS trg_rm_codex_file_alias",
+        "CREATE TRIGGER trg_rm_codex_file_alias\n"
+        " AFTER UPDATE OF last_ingested_at ON codex_session_files\n"
+        f" WHEN {gate} AND OLD.last_ingested_at IS NOT NEW.last_ingested_at"
+        " AND NEW.last_native_thread_id IS NOT NULL"
+        " AND NEW.last_native_thread_id != ''"
+        " AND (SELECT n FROM codex_alias_count WHERE kind = 'file'"
+        " AND root_key = NEW.source_root_key"
+        " AND native_id = NEW.last_native_thread_id) > 1\n BEGIN\n"
+        " INSERT INTO accounting_change_feed (captured_at, provider,"
+        " source_table, op, row_id, n0, n1, n2)"
+        f" SELECT {_RM_NOW}, 'codex', 'codex_alias_winner', 'scope',"
+        " NEW.rowid, NEW.source_root_key, NEW.last_native_thread_id,"
+        " NEW.path;\n"
+        f" {head}\n END",
+        # A cursor whose basename has a retired copy advanced: refresh the
+        # stored facts in place and name the basename in a scope row.
+        "DROP TRIGGER IF EXISTS trg_rm_codex_cursor_facts",
+        "CREATE TRIGGER trg_rm_codex_cursor_facts\n"
+        " AFTER UPDATE OF last_byte_offset ON codex_session_files\n"
+        f" WHEN {gate} AND OLD.last_byte_offset IS NOT NEW.last_byte_offset"
+        " AND EXISTS (SELECT 1 FROM codex_retired_copies AS retired"
+        f" WHERE retired.basename = {basename})\n BEGIN\n"
+        " UPDATE codex_retired_copies SET last_byte_offset ="
+        " NEW.last_byte_offset WHERE path = NEW.path;\n"
+        " DELETE FROM codex_cursor_facts"
+        f" WHERE basename = {basename} AND path = NEW.path;\n"
+        " INSERT INTO codex_cursor_facts (generation, basename, path,"
+        " root_key, last_byte_offset)"
+        f" SELECT DISTINCT retired.generation, {basename}, NEW.path,"
+        " NEW.source_root_key, NEW.last_byte_offset"
+        " FROM codex_retired_copies AS retired"
+        f" WHERE retired.basename = {basename}"
+        " AND NOT EXISTS (SELECT 1 FROM codex_retired_copies AS self"
+        " WHERE self.path = NEW.path"
+        " AND self.generation = retired.generation);\n"
+        " INSERT INTO accounting_change_feed (captured_at, provider,"
+        " source_table, op, row_id, o0, o1, o2, n0, n1, n2)"
+        f" SELECT {_RM_NOW}, 'codex', 'codex_cursor_facts', 'scope',"
+        f" NEW.rowid, {basename}, OLD.path, OLD.last_byte_offset,"
+        f" {basename}, NEW.path, NEW.last_byte_offset;\n"
+        f" {head}\n END",
+    ]
+
+
+def _rm_all_triggers() -> "tuple[tuple[str, frozenset], ...]":
+    """Every 054 trigger statement with the base columns it needs."""
+    out = []
+    for table in ACCOUNTING_FED_TABLES:
+        needs = frozenset(table.operands) | frozenset(
+            c for key in table.unique_keys for c in key)
+        for statement in _rm_entry_triggers(table):
+            out.append((statement, (table.table, needs)))
+    for statement in _rm_readiness_triggers():
+        out.append((statement, ("cache_meta", frozenset({"key"}))))
+    guarded = _rm_guarded_triggers()
+    for statement in guarded[:2]:
+        out.append((statement, ("codex_conversation_threads", frozenset(
+            {"last_seen_utc", "source_root_key", "native_thread_id",
+             "conversation_key"}))))
+    for statement in guarded[2:]:
+        out.append((statement, ("codex_session_files", frozenset(
+            {"last_ingested_at", "last_native_thread_id", "source_root_key",
+             "path", "last_byte_offset"}))))
+    return tuple(out)
+
+
+_ACCOUNTING_READ_MODEL_TRIGGER_PLAN = _rm_all_triggers()
+#: Every trigger statement (DROP IF EXISTS then CREATE), discoverable by the
+#: schema-delivery scanner as module-level literal strings.
+_ACCOUNTING_READ_MODEL_TRIGGER_DDL: "tuple[str, ...]" = tuple(
+    statement for statement, _needs in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN)
+_ACCOUNTING_READ_MODEL_TRIGGER_NEEDS: "tuple[tuple[str, frozenset], ...]" = (
+    tuple(needs for _statement, needs in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN))
+
+_RM_OBJECT_NAME = re.compile(
+    r"CREATE\s+(TABLE|UNIQUE\s+INDEX|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(\w+)")
+
+
+def _rm_objects() -> "tuple[tuple[str, str], ...]":
+    out = []
+    for statement in (*_ACCOUNTING_READ_MODEL_TABLE_DDL,
+                      *_ACCOUNTING_READ_MODEL_TRIGGER_DDL):
+        match = _RM_OBJECT_NAME.match(statement)
+        if match is None:
+            continue
+        kind = match.group(1).split()[-1].lower()
+        out.append((kind, match.group(2)))
+    return tuple(out)
+
+
+#: Every table, index and trigger migration 054 delivers, in creation order.
+ACCOUNTING_READ_MODEL_OBJECTS: "tuple[tuple[str, str], ...]" = _rm_objects()
+ACCOUNTING_READ_MODEL_TABLES: "tuple[str, ...]" = tuple(
+    name for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind == "table")
+ACCOUNTING_READ_MODEL_TRIGGERS: "tuple[str, ...]" = tuple(
+    name for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind == "trigger")
+
+
+def _apply_accounting_read_models(
+    conn: sqlite3.Connection, *, recreate: bool = False,
+) -> None:
+    """Install migration 054's tables, indexes and triggers (spec §5.1-§5.2).
+
+    Shared by ``_apply_cache_schema``, the 054 handler and the cache
+    dispatcher's post-dispatch step, so fresh and upgraded stores converge.
+    Tables keep ``IF NOT EXISTS`` (their rows survive an ordinary schema
+    apply); triggers are dropped and re-created so a definition change never
+    leaves an older body behind. ``recreate=True`` (the handler) first drops
+    every 054 table and trigger: a markerless re-upgrade cannot trust a feed
+    or projections written while disarmed. Triggers are created only once
+    ``schema_migrations`` exists (see the region comment), and a trigger is
+    skipped when its table lacks a column it reads (a legacy shape whose
+    schema apply returned early). Atomic: a savepoint inside the caller's
+    transaction, else an IMMEDIATE transaction of its own. Scans nothing.
+    """
+    if not _table_exists(conn, "cache_meta"):
+        return
+    own_transaction = not conn.in_transaction
+    conn.execute(
+        "BEGIN IMMEDIATE" if own_transaction
+        else "SAVEPOINT accounting_read_models_apply")
+    try:
+        if recreate:
+            for name in reversed(ACCOUNTING_READ_MODEL_TRIGGERS):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            for name in reversed(ACCOUNTING_READ_MODEL_TABLES):
+                conn.execute(f"DROP TABLE IF EXISTS {name}")
+        for statement in _ACCOUNTING_READ_MODEL_TABLE_DDL:
+            conn.execute(statement)
+        # Columns added to a 054 table after an earlier 054 shape could
+        # already be applied (the Part 1 fix round's consumer failure
+        # record): an idempotent column guard, never a migration.
+        for column, decl in (("failed_token", "TEXT"),
+                             ("failed_seq", "INTEGER"),
+                             ("failed_reason", "TEXT")):
+            add_column_if_missing(
+                conn, "accounting_feed_consumers", column, decl)
+        if _table_exists(conn, "schema_migrations"):
+            columns: "dict[str, set[str]]" = {}
+            for statement, (table, needs) in zip(
+                    _ACCOUNTING_READ_MODEL_TRIGGER_DDL,
+                    _ACCOUNTING_READ_MODEL_TRIGGER_NEEDS):
+                if table not in columns:
+                    columns[table] = {
+                        str(row[0]) for row in conn.execute(
+                            "SELECT name FROM pragma_table_info(?)",
+                            (table,))
+                    }
+                if needs <= columns[table]:
+                    conn.execute(statement)
+    except BaseException:
+        if own_transaction:
+            conn.rollback()
+        else:
+            conn.execute("ROLLBACK TO accounting_read_models_apply")
+            conn.execute("RELEASE accounting_read_models_apply")
+        raise
+    if own_transaction:
+        conn.commit()
+    else:
+        conn.execute("RELEASE accounting_read_models_apply")
+
+
+# ── #862 T4: the writer side of the 054 protocol (spec §5.1) ──
+#
+# Primitives the cache writers (``_cctally_cache``) call inside their OWN
+# transactions; none of them commits. They are SQL against the 054 tables
+# only, so they live beside the triggers whose conditions they mirror.
+#
+# * The writer marker ``accounting_writer_054`` and the suppression row
+#   ``accounting_feed_suppress`` are transaction-local: ``accounting_writer_
+#   begin`` inserts them and ``accounting_writer_end`` deletes them, with no
+#   commit in between, so no other connection ever sees either row. The
+#   marker keeps the conservative Claude fence (an AFTER DELETE trigger on the
+#   verdict keys) for older writers only; the suppression row silences the
+#   feed, scope and count triggers during an owner bulk operation, which then
+#   writes its own ``full`` row through ``accounting_rebuild_transition``.
+# * Every primitive is inert on a disarmed store (no 054 marker or no arm
+#   key): the feed is not trusted there, and the owner phase decides
+#   readiness from completion evidence when it arms.
+
+def accounting_feed_armed(conn: sqlite3.Connection) -> bool:
+    """True when the 054 marker and the arm key are both present (arming
+    conditions (a) and (b)); False on any store without the 054 tables."""
+    try:
+        row = conn.execute(f"SELECT {_RM_ARMED}").fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return bool(row and row[0])
+
+
+def accounting_writer_begin(conn: sqlite3.Connection, *,
+                            suppress: bool = False) -> None:
+    """Insert the writer marker (and, for a bulk operation, the suppression
+    row) inside the caller's open or implicit transaction. Never commits; the
+    caller runs ``accounting_writer_end`` before its commit."""
+    keys = [ACCOUNTING_WRITER_MARKER_KEY]
+    if suppress:
+        keys.append(ACCOUNTING_FEED_SUPPRESS_KEY)
+    for key in keys:
+        conn.execute(
+            "INSERT INTO cache_meta(key, value) VALUES(?, '1') "
+            "ON CONFLICT(key) DO NOTHING", (key,))
+
+
+def accounting_writer_end(conn: sqlite3.Connection) -> None:
+    """Delete the writer marker and the suppression row. Never commits."""
+    conn.execute(
+        "DELETE FROM cache_meta WHERE key IN (?, ?)",
+        (ACCOUNTING_WRITER_MARKER_KEY, ACCOUNTING_FEED_SUPPRESS_KEY))
+
+
+def accounting_provider_readiness(
+    conn: sqlite3.Connection, provider: str,
+) -> "tuple[str, str | None, str | None] | None":
+    """``(state, rebuild_token, rebuild_origin)`` of an armed provider, or
+    None when the store is disarmed or the provider has no state row."""
+    if not accounting_feed_armed(conn):
+        return None
+    row = conn.execute(
+        "SELECT state, rebuild_token, rebuild_origin"
+        " FROM accounting_provider_state WHERE provider = ?",
+        (provider,)).fetchone()
+    return None if row is None else (row[0], row[1], row[2])
+
+
+def accounting_rebuild_transition(conn: sqlite3.Connection, provider: str,
+                                  origin: str = "writer") -> "str | None":
+    """Perform a provider's rebuild transition in the caller's transaction:
+    state ``rebuilding`` with a fresh token, a re-minted feed epoch, one
+    ``full`` row, ``retraction_seq`` + 1 and the provider's counts unseeded
+    (the same statements the Codex clear trigger runs). Returns the new
+    token, or None on a disarmed store (nothing is written). Never commits."""
+    if origin not in ACCOUNTING_REBUILD_ORIGINS:
+        raise ValueError(f"unknown rebuild origin {origin!r}")
+    if accounting_provider_readiness(conn, provider) is None:
+        return None
+    for statement in _rm_rebuild_transition(provider, origin).split(";\n"):
+        if statement.strip():
+            conn.execute(statement)
+    row = conn.execute(
+        "SELECT rebuild_token FROM accounting_provider_state"
+        " WHERE provider = ?", (provider,)).fetchone()
+    return None if row is None else row[0]
+
+
+def accounting_complete_rebuild(conn: sqlite3.Connection, provider: str,
+                                token: "str | None") -> bool:
+    """Set ``ready`` when the provider is still ``rebuilding`` under
+    ``token`` (the token the completing walk started under). Returns whether
+    it changed the state. Never commits."""
+    if token is None or not accounting_feed_armed(conn):
+        return False
+    cursor = conn.execute(
+        "UPDATE accounting_provider_state SET state = 'ready',"
+        f" changed_at = {_RM_NOW}"
+        " WHERE provider = ? AND state = 'rebuilding' AND rebuild_token = ?",
+        (provider, token))
+    return cursor.rowcount == 1
+
+
+def accounting_revert_readiness(conn: sqlite3.Connection, provider: str,
+                                token: "str | None") -> bool:
+    """Return a provider this writer had just set ``ready`` under ``token``
+    to ``rebuilding`` under the same token (a withdrawn completion). The feed
+    epoch is re-minted and one ``full`` row written as well: a consumer that
+    enrolled during the brief ``ready`` interval must not resume after the
+    next completion as if no unfed write had happened in between. Never
+    commits."""
+    if token is None or not accounting_feed_armed(conn):
+        return False
+    cursor = conn.execute(
+        "UPDATE accounting_provider_state SET state = 'rebuilding',"
+        f" changed_at = {_RM_NOW}"
+        " WHERE provider = ? AND state = 'ready' AND rebuild_token = ?",
+        (provider, token))
+    if cursor.rowcount != 1:
+        return False
+    # A withdrawal is a retraction like any other full transition: the
+    # published ``data_version`` legs move with ``retraction_seq``.
+    conn.execute(
+        f"UPDATE accounting_feed_state SET feed_epoch = {_RM_TOKEN},"
+        " retraction_seq = retraction_seq + 1 WHERE provider = ?",
+        (provider,))
+    conn.execute(
+        "INSERT INTO accounting_change_feed (captured_at, provider,"
+        f" source_table, op) SELECT {_RM_NOW}, ?, 'cache_meta', 'full'",
+        (provider,))
+    conn.execute(
+        "UPDATE accounting_feed_state SET head_seq = last_insert_rowid()"
+        " WHERE provider = ?", (provider,))
+    return True
+
+
 def _apply_codex_quota_load_order_index(conn: sqlite3.Connection) -> None:
     """The general loader's ORDER BY, served by an index (#901 §5.1, T1/T3).
 
@@ -5452,6 +6720,87 @@ def _apply_codex_quota_load_order_index(conn: sqlite3.Connection) -> None:
         "ON quota_window_snapshots(source_root_key, captured_at_utc, "
         "resets_at_utc, source_path, line_offset, canonical_resets_at_utc) "
         "WHERE source='codex'"
+    )
+
+
+#: Cache migration 056's indexes (#862 Task B item 3), in creation order.
+CODEX_QUOTA_RECENT_READ_INDEXES = (
+    "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
+)
+
+
+def _apply_codex_quota_recent_read_indexes(conn: sqlite3.Connection) -> None:
+    """The dashboard's bounded recent quota read, served by two indexes.
+
+    ``source.quota`` (and the two other ``active_at`` + ``max_rows`` callers)
+    selects the Codex rows active at ``now`` or captured since a cutoff,
+    ordered active-first and capped. Without these, every tick filtered all
+    retained Codex quota history through ``unixepoch`` and sorted the
+    survivors. The loader now reads the active rows from
+    ``idx_qws_codex_reset_epoch`` and the closed recent rows from
+    ``idx_qws_codex_capture_epoch`` in (capture, reset) order, sorting only
+    each run of rows tied on both seconds by the remaining terms, and
+    stopping at the cap. The tie terms (path, offset, limit key) stay out of
+    the index on purpose: measured on the full-size store (372,142 Codex
+    rows), carrying them made the index about 125 MiB and its build 1.25 s
+    of CPU and 130 MiB of WAL, against about 8.5 MiB, 0.15 s and 9 MiB
+    without them. Both key on the
+    very ``unixepoch`` expressions the loader's predicates and ORDER BY use,
+    so an odd spelling or an unreadable instant (NULL) is ranked exactly as
+    the single statement ranked it. Pure DDL: no row is read except by the
+    index builds themselves.
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qws_codex_reset_epoch "
+        "ON quota_window_snapshots(unixepoch(resets_at_utc)) "
+        "WHERE source='codex'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qws_codex_capture_epoch "
+        "ON quota_window_snapshots(unixepoch(captured_at_utc), "
+        "unixepoch(resets_at_utc)) WHERE source='codex'"
+    )
+
+
+#: Cache migration 057's index (#862 I8t): the adoption read's anchor range.
+CODEX_QUOTA_ANCHOR_CAPTURE_INDEX = "idx_qws_codex_anchor_capture"
+
+
+def _apply_codex_quota_anchor_capture_index(conn: sqlite3.Connection) -> None:
+    """The canonical-reset range read's capture span, served by one index.
+
+    Window-spend adoption (every Codex ingest's finalization, the dashboard's
+    and the live tail's included) loads one root's windows whose canonical
+    reset ``unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc))`` falls
+    in a range. It streams them from ``idx_qws_codex_load_order`` in the
+    loader's order, which a reset range cannot seek, so every call visited
+    every retained entry of the root (372,142 at full size). The loader now
+    bounds that same walk on ``captured_at_utc`` by the MIN and MAX capture of
+    the rows the range admits, two covering seeks of this index on the very
+    expression the range predicate uses; the partial ``WHERE`` keeps Claude
+    rows out. ``source`` is the LAST column, only so the seek is covering (the
+    predicate names it). It must never lead: an index led by ``source`` matches
+    every ``source='codex'`` probe, and the planner then took it over
+    ``idx_qws_unresolved_model`` for the unresolved-model probe and the
+    observed-model backfill that end every Codex ingest (a walk of every Codex
+    row instead of a handful of NULL ones). Led by ``source_root_key`` and the
+    expression, it changed no other recorded quota statement's plan at full
+    size. Guarded on ``canonical_resets_at_utc`` like the load-order index.
+    Pure DDL: no row is read except by the index build itself.
+    """
+    columns = {
+        str(row[1]) for row in conn.execute(
+            "PRAGMA table_info(quota_window_snapshots)")
+    }
+    if "canonical_resets_at_utc" not in columns:
+        return
+    conn.execute(
+        # A literal, like its siblings (not a dynamic-SQL write site); the
+        # name is CODEX_QUOTA_ANCHOR_CAPTURE_INDEX.
+        "CREATE INDEX IF NOT EXISTS idx_qws_codex_anchor_capture "
+        "ON quota_window_snapshots(source_root_key, "
+        "unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc)), "
+        "captured_at_utc, source) WHERE source='codex'"
     )
 
 
@@ -5618,6 +6967,148 @@ _CLAUDE_ATTRIBUTION_CACHE_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_claude_cost_decisions_loc "
     "ON claude_cost_decisions(loc, byte_offset)",
 )
+
+# === #862 I8k: the Claude cost-attribution revisions (cache 055) ===
+#
+# Doctor's `accounts.claude_cost_attribution` population (the evidence and
+# fallback decisions a retained row links to) and its `preserved_history`
+# count are functions of `claude_cost_decisions` and of the
+# `attribution_decision_key`/`msg_id`/`req_id` links of `session_entries`.
+# Six built-in-only triggers advance, in the writer's own transaction, a
+# per-UTC-hour revision of every hour whose decisions such a write can
+# change: the hour of the decision row written (OLD and NEW images), or, for
+# a link write, the hour of the decision the OLD and NEW links name. A reader
+# that kept an hour's aggregates under that hour's revision can therefore
+# reuse them exactly while the revision stands, and re-reads only the hours
+# that moved. The bucket is `substr(decided_at_utc, 1, 13)`
+# (`YYYY-MM-DDTHH`) of a TEXT stamp: an hour, not a day, so a re-read under
+# live ingest costs one hour's decisions, and the #944 export's burst (550K
+# decisions over 37 hours on the M1 store) is never re-read whole. A stamp
+# of any other storage class never qualifies under a TEXT window bound, so it
+# carries no bucket. A link whose decision does not exist names no hour: the
+# later insert of that decision advances its own hour.
+#
+# The generation (`cache_meta`) advances whenever any of the seven objects
+# was missing when the shared helper ran (a fresh store, a re-upgrade, a
+# rebuilt table that dropped its triggers), so a reader never matches
+# revisions kept across a window in which no trigger maintained them. Every
+# body statement is an UPDATE of the revision column or an INSERT ... WHERE
+# NOT EXISTS, which no outer OR IGNORE/OR REPLACE can turn into a conflict.
+# With `recursive_triggers` off an implicit REPLACE deletion fires no delete
+# trigger, so no writer may REPLACE into either table
+# (tests/test_cache_migration_055_per_migration_goldens.py refuses one).
+
+CLAUDE_ATTRIBUTION_REVISION_TABLE = "claude_attribution_revisions"
+CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY = (
+    "claude_attribution_revision_generation")
+CLAUDE_ATTRIBUTION_REVISION_TRIGGERS = (
+    "trg_claude_attr_rev_decision_ins", "trg_claude_attr_rev_decision_del",
+    "trg_claude_attr_rev_decision_upd", "trg_claude_attr_rev_entry_ins",
+    "trg_claude_attr_rev_entry_del", "trg_claude_attr_rev_entry_upd",
+)
+#: The seven objects whose joint presence (with a valid generation) means
+#: every revision has been maintained since the generation was minted.
+CLAUDE_ATTRIBUTION_REVISION_OBJECTS = (
+    ("table", CLAUDE_ATTRIBUTION_REVISION_TABLE),
+    *(("trigger", name) for name in CLAUDE_ATTRIBUTION_REVISION_TRIGGERS),
+)
+#: Every decision column a doctor population or count reads.
+_CLAUDE_ATTRIBUTION_REVISION_DECISION_COLUMNS = (
+    "decision_key", "form", "msg_id", "req_id", "account_key", "basis",
+    "reason", "decided_at_utc",
+)
+#: Every link column the population's two EXISTS probes read.
+_CLAUDE_ATTRIBUTION_REVISION_LINK_COLUMNS = (
+    "attribution_decision_key", "msg_id", "req_id",
+)
+
+
+_CLAUDE_ATTRIBUTION_REVISION_DROPS = (
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_decision_ins",
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_decision_del",
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_decision_upd",
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_entry_ins",
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_entry_del",
+    "DROP TRIGGER IF EXISTS trg_claude_attr_rev_entry_upd",
+)
+
+
+def _claude_attribution_revision_ddl() -> "tuple[str, ...]":
+    """DDL for the revision table and its six triggers.
+
+    Triggers are dropped and re-created on every apply, so a definition
+    change never leaves an older body behind; the table keeps IF NOT EXISTS
+    and its rows survive (the caller decides whether they are trusted)."""
+    # Every write names its table literally: the stats writer-surface freeze
+    # (tests/test_stats_writer_surface_386.py) counts a `{...}` target as a
+    # dynamic write site it cannot resolve.
+    def bump_hour(hour: str, guard: str) -> "list[str]":
+        """Advance (or start at 1) the revision of ``hour`` when ``guard``."""
+        return [
+            "UPDATE claude_attribution_revisions SET revision = revision + 1"
+            f" WHERE bucket = {hour} AND {guard};",
+            "INSERT INTO claude_attribution_revisions (bucket, revision)"
+            f" SELECT {hour}, 1 WHERE {guard} AND NOT EXISTS (SELECT 1 FROM"
+            f" claude_attribution_revisions WHERE bucket = {hour});",
+        ]
+
+    def stamp_hour(image: str) -> "list[str]":
+        return bump_hour(
+            f"substr({image}.decided_at_utc, 1, 13)",
+            f"typeof({image}.decided_at_utc) = 'text'")
+
+    def linked_hour(key: str) -> "list[str]":
+        """Advance the hour of the decision ``key`` names, if it exists. One
+        primary-key seek of `claude_cost_decisions` per statement."""
+        hour = ("(SELECT substr(d.decided_at_utc, 1, 13)"
+                " FROM claude_cost_decisions AS d"
+                f" WHERE d.decision_key = {key}"
+                " AND typeof(d.decided_at_utc) = 'text')")
+        return bump_hour(hour, f"{hour} IS NOT NULL")
+
+    def trigger(create: str, when: str, body) -> "list[str]":
+        """``create`` is the literal ``CREATE TRIGGER <name> <event>`` head
+        (literal, so the schema-delivery guard can discover the name); the
+        drops are `_CLAUDE_ATTRIBUTION_REVISION_DROPS`."""
+        return [f"{create}\n        WHEN {when}\n        BEGIN\n            "
+                + "\n            ".join(body) + "\n        END"]
+
+    decision_changed = " OR ".join(
+        f"OLD.{column} IS NOT NEW.{column}"
+        for column in _CLAUDE_ATTRIBUTION_REVISION_DECISION_COLUMNS)
+    link_changed = " OR ".join(
+        f"OLD.{column} IS NOT NEW.{column}"
+        for column in _CLAUDE_ATTRIBUTION_REVISION_LINK_COLUMNS)
+    return (
+        *_CLAUDE_ATTRIBUTION_REVISION_DROPS,
+        "CREATE TABLE IF NOT EXISTS claude_attribution_revisions ("
+        " bucket TEXT NOT NULL PRIMARY KEY,"
+        " revision INTEGER NOT NULL) WITHOUT ROWID",
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_decision_ins"
+                 " AFTER INSERT ON claude_cost_decisions",
+                 "typeof(NEW.decided_at_utc) = 'text'", stamp_hour("NEW")),
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_decision_del"
+                 " AFTER DELETE ON claude_cost_decisions",
+                 "typeof(OLD.decided_at_utc) = 'text'", stamp_hour("OLD")),
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_decision_upd"
+                 " AFTER UPDATE ON claude_cost_decisions",
+                 decision_changed, stamp_hour("OLD") + stamp_hour("NEW")),
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_entry_ins"
+                 " AFTER INSERT ON session_entries",
+                 "NEW.attribution_decision_key IS NOT NULL",
+                 linked_hour("NEW.attribution_decision_key")),
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_entry_del"
+                 " AFTER DELETE ON session_entries",
+                 "OLD.attribution_decision_key IS NOT NULL",
+                 linked_hour("OLD.attribution_decision_key")),
+        *trigger("CREATE TRIGGER trg_claude_attr_rev_entry_upd"
+                 " AFTER UPDATE OF attribution_decision_key, msg_id, req_id"
+                 " ON session_entries",
+                 f"({link_changed}) AND (OLD.attribution_decision_key"
+                 " IS NOT NULL OR NEW.attribution_decision_key IS NOT NULL)",
+                 linked_hour("OLD.attribution_decision_key")
+                 + linked_hour("NEW.attribution_decision_key")),
+    )
 
 
 _CODEX_968_CACHE_TABLES = (
@@ -6002,6 +7493,27 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject(
         "index", "idx_qws_codex_load_order",
         "_apply_codex_quota_load_order_index", "047_spill_free_read_paths"),
+    *(SchemaDeliveryObject(
+        "index", name, "_apply_codex_quota_recent_read_indexes",
+        "056_codex_quota_recent_read_indexes")
+      for name in CODEX_QUOTA_RECENT_READ_INDEXES),
+    SchemaDeliveryObject(
+        "index", CODEX_QUOTA_ANCHOR_CAPTURE_INDEX,
+        "_apply_codex_quota_anchor_capture_index",
+        "057_codex_quota_anchor_capture_index"),
+    *(SchemaDeliveryObject(
+        "column", name, "_apply_discovery_source_evidence",
+        "058_discovery_source_evidence")
+      for name in (
+          "session_files.source_dev", "session_files.source_ino",
+          "session_files.source_ctime_ns", "session_files.prefix_sha256",
+          "session_files.prefix_offset",
+          "codex_session_files.source_ctime_ns",
+          "codex_session_files.head_sha256",
+          "codex_session_files.tail_sha256")),
+    SchemaDeliveryObject(
+        "table", "discovery_orphan_candidates",
+        "_apply_discovery_source_evidence", "058_discovery_source_evidence"),
     SchemaDeliveryObject(
         "index", "idx_codex_entries_root_path_time",
         "_apply_codex_metadata_lookup_indexes", "047_spill_free_read_paths"),
@@ -6053,6 +7565,19 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
         kind, name, "_apply_codex_reset_anchor_evidence",
         "053_codex_reset_anchor_evidence")
       for kind, name in CODEX_RESET_ANCHOR_EVIDENCE_OBJECTS),
+    # #862 I8k: migration 055's handler calls the shared helper.
+    *(SchemaDeliveryObject(
+        kind, name, "_apply_claude_attribution_revisions",
+        "055_claude_attribution_revisions")
+      for kind, name in CLAUDE_ATTRIBUTION_REVISION_OBJECTS),
+    # #862 spec §5.13: migration 054's handler calls the shared helper. Its
+    # triggers are not registered: they wait for ``schema_migrations`` (see
+    # the 054 region comment), so a bare schema apply never creates them, and
+    # the helper's post-dispatch call is their delivery path to every store.
+    *(SchemaDeliveryObject(
+        kind, name, "_apply_accounting_read_models",
+        "054_accounting_read_models")
+      for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind != "trigger"),
 )
 
 
@@ -6140,6 +7665,63 @@ def claude_attribution_schema_present(conn: sqlite3.Connection) -> bool:
     return "attribution_decision_key" in columns
 
 
+def _apply_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
+    """#862 I8k: install the cost-attribution revisions on every delivery
+    path (``_apply_cache_schema`` and migration 055), atomically: the table,
+    the six triggers and the generation commit together, as a savepoint
+    inside the caller's transaction or as an IMMEDIATE transaction of their
+    own.
+
+    When any of the seven objects was missing before this call, or the
+    generation is missing or not a decimal integer, every revision row is
+    deleted and the generation advances: revisions kept while a trigger was
+    absent certify nothing, and the new generation tells every reader so. A
+    store carrying all seven and a valid generation keeps both (a re-run
+    changes nothing). No history scan. Guarded on the two tables, the link
+    column and ``cache_meta``, which a legacy-shape cache can lack."""
+    if not (claude_attribution_schema_present(conn)
+            and _table_exists(conn, "cache_meta")):
+        return
+    own_transaction = not conn.in_transaction
+    conn.execute(
+        "BEGIN IMMEDIATE" if own_transaction
+        else "SAVEPOINT claude_attribution_revisions_apply")
+    try:
+        present = {
+            (str(row[0]), str(row[1])) for row in conn.execute(
+                "SELECT type, name FROM sqlite_master "
+                "WHERE type IN ('table', 'trigger')")
+        }
+        complete = all(
+            item in present for item in CLAUDE_ATTRIBUTION_REVISION_OBJECTS)
+        row = conn.execute(
+            "SELECT value FROM cache_meta WHERE key = ?",
+            (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,)).fetchone()
+        generation = None
+        if row is not None and isinstance(row[0], str) and row[0].isdigit():
+            generation = int(row[0])
+        for statement in _claude_attribution_revision_ddl():
+            conn.execute(statement)
+        if not complete or generation is None:
+            conn.execute("DELETE FROM claude_attribution_revisions")
+            conn.execute(
+                "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,
+                 str((generation or 0) + 1)))
+    except BaseException:
+        if own_transaction:
+            conn.rollback()
+        else:
+            conn.execute("ROLLBACK TO claude_attribution_revisions_apply")
+            conn.execute("RELEASE claude_attribution_revisions_apply")
+        raise
+    if own_transaction:
+        conn.commit()
+    else:
+        conn.execute("RELEASE claude_attribution_revisions_apply")
+
+
 def _apply_codex_conversation_container_schema(conn: sqlite3.Connection) -> None:
     """#968 spec 5.3: the conversations twin of the container evidence.
 
@@ -6199,6 +7781,76 @@ def _apply_codex_session_file_identity(conn: sqlite3.Connection) -> None:
     """
     add_column_if_missing(conn, "codex_session_files", "device_id", "INTEGER")
     add_column_if_missing(conn, "codex_session_files", "inode", "INTEGER")
+
+
+#: #789/#863 Task B (spec 5.5, D13): the accounting consumer's removed Claude
+#: sources, which only the authorized prune paths may act on.
+DISCOVERY_ORPHAN_CANDIDATES_DDL = (
+    "CREATE TABLE IF NOT EXISTS discovery_orphan_candidates ("
+    "path TEXT PRIMARY KEY, noted_at TEXT NOT NULL)"
+)
+
+
+def _apply_discovery_source_evidence(conn: sqlite3.Connection) -> None:
+    """Deliver the accounting cursors' incarnation evidence (#789 spec 5.6, D7).
+
+    ``session_files`` gains the source's device, inode and ctime, plus a
+    SHA-256 digest of a committed prefix together with the offset that prefix
+    ends at (an older binary may advance the cursor without updating the
+    digest, which is why the digest names the offset it covers).
+    ``codex_session_files`` gains the ctime and the head and tail anchors of a
+    plain rollout's committed prefix. Every column is NULLABLE with no
+    default and never backfilled: NULL is "no evidence", which a reader treats
+    as today's rule, and the next read of the path records the evidence for
+    the bytes it covers. Also creates ``discovery_orphan_candidates``.
+
+    Called LAST by the fresh-install schema apply, so a fresh store and an
+    upgraded store append the columns in the same order, and by cache
+    migration 058, which is how an already-current store receives them.
+    Each table is checked for existence first: ``add_column_if_missing``
+    raises on a missing table, and a table created later is created by the
+    schema apply, which then runs this helper itself.
+    """
+    if _table_exists(conn, "session_files"):
+        add_column_if_missing(conn, "session_files", "source_dev", "INTEGER")
+        add_column_if_missing(conn, "session_files", "source_ino", "INTEGER")
+        add_column_if_missing(
+            conn, "session_files", "source_ctime_ns", "INTEGER")
+        add_column_if_missing(conn, "session_files", "prefix_sha256", "TEXT")
+        add_column_if_missing(
+            conn, "session_files", "prefix_offset", "INTEGER")
+    if _table_exists(conn, "codex_session_files"):
+        add_column_if_missing(
+            conn, "codex_session_files", "source_ctime_ns", "INTEGER")
+        add_column_if_missing(
+            conn, "codex_session_files", "head_sha256", "TEXT")
+        add_column_if_missing(
+            conn, "codex_session_files", "tail_sha256", "TEXT")
+    conn.execute(DISCOVERY_ORPHAN_CANDIDATES_DDL)
+
+
+def _apply_conversation_source_evidence(conn: sqlite3.Connection) -> None:
+    """Deliver the transcript cursors' incarnation evidence (#789 spec 5.6).
+
+    ``conversation_source_files`` already carries its device, inode and
+    whole-prefix digest (#777) and gains only the ctime;
+    ``codex_conversation_source_files`` gains the ctime and the head and tail
+    anchors, as its accounting twin does. NULLABLE, no default, never
+    backfilled (see `_apply_discovery_source_evidence`). Called by both
+    branches of the conversations schema apply and by conversations
+    migration 014.
+    """
+    if _table_exists(conn, "conversation_source_files"):
+        add_column_if_missing(
+            conn, "conversation_source_files", "source_ctime_ns", "INTEGER")
+    if _table_exists(conn, "codex_conversation_source_files"):
+        add_column_if_missing(
+            conn, "codex_conversation_source_files", "source_ctime_ns",
+            "INTEGER")
+        add_column_if_missing(
+            conn, "codex_conversation_source_files", "head_sha256", "TEXT")
+        add_column_if_missing(
+            conn, "codex_conversation_source_files", "tail_sha256", "TEXT")
 
 
 def _apply_cache_schema(conn: sqlite3.Connection) -> None:
@@ -6900,10 +8552,20 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_quota_latest_summary(conn)
     # #1033 §5.5: the reset-anchor evidence summary and its readiness state.
     _apply_codex_reset_anchor_evidence(conn)
+    # #862 I8k: the cost-attribution revisions doctor's population memo reads.
+    _apply_claude_attribution_revisions(conn)
     _apply_codex_quota_load_order_index(conn)
+    # #862 Task B item 3: the bounded recent quota read's two indexes.
+    _apply_codex_quota_recent_read_indexes(conn)
+    # #862 I8t: the adoption read's canonical-reset range capture span.
+    _apply_codex_quota_anchor_capture_index(conn)
     _apply_codex_metadata_lookup_indexes(conn)
     _apply_pricing_model_indexes(conn)
     _apply_codex_window_attribution_read_index(conn)
+    # #862 §5.1-§5.2: the accounting change feed and read models. After every
+    # fed table and column above, BEFORE the legacy-FTS early return. Its
+    # triggers wait for ``schema_migrations`` (absent on a brand-new store).
+    _apply_accounting_read_models(conn)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_session_files_session_id "
         "ON session_files(session_id)"
@@ -7017,6 +8679,9 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         # conversation_ai_titles.
         _drop_conversation_title_fts_triggers(conn)
         _set_cache_meta(conn, "fts5_unavailable", "1")
+    # #789 Task B: last, so the appended columns' ordinals match an
+    # upgraded store's (cache migration 058 appends them after every other).
+    _apply_discovery_source_evidence(conn)
     # The FTS branch above issues DML (DELETE/INSERT on cache_meta) which opens
     # an implicit transaction under sqlite3's legacy autocommit mode. Close it
     # so the migration dispatcher's subsequent ``conn.execute("BEGIN")`` starts
@@ -7050,6 +8715,7 @@ def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
         _apply_codex_conversation_source_identity(conn)
         _apply_conversation_latest_meta_indexes(conn)
         _apply_codex_conversation_container_schema(conn)
+        _apply_conversation_source_evidence(conn)
         return
 
     _apply_cache_schema(conn)
@@ -7104,6 +8770,48 @@ def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
         -- over quota_window_snapshots, whose drop above took its triggers;
         -- dropping the table takes its stale index.
         DROP TABLE IF EXISTS codex_reset_anchor_evidence;
+        -- #862 I8k: the cost-attribution revisions are cache.db state; their
+        -- triggers went with session_entries and claude_cost_decisions.
+        DROP TABLE IF EXISTS claude_attribution_revisions;
+        -- #862: the accounting change feed and read models are cache.db
+        -- state. The fed tables dropped above took their triggers; the
+        -- readiness triggers live on cache_meta, which this store keeps, so
+        -- they are dropped explicitly before their tables.
+        DROP TRIGGER IF EXISTS trg_rm_codex_clear_ins;
+        DROP TRIGGER IF EXISTS trg_rm_codex_clear_upd;
+        DROP TRIGGER IF EXISTS trg_rm_codex_complete;
+        DROP TRIGGER IF EXISTS trg_rm_claude_fence;
+        DROP TRIGGER IF EXISTS trg_rm_claude_fence_complete_ins;
+        DROP TRIGGER IF EXISTS trg_rm_claude_fence_complete_upd;
+        DROP TABLE IF EXISTS accounting_feed_state;
+        DROP TABLE IF EXISTS accounting_provider_state;
+        DROP TABLE IF EXISTS accounting_change_feed;
+        DROP TABLE IF EXISTS accounting_insert_probe;
+        DROP TABLE IF EXISTS accounting_feed_consumers;
+        DROP TABLE IF EXISTS read_model_generations;
+        DROP TABLE IF EXISTS read_model_generation_leases;
+        DROP TABLE IF EXISTS accounting_contrib;
+        DROP TABLE IF EXISTS accounting_rollup;
+        DROP TABLE IF EXISTS claude_entry_order;
+        DROP TABLE IF EXISTS codex_entry_order;
+        DROP TABLE IF EXISTS claude_session_proj;
+        DROP TABLE IF EXISTS codex_session_proj;
+        DROP TABLE IF EXISTS claude_path_state;
+        DROP TABLE IF EXISTS accounting_membership;
+        DROP TABLE IF EXISTS claude_path_bucket;
+        DROP TABLE IF EXISTS claude_project_activity;
+        DROP TABLE IF EXISTS claude_orphan_paths;
+        DROP TABLE IF EXISTS codex_metadata_class;
+        DROP TABLE IF EXISTS codex_alias_winner;
+        DROP TABLE IF EXISTS codex_retired_copies;
+        DROP TABLE IF EXISTS codex_cursor_facts;
+        DROP TABLE IF EXISTS codex_crossing_marginals;
+        DROP TABLE IF EXISTS read_model_scope_revisions;
+        DROP TABLE IF EXISTS read_model_fences;
+        DROP TABLE IF EXISTS read_model_frozen_publication;
+        DROP TABLE IF EXISTS read_model_counts;
+        DROP TABLE IF EXISTS codex_alias_count;
+        DROP TABLE IF EXISTS discovery_orphan_candidates;
 
         CREATE TABLE IF NOT EXISTS conversation_source_files (
             path             TEXT PRIMARY KEY,
@@ -7165,6 +8873,7 @@ def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_conversation_source_identity(conn)
     _apply_conversation_latest_meta_indexes(conn)
     _apply_codex_conversation_container_schema(conn)
+    _apply_conversation_source_evidence(conn)
 
 
 def _ensure_codex_session_meta_provenance_index(
@@ -7563,6 +9272,14 @@ CONVERSATIONS_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject(
         "column", "conversation_sessions.input_fingerprint", None,
         "013_conversation_sessions_input_fingerprint"),
+    *(SchemaDeliveryObject(
+        "column", name, "_apply_conversation_source_evidence",
+        "014_discovery_source_evidence")
+      for name in (
+          "conversation_source_files.source_ctime_ns",
+          "codex_conversation_source_files.source_ctime_ns",
+          "codex_conversation_source_files.head_sha256",
+          "codex_conversation_source_files.tail_sha256")),
     SchemaDeliveryObject(
         "table", "claude_conversation_account_stamps",
         "_apply_conversation_generation_schema",
@@ -8262,6 +9979,19 @@ def _conv_013_conversation_sessions_input_fingerprint(
     conn.commit()
 
 
+@conversations_migration("014_discovery_source_evidence")
+def _conv_014_discovery_source_evidence(conn: sqlite3.Connection) -> None:
+    """#789/#863 Task B: deliver the transcript cursors' incarnation evidence
+    (spec 5.6). The conversations schema apply returns early on an existing
+    store's marker after running its idempotent helpers, and only a store
+    that is behind reaches it, so this migration is how a current store
+    receives the columns. Pure column additions; no row is written. Re-running
+    is a no-op. NO self-stamp (#140).
+    """
+    _apply_conversation_source_evidence(conn)
+    conn.commit()
+
+
 # #177 S6: the consolidated multi-column external-content FTS5 table that
 # replaces the old conversation_fts(text) + conversation_fts_aux(search_aux)
 # pair. The three column names MUST match the conversation_messages columns BY
@@ -8518,6 +10248,14 @@ def _clear_conversation_file_touches(conn: sqlite3.Connection) -> None:
         pass   # table not yet created (pre-schema conn); nothing to clear
 
 
+def rotate_population(conn: sqlite3.Connection, provider: str) -> str:
+    """#789/#863 spec 5.5: rotate ``discovery_population_<provider>`` inside
+    the caller's reset transaction (`_lib_ingest_frontier.rotate_population`;
+    a store that never registered a population is left untouched)."""
+    import _lib_ingest_frontier
+    return _lib_ingest_frontier.rotate_population(conn, provider)
+
+
 def clear_conversation_messages(conn: sqlite3.Connection) -> None:
     """Full-clear ``conversation_messages`` + its FTS index WITHOUT firing the
     per-row delete trigger O(rows) (#138).
@@ -8759,6 +10497,11 @@ def _run_pending_cache_migrations_under_writer_lock(
             db_label="cache.db",
             recover_version_ahead=True,
         )
+        # #862 §5.1: a fresh install is stamped without running 054 and its
+        # schema apply ran before ``schema_migrations`` existed, so the 054
+        # triggers are installed here, once the dispatcher has created it.
+        # Idempotent for every other store (DROP + CREATE of the triggers).
+        _apply_accounting_read_models(conn)
     finally:
         _CACHE_DISPATCH_WRITER_LOCK_HELD.reset(token)
 
@@ -9327,6 +11070,7 @@ def _001_dedup_highest_wins_locked(conn: sqlite3.Connection) -> None:
             return
         conn.execute("DELETE FROM session_entries")
         conn.execute("DELETE FROM session_files")
+        rotate_population(conn, "claude")   # #789 spec 5.5
         # Clear the walk-complete sentinel atomically with the wipe
         # (cctally-dev#93, D5/D2): a wiped session_entries must never coexist
         # with a "complete walk" marker. The end-of-loop write in sync_cache
@@ -10497,6 +12241,7 @@ def _030_session_entries_cache_creation_split(conn: sqlite3.Connection) -> None:
         "SET size_bytes = CASE WHEN size_bytes > 0 THEN -1 ELSE size_bytes END, "
         "    last_byte_offset = 0"
     )
+    rotate_population(conn, "claude")   # #789 spec 5.5
     conn.commit()
 
 
@@ -11508,6 +13253,124 @@ def _053_codex_reset_anchor_evidence(conn: sqlite3.Connection) -> None:
     central-stamps on a clean return (#140).
     """
     _apply_codex_reset_anchor_evidence(conn)
+    conn.commit()
+
+
+@cache_migration("054_accounting_read_models")
+def _054_accounting_read_models(conn: sqlite3.Connection) -> None:
+    """#862 spec §5.13: deliver the accounting change feed and read models.
+
+    DDL plus one key deletion, in one IMMEDIATE transaction: any
+    ``accounting_feed_armed`` row is deleted first, so a re-upgrade over a
+    store that kept the key across a downgrade stays disarmed until the 054
+    owner phase re-arms it after ``user_version >= 54`` is committed (the
+    marker/version window); then every 054 table and trigger is dropped and
+    re-created. A markerless re-upgrade cannot trust a feed or projections
+    written while disarmed, so recreating them is the point; on a first
+    upgrade the tables the schema apply just created are empty anyway. Scans
+    and seeds nothing: provider readiness, epochs, counts and the bootstrap
+    belong to the owner phase.
+
+    Downgrade: an older binary's version-ahead recovery trims this marker,
+    which disarms every 054 trigger (arming condition (a)); the tables stay
+    and are recreated by the next re-upgrade. Re-running is idempotent. NO
+    self-stamp -- the dispatcher central-stamps on a clean return (#140).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key = 'accounting_feed_armed'")
+        _apply_accounting_read_models(conn, recreate=True)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+@cache_migration("055_claude_attribution_revisions")
+def _055_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
+    """#862 I8k: deliver the cost-attribution revisions doctor's
+    ``accounts.claude_cost_attribution`` memo reads.
+
+    The schema apply that declares the table and its six triggers is
+    version-gated, so only a registered migration reaches an already-current
+    store. DDL plus the generation, in the shared helper's IMMEDIATE
+    transaction: no history scan, no row of either base table read, so the
+    upgrade's cost does not grow with the store. Until it runs a doctor
+    gather takes the cold queries, which is today's behaviour.
+
+    Downgrade: a head-54 binary's version-ahead recovery trims this marker;
+    the built-in-only triggers keep advancing the revisions under its writes,
+    and it never reads them. A re-upgrade re-runs this handler, finds all
+    seven objects and a valid generation, and changes nothing. Takes no
+    provider flock: the IMMEDIATE transaction makes the trigger creation and
+    the generation atomic against every writer. NO self-stamp -- the
+    dispatcher central-stamps on a clean return (#140).
+    """
+    _apply_claude_attribution_revisions(conn)
+    conn.commit()
+
+
+@cache_migration("056_codex_quota_recent_read_indexes")
+def _056_codex_quota_recent_read_indexes(conn: sqlite3.Connection) -> None:
+    """#862 Task B item 3: deliver the bounded recent quota read's indexes.
+
+    The schema apply that declares them is version-gated, so only a
+    registered migration reaches an already-current store. Two ``CREATE
+    INDEX IF NOT EXISTS`` statements and nothing else: the index builds read
+    the Codex quota rows once, and no row is written. Until it runs (or on a
+    store missing either index) the loader keeps the single statement, which
+    selects the same rows in the same order.
+
+    Downgrade: a head-55 binary's version-ahead recovery trims this marker;
+    the indexes stay and are maintained by SQLite under its writes, and it
+    never names them. A re-upgrade re-runs this handler and changes nothing.
+    Takes no provider flock: each statement is atomic on its own and a
+    partial delivery only keeps the fallback. NO self-stamp -- the dispatcher
+    central-stamps on a clean return (#140).
+    """
+    _apply_codex_quota_recent_read_indexes(conn)
+    conn.commit()
+
+
+@cache_migration("057_codex_quota_anchor_capture_index")
+def _057_codex_quota_anchor_capture_index(conn: sqlite3.Connection) -> None:
+    """#862 I8t: deliver the adoption read's anchor-range capture index.
+
+    The schema apply that declares it is version-gated, so only a registered
+    migration reaches an already-current store. One ``CREATE INDEX IF NOT
+    EXISTS`` and nothing else: the build reads the Codex quota rows once and
+    no row is written. Until it runs (or on a store missing the index) the
+    loader keeps the whole-root walk, which selects the same rows in the same
+    order.
+
+    Downgrade: a head-56 binary's version-ahead recovery trims this marker;
+    the index stays and is maintained by SQLite under its writes, and it never
+    names it. A re-upgrade re-runs this handler and changes nothing. Takes no
+    provider flock: the statement is atomic on its own and an undelivered
+    index only keeps the fallback. NO self-stamp -- the dispatcher
+    central-stamps on a clean return (#140).
+    """
+    _apply_codex_quota_anchor_capture_index(conn)
+    conn.commit()
+
+
+@cache_migration("058_discovery_source_evidence")
+def _058_discovery_source_evidence(conn: sqlite3.Connection) -> None:
+    """#789/#863 Task B: deliver the accounting cursors' incarnation evidence
+    and the orphan-candidate table (spec 5.5, 5.6).
+
+    ``_apply_cache_schema`` declares both through
+    ``_apply_discovery_source_evidence``, but that pass is version-gated, so
+    only a registered migration reaches an already-current store. Pure column
+    additions (NULL = no evidence, read as today's rule) and one
+    ``CREATE TABLE IF NOT EXISTS``; no row is written or rewritten, so no
+    cursor moves and no population token needs rotating. Re-running is a
+    no-op. Downgrade: a head-57 binary's version-ahead heal trims this marker
+    and leaves the columns and the table in place; it names none of them. NO
+    self-stamp -- the dispatcher central-stamps on a clean return (#140).
+    """
+    _apply_discovery_source_evidence(conn)
     conn.commit()
 
 

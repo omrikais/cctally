@@ -2348,6 +2348,7 @@ def _reasoning_projected_text(row: CodexNormalizedRow) -> str:
 
 def _pair_mirrors_impl(
     rows: list[CodexNormalizedRow],
+    *, reasoning_text=None, reasoning_identity=None,
 ) -> tuple[set[int], dict[int, int]]:
     """Core mirror-pairing pass (§5.3): returns ``(suppressed_indexes,
     partner_map)`` where ``partner_map[suppressed_idx] = canonical_idx`` — the
@@ -2430,48 +2431,59 @@ def _pair_mirrors_impl(
             continue
         group = reasoning_turns.setdefault(row.turn_id, {"R": [], "E": []})
         group["E" if row.record_family == "event_msg" else "R"].append(i)
+    spent = set(partners.values())
+    read_text = reasoning_text or _reasoning_projected_text
+    identity = reasoning_identity or (lambda text: text)
     for group in reasoning_turns.values():
-        if not group["R"]:
+        if not group["R"] or not any(index not in suppressed for index in group["E"]):
             continue
-        aggregates = [(index, _reasoning_projected_text(rows[index]), {})
+        # The find writer supplies a bounded reader and compact exact text
+        # identities. Other consumers already hold the details, so cache each
+        # normalized aggregate for their in-memory scan.
+        aggregates = [(index, read_text(rows[index]) if reasoning_text is None else None, {})
                       for index in group["R"]]
         # An aggregate the exact-digest pass already paired has spent one
         # occurrence of its own text; seed that so the two passes share one
         # budget instead of each spending it independently.
-        spent = {index for index in partners.values()}
         for index, text, used in aggregates:
-            if index in spent and text:
-                used[text] = used.get(text, 0) + 1
+            if index in spent:
+                text = read_text(rows[index]) if text is None else text
+                if text:
+                    used[identity(text)] = 1
         for event_index in group["E"]:
             if event_index in suppressed:
                 continue
-            part = _reasoning_projected_text(rows[event_index])
+            part = read_text(rows[event_index])
             if not part:
                 continue
+            part_key = identity(part)
             # Physical order decides, so the earliest aggregate that still has
             # capacity for this part owns it. An aggregate whose whole text IS
             # the part is preferred over one that merely contains it, because it
             # is the more accurate survivor for a search hit to land on.
             owner = None
             for index, text, used in aggregates:
-                if text.count(part) <= used.get(part, 0):
+                text = read_text(rows[index]) if text is None else text
+                if text.count(part) <= used.get(part_key, 0):
                     continue
                 if owner is None:
-                    owner = (index, text, used)
+                    owner = (index, used)
                 if text == part:
-                    owner = (index, text, used)
+                    owner = (index, used)
                     break
             if owner is None:
                 continue
-            index, _text, used = owner
-            used[part] = used.get(part, 0) + 1
+            index, used = owner
+            used[part_key] = used.get(part_key, 0) + 1
             suppressed.add(event_index)
             partners[event_index] = index
 
     return suppressed, partners
 
 
-def pair_mirrors(rows: list[CodexNormalizedRow]) -> tuple[list[CodexNormalizedRow], set[int]]:
+def pair_mirrors(
+    rows: list[CodexNormalizedRow], *, reasoning_text=None, reasoning_identity=None,
+) -> tuple[list[CodexNormalizedRow], set[int]]:
     """Suppress the event_msg member of each digest-exact mirror pair (§5.3).
 
     Returns ``(kept_rows_in_input_order, suppressed_input_indexes)``. Pairing is
@@ -2482,7 +2494,8 @@ def pair_mirrors(rows: list[CodexNormalizedRow]) -> tuple[list[CodexNormalizedRo
         same-kind prose row between the two members.
     The response_item member is canonical; the event_msg member is suppressed.
     """
-    suppressed, _partners = _pair_mirrors_impl(rows)
+    suppressed, _partners = _pair_mirrors_impl(
+        rows, reasoning_text=reasoning_text, reasoning_identity=reasoning_identity)
     kept = [row for i, row in enumerate(rows) if i not in suppressed]
     return kept, suppressed
 

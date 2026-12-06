@@ -1034,10 +1034,17 @@ def cmd_config(args: argparse.Namespace) -> int:
 
     if action == "get":
         return _cmd_config_get(args, c.load_config())
-    if action == "set":
-        return _cmd_config_set(args)
-    if action == "unset":
-        return _cmd_config_unset(args)
+    if action in ("set", "unset"):
+        rc = (_cmd_config_set(args) if action == "set"
+              else _cmd_config_unset(args))
+        if rc == 0:
+            # #789 spec 5.9: a running dashboard republishes at once. Best
+            # effort and silent; never changes the exit code.
+            try:
+                c._nudge_dashboard_repaint()
+            except Exception:  # noqa: BLE001
+                pass
+        return rc
     eprint(f"cctally config: unknown action {action!r}")
     return 2
 

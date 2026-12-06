@@ -10,6 +10,7 @@ on:
     paths-ignore:
       - '.claude-memory/**'
       - '.agentmem/codex-memory/**'
+      - '.agentmem/gemini-memory/**'
       - '.agentmem/topics.json'
   pull_request:
     types: [opened, synchronize, reopened]
@@ -17,6 +18,7 @@ on:
       - '**/*.md'
       - '.claude-memory/**'
       - '.agentmem/codex-memory/**'
+      - '.agentmem/gemini-memory/**'
       - '.agentmem/topics.json'
 
 # Every push checks its own range, so no push run is cancelled by a later one;
@@ -323,10 +325,11 @@ jobs:
                         % (violation["index"], violation["reason"]))
               # Refuse by REMOVING it: the upload step below is set to ignore a
               # missing file, so nothing unvalidated can reach an artifact. The
-              # complete unsanitized logs stay on the runner either way.
+              # raw logs are not uploaded either, and this GitHub-hosted job's
+              # machine and RUNNER_TEMP do not outlive the job (#1122, R6/R7).
               path.unlink()
               print("::error::refusing to upload the failure extract; "
-                    "the complete unsanitized logs stay on the runner")
+                    "this hosted job's raw logs are deleted when the job ends")
           VALIDATE_PY
 
       - name: Upload the sanitized failure extract

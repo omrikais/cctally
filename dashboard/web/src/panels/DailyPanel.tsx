@@ -178,7 +178,7 @@ export function DailyPanel() {
               restores focus to this button on close. */}
           <ShareIcon
             panel="daily"
-            panelLabel="Daily"
+            placement="panel"
             triggerId="daily-panel"
             onClick={() => dispatch(openShareModal('daily', 'daily-panel'))}
           />

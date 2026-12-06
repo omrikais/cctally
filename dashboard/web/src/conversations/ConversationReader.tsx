@@ -270,6 +270,16 @@ type ConversationReaderProps = {
   outlineLoading?: boolean;
   growthNonce?: number;
   live?: boolean;
+  // #1154 — the parent's wiring for a conversation opened before its transcript
+  // existed. `onPresenceChange(identityKey, present)` reports whether a window is
+  // loaded for the current ref (and `(key, false)` on cleanup), so the live tail
+  // can replace a stream the server refused while the conversation was absent.
+  // `onReconciledGrowth` reports items an account-scoped reconciliation read
+  // appended, for the outline. `outlineRecovering` defers the jump while the
+  // outline is recovering from that absence.
+  onPresenceChange?: (key: string, present: boolean) => void;
+  onReconciledGrowth?: () => void;
+  outlineRecovering?: boolean;
 };
 
 // Exported for #463 S5's account-retention test: the whole reader is a heavy
@@ -319,7 +329,7 @@ export function ProviderThreadNav({ detail, conversationRef }: { detail: Convers
   );
 }
 
-export function ConversationReader({ conversationRef: qualifiedRef, sessionId: legacySessionId, mobileBack, outline, outlineLoading = false, growthNonce, live }: ConversationReaderProps) {
+export function ConversationReader({ conversationRef: qualifiedRef, sessionId: legacySessionId, mobileBack, outline, outlineLoading = false, growthNonce, live, onPresenceChange, onReconciledGrowth, outlineRecovering = false }: ConversationReaderProps) {
   const conversationRef = qualifiedRef ?? { source: 'claude', key: legacySessionId! };
   const qualifiedInput = qualifiedRef != null;
   const sessionId = conversationRef.key;
@@ -370,7 +380,17 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
     if (convPinnedUuidEarly) s.add(convPinnedUuidEarly);
     return s;
   }, [jumpUuidForSession, currentTurnUuidEarly, convPinnedUuidEarly]);
-  const { detail, loading, error, degraded, retry, hasMore, hasPrev, openScrollIntent, lastOp, loadMore, loadPrev, loadToTarget, jumpToLatest: hookJumpToLatest, fetching, tailRevision, virtualFirstItemIndex } = useConversation(conversationRef, { outlineTurns: outline?.turns, outlinePositions: outline?.positionByKey, openIntent, protectedUuids, growthNonce, live });
+  const { detail, loading, error, degraded, retry, hasMore, hasPrev, openScrollIntent, lastOp, loadMore, loadPrev, loadToTarget, jumpToLatest: hookJumpToLatest, fetching, tailRevision, virtualFirstItemIndex } = useConversation(conversationRef, { outlineTurns: outline?.turns, outlinePositions: outline?.positionByKey, openIntent, protectedUuids, growthNonce, live, onReconciledGrowth });
+  // #1154 — report presence (a window loaded for THIS ref) to the parent on every
+  // change, and absence on cleanup (a ref change or unmount). The callback is
+  // held in a ref, so a new callback identity never re-reports.
+  const onPresenceChangeRef = useRef(onPresenceChange);
+  onPresenceChangeRef.current = onPresenceChange;
+  const presentForRef = detail != null;
+  useEffect(() => {
+    onPresenceChangeRef.current?.(identityKey, presentForRef);
+    return () => { onPresenceChangeRef.current?.(identityKey, false); };
+  }, [identityKey, presentForRef]);
   // #232 — the imperative Virtuoso handle (scrollToIndex for jumps / keyboard
   // nav / the "↓ N new" pill) and a live mirror of the firstItemIndex so
   // `itemContent`'s array-index math (`virtualIndex − firstItemIndex`) reads the
@@ -1318,7 +1338,10 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
     // reader interactive, but defer only the jump until hydration settles. If
     // outline loading ends in an error, `outlineLoading` becomes false and the
     // established no-outline fallback remains available.
-    if (outlineLoading) return;
+    // #1154 — the same holds while the outline is RECOVERING from an absent
+    // conversation (a late first load whose detail beat its outline): defer
+    // until a usable outline lands or recovery ends in a terminal failure.
+    if (outlineLoading || outlineRecovering) return;
     // #463 S1 — a fresh jump supersedes any previous give-up message. Setting the
     // state it already holds is a no-op re-render, so this is safe on a re-fire.
     setJumpFailure(null);
@@ -1661,7 +1684,7 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
     // post-load scrollToIndex re-fires once the target is paged into the render
     // list (a prepend can shift the virtual index without growing items.length).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jump, sessionId, detail?.items.length, hasMore, lastOp?.rev, forcedOpenKeys, focusMode, nodes, virtualFirstItemIndex, outlineLoading]);
+  }, [jump, sessionId, detail?.items.length, hasMore, lastOp?.rev, forcedOpenKeys, focusMode, nodes, virtualFirstItemIndex, outlineLoading, outlineRecovering]);
 
   // Cancel any pending highlight-removal timer on unmount only (NOT on every
   // jump-effect re-run — that would strip the flash the instant the successful

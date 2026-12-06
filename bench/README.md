@@ -196,7 +196,10 @@ Teardown is owned by the image lifecycle: it stops the appender, reaps the proce
 The relocation oracle checks the mechanism for one tree on a synthetic small corpus, at its own canonical root `/private/tmp/cctally-937-oracle-<UTC>`, and writes one `W/oracle/<tree>/<case>.json` per case: `python3 -I bench/dashboard-soak.py --relocation-oracle --tree <sha> --root '<W>'`. Its v1 case must show a replay, and every other case (control, v2, a clean second verification, Codex and Claude replacement, append and discovery) must pass. The control is held to the same identity equality as the image cases, and the summary records the result as `controlIdentity`. In the replacement and append cases, catch-up reports the backlog not drained because the same-size Claude replacement is observed only and never detected. Exactly that cause, the one unconsumed entry being that file with reason "not consumed", is recorded as `expectedNotDrained` with its evidence; any other not-drained cause fails the case.
 
 Absolute candidate ceilings are: 5% true-idle process CPU, 50%
-sampled whole-process CPU, 25% combined main/conversation CPU duty, 1.5 GiB
+sampled whole-process CPU (gated as the nearest-rank p99 of the samples,
+`processCpuPercentP99`, by #862 operator decision of 2026-11-23; the maximum,
+`processCpuPercent`, is reported and not gated), 25% combined
+main/conversation CPU duty, 1.5 GiB
 RSS, 768 MiB summed retained-owner bytes, +4 MiB/min one-sided 95% post-warm
 RSS slope, 5 s full-tick p50, 10 s full-tick p95, 3 s API p95, 10 s main and
 conversation publication p95 with no individual gap over 15 s, and 10 s

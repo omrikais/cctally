@@ -355,5 +355,183 @@ def _sample_row(index: int = 1):
     )
 
 
+def _legacy_state(data, warning="legacy"):
+    """A published Codex source state whose ``data`` is ``data``."""
+    import datetime as dt
+
+    from _lib_dashboard_sources import (
+        SourceDashboardState,
+        SourceDashboardWarning,
+    )
+
+    return SourceDashboardState(
+        source="codex",
+        availability="ok",
+        freshness="fresh",
+        warnings=(SourceDashboardWarning(
+            code="codex_" + warning, message="Legacy test.", domain="ingest"),),
+        data_version=f"v-{warning}",
+        last_success_at=dt.datetime(2026, 9, 1, tzinfo=dt.timezone.utc),
+        capabilities={},
+        data=data,
+    )
+
+
+def _per_occurrence_bytes(value, borrowed) -> int:
+    """An independent ceiling for a container-deduplicated charge: every
+    container (dict, tuple, list, set, frozenset, mapping) counted once,
+    every other object, atoms included, at each occurrence."""
+    import types
+    from collections.abc import Mapping
+
+    seen: set = set()
+    total = 0
+    stack = [(value, True)]
+    while stack:
+        obj, root = stack.pop()
+        if not root and borrowed(obj):
+            continue
+        container = isinstance(obj, (dict, tuple, list, set, frozenset,
+                                     Mapping))
+        if container:
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+        total += sys.getsizeof(obj)
+        if isinstance(obj, (str, bytes, int, float, bool, type(None))):
+            continue
+        if isinstance(obj, (types.ModuleType, type)) or callable(obj):
+            continue
+        if isinstance(obj, Mapping):
+            stack.extend((item, False) for pair in obj.items()
+                         for item in pair)
+        elif container:
+            stack.extend((item, False) for item in obj)
+        else:
+            namespace = getattr(obj, "__dict__", None)
+            if isinstance(namespace, dict):
+                stack.append((namespace, False))
+    return total
+
+
+def test_the_retained_legacy_source_graph_is_charged_once_and_released():
+    """#862 §1 Amendment F1 (F1.5), §5.11: the legacy source graph a published
+    snapshot retains (a cold Codex build of an uncovered provider, or F1.3's
+    per-provider fallback) is an owner. Its containers are charged once,
+    container overhead included, held between one walk of the retained graph
+    (nothing missing) and a container-deduplicated count (no container paid
+    twice); a child an accelerator retains is that accelerator's charge; a
+    child two publications share is paid once; the charge follows
+    replacement, a derived copy that keeps the children alive, partial
+    release and the last reference; and `/api/debug/backend` only reads the
+    counters. Detects the blind R6 owner gate: the 10 M-block legacy graph
+    was invisible to owner accounting (0.15 to 0.54 GB of a 5.2 GB tree at
+    double size)."""
+    import gc
+
+    from conftest import load_script  # type: ignore
+
+    ns = load_script()
+    dashboard = ns["_load_sibling"]("_cctally_dashboard")
+    module = sys.modules["_cctally_dashboard_sources"]
+
+    def charged():
+        return int(module.legacy_source_graph_memory_stats()["estimatedBytes"])
+
+    from types import MappingProxyType
+
+    # A published state freezes its mappings into proxies and copies its
+    # lists and tuples, so what two publications (and a derived copy) share
+    # is a frozen mapping, as the source builds publish their sections.
+    # The child an accelerator retains, shared by both publications.
+    accelerated = MappingProxyType({
+        f"session-{i}": (f"accelerated-row-{i}" * 4, float(i))
+        for i in range(48)})
+    # The child the two publications share and no accelerator retains.
+    common = MappingProxyType({
+        f"common-{i}": (f"common-{i}" * 3, float(i) + 0.5)
+        for i in range(200)})
+
+    def borrowed(obj):
+        return obj is accelerated
+
+    def floor(value):
+        return retained_size_bytes(value, borrowed=borrowed)
+
+    def ceiling(value):
+        return _per_occurrence_bytes(value, borrowed)
+
+    def assert_band(value, label, *, shell=0):
+        """``shell``: a temporary container the bounds walk through."""
+        got = charged() - base
+        low, high = floor(value) - shell, ceiling(value) - shell
+        assert low <= got <= high, (label, low, got, high)
+
+    cache = module._CODEX_SESSION_VIEW_CACHE
+    key = ("legacy-graph-test",)
+    cache[key] = (("legacy-graph-signature",), accelerated)
+    try:
+        base = charged()
+        prior = _legacy_state({
+            "sessions": accelerated, "common": common,
+            "rows": [(f"prior-{i}", float(i) + 0.25) for i in range(64)]})
+        module.charge_legacy_source_states((prior,))
+        assert_band(prior, "a legacy publication")
+        assert charged() - base > floor(prior.data["rows"]), (
+            "non-vacuity: container overhead and the state's own shell")
+        assert charged() - base < floor(prior) + floor(accelerated), (
+            "the accelerator's child is not this owner's charge")
+
+        replacement = _legacy_state({
+            "sessions": accelerated, "common": common,
+            "rows": [(f"next-{i}", float(i) + 0.75) for i in range(80)]},
+            "next")
+        module.charge_legacy_source_states((replacement,))
+        pair = (prior, replacement)
+        assert ceiling(pair) - floor(pair) < floor(common), (
+            "non-vacuity: paying the shared child twice leaves the band")
+        assert_band(pair, "a replacement sharing a child",
+                    shell=sys.getsizeof(pair))
+
+        del pair
+        prior = None
+        gc.collect()
+        assert_band(replacement, "partial release")
+
+        # A derived copy (the next tick's clock or account-scope refresh:
+        # a new state and a new data mapping over the same children) keeps
+        # them charged after the original is released.
+        derived = replace(replacement,
+                          data=dict(replacement.data, quota={"pct": 1.5}),
+                          data_version="v-derived")
+        module.note_source_states((derived,))
+        replacement = None
+        gc.collect()
+        assert_band(derived, "a derived copy keeps the children")
+
+        def no_walk(*_a, **_k):
+            raise AssertionError("debug polling walked a retained graph")
+
+        import _lib_retained_size
+
+        mp = pytest.MonkeyPatch()
+        try:
+            for mod in (_lib_retained_size, module,
+                        sys.modules.get("_lib_snapshot_cache")):
+                if mod is not None and hasattr(mod, "retained_size_bytes"):
+                    mp.setattr(mod, "retained_size_bytes", no_walk)
+            owner = dashboard._debug_retained_memory(None)["owners"][
+                "legacySourceGraph"]
+        finally:
+            mp.undo()
+        assert owner["estimatedBytes"] == charged()
+
+        derived = None
+        gc.collect()
+        assert charged() == base, "the last reference releases the charge"
+    finally:
+        cache.pop(key, None)
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

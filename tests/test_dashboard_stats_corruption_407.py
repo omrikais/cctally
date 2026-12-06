@@ -409,6 +409,14 @@ def test_every_stats_reporting_surface_is_classified(env):
             "the guarded opener itself; it raises to its callers",
         ("_cctally_dashboard.py", "_debug_stats_fault"):
             "the attribution constructor itself; its callers are classified",
+        ("_cctally_dashboard.py", "connection"):
+            "`_DebugStatsSession.connection`, the one stats open a debug "
+            "request shares (#862 I8d); it raises to `_debug_cache_state` and "
+            "`_debug_source_counts`, which attribute the fault",
+        ("_cctally_dashboard.py", "_debug_store_reads"):
+            "hands `_stats_ro_guarded` as the stats opener to the replay "
+            "that `_DebugStatsSession.connection` opens (#862 I8p); it "
+            "reports no fault of its own",
         ("_cctally_dashboard.py", "_handle_post_alerts_test"):
             "a synthetic toast rehearsal; a failed read leaves the preview "
             "undecorated and reports no stats fault or heal",

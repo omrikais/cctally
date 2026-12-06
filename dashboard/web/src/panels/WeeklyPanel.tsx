@@ -147,7 +147,7 @@ export function WeeklyPanel() {
         <div className="panel-header-actions">
           <ShareIcon
             panel="weekly"
-            panelLabel="Weekly"
+            placement="panel"
             triggerId="weekly-panel"
             onClick={() => dispatch(openShareModal('weekly', 'weekly-panel'))}
           />

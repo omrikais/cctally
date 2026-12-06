@@ -36,10 +36,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 import _cctally_core
 import _lib_changelog
 import _lib_journal_router
+import _lib_cpu_pacer
 import _lib_perf
 from _cctally_core import _now_utc, eprint, now_utc_iso, parse_iso_datetime
 from _lib_dashboard_json import encode_dashboard_json
@@ -1745,6 +1747,39 @@ def _journal_protocol_violation_rows(conn: sqlite3.Connection) -> list:
 _CLAUDE_COST_EXPORT_MIGRATION = "050_preserve_claude_cost_attribution"
 
 
+#: Indexes whose leading column is ``conversation_messages.session_id``.
+_CONVERSATION_SESSION_INDEXES = ("idx_conv_session_uuid", "idx_conv_session_ts")
+
+
+def _conversation_distinct_message_sessions(conn) -> int:
+    """``COUNT(DISTINCT session_id)`` over non-NULL conversation messages.
+
+    #862 I8h: the plain aggregate walks every message (65 ms of every 30 s
+    dashboard doctor run at full size, 3,235 sessions). With an index led by
+    ``session_id`` this counts the same values by one seek per session: each
+    step takes the next value strictly greater than the last, under the same
+    collation and type order the index and DISTINCT both use. A store
+    without such an index keeps the plain aggregate."""
+    placeholders = ",".join("?" * len(_CONVERSATION_SESSION_INDEXES))
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index'"
+            " AND tbl_name = 'conversation_messages'"
+            f" AND name IN ({placeholders})",
+            _CONVERSATION_SESSION_INDEXES).fetchone() is None:
+        return int(conn.execute(
+            "SELECT COUNT(DISTINCT session_id) FROM conversation_messages"
+            " WHERE session_id IS NOT NULL").fetchone()[0])
+    return int(conn.execute(
+        "WITH RECURSIVE s(id) AS ("
+        " SELECT MIN(session_id) FROM conversation_messages"
+        "  WHERE session_id IS NOT NULL"
+        " UNION ALL"
+        " SELECT (SELECT MIN(m.session_id) FROM conversation_messages m"
+        "          WHERE m.session_id > s.id)"
+        "   FROM s WHERE s.id IS NOT NULL)"
+        " SELECT COUNT(id) FROM s").fetchone()[0])
+
+
 def _claude_cost_export_state(conn, doc) -> str:
     """Migration 050's export state (#944 spec 5.9): ``complete`` once
     applied, ``skipped`` when skipped, else ``stalled`` when its last attempt
@@ -1767,8 +1802,241 @@ def _claude_cost_export_state(conn, doc) -> str:
     return "running"
 
 
+# #862 I8i/I8k: the cost-attribution leg's two decision scans, reused while
+# the decisions and links they read are unchanged. At full size they were the
+# largest doctor cost: both scans read every decision decided in the trailing
+# week, which for a week after an upgrade is the whole #944 export (550,054
+# `preserved_history` decisions on the M1 store), on every 30 s doctor run.
+# The scans are a function of `claude_cost_decisions`, the `session_entries`
+# links and the window, and the window moves with the clock alone, so the
+# memo never holds a result. It holds, per UTC hour of `decided_at_utc`
+# (`substr(.., 1, 13)`, cache 055's bucket), that hour's revision from the
+# trigger-maintained `claude_attribution_revisions` and a mergeable summary
+# of the hour's aggregates (counts, per-reason counts, first and last
+# fallback instants, the preserved count), plus the raw aggregates of the
+# hours the window's ends fall in: an hour strictly inside the window counts
+# whole, while an edge hour is filtered decision by decision. Each gather
+# reads the generation and the revisions in the same snapshot as everything
+# else, re-reads only the hours whose revision moved and an hour that has
+# just become an edge, and merges. The window-free values (unlinked rows, the
+# export's state, conflicts, aligned rows, the last deferral) are cheap and
+# read fresh. A store without all seven revision objects or a valid
+# generation, any SQLite error, or a window starting before the memo's
+# coverage takes the unchanged cold queries. The key carries the store's
+# bound file identity and incarnation as well as the generation, so a
+# replaced store never matches. At most one entry; one holding over
+# `_CLAUDE_COST_MEMO_MAX_GROUPS` raw aggregate rows is used once and not kept.
+_CLAUDE_COST_ATTRIBUTION_MEMO: "dict[str, dict]" = {}
+_CLAUDE_COST_MEMO_MAX_GROUPS = 65_536
+_CLAUDE_COST_BUCKET_CHARS = 13
+
+
+def _claude_attribution_revision_state(conn, since) -> "tuple | None":
+    """``(generation, {hour: revision})`` for every hour at or after
+    ``since``'s hour, read in ``conn``'s snapshot, or None when the store
+    cannot certify reuse (an object missing, the generation absent or not a
+    decimal integer)."""
+    import _cctally_db as D
+    triggers = D.CLAUDE_ATTRIBUTION_REVISION_TRIGGERS
+    present = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = ?)"
+        " OR (type = 'trigger' AND name IN ("
+        + ", ".join("?" for _ in triggers) + "))",
+        (D.CLAUDE_ATTRIBUTION_REVISION_TABLE, *triggers)).fetchone()[0]
+    if present != len(D.CLAUDE_ATTRIBUTION_REVISION_OBJECTS):
+        return None
+    row = conn.execute(
+        "SELECT value FROM cache_meta WHERE key = ?",
+        (D.CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,)).fetchone()
+    if row is None or not isinstance(row[0], str) or not row[0].isdigit():
+        return None
+    revisions = dict(conn.execute(
+        f"SELECT bucket, revision FROM {D.CLAUDE_ATTRIBUTION_REVISION_TABLE}"
+        " WHERE bucket >= ?",
+        (since[:_CLAUDE_COST_BUCKET_CHARS],)).fetchall())
+    return int(row[0]), revisions
+
+
+def _claude_cost_bucket_end(bucket: str) -> "str | None":
+    """The least string above every string with prefix ``bucket`` (its last
+    character incremented), or None (no bound)."""
+    if not bucket or ord(bucket[-1]) >= 0x10FFFF:
+        return None
+    return bucket[:-1] + chr(ord(bucket[-1]) + 1)
+
+
+def _claude_cost_read_buckets(conn, lo, hi, population, buckets=None) -> dict:
+    """The two scans' aggregates of every TEXT-stamped decision with
+    ``lo <= decided_at_utc`` (and ``< hi`` when given), by hour:
+    ``{hour: (population groups, preserved groups)}``. ``buckets`` keeps
+    only those hours. The population is the cold query with its window
+    replaced by these bounds; a TEXT comparison compares as Python compares
+    ``str`` (UTF-8 byte order is code-point order). Grouped in Python, not by
+    SQL: a GROUP BY over the UNION ALL builds a temp B-tree the size of the
+    population, which the #901 plan guard forbids on a recurring path."""
+    import _lib_claude_attribution as K
+    upper = "" if hi is None else " AND d.decided_at_utc < ?"
+    bounds = (lo,) if hi is None else (lo, hi)
+    groups: "dict[tuple, int]" = {}
+    for key in conn.execute(
+        "SELECT d.decided_at_utc, d.basis, d.account_key, d.reason"
+        " FROM claude_cost_decisions d"
+        f" WHERE d.decided_at_utc >= ?{upper}"
+        " AND typeof(d.decided_at_utc) = 'text'"
+        " AND d.basis IN (?, ?)"
+        " AND d.form = ? AND EXISTS (SELECT 1 FROM session_entries e"
+        "  WHERE e.msg_id = d.msg_id AND e.req_id = d.req_id"
+        "  AND e.attribution_decision_key = d.decision_key)"
+        " UNION ALL"
+        " SELECT d.decided_at_utc, d.basis, d.account_key, d.reason"
+        " FROM claude_cost_decisions d"
+        f" WHERE d.decided_at_utc >= ?{upper}"
+        " AND typeof(d.decided_at_utc) = 'text'"
+        " AND d.basis IN (?, ?)"
+        " AND d.form <> ? AND EXISTS (SELECT 1 FROM session_entries e"
+        "  WHERE e.attribution_decision_key = d.decision_key"
+        "  AND (e.msg_id IS NULL OR e.req_id IS NULL))",
+        (*bounds, *population, K.FORM_KEYED,
+         *bounds, *population, K.FORM_KEYED)):
+        groups[key] = groups.get(key, 0) + 1
+    out: dict = {} if buckets is None else {b: ([], []) for b in buckets}
+
+    def slot(decided_at):
+        bucket = decided_at[:_CLAUDE_COST_BUCKET_CHARS]
+        if buckets is not None and bucket not in buckets:
+            return None
+        return out.setdefault(bucket, ([], []))
+    for key, count in groups.items():
+        target = slot(key[0])
+        if target is not None:
+            target[0].append((*key, count))
+    for decided_at, count in conn.execute(
+            "SELECT decided_at_utc, COUNT(*) FROM claude_cost_decisions"
+            f" WHERE decided_at_utc >= ?{upper.replace('d.', '')}"
+            " AND typeof(decided_at_utc) = 'text'"
+            " AND basis = ? GROUP BY 1",
+            (*bounds, K.BASIS_PRESERVED)):
+        target = slot(decided_at)
+        if target is not None:
+            target[1].append((decided_at, count))
+    return out
+
+
+def _claude_cost_summary(population_groups, preserved_groups) -> dict:
+    """The mergeable totals the check renders, from aggregate rows
+    ``(decided_at, basis, account, reason, count)`` and
+    ``(decided_at, count)``. Shared by the cold and the reused paths."""
+    import _lib_claude_attribution as K
+    summary = {"total": 0, "fallback": 0, "real": 0, "unattributed": 0,
+               "reasons": {}, "first": None, "last": None, "preserved": 0}
+    for decided_at, basis, account, reason, count in population_groups:
+        summary["total"] += count
+        if basis != K.BASIS_FALLBACK:
+            continue
+        summary["fallback"] += count
+        if account and account != K.UNATTRIBUTED:
+            summary["real"] += count
+        else:
+            summary["unattributed"] += count
+        key = reason or "unknown"
+        summary["reasons"][key] = summary["reasons"].get(key, 0) + count
+        if summary["first"] is None or decided_at < summary["first"]:
+            summary["first"] = decided_at
+        if summary["last"] is None or decided_at > summary["last"]:
+            summary["last"] = decided_at
+    for _decided_at, count in preserved_groups:
+        summary["preserved"] += count
+    return summary
+
+
+def _claude_cost_merge(summaries) -> dict:
+    merged = _claude_cost_summary((), ())
+    for part in summaries:
+        for name in ("total", "fallback", "real", "unattributed",
+                     "preserved"):
+            merged[name] += part[name]
+        for key, count in part["reasons"].items():
+            merged["reasons"][key] = merged["reasons"].get(key, 0) + count
+        if part["first"] is not None and (
+                merged["first"] is None or part["first"] < merged["first"]):
+            merged["first"] = part["first"]
+        if part["last"] is not None and (
+                merged["last"] is None or part["last"] > merged["last"]):
+            merged["last"] = part["last"]
+    return merged
+
+
+def _claude_cost_population_from_memo(conn, key, window, population):
+    """The window's summary parts (to merge), from the memo refreshed to
+    ``conn``'s snapshot (filling it when it does not hold ``key`` or does
+    not reach back to the window's start), or None when the revisions cannot
+    certify reuse."""
+    lo, hi = window
+    first, last = lo[:_CLAUDE_COST_BUCKET_CHARS], hi[:_CLAUDE_COST_BUCKET_CHARS]
+    state = _claude_attribution_revision_state(conn, lo)
+    if state is None:
+        _CLAUDE_COST_ATTRIBUTION_MEMO.clear()
+        return None
+    generation, revisions = state
+    key = (*key, generation)
+    entry = _CLAUDE_COST_ATTRIBUTION_MEMO.get("entry")
+    _CLAUDE_COST_ATTRIBUTION_MEMO.clear()
+
+    def edge(bucket):
+        return bucket == first or bucket >= last
+
+    def held(bucket, groups):
+        return {"summary": _claude_cost_summary(*groups),
+                "detail": groups if edge(bucket) else None}
+    if entry is None or entry["key"] != key or not lo >= entry["since"]:
+        since = lo
+        buckets = {bucket: held(bucket, groups) for bucket, groups in
+                   _claude_cost_read_buckets(
+                       conn, lo, None, population).items()}
+    else:
+        since = entry["since"]
+        buckets = {bucket: value for bucket, value in entry["buckets"].items()
+                   if bucket >= first}
+        reread = sorted(
+            bucket for bucket in set(revisions) | set(entry["revisions"])
+            if bucket >= first and revisions.get(bucket, 0)
+            != entry["revisions"].get(bucket, 0))
+        # An hour that has become an edge since it was summarized.
+        reread += [bucket for bucket, value in buckets.items()
+                   if value["detail"] is None and edge(bucket)
+                   and bucket not in reread]
+        for bucket in reread:
+            groups = _claude_cost_read_buckets(
+                conn, max(bucket, since), _claude_cost_bucket_end(bucket),
+                population, buckets=(bucket,))[bucket]
+            buckets[bucket] = held(bucket, groups)
+        # Hours before the window's first hold nothing a later window reads.
+        since = max(since, first)
+    parts = []
+    for bucket, value in buckets.items():
+        if value["detail"] is None:
+            parts.append(value["summary"])
+        else:
+            pop, preserved = value["detail"]
+            parts.append(_claude_cost_summary(
+                [group for group in pop if lo <= group[0] <= hi],
+                [group for group in preserved if lo <= group[0] <= hi]))
+    # Only edge hours keep their raw aggregates.
+    for bucket, value in buckets.items():
+        if value["detail"] is not None and not edge(bucket):
+            buckets[bucket] = {"summary": value["summary"], "detail": None}
+    if sum(len(p) + len(q) for p, q in (
+            value["detail"] for value in buckets.values()
+            if value["detail"] is not None)) <= _CLAUDE_COST_MEMO_MAX_GROUPS:
+        _CLAUDE_COST_ATTRIBUTION_MEMO["entry"] = {
+            "key": key, "since": since, "revisions": revisions,
+            "buckets": buckets}
+    return parts
+
+
 def _gather_claude_cost_attribution(
-        now_utc: "dt.datetime", *, cache_probe_allowed: bool = True) -> dict:
+        now_utc: "dt.datetime", *, cache_probe_allowed: bool = True,
+        force_cold: bool = False) -> dict:
     """Read-only counts for ``accounts.claude_cost_attribution`` (#944 spec
     5.9). The population is the ``timeline_agreement`` / ``fallback``
     decisions decided in the preceding 7 UTC days that a retained accounting
@@ -1829,45 +2097,58 @@ def _gather_claude_cost_attribution(
         # The population is the evidence and fallback decisions only: the
         # preserved ones are excluded here, before any link is probed.
         population = (K.BASIS_AGREEMENT, K.BASIS_FALLBACK)
-        rows = conn.execute(
-            "SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
-            " FROM claude_cost_decisions d"
-            " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
-            " AND d.basis IN (?, ?)"
-            " AND d.form = ? AND EXISTS (SELECT 1 FROM session_entries e"
-            "  WHERE e.msg_id = d.msg_id AND e.req_id = d.req_id"
-            "  AND e.attribution_decision_key = d.decision_key)"
-            " UNION ALL"
-            " SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
-            " FROM claude_cost_decisions d"
-            " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
-            " AND d.basis IN (?, ?)"
-            " AND d.form <> ? AND EXISTS (SELECT 1 FROM session_entries e"
-            "  WHERE e.attribution_decision_key = d.decision_key"
-            "  AND (e.msg_id IS NULL OR e.req_id IS NULL))",
-            (*window, *population, K.FORM_KEYED,
-             *window, *population, K.FORM_KEYED)).fetchall()
-        out["preservedRows"] = conn.execute(
-            "SELECT COUNT(*) FROM claude_cost_decisions"
-            " WHERE decided_at_utc >= ? AND decided_at_utc <= ?"
-            " AND basis = ?", (*window, K.BASIS_PRESERVED)).fetchone()[0]
-        fallback_at = []
-        for basis, account, reason, decided_at in rows:
-            out["totalRows"] += 1
-            if basis != K.BASIS_FALLBACK:
-                continue
-            out["fallbackRows"] += 1
-            if account and account != K.UNATTRIBUTED:
-                out["fallbackRealAccountRows"] += 1
-            else:
-                out["fallbackUnattributedRows"] += 1
-            key = reason or "unknown"
-            out["byReason"][key] = out["byReason"].get(key, 0) + 1
-            fallback_at.append(decided_at)
-        if fallback_at:
-            out["firstFallbackAt"] = min(fallback_at)
-            out["lastFallbackAt"] = max(fallback_at)
-        out["byReason"] = dict(sorted(out["byReason"].items()))
+        reused = None
+        if not force_cold:
+            # #862 I8k: the store's bound identity, never a re-stat: the
+            # session verified it against its pre-open observation.
+            identity = getattr(session, "identity", None)
+            primary = (None if identity is None
+                       else identity.stores.get("primary"))
+            if primary is not None and primary.file is not None:
+                try:
+                    reused = _claude_cost_population_from_memo(
+                        conn, (primary.file, primary.incarnation), window,
+                        population)
+                except sqlite3.Error:
+                    _CLAUDE_COST_ATTRIBUTION_MEMO.clear()
+                    reused = None
+        if reused is not None:
+            summary = _claude_cost_merge(reused)
+        else:
+            rows = conn.execute(
+                "SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
+                " FROM claude_cost_decisions d"
+                " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
+                " AND d.basis IN (?, ?)"
+                " AND d.form = ? AND EXISTS (SELECT 1 FROM session_entries e"
+                "  WHERE e.msg_id = d.msg_id AND e.req_id = d.req_id"
+                "  AND e.attribution_decision_key = d.decision_key)"
+                " UNION ALL"
+                " SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
+                " FROM claude_cost_decisions d"
+                " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
+                " AND d.basis IN (?, ?)"
+                " AND d.form <> ? AND EXISTS (SELECT 1 FROM session_entries e"
+                "  WHERE e.attribution_decision_key = d.decision_key"
+                "  AND (e.msg_id IS NULL OR e.req_id IS NULL))",
+                (*window, *population, K.FORM_KEYED,
+                 *window, *population, K.FORM_KEYED)).fetchall()
+            preserved = conn.execute(
+                "SELECT COUNT(*) FROM claude_cost_decisions"
+                " WHERE decided_at_utc >= ? AND decided_at_utc <= ?"
+                " AND basis = ?", (*window, K.BASIS_PRESERVED)).fetchone()[0]
+            summary = _claude_cost_summary(
+                [(decided_at, basis, account, reason, 1)
+                 for basis, account, reason, decided_at in rows],
+                [(None, preserved)])
+        out["totalRows"] = summary["total"]
+        out["fallbackRows"] = summary["fallback"]
+        out["fallbackRealAccountRows"] = summary["real"]
+        out["fallbackUnattributedRows"] = summary["unattributed"]
+        out["byReason"] = dict(sorted(summary["reasons"].items()))
+        out["firstFallbackAt"] = summary["first"]
+        out["lastFallbackAt"] = summary["last"]
+        out["preservedRows"] = summary["preserved"]
         out["unlinkedRows"] = conn.execute(
             "SELECT COUNT(*) FROM session_entries"
             " WHERE attribution_decision_key IS NULL").fetchone()[0]
@@ -1890,7 +2171,8 @@ def _gather_claude_cost_attribution(
 
 
 def _gather_accounts_state(now_utc: "dt.datetime", *,
-                           cache_probe_allowed: bool = True) -> dict:
+                           cache_probe_allowed: bool = True,
+                           force_cold: bool = False) -> dict:
     """Best-effort account-attribution state for the doctor `accounts.*` legs
     (#341). Never raises: identity + registry reads are read-only and each guard
     swallows OperationalError so a legacy / pre-account stats.db degrades to the
@@ -1910,7 +2192,8 @@ def _gather_accounts_state(now_utc: "dt.datetime", *,
     # #944 spec 5.9: gathered from cache.db, so before the stats.db early
     # return; the check is always present.
     state["claude_cost_attribution"] = _gather_claude_cost_attribution(
-        now_utc, cache_probe_allowed=cache_probe_allowed)
+        now_utc, cache_probe_allowed=cache_probe_allowed,
+        force_cold=force_cold)
     refused_store = state["claude_cost_attribution"].pop(
         "_refused_store", None)
     if refused_store is not None:
@@ -2113,22 +2396,20 @@ def _load_codex_quota_observations_for_doctor(*, force_cold: bool = False):
     return loaded
 
 
-# The all-history project-metadata partition is the other large immutable input
-# in a warm dashboard Doctor gather.  On the production-shaped #857 copy it
-# cost 422-432 ms per call while returning the same six counts every 30-second
-# Doctor refresh.  Retain only that raw partition, never a Doctor verdict or a
-# clock-derived field, under the cache identity plus the existing physical
-# mutation sequence.  Codex ingest advances that sequence in the same
-# transaction as token, thread, root, cursor, and metadata writes, which are
-# exactly the three-table inputs of ``load_codex_project_metadata_health``.
-# Replacement is covered separately by device/inode, and an absent or malformed
-# signal always takes the cold path.  The path is the one the passed connection
-# opened, never the global ``CACHE_DB_PATH``: the sequence is read from that
-# connection, so the file identity must describe the same file (#857).
-_CODEX_PROJECT_METADATA_MEMO: "dict[tuple, object]" = {}
+# #862 Task B: the Codex null-reset-anchor count scans every Codex quota
+# observation (~80 ms on the full-size copy) on every 30-second Doctor refresh,
+# idle or not. Its whole input is the Codex rows of ``quota_window_snapshots``
+# (``source`` and ``canonical_resets_at_utc``, both in the ledger triggers'
+# semantic column set), so the quota probe's ledger legs certify it exactly:
+# every insert, delete and semantic update of a Codex row advances the
+# ledger's high-water. The legs are read on the connection the count then
+# reads, BEFORE the count: a commit landing between the two stores a newer
+# count under the older key, which the next read misses. The path and file
+# identity cover replacement. One entry; never a verdict.
+_CODEX_NULL_RESET_ANCHOR_MEMO: "dict[tuple, int]" = {}
 
 
-def _codex_project_metadata_signal(
+def _codex_null_reset_anchor_signal(
     cache_conn: sqlite3.Connection,
 ) -> "tuple | None":
     try:
@@ -2137,18 +2418,150 @@ def _codex_project_metadata_signal(
             if len(row) > 2 and str(row[1]) == "main" and row[2]
         )
         stat = os.stat(path)
-        row = cache_conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_physical_mutation_seq'"
-        ).fetchone()
-        if row is None:
+    except (OSError, StopIteration, sqlite3.Error):
+        return None
+    legs = _cctally()._load_sibling(
+        "_lib_snapshot_cache"
+    ).codex_quota_observation_legs(cache_conn)
+    if legs is None:
+        return None
+    return (path, stat.st_dev, stat.st_ino, *legs)
+
+
+def _count_codex_null_reset_anchors(
+    cache_conn: sqlite3.Connection,
+    *,
+    force_cold: bool = False,
+) -> int:
+    """Codex quota observations with no canonical reset anchor. Raises
+    ``sqlite3.OperationalError`` on a pre-anchor cache shape."""
+    signal = (
+        None if force_cold
+        else _codex_null_reset_anchor_signal(cache_conn)
+    )
+    if signal is not None and signal in _CODEX_NULL_RESET_ANCHOR_MEMO:
+        return _CODEX_NULL_RESET_ANCHOR_MEMO[signal]
+    row = cache_conn.execute(
+        "SELECT COUNT(*) FROM quota_window_snapshots "
+        "WHERE source = 'codex' "
+        "AND canonical_resets_at_utc IS NULL"
+    ).fetchone()
+    count = int(row[0]) if row and row[0] is not None else 0
+    if signal is not None:
+        _CODEX_NULL_RESET_ANCHOR_MEMO.clear()
+        _CODEX_NULL_RESET_ANCHOR_MEMO[signal] = count
+    return count
+
+
+# The all-history project-metadata partition is the other large input in a
+# Doctor gather (#857: 422-432 ms per call on the production-shaped copy). It
+# was retained under ``codex_physical_mutation_seq``, which every Codex ingest
+# advances, so under Codex activity each 30-second Doctor refresh paid the
+# whole scan again (#862 I8k, Codex Q2.1). It is now retained PER PHYSICAL
+# PATH and kept current from cache 044's Codex accounting ledger
+# (``codex_accounting_change_log``), the dashboard's own durable invalidation
+# index: its triggers record the ``(COALESCE(root, ''), path)`` of every
+# accounting row inserted, deleted or semantically updated, every file alias
+# and every thread whose join can change a row's class, under one monotonic
+# ``codex_accounting_mutation_seq``. Those are exactly the partition's inputs
+# (entries, ``codex_session_files`` aliases and ``codex_conversation_threads``
+# joins; the usability probe reads only the row). A gather re-reads only the
+# dirty paths, inside the same read session, and sums the per-path counts.
+# The undecodable-metadata reason (#845 §4.3) reads the whole thread and alias
+# inventory, whose ``cwd`` / ``git_json`` bytes the ledger does not watch (its
+# thread trigger covers the join columns only). It is recomputed whenever the
+# ledger OR ``codex_physical_mutation_seq`` moved: Codex ingest bumps the latter
+# in the transaction that writes thread metadata, which is what the memo before
+# #862 I8k certified the whole health with. When neither moved and the file is
+# the same, the retained health is returned as it is.
+#
+# Reuse is certified only when every ledger object is present, no bulk clear
+# is marked, the sequence is readable and the changes since the retained
+# cursor are contiguous from it to the head with no ``full`` marker. A missing
+# trigger, a pruned or regressed ledger, a non-text root or path, too many
+# dirty paths, a replaced file (device/inode) or ``force_cold`` takes the
+# one-read loader. The path is the one the passed connection opened, never
+# the global ``CACHE_DB_PATH`` (#857).
+_CODEX_PROJECT_METADATA_MEMO: "dict[str, object]" = {}
+_CODEX_METADATA_MAX_DIRTY_PATHS = 256
+_CODEX_LEDGER_HELPER = "_apply_codex_accounting_change_ledger"
+
+
+def _codex_project_metadata_signal(
+    cache_conn: sqlite3.Connection,
+) -> "tuple | None":
+    """``((path, st_dev, st_ino), ledger sequence)``, or ``None`` when the
+    store cannot certify per-path reuse."""
+    import _cctally_db
+    names = {
+        record.name for record in _cctally_db.CACHE_REDERIVABLE_OBJECTS
+        if record.ensure_helper == _CODEX_LEDGER_HELPER
+        and record.kind in ("table", "trigger")}
+    try:
+        path = next(
+            str(row[2]) for row in cache_conn.execute("PRAGMA database_list")
+            if len(row) > 2 and str(row[1]) == "main" and row[2]
+        )
+        stat = os.stat(path)
+        marks = ",".join("?" for _ in names)
+        present = cache_conn.execute(
+            f"SELECT COUNT(*) FROM sqlite_master WHERE name IN ({marks})",
+            tuple(sorted(names))).fetchone()[0]
+        if not names or "codex_accounting_change_log" not in names \
+                or present != len(names):
             return None
-        sequence = int(row[0])
+        rows = dict(cache_conn.execute(
+            "SELECT key, value FROM cache_meta WHERE key IN"
+            " ('codex_accounting_mutation_seq', 'codex_accounting_bulk_clear')"
+        ).fetchall())
+        if "codex_accounting_bulk_clear" in rows:
+            return None
+        sequence = int(rows["codex_accounting_mutation_seq"])
         if sequence < 0:
             return None
-    except (OSError, StopIteration, sqlite3.Error, TypeError, ValueError):
+    except (KeyError, OSError, StopIteration, sqlite3.Error, TypeError,
+            ValueError):
         return None
-    return (path, stat.st_dev, stat.st_ino, sequence)
+    return (path, stat.st_dev, stat.st_ino), sequence
+
+
+def _codex_metadata_dirty_paths(cache_conn, since: int, head: int):
+    """The ledger paths changed in ``(since, head]``, or ``None`` when the
+    changes cannot be named exactly."""
+    import _cctally_cache
+    # #862 F4: a batched prune may stop partway through a sequence, but
+    # never one newer than the retained tail; further back, the first
+    # retained sequence can equal ``since + 1`` and still lack rows.
+    if head - since > _cctally_cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES:
+        return None
+    rows = cache_conn.execute(
+        "SELECT mutation_seq, change_kind, source_root_key, source_path"
+        " FROM codex_accounting_change_log WHERE mutation_seq > ?"
+        " ORDER BY mutation_seq, seq", (since,)).fetchall()
+    if (not rows or int(rows[0][0]) != since + 1
+            or int(rows[-1][0]) != head):
+        return None
+    dirty: "set[tuple[str, str]]" = set()
+    for _seq, kind, root_key, path in rows:
+        if (kind != "path" or type(root_key) is not str
+                or type(path) is not str or not path):
+            return None
+        dirty.add((root_key, path))
+        if len(dirty) > _CODEX_METADATA_MAX_DIRTY_PATHS:
+            return None
+    return dirty
+
+
+def _codex_physical_mutation_seq_or_none(cache_conn) -> "int | None":
+    """``codex_physical_mutation_seq`` as a non-negative int, else None."""
+    try:
+        row = cache_conn.execute(
+            "SELECT value FROM cache_meta"
+            " WHERE key='codex_physical_mutation_seq'").fetchone()
+        sequence = None if row is None else int(row[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return sequence if sequence is not None and sequence >= 0 else None
 
 
 def _load_codex_project_metadata_health_for_doctor(
@@ -2156,21 +2569,63 @@ def _load_codex_project_metadata_health_for_doctor(
     *,
     force_cold: bool = False,
 ):
-    signal = (
-        None if force_cold
-        else _codex_project_metadata_signal(cache_conn)
-    )
-    if signal is not None:
-        cached = _CODEX_PROJECT_METADATA_MEMO.get(signal)
-        if cached is not None:
-            return cached
     analytics = _cctally()._load_sibling("_cctally_source_analytics")
-    loaded = analytics.load_codex_project_metadata_health(
-        cache_conn=cache_conn,
-    )
-    if signal is not None:
+    if force_cold:
+        # A fresh read for the caller only; the retained partition stays.
+        return analytics.load_codex_project_metadata_health(
+            cache_conn=cache_conn,
+        )
+    try:
+        signal = (
+            _codex_project_metadata_signal(cache_conn)
+            if analytics.codex_project_metadata_partition_supported(
+                cache_conn) else None)
+    except sqlite3.Error:
+        signal = None
+    if signal is None:
         _CODEX_PROJECT_METADATA_MEMO.clear()
-        _CODEX_PROJECT_METADATA_MEMO[signal] = loaded
+        return analytics.load_codex_project_metadata_health(
+            cache_conn=cache_conn,
+        )
+    identity, head = signal
+    physical = _codex_physical_mutation_seq_or_none(cache_conn)
+    entry = _CODEX_PROJECT_METADATA_MEMO.get("entry")
+    _CODEX_PROJECT_METADATA_MEMO.clear()
+    partition = None
+    try:
+        if (isinstance(entry, dict) and entry["identity"] == identity
+                and entry["seq"] <= head):
+            if (entry["seq"] == head and physical is not None
+                    and entry["physical"] == physical):
+                _CODEX_PROJECT_METADATA_MEMO["entry"] = entry
+                return entry["loaded"]
+            if entry["seq"] == head:
+                partition = entry["partition"]
+            else:
+                dirty = _codex_metadata_dirty_paths(
+                    cache_conn, entry["seq"], head)
+                if dirty is not None:
+                    partition = {
+                        key: counts
+                        for key, counts in entry["partition"].items()
+                        if key not in dirty}
+                    partition.update(
+                        analytics.load_codex_project_metadata_path_partition(
+                            cache_conn, paths=dirty))
+        if partition is None:
+            partition = analytics.load_codex_project_metadata_path_partition(
+                cache_conn)
+    except ValueError:
+        return analytics.load_codex_project_metadata_health(
+            cache_conn=cache_conn,
+        )
+    counts = tuple(
+        sum(values[i] for values in partition.values()) for i in range(4))
+    loaded = analytics.codex_project_metadata_health_from_counts(
+        cache_conn, counts, include_probe_reasons=True)
+    _CODEX_PROJECT_METADATA_MEMO["entry"] = {
+        "identity": identity, "seq": head, "partition": partition,
+        "physical": physical, "loaded": loaded}
     return loaded
 
 
@@ -2606,7 +3061,13 @@ def _doctor_gather_state_admitted(
                 cache_lock.close()
                 cache_lock = None
 
-        with _cctally_store.suppress_interrupted_stats_recovery():
+        # #862 Task B: the gather writes no store and holds no writer flock
+        # (only the shared maintenance admission above, which excludes
+        # maintenance alone), so a dashboard owner's CPU pacer may pause at
+        # its phase boundaries and inside its reader statements. Outside an
+        # armed, enrolled owner thread this changes nothing.
+        with _cctally_store.suppress_interrupted_stats_recovery(), \
+                _lib_cpu_pacer.safe_region():
             return _doctor_gather_state_impl(
                 now_utc=now_utc,
                 runtime_bind=runtime_bind,
@@ -2646,14 +3107,20 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
             f"SELECT COUNT(*), MIN(recorded_at_utc) FROM {table}").fetchone()
         return int(row[0]), row[1]
 
+    def compressed(cache_conn):
+        # #970 spec 5.9: the census reads the same locations discovery does,
+        # each native home's flat archive directory included. #789 fix
+        # round 1: a covered dashboard owner's listing is memoized
+        # (`codex_census_containers`); the probes below run every time.
+        return [item for item in cache.codex_census_containers(cache_conn)
+                if item.kind == rc.ZSTD]
+
+    def new_census(selected):
+        return dict(compressedOnly=len(selected), retainedComplete=0,
+                    retainedIncomplete=0, neverIngested=0, unverified=0)
+
     try:
         decoder = rc.decoder_capability()
-        # #970 spec 5.9: the census reads the same locations discovery does,
-        # each native home's flat archive directory included.
-        selected = [item for item in cache._iter_codex_logical_containers(
-            cache._codex_home_locations()) if item.kind == rc.ZSTD]
-        census = dict(compressedOnly=len(selected), retainedComplete=0,
-                      retainedIncomplete=0, neverIngested=0, unverified=0)
         status = None
         verifications, deletions = 0, 0
         deletion_starts = []
@@ -2674,6 +3141,8 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
             conn = cache_session.conn
             try:
                 conn.row_factory = sqlite3.Row
+                selected = compressed(conn)
+                census = new_census(selected)
                 cursor_exists = table_exists(conn, "codex_session_files")
                 columns = ({row[1] for row in conn.execute(
                     "PRAGMA table_info(codex_session_files)")} if cursor_exists else set())
@@ -2719,6 +3188,8 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
             finally:
                 cache_stack.close()
         else:
+            selected = compressed(None)
+            census = new_census(selected)
             census["neverIngested"] = len(selected)
         maintenance_coverage = "complete"
         conversations_refused = False
@@ -3294,12 +3765,8 @@ def _doctor_gather_state_impl(
                     except sqlite3.OperationalError:
                         pass  # table absent (pre-rollup) — leave None
                     try:
-                        row = conn.execute(
-                            "SELECT COUNT(DISTINCT session_id) "
-                            "FROM conversation_messages WHERE session_id IS NOT NULL"
-                        ).fetchone()
-                        if row is not None:
-                            conv_messages_distinct_sessions = int(row[0])
+                        conv_messages_distinct_sessions = (
+                            _conversation_distinct_message_sessions(conn))
                     except sqlite3.OperationalError:
                         pass
                     try:
@@ -3396,13 +3863,9 @@ def _doctor_gather_state_impl(
                                 # partition so doctor can count the bad row.
                                 codex_last_entry_at = None
                     try:
-                        row = conn.execute(
-                            "SELECT COUNT(*) FROM quota_window_snapshots "
-                            "WHERE source = 'codex' "
-                            "AND canonical_resets_at_utc IS NULL"
-                        ).fetchone()
-                        if row and row[0] is not None:
-                            codex_null_reset_anchors = int(row[0])
+                        codex_null_reset_anchors = (
+                            _count_codex_null_reset_anchors(
+                                conn, force_cold=_force_cold_inputs))
                     except sqlite3.OperationalError:
                         # Pre-anchor cache shapes have no column to inspect. Their
                         # pending migration is reported by the DB checks instead.
@@ -4313,7 +4776,8 @@ def _doctor_gather_state_impl(
             cctally_version_tuple[0] if cctally_version_tuple else "unknown"
         )
         accounts_state = _gather_accounts_state(
-            now_utc, cache_probe_allowed=_cache_probe_allowed)
+            now_utc, cache_probe_allowed=_cache_probe_allowed,
+            force_cold=_force_cold_inputs)
         accounts_state["codex_null_reset_anchors"] = codex_null_reset_anchors
         accounts_state["codex_window_attribution"] = (
             _gather_codex_window_attribution_state()

@@ -137,7 +137,7 @@ export function MonthlyPanel() {
         <div className="panel-header-actions">
           <ShareIcon
             panel="monthly"
-            panelLabel="Monthly"
+            placement="panel"
             triggerId="monthly-panel"
             onClick={() => dispatch(openShareModal('monthly', 'monthly-panel'))}
           />

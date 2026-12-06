@@ -418,7 +418,7 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
       headerExtras={
         <ShareIcon
           panel="projects"
-          panelLabel="Projects"
+          placement="modal"
           triggerId="projects-modal"
           dataTestId="share-icon-projects-modal"
           onClick={() =>

@@ -1,8 +1,10 @@
 """Task15 corrections: immediate root reads and last-good metadata resolution."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
+import math
 import sqlite3
 import sys
 import threading
@@ -221,72 +223,250 @@ def test_codex_read_scope_steady_state_runs_no_filesystem_probe(
         conn.close()
 
 
-def test_codex_read_scope_resolution_freshness(tmp_path, monkeypatch):
-    """#1108 T3: candidate and configured-key changes rediscover at once,
-    unchanged evidence is reused only within the bound, and a whole-walk sync
-    scope is used only while young. Failures it detects: stale withholding
-    after a root change, an expired sync renewing evidence, and discovery on
-    every tick while candidates exist."""
+# ── #1121: the read-scope freshness boundary under an exact clock ───────────
+# The resolver accepts evidence while `now - observed <= bound`. Each check
+# builds its boundary from an exactly representable anchor, so the age it
+# states is the age the resolver computes: `anchor + bound` is the inclusive
+# instant and the next representable instant after it is the first expired
+# one. Both boundaries (1060.0 and 4155.5) cross a power of two, the geometry
+# where `observed + bound` built from a real clock reading could round up and
+# reject a scope that was exactly `bound` old (#1121 spec §3.3).
+
+_RETAINED_ANCHOR = 1000.0
+_SYNC_ANCHOR = 4095.5
+
+
+def _at_and_past_bound(anchor, bound):
+    """`(at, expired)` for `anchor`: exactly `bound` later, and one ulp later
+    still (#1121 spec §5.2). Both ages are asserted exact, so a bound that is
+    not representable relative to the anchor fails here, legibly."""
+    at = anchor + bound
+    assert at - anchor == bound
+    expired = math.nextafter(at, math.inf)
+    assert expired - anchor > bound
+    return at, expired
+
+
+def _ghost_store(tmp_path, monkeypatch):
+    """`_scope_store` plus rows only an unregistered absolute root holds, so
+    the resolver has a withholding candidate and cannot short-circuit."""
     ns, cache, a, conn = _scope_store(tmp_path, monkeypatch)
-    bound = cache.CODEX_READ_SCOPE_MAX_AGE_S
-    calls: list = []
-    discover = _counting_discover(cache, calls)
-
-    def resolve(now, retained=None, sync_stats=None):
-        return cache.resolve_codex_read_scope(
-            conn, sync_stats=sync_stats, retained=retained,
-            now_monotonic=now, discover=discover)
-
     try:
-        # Only an unregistered absolute root's rows: no short-circuit.
         conn.execute(
             "INSERT INTO codex_session_entries (source_path,line_offset,timestamp_utc,session_id,model,"
             "input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,source_root_key) "
             "VALUES ('/ghost/old.jsonl',1,?,'ghost','gpt-5',1,0,1,0,2,'ghost-root')",
             (START.isoformat(),))
         conn.commit()
-        scope, evidence = resolve(1000.0)
-        assert scope is not None and scope.recognized_root_keys
-        assert evidence.candidate_root_keys == frozenset({"ghost-root"})
-        assert evidence.observed_at == 1000.0 and len(calls) == 1
-        # Unchanged (K, C) within the bound: reused, anchor unchanged.
-        again, kept = resolve(1000.0 + bound, retained=evidence)
-        assert again is scope and kept is evidence and len(calls) == 1
-        # Past the bound: rediscovered.
-        _scope, aged = resolve(1000.0 + bound + 1, retained=evidence)
-        assert len(calls) == 2 and aged.observed_at == 1000.0 + bound + 1
-        # A candidate change rediscovers at once.
+    except BaseException:
+        conn.close()
+        raise
+    return ns, cache, a, conn
+
+
+def _resolver(cache, conn, discover):
+    def resolve(now, retained=None, sync_stats=None):
+        return cache.resolve_codex_read_scope(
+            conn, sync_stats=sync_stats, retained=retained,
+            now_monotonic=now, discover=discover)
+    return resolve
+
+
+def _synced_two_root_store(tmp_path, monkeypatch):
+    """The ghost store with `retired-root` registered, `CODEX_HOME = a,b` and
+    one real whole-walk sync over it. The sync's scope must carry the live
+    configured keys and the post-sync candidate set must be non-empty:
+    without a candidate the resolver returns `(None, None)` and every sync
+    check below would pass vacuously."""
+    ns, cache, a, conn = _ghost_store(tmp_path, monkeypatch)
+    try:
         _register_root(conn, "retired-root", "/retired")
-        _scope, widened = resolve(1001.0 + bound, retained=aged)
-        assert len(calls) == 3
+        b = tmp_path / "b"
+        b_rollout = b / "sessions" / "b.jsonl"
+        write_rollout(b_rollout, token_records(1, session_id="b"))
+        monkeypatch.setenv("CODEX_HOME", f"{a},{b}")
+        real_sync = ns["sync_codex_cache"](conn, maintenance="caller")
+        configured = cache.codex_configured_root_keys()
+        assert real_sync.whole_walk_scope is not None
+        assert real_sync.whole_walk_scope.configured_root_keys == configured
+        assert cache.codex_withholding_candidates(conn, configured)
+    except BaseException:
+        conn.close()
+        raise
+    return ns, cache, conn, b_rollout, real_sync
+
+
+def _anchored_sync(sync):
+    """The real sync with only its scope stamp moved to `_SYNC_ANCHOR`. The
+    real stamp must exist first, so a sync that stopped stamping still fails;
+    the shallow copy keeps the real scope, discovery and witness objects."""
+    stamp = sync.whole_walk_scope_observed_at
+    assert isinstance(stamp, float) and math.isfinite(stamp)
+    return dataclasses.replace(sync, whole_walk_scope_observed_at=_SYNC_ANCHOR)
+
+
+def _retained_baseline(cache, conn, calls):
+    """One canonical discovery at `_RETAINED_ANCHOR` with its positive checks."""
+    resolve = _resolver(cache, conn, _counting_discover(cache, calls))
+    scope, evidence = resolve(_RETAINED_ANCHOR)
+    assert scope is not None and scope.recognized_root_keys
+    assert evidence.candidate_root_keys == frozenset({"ghost-root"})
+    assert evidence.observed_at == _RETAINED_ANCHOR and len(calls) == 1
+    return resolve, scope, evidence
+
+
+def test_codex_read_scope_retained_evidence_is_reused_at_the_bound(
+    tmp_path, monkeypatch,
+):
+    """#1121: retained evidence exactly `CODEX_READ_SCOPE_MAX_AGE_S` old is
+    reused, scope and evidence by identity, with no discovery. Failure it
+    detects: young evidence discarded at the bound, so an owner tick
+    rediscovers on every build while candidates exist."""
+    _ns, cache, _a, conn = _ghost_store(tmp_path, monkeypatch)
+    try:
+        calls: list = []
+        resolve, scope, evidence = _retained_baseline(cache, conn, calls)
+        at, _expired = _at_and_past_bound(
+            _RETAINED_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
+        again, kept = resolve(at, retained=evidence)
+        assert again is scope and kept is evidence and len(calls) == 1
+    finally:
+        conn.close()
+
+
+def test_codex_read_scope_retained_evidence_expires_past_the_bound(
+    tmp_path, monkeypatch,
+):
+    """#1121: one representable instant past the bound, retained evidence is
+    rediscovered exactly once and the new evidence is anchored at that
+    instant. Failure it detects: expired evidence renewing itself, so a
+    recognition change is never seen."""
+    _ns, cache, _a, conn = _ghost_store(tmp_path, monkeypatch)
+    try:
+        calls: list = []
+        resolve, _scope, evidence = _retained_baseline(cache, conn, calls)
+        _at, expired = _at_and_past_bound(
+            _RETAINED_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
+        _aged_scope, aged = resolve(expired, retained=evidence)
+        assert len(calls) == 2 and aged.observed_at == expired
+    finally:
+        conn.close()
+
+
+def test_codex_read_scope_root_changes_rediscover_at_once(
+    tmp_path, monkeypatch,
+):
+    """#1108 T3, #1121: strictly inside the bound, a candidate change and
+    then a configured-key change each cost exactly one discovery. Failure it
+    detects: stale withholding after a root change, read under evidence that
+    no longer describes the store or the configured homes."""
+    _ns, cache, a, conn = _ghost_store(tmp_path, monkeypatch)
+    try:
+        calls: list = []
+        resolve, _scope, evidence = _retained_baseline(cache, conn, calls)
+        _register_root(conn, "retired-root", "/retired")
+        _widened_scope, widened = resolve(
+            _RETAINED_ANCHOR + 1.0, retained=evidence)
+        assert len(calls) == 2
         assert widened.candidate_root_keys == {"ghost-root", "retired-root"}
-        # A configured-key change rediscovers at once.
         b = tmp_path / "b"
         write_rollout(b / "sessions" / "b.jsonl", token_records(1, session_id="b"))
         monkeypatch.setenv("CODEX_HOME", f"{a},{b}")
-        moved, rekeyed = resolve(1002.0 + bound, retained=widened)
-        assert len(calls) == 4
+        moved, rekeyed = resolve(_RETAINED_ANCHOR + 2.0, retained=widened)
+        assert len(calls) == 3
         assert rekeyed.configured_root_keys == moved.configured_root_keys
         assert source_root_key(str(b)) in moved.configured_root_keys
+    finally:
+        conn.close()
 
-        # A fresh whole-walk sync scope is used without discovery and keeps
-        # its own anchor; an expired one is rejected though it arrived now.
-        sync = ns["sync_codex_cache"](conn, maintenance="caller")
-        assert sync.whole_walk_scope is not None
-        assert sync.whole_walk_scope.configured_root_keys == moved.configured_root_keys
-        observed = sync.whole_walk_scope_observed_at
-        used, from_sync = resolve(observed + bound, sync_stats=sync)
-        assert used is sync.whole_walk_scope and len(calls) == 4
-        assert from_sync.observed_at == observed
-        reused, still = resolve(observed + bound, retained=from_sync)
-        assert reused is used and still.observed_at == observed
-        _scope, fresh = resolve(observed + bound + 1, sync_stats=sync,
-                                retained=from_sync)
-        assert len(calls) == 5 and fresh.observed_at == observed + bound + 1
-        # A targeted sync exposes no whole-walk scope.
+
+def test_codex_read_scope_sync_scope_is_used_at_the_bound(
+    tmp_path, monkeypatch,
+):
+    """#1121: a whole-walk sync scope exactly `CODEX_READ_SCOPE_MAX_AGE_S`
+    old is used by identity with no discovery and keeps the sync's anchor.
+    Failure it detects: a young sync scope rejected at the bound, so the tick
+    after a sync pays a canonical discovery it already has."""
+    _ns, cache, conn, _b, real = _synced_two_root_store(tmp_path, monkeypatch)
+    try:
+        sync = _anchored_sync(real)
+        at, _expired = _at_and_past_bound(
+            _SYNC_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
+        calls: list = []
+        resolve = _resolver(cache, conn, _counting_discover(cache, calls))
+        used, from_sync = resolve(at, sync_stats=sync)
+        assert used is sync.whole_walk_scope and calls == []
+        assert from_sync.observed_at == _SYNC_ANCHOR
+    finally:
+        conn.close()
+
+
+def test_codex_read_scope_evidence_retained_from_a_sync_is_reused_at_the_bound(
+    tmp_path, monkeypatch,
+):
+    """#1121: evidence taken from a sync at age 0 and later offered only as
+    retained evidence, exactly `CODEX_READ_SCOPE_MAX_AGE_S` after the sync's
+    anchor, is reused with no discovery and keeps that anchor. Failure it
+    detects: evidence a sync supplied discarded at the bound, so the ticks
+    after a sync rediscover."""
+    _ns, cache, conn, _b, real = _synced_two_root_store(tmp_path, monkeypatch)
+    try:
+        sync = _anchored_sync(real)
+        at, _expired = _at_and_past_bound(
+            _SYNC_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
+        calls: list = []
+        resolve = _resolver(cache, conn, _counting_discover(cache, calls))
+        used, from_sync = resolve(_SYNC_ANCHOR, sync_stats=sync)
+        assert used is sync.whole_walk_scope and calls == []
+        assert from_sync.observed_at == _SYNC_ANCHOR
+        reused, still = resolve(at, retained=from_sync)
+        assert reused is used and still.observed_at == _SYNC_ANCHOR
+        assert calls == []
+    finally:
+        conn.close()
+
+
+def test_codex_read_scope_sync_scope_expires_past_the_bound(
+    tmp_path, monkeypatch,
+):
+    """#1121: one representable instant past the bound, neither the sync
+    scope nor the evidence retained from it is used, though the sync is
+    offered again: exactly one discovery, anchored at that instant. Failure
+    it detects: an expired sync renewing evidence it can no longer vouch
+    for."""
+    _ns, cache, conn, _b, real = _synced_two_root_store(tmp_path, monkeypatch)
+    try:
+        sync = _anchored_sync(real)
+        _at, expired = _at_and_past_bound(
+            _SYNC_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
+        calls: list = []
+        resolve = _resolver(cache, conn, _counting_discover(cache, calls))
+        used, from_sync = resolve(_SYNC_ANCHOR, sync_stats=sync)
+        assert used is sync.whole_walk_scope and calls == []
+        _fresh_scope, fresh = resolve(
+            expired, sync_stats=sync, retained=from_sync)
+        assert len(calls) == 1 and fresh.observed_at == expired
+    finally:
+        conn.close()
+
+
+def test_codex_read_scope_targeted_sync_exposes_no_whole_walk_scope(
+    tmp_path, monkeypatch,
+):
+    """#1108 T3, #1121: a targeted sync of a rollout the whole walk already
+    holds a cursor for qualifies that one file and exposes no whole-walk
+    scope or stamp. Failure it detects: a targeted sync publishing a
+    whole-walk scope it never computed, which a tick would then read
+    under."""
+    ns, _cache, conn, b_rollout, _real = _synced_two_root_store(
+        tmp_path, monkeypatch)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM codex_session_files WHERE path = ?",
+            (str(b_rollout),)).fetchone() == (1,)
         targeted = ns["sync_codex_cache"](
-            conn, maintenance="caller",
-            only_paths=[str(b / "sessions" / "b.jsonl")])
+            conn, maintenance="caller", only_paths=[str(b_rollout)])
+        assert targeted.files_total == 1
         assert targeted.whole_walk_scope is None
         assert targeted.whole_walk_scope_observed_at is None
     finally:

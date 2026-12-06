@@ -724,6 +724,8 @@ CodexMonthlyView = _lib_view_models.CodexMonthlyView
 build_codex_monthly_view = _lib_view_models.build_codex_monthly_view
 CodexWeeklyView = _lib_view_models.CodexWeeklyView
 build_codex_weekly_view = _lib_view_models.build_codex_weekly_view
+CodexCurrentWindowView = _lib_view_models.CodexCurrentWindowView
+build_codex_current_window_view = _lib_view_models.build_codex_current_window_view
 CodexSessionView = _lib_view_models.CodexSessionView
 build_codex_session_view = _lib_view_models.build_codex_session_view
 
@@ -1502,7 +1504,6 @@ _share_apply_period_override = _cctally_dashboard._share_apply_period_override
 _share_apply_content_toggles = _cctally_dashboard._share_apply_content_toggles
 _SHARE_TOP_PROJECTS_BUILDER_CAP = _cctally_dashboard._SHARE_TOP_PROJECTS_BUILDER_CAP
 _share_top_projects_for_range = _cctally_dashboard._share_top_projects_for_range
-_share_all_projects_for_range = _cctally_dashboard._share_all_projects_for_range
 _share_per_day_per_project_for_range = _cctally_dashboard._share_per_day_per_project_for_range
 _share_per_block_per_project = _cctally_dashboard._share_per_block_per_project
 _build_share_panel_data = _cctally_dashboard._build_share_panel_data
@@ -2122,7 +2123,22 @@ def _sum_cost_and_tokens_for_range(
     is a TTL SUBDIVISION of `cache_creation_input_tokens` (#195), so adding it
     would double-count every 1-hour cache write.
     """
-    total = 0.0
+    if project is None:
+        # #862 T9: inside a dashboard/TUI build that captured a matching cut
+        # (hero, forecast current and trailing weeks, reset-event trend
+        # weeks), read the projections instead of walking the window. The
+        # node was a left fold, so its exact sum rounds with IEEE semantics.
+        # CLI commands never install a cut and keep this kernel unchanged.
+        import _cctally_read_model_query as _rmq
+        hit = _rmq.read_through("claude", lambda cut: _rmq.claude_window(
+            cut, _rmq.Window.closed_text(start, end),
+            account=account_key).totals)
+        if hit is not _rmq.MISS:
+            return hit.cost(mode, "ieee"), hit.total_tokens
+    # #862 §5.3a: without a cut, a dashboard/TUI build (the cold builder)
+    # rounds the same node once from its exact sum; a CLI caller folds.
+    import _lib_exact_sum
+    total = _lib_exact_sum.money_zero()
     tokens = 0
     import _cctally_store_access as _store_access
     if _store_access.reads_through_query():
@@ -2134,12 +2150,12 @@ def _sum_cost_and_tokens_for_range(
         entries = get_entries(start, end, project=project,
                               skip_sync=skip_sync, account_key=account_key)
     for entry in entries:
-        total += _calculate_entry_cost(
+        total = _lib_exact_sum.money_add(total, _calculate_entry_cost(
             entry.model,
             entry.usage,
             mode=mode,
             cost_usd=entry.cost_usd,
-        )
+        ))
         usage = entry.usage
         tokens += (
             int(usage.get("input_tokens", 0) or 0)
@@ -2147,7 +2163,7 @@ def _sum_cost_and_tokens_for_range(
             + int(usage.get("cache_creation_input_tokens", 0) or 0)
             + int(usage.get("cache_read_input_tokens", 0) or 0)
         )
-    return total, tokens
+    return _lib_exact_sum.money_value(total), tokens
 
 
 def _bridge_z_into_tz(args: argparse.Namespace,
@@ -3608,6 +3624,14 @@ _tui_render_once = _cctally_tui._tui_render_once
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv[:1] == ["_bulk-pass"]:
+        # #1157 §3.3: the dashboard's exiting bulk child. Dispatched before
+        # the legacy data-dir migration, banners, the update check and
+        # telemetry: it validates its channel and request (exit 2 when
+        # either is invalid) before any store module is dispatched.
+        import _lib_bulk_pass
+        return _lib_bulk_pass.child_main(raw_argv[1:])
     _migrate_legacy_data_dir()
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -3906,7 +3930,7 @@ def _post_command_update_hooks(command: str | None, args) -> None:
                    "_stats-epoch-rebuild", "_stats-corruption-heal",
                    "_codex-replay-drain", "_codex-prune-drain", "_artifact-retention",
                    "_statusline-continue", "_quota-index-rebuild",
-                   "_codex-inventory-bootstrap"):
+                   "_codex-inventory-bootstrap", "_bulk-pass"):
         # All six hidden workers are detached and have already done their one job
         # in their own command handler; none must re-enter this hook.
         # Without the guard the ``_update-check`` worker would fall through to

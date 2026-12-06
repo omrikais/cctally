@@ -30,7 +30,7 @@
     "rows": [
       {
         "anchor": "heuristic",
-        "cost_usd": 3.7899999999999996,
+        "cost_usd": 3.79,
         "end_at": "2026-04-18T11:00:00+00:00",
         "is_active": false,
         "label": "06:00 Apr 18 UTC",
@@ -38,13 +38,13 @@
           {
             "chip": "sonnet",
             "cost_pct": 69.65699208443272,
-            "cost_usd": 2.6399999999999997,
+            "cost_usd": 2.64,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           },
           {
             "chip": "opus",
-            "cost_pct": 30.343007915567284,
+            "cost_pct": 30.343007915567277,
             "cost_usd": 1.15,
             "display": "opus-4-7",
             "model": "claude-opus-4-7"
@@ -104,7 +104,7 @@
         "start_at": "2026-04-17T15:00:00+00:00"
       }
     ],
-    "total_cost_usd": 7.209999999999999,
+    "total_cost_usd": 7.21,
     "total_tokens": 1522000
   },
   "cache_report": {
@@ -220,7 +220,7 @@
     "window_days": 14
   },
   "current_week": {
-    "dollar_per_pct": 1.602222222222222,
+    "dollar_per_pct": 1.6022222222222222,
     "five_hour_block": null,
     "five_hour_milestones": [],
     "five_hour_pct": null,
@@ -270,7 +270,7 @@
     ],
     "reset_at_utc": "2026-04-20T14:00:00Z",
     "reset_in_sec": 0,
-    "spent_usd": 7.209999999999999,
+    "spent_usd": 7.21,
     "total_tokens": 1522000,
     "used_pct": 5.0,
     "week_index": [
@@ -946,7 +946,7 @@
   },
   "generated_at": "__NOW__",
   "header": {
-    "dollar_per_pct": 1.602222222222222,
+    "dollar_per_pct": 1.6022222222222222,
     "five_hour_pct": null,
     "forecast_pct": 13.14,
     "forecast_verdict": "ok",
@@ -1015,21 +1015,21 @@
     "current_week": {
       "rows": [
         {
-          "attributed_pct": 3.1622746185852986,
+          "attributed_pct": 3.1622746185852977,
           "bucket_path": "/fake/repos/alpha",
           "cost_usd": 4.56,
           "key": "alpha",
           "sessions_count": 4
         },
         {
-          "attributed_pct": 1.837725381414702,
+          "attributed_pct": 1.8377253814147019,
           "bucket_path": "/fake/repos/fixture-demo",
           "cost_usd": 2.65,
           "key": "fixture-demo",
           "sessions_count": 1
         }
       ],
-      "total_cost_usd": 7.209999999999999,
+      "total_cost_usd": 7.21,
       "week_label": "Apr 13",
       "week_start_at": "2026-04-13T00:00:00Z",
       "week_start_date": "2026-04-13"
@@ -1078,7 +1078,7 @@
             null,
             38.0,
             null,
-            3.1622746185852986
+            3.1622746185852977
           ]
         },
         {
@@ -1168,7 +1168,7 @@
             null,
             null,
             null,
-            1.837725381414702
+            1.8377253814147019
           ]
         }
       ],
@@ -1202,7 +1202,7 @@
           "week_start_date": "2026-04-06"
         },
         {
-          "total_cost_usd": 7.209999999999999,
+          "total_cost_usd": 7.21,
           "total_pct": 5.0,
           "week_label": "Apr 13",
           "week_start_at": "2026-04-13T00:00:00Z",
@@ -1354,10 +1354,10 @@
           "rows": []
         },
         "combined": {
-          "cost_usd": 7.209999999999999,
+          "cost_usd": 7.21,
           "legs": {
             "claude": {
-              "cost_usd": 7.209999999999999,
+              "cost_usd": 7.21,
               "period": {
                 "end_at": "2026-04-20T14:00:00Z",
                 "kind": "subscription_week",
@@ -1570,9 +1570,9 @@
           }
         },
         "hero": {
-          "cost_usd": 7.209999999999999,
+          "cost_usd": 7.21,
           "current_week": {
-            "dollar_per_pct": 1.602222222222222,
+            "dollar_per_pct": 1.6022222222222222,
             "five_hour_block": null,
             "five_hour_milestones": [],
             "five_hour_pct": null,
@@ -1622,7 +1622,7 @@
             ],
             "reset_at_utc": "2026-04-20T14:00:00Z",
             "reset_in_sec": 172800,
-            "spent_usd": 7.209999999999999,
+            "spent_usd": 7.21,
             "total_tokens": 1522000,
             "used_pct": 5.0,
             "week_index": [
@@ -1798,7 +1798,7 @@
             "week_avg_projection_pct": 13.14
           },
           "header": {
-            "dollar_per_pct": 1.602222222222222,
+            "dollar_per_pct": 1.6022222222222222,
             "five_hour_pct": null,
             "forecast_pct": 13.14,
             "forecast_verdict": "ok",
@@ -3037,7 +3037,7 @@
                 "source": "claude"
               },
               {
-                "cost_usd": 22.560000000000002,
+                "cost_usd": 22.56,
                 "drillable": true,
                 "key": "project:JbmRGBYNgFAbbqQFwQvKNWlLWBM2XQXobK3bVz7VDww",
                 "label": "alpha",
@@ -3057,35 +3057,35 @@
           "current_week": {
             "rows": [
               {
-                "attributed_pct": 3.1622746185852986,
+                "attributed_pct": 3.1622746185852977,
                 "cost_usd": 4.56,
                 "key": "project:JbmRGBYNgFAbbqQFwQvKNWlLWBM2XQXobK3bVz7VDww",
                 "sessions_count": 4,
                 "source": "claude"
               },
               {
-                "attributed_pct": 1.837725381414702,
+                "attributed_pct": 1.8377253814147019,
                 "cost_usd": 2.65,
                 "key": "project:C0M9cz7G-DSowXIR46PyDD-ppEf9EoVQ-xdvKiEYkfs",
                 "sessions_count": 1,
                 "source": "claude"
               }
             ],
-            "total_cost_usd": 7.209999999999999,
+            "total_cost_usd": 7.21,
             "week_label": "Apr 13",
             "week_start_at": "2026-04-13T00:00:00Z",
             "week_start_date": "2026-04-13"
           },
           "rows": [
             {
-              "attributed_pct": 3.1622746185852986,
+              "attributed_pct": 3.1622746185852977,
               "cost_usd": 4.56,
               "key": "project:JbmRGBYNgFAbbqQFwQvKNWlLWBM2XQXobK3bVz7VDww",
               "sessions_count": 4,
               "source": "claude"
             },
             {
-              "attributed_pct": 1.837725381414702,
+              "attributed_pct": 1.8377253814147019,
               "cost_usd": 2.65,
               "key": "project:C0M9cz7G-DSowXIR46PyDD-ppEf9EoVQ-xdvKiEYkfs",
               "sessions_count": 1,
@@ -3136,7 +3136,7 @@
                   null,
                   38.0,
                   null,
-                  3.1622746185852986
+                  3.1622746185852977
                 ]
               },
               {
@@ -3226,7 +3226,7 @@
                   null,
                   null,
                   null,
-                  1.837725381414702
+                  1.8377253814147019
                 ]
               }
             ],
@@ -3260,7 +3260,7 @@
                 "week_start_date": "2026-04-06"
               },
               {
-                "total_cost_usd": 7.209999999999999,
+                "total_cost_usd": 7.21,
                 "total_pct": 5.0,
                 "week_label": "Apr 13",
                 "week_start_at": "2026-04-13T00:00:00Z",
@@ -3274,7 +3274,7 @@
           "blocks": [
             {
               "anchor": "heuristic",
-              "cost_usd": 3.7899999999999996,
+              "cost_usd": 3.79,
               "end_at": "2026-04-18T11:00:00+00:00",
               "is_active": false,
               "key": "block:e2WRCrBUnwXiOU6GK20pMEW6rlS_iBpWWRHFX8KNB94",
@@ -3283,13 +3283,13 @@
                 {
                   "chip": "sonnet",
                   "cost_pct": 69.65699208443272,
-                  "cost_usd": 2.6399999999999997,
+                  "cost_usd": 2.64,
                   "display": "sonnet-4-6",
                   "model": "claude-sonnet-4-6"
                 },
                 {
                   "chip": "opus",
-                  "cost_pct": 30.343007915567284,
+                  "cost_pct": 30.343007915567277,
                   "cost_usd": 1.15,
                   "display": "opus-4-7",
                   "model": "claude-opus-4-7"
@@ -3357,7 +3357,7 @@
             }
           ],
           "current_week": {
-            "dollar_per_pct": 1.602222222222222,
+            "dollar_per_pct": 1.6022222222222222,
             "five_hour_block": null,
             "five_hour_pct": null,
             "five_hour_resets_in_sec": null,
@@ -3369,7 +3369,7 @@
             "last_snapshot_age_sec": 0,
             "reset_at_utc": "2026-04-20T14:00:00Z",
             "reset_in_sec": 172800,
-            "spent_usd": 7.209999999999999,
+            "spent_usd": 7.21,
             "total_tokens": 1522000,
             "used_pct": 5.0,
             "week_index": [

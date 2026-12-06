@@ -123,6 +123,95 @@ def test_light_passes_keep_the_existing_work_plus_interval_cadence():
         assert starts[i + 1] - starts[i] == works[i] + 5.0
 
 
+def test_cpu_pacing_sleep_is_not_charged_as_work(monkeypatch):
+    """#862 Task B: a pass is one paced owner unit. The time the CPU pacer
+    kept it asleep is not work, so it neither lengthens the cooldown nor
+    shifts the cadence; the recorded duration is still the pass's wall time.
+    Charging it would turn the pacer's spreading into a slower cadence (a
+    longer mutation-to-render) with no CPU saved."""
+    import contextlib
+    import types
+
+    import _lib_cpu_pacer
+
+    dash = _dash()
+    units = []
+
+    @contextlib.contextmanager
+    def owner_unit(name="unit"):
+        record = types.SimpleNamespace(name=name, paused=0.0)
+        units.append(record)
+        yield record
+
+    monkeypatch.setattr(_lib_cpu_pacer, "owner_unit", owner_unit)
+    clock = _VirtualClock()
+    starts, durations = [], []
+    remaining = [3, 3, 3]
+
+    def run_iteration():
+        starts.append(clock.now)
+        remaining.pop()
+        clock.advance(6.0)            # 6 s of work ...
+        units[-1].paused = 4.0        # ... of which the pacer slept 4
+        return "ok"
+
+    dash._conversation_sync_loop(
+        stop=_Stop(remaining), interval=5.0, run_iteration=run_iteration,
+        monotonic=clock.monotonic, thread_time_ns=lambda: 0,
+        wait=lambda seconds: clock.advance(max(0.0, seconds)),
+        record=lambda **kw: durations.append(kw["duration_ns"] / 1e9),
+    )
+    # Work 2 s < interval: period = (6 s wall) + 5 s - nothing for the pause
+    # beyond the wall it already took: next start = t0 + 2 + max(5, 2) = 7.
+    assert starts == [0.0, 7.0, 14.0]
+    assert durations == [6.0, 6.0, 6.0]
+    assert [u.name for u in units] == ["conversation"] * 3
+
+
+def test_a_bulk_childs_waits_count_as_paused_for_the_duty_floor(monkeypatch):
+    """#1157 §3.4: a pass that waited for the shared high-memory slot, or
+    whose bulk child paused, reports that time as ``external_paused``. It is
+    not this loop's work, so it must not lengthen the cooldown: charging it
+    would slow the cadence by the queue wait of an unrelated child."""
+    import contextlib
+    import types
+
+    import _lib_cpu_pacer
+
+    dash = _dash()
+    units = []
+
+    @contextlib.contextmanager
+    def owner_unit(name="unit"):
+        record = types.SimpleNamespace(name=name, paused=0.0,
+                                       external_paused=0.0)
+        units.append(record)
+        yield record
+
+    monkeypatch.setattr(_lib_cpu_pacer, "owner_unit", owner_unit)
+    clock = _VirtualClock()
+    starts = []
+    remaining = [3, 3, 3]
+
+    def run_iteration():
+        starts.append(clock.now)
+        remaining.pop()
+        clock.advance(20.0)                # 20 s of wall time ...
+        units[-1].paused = 2.0             # ... 2 s paced in-process
+        units[-1].external_paused = 16.0   # ... 16 s queued or child-paused
+        return "ok"
+
+    dash._conversation_sync_loop(
+        stop=_Stop(remaining), interval=5.0, run_iteration=run_iteration,
+        monotonic=clock.monotonic, thread_time_ns=lambda: 0,
+        wait=lambda seconds: clock.advance(max(0.0, seconds)),
+        record=lambda **kw: None,
+    )
+    # Work 2 s < interval: next start = t0 + 2 + max(5, 2) = t0 + 7, never
+    # earlier than the 20 s the pass already took (t0 + 20).
+    assert starts == [0.0, 20.0, 40.0]
+
+
 def test_the_two_deadline_helpers_agree_algebraically():
     """A divergence from the main loop's bound must be a deliberate act."""
     dash = _dash()
@@ -451,12 +540,17 @@ def test_targeted_frontier_passes_only_ticketed_paths(monkeypatch):
             committed.append((plan.mode, plan.paths))
 
     seen = {}
+    bounds = {}
+    pacer = dash._lib_cpu_pacer
+
     def _claude(_conn, **kwargs):
         seen["claude"] = kwargs
+        bounds["claude"] = pacer.PACER._cap_left()
         return _Stats()
 
     def _codex(_conn, **kwargs):
         seen["codex"] = kwargs
+        bounds["codex"] = pacer.PACER._cap_left()
         return _Stats()
 
     monkeypatch.setattr(dash, "open_conversations_db", lambda: _Conn())
@@ -483,6 +577,11 @@ def test_targeted_frontier_passes_only_ticketed_paths(monkeypatch):
     assert seen["claude"]["only_paths"] == {"/claude.jsonl"}
     assert seen["codex"]["only_paths"] == {"/codex.jsonl"}
     assert len(committed) == 2
+    # #862 Task B: a planned provider sync, like the frontier-less pass
+    # (`test_each_provider_sync_runs_inside_the_locked_pause_bound`), runs
+    # inside the 0.5 s locked-pause bound its checkpoints share.
+    assert bounds == {"claude": pacer.LOCKED_PAUSE_BUDGET_SECONDS,
+                      "codex": pacer.LOCKED_PAUSE_BUDGET_SECONDS}
     assert counters["prunes"] == 1
 
 
@@ -1709,3 +1808,95 @@ def test_mint_failure_full_pass_not_certifiable(real_worker, monkeypatch):
     monkeypatch.setattr(env.cache, "_mint_claude_accounting_generation", real)
     assert env.dash._conversation_sync_pass() == "ok"
     assert env.seeds == ["claude"]
+
+
+def test_each_provider_sync_runs_inside_the_locked_pause_bound(monkeypatch):
+    """#862 Task B. Detects: a provider's locked conversation sync whose
+    checkpoints past discovery (M7: 141-229 ms of CPU unpaced after the Codex
+    discovery, the "conversation alone" peaks at 52-67) pause without the
+    0.5 s bound on a writer flock other processes wait on, or (no bound
+    open) never pause at all. And (I8y, Codex Q2): a full pass taking each
+    provider's writer flock without first queueing its expected CPU in the
+    owner class (only the targeted branch reserved)."""
+    dash = _dash()
+    pacer = dash._lib_cpu_pacer      # the module the pass itself calls
+    clock = _VirtualClock()
+    seen = {}
+    order = []
+
+    def sync(name):
+        def _fn(*a, **k):
+            seen[name] = pacer.PACER._cap_left()
+            order.append(("sync", name))
+        return _fn
+
+    monkeypatch.setattr(pacer, "reserve",
+                        lambda seconds: order.append(("reserve", seconds)))
+    conn = _FakeConn(clock, 0.0)
+    conn.in_transaction = False
+    monkeypatch.setattr(dash, "open_conversations_db", lambda *a, **k: conn)
+    monkeypatch.setattr(dash, "sync_claude_conversations", sync("claude"))
+    monkeypatch.setattr(dash, "sync_codex_conversations", sync("codex"))
+    monkeypatch.setattr(dash, "_dashboard_maybe_prune_retention",
+                        lambda *a, **k: None)
+    dash._conversation_sync_pass()
+    assert seen == {"claude": pacer.LOCKED_PAUSE_BUDGET_SECONDS,
+                    "codex": pacer.LOCKED_PAUSE_BUDGET_SECONDS}
+    assert pacer.PACER._cap_left() is None
+    assert [kind for kind, _x in order] == [
+        "reserve", "sync", "reserve", "sync"], order
+    assert [x for kind, x in order if kind == "sync"] == ["claude", "codex"]
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_an_unmeasured_provider_sync_books_its_mode_cold_cost(
+        monkeypatch, planned):
+    """#862 Task B (I8z). Detects: a conversation provider's first sync of a
+    mode in this process (the startup full pass, the first targeted pass)
+    queueing for nothing before its writer flock (it reserved 0.0, which
+    books nothing), so a full pass at full size (~0.7 s of the thread's CPU
+    across both providers, I8y) runs beside a certificate walk with no
+    credit the walk's owner or the requests can see; and a measured mode
+    booked at anything but its last measurement."""
+    dash = _dash()
+    pacer = dash._lib_cpu_pacer
+    clock = _VirtualClock()
+    booked = []
+    monkeypatch.setattr(dash, "_CONVERSATION_SYNC_COSTS", {})
+    monkeypatch.setattr(pacer, "reserve", lambda seconds: booked.append(
+        seconds))
+    conn = _FakeConn(clock, 0.0)
+    conn.in_transaction = False
+    monkeypatch.setattr(dash, "open_conversations_db", lambda *a, **k: conn)
+    monkeypatch.setattr(dash, "sync_claude_conversations",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(dash, "sync_codex_conversations",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(dash, "_dashboard_maybe_prune_retention",
+                        lambda *a, **k: None)
+    modes = ("full", "full")
+    if planned:
+        import _lib_ingest_frontier as frontier
+
+        class _Plan:
+            def __init__(self, mode):
+                self.mode, self.paths, self.reason = mode, frozenset(), ""
+
+        modes = ("targeted", "full")
+        monkeypatch.setattr(
+            dash, "_conversation_frontier_plans",
+            lambda _conn: (
+                frontier, object(), object(),
+                {"claude": ((), (), True), "codex": ((), (), True)},
+                {"claude": _Plan(modes[0]), "codex": _Plan(modes[1])}))
+    else:
+        monkeypatch.setattr(dash, "_conversation_frontier_plans",
+                            lambda _conn: None)
+    dash._conversation_sync_pass()
+    assert booked == [pacer.cold_cost(m) for m in modes]
+    measured = [dash._CONVERSATION_SYNC_COSTS[(provider, mode)]
+                for provider, mode in zip(("claude", "codex"), modes)]
+    booked.clear()
+    dash._conversation_sync_pass()
+    assert booked == measured
+    assert all(s < pacer.COLD_BURST_CPU_SECONDS for s in booked), booked

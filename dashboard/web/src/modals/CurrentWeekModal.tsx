@@ -1043,7 +1043,7 @@ function CodexCurrentCycleModal({
   const headerExtras = showShare ? (
     <ShareIcon
       panel="current-week"
-      panelLabel="Current cycle"
+      placement="modal"
       triggerId="current-week-modal"
       onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
     />
@@ -1464,7 +1464,7 @@ function ClaudeCurrentWeekModal({
   const headerExtras = showShare ? (
     <ShareIcon
       panel="current-week"
-      panelLabel="Current week"
+      placement="modal"
       triggerId="current-week-modal"
       onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
     />
@@ -1880,7 +1880,7 @@ function AllCurrentWeekModal({
       headerExtras={
         <ShareIcon
           panel="current-week"
-          panelLabel="Current usage"
+          placement="modal"
           triggerId="current-week-modal"
           onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
         />

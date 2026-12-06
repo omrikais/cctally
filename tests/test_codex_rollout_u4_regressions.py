@@ -1,8 +1,10 @@
 """#968 U4: file batches publish without inline historical deletion."""
+import json
 import sys
 from unittest.mock import Mock
 
-from test_codex_prune_drain import estate, _no_detached_drains, _cache_mod
+from test_codex_prune_drain import (
+    ORPHANS, estate, _no_detached_drains, _cache_mod)
 from _codex_zstd_fixtures import token_records, write_rollout
 
 
@@ -10,7 +12,14 @@ def test_budgeted_sync_file_batch_never_enters_deletion_executor(estate, monkeyp
     ns, paths, spawned, clock = estate
     cache = _cache_mod()
     keeper = paths[-1]
-    write_rollout(keeper, token_records(9, session_id='growing-keeper'))
+    # #789 D7: the keeper GROWS (an append to its committed bytes). Rewriting
+    # it from a different record list changes its committed prefix, which is
+    # a new incarnation that a budgeted sync defers rather than reads.
+    stored = token_records(2 + ORPHANS, session_id=f's{ORPHANS}')
+    grown = token_records(9, session_id=f's{ORPHANS}')[len(stored):]
+    with open(keeper, 'ab') as fh:
+        for record in grown:
+            fh.write(json.dumps(record, separators=(',', ':')).encode() + b'\n')
     executors = {}
     for name in ('_prune_inactive_codex_source_roots',
                  '_delete_codex_file_derived_rows', 'run_codex_prune_drain',

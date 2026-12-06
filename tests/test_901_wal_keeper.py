@@ -112,6 +112,8 @@ def _complete(row) -> bool:
 
 
 def _retained(path) -> bool:
+    """Whether the wal-index shows frames not yet checkpointed; it drops this
+    process's POSIX locks on the -shm (see ``_shm_backfill``)."""
     max_frame, n_backfill = _shm_backfill(path)
     return max_frame > n_backfill
 
@@ -418,12 +420,44 @@ def _warm(product: Product, wal, monkeypatch, store: str):
     return product.stores()[store], _idle(product.stores()[store])
 
 
+def _settle_read_model_owner(iterate, wal, monkeypatch) -> None:
+    """#862: a caught-up dashboard also has its read models applied. On the
+    fixture's fresh store the tick's read-model owner (`owner_tick`) first
+    bootstraps the generations, committed write work that is no caught-up
+    iteration's; run iterations until one commits nothing. From then on the
+    owner still arms its own fresh connection on every tick
+    (`_arm_wal_checkpoints`, #862 M1 D2: idempotent, no sync), so those arms
+    are set aside from the sync calls the test records."""
+    for _ in range(10):
+        commits = _record_calls(wal, monkeypatch, "after_commit")
+        iterate()
+        if not commits:
+            break
+    else:
+        raise AssertionError("the read-model owner never settled")
+    owner = sys.modules["_cctally_read_model_owner"]
+    real_arm, projector = wal.arm, owner._arm_wal_checkpoints
+
+    def projector_arm(conn):
+        monkeypatch.setattr(wal, "arm", real_arm)
+        try:
+            return projector(conn)
+        finally:
+            monkeypatch.setattr(wal, "arm", recording[0])
+
+    recording = [real_arm]
+    monkeypatch.setattr(owner, "_arm_wal_checkpoints", projector_arm)
+    return recording
+
+
 @pytest.mark.parametrize("store", STORES)
 def test_j_caught_up_iterations_copy_a_foreign_writers_retained_frames(
     product, w9, monkeypatch, tmp_path, store,
 ):
     wal, clock = w9
     path, observer = _warm(product, wal, monkeypatch, store)
+    projector_arms = _settle_read_model_owner(
+        _caught_up_iterations(product, monkeypatch), wal, monkeypatch)
     reader = _pinned(path)
     try:
         exits = _foreign_writer(path, tmp_path / "foreign.log")
@@ -439,6 +473,7 @@ def test_j_caught_up_iterations_copy_a_foreign_writers_retained_frames(
     iterate = _caught_up_iterations(product, monkeypatch)
     policy_calls = _record_calls(wal, monkeypatch, "arm", "after_commit",
                                  "at_boundary")
+    projector_arms[0] = wal.arm
     clock.advance(30)
     for _ in range(2):
         iterate()
@@ -486,8 +521,15 @@ def test_j_a_pinned_reader_leaves_the_timed_attempt_incomplete_until_a_retry(
         reader.close()
     try:
         clock.advance(60)
-        assert _wait(lambda: not _retained(path))
-        assert _complete(passive.for_path(path)[-1])
+        # The spy appends a row only after the checkpoint returns, but SQLite
+        # shows the backfill in the -shm inside the call, so a wait on the
+        # SHM can return before the retry's row exists (#1098). Wait for the
+        # retry's own row, then check it and the SHM it left.
+        assert _wait(lambda: len(passive.for_path(path)) >= 3), (
+            "the first due attempt after the release made no retry")
+        rows = passive.for_path(path)
+        assert len(rows) == 3 and _complete(rows[2]), rows
+        assert not _retained(path)
     finally:
         observer.close()
 

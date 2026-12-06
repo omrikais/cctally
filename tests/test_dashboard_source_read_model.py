@@ -8,6 +8,7 @@ import sqlite3
 
 import _lib_snapshot_cache
 import shutil
+import re
 import sys
 from collections.abc import Mapping
 import types
@@ -2091,6 +2092,169 @@ def test_codex_session_name_stays_private_normalized_and_out_of_source_rows(
         stats.close()
 
 
+
+def _state_titles(root, titles: dict) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    state_db = sqlite3.connect(root / "state_5.sqlite")
+    try:
+        state_db.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL)")
+        state_db.executemany("INSERT INTO threads(id, title) VALUES (?, ?)",
+                             titles.items())
+        state_db.commit()
+    finally:
+        state_db.close()
+
+
+def _linear_session_row_metadata(row, metadata):
+    """The session-row path-map rule as one linear search (the oracle): the
+    row's own ``(root, path)``, else the FIRST entry in the map's order
+    naming its session as a native id or an accounting session, or its
+    path, under its root (by key or by root path) when the row has one."""
+    found = metadata.get((str(row.codex_root or ""), str(row.session_id_path)))
+    if found is not None:
+        return found
+    session = str(row.session_id or "")
+    for (root_key, source_path), value in metadata.items():
+        if not (str(value.get("native_thread_id") or "") == session
+                or str(value.get("accounting_session_id") or "") == session
+                or source_path == str(row.session_id_path)):
+            continue
+        if (not row.codex_root or str(row.codex_root) in (
+                root_key, str(value.get("root_path") or ""))):
+            return value
+    return None
+
+
+class _CountingMetadata(Mapping):
+    """A path map that counts every whole-map iteration."""
+
+    def __init__(self, data):
+        self._data = data
+        self.scans = 0
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __iter__(self):
+        self.scans += 1
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+
+def test_codex_session_metadata_lookup_keeps_the_scan_rule_without_scanning():
+    """#862 §1 F3.3 (D-TC3 Q3/Q6): a session row whose own ``(root, path)``
+    misses the path map was resolved by a linear search of the whole map,
+    twice per row (title prefetch and wire assembly), on every changed Codex
+    version: the fold cost 9.5 s at current size. The capture-scoped lookup
+    must answer exactly what that search answered (the root and path
+    preference, the first eligible fallback in the map's order, two roots
+    with one native id, a rootless row, an empty session id) while
+    iterating the map at most once for the whole capture. Detects: a lookup
+    that changes which entry a row falls back to, or a per-row search of the
+    map."""
+    import random
+    module = sys.modules["_cctally_dashboard_sources"]
+    entries = {
+        ("root-a", "/a/one.jsonl"): {"native_thread_id": "shared",
+                                     "root_path": "/home-a",
+                                     "accounting_session_id": "acct-1"},
+        ("root-b", "/b/one.jsonl"): {"native_thread_id": "shared",
+                                     "root_path": "/home-b",
+                                     "accounting_session_id": "acct-2"},
+        ("root-b", "/b/two.jsonl"): {"native_thread_id": None,
+                                     "root_path": "/home-b",
+                                     "accounting_session_id": "acct-1"},
+        ("root-a", "/a/three.jsonl"): {"native_thread_id": "",
+                                       "root_path": "/home-a",
+                                       "accounting_session_id": None},
+    }
+    rng = random.Random(862)
+    roots = ["root-a", "root-b", "root-c"]
+    homes = {"root-a": "/home-a", "root-b": "/home-b", "root-c": "/home-c"}
+    sessions = ["shared", "acct-1", "acct-2", "s-3", "s-4", "", None]
+    paths = [f"/p/{n}.jsonl" for n in range(6)] + [
+        "/a/one.jsonl", "/b/one.jsonl", "/b/two.jsonl"]
+    for _ in range(40):
+        root = rng.choice(roots)
+        key = (root, rng.choice(paths))
+        entries.setdefault(key, {
+            "native_thread_id": rng.choice(sessions),
+            "accounting_session_id": rng.choice(sessions),
+            "root_path": homes[root]})
+    rows = [SimpleNamespace(codex_root=root, session_id_path=path,
+                            session_id=session)
+            for root in (None, "", "root-a", "root-b", "/home-b", "root-z")
+            for path in paths + ["/missing.jsonl"]
+            for session in sessions]
+    expected = [_linear_session_row_metadata(row, entries) for row in rows]
+    assert any(value is None for value in expected) and any(
+        value is not None and (str(row.codex_root or ""),
+                               row.session_id_path) not in entries
+        for row, value in zip(rows, expected)), (
+            "non-vacuity: some rows miss and some fall back")
+    # Two roots, one native id: each root's row keeps its own entry.
+    shared = [_linear_session_row_metadata(SimpleNamespace(
+        codex_root=root, session_id_path="/x.jsonl", session_id="shared"),
+        entries) for root in ("root-b", "/home-a", None)]
+    assert shared == [entries[("root-b", "/b/one.jsonl")],
+                      entries[("root-a", "/a/one.jsonl")],
+                      entries[("root-a", "/a/one.jsonl")]]
+
+    counting = _CountingMetadata(entries)
+    metadata = module._TitledCodexMetadata(counting, module._CodexTaskTitles())
+    got = [module._session_row_metadata(row, metadata) for row in rows]
+    wrong = [(row, a, b) for row, a, b in zip(rows, got, expected)
+             if a is not b]
+    assert not wrong, wrong[:3]
+    assert counting.scans <= 1, (
+        f"{counting.scans} whole-map scans resolved {len(rows)} rows")
+
+
+def test_codex_titles_are_keyed_by_root_and_native_id(tmp_path, monkeypatch):
+    """#862 §7.3 / §5.10: Codex task names come from each root's own
+    ``state_5.sqlite`` and are keyed ``(root_key, native_id)``. Two roots
+    whose threads share one native id each keep their own title, directly
+    and for a child rollout that inherits through its file alias. Detects
+    the unqualified ``short_names`` map, under which both roots showed the
+    last root's title."""
+    _ns, cache, stats = _seeded_context(tmp_path, monkeypatch)
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    try:
+        for key, title in (("root-one", "Task in one"),
+                           ("root-two", "Task in two")):
+            root = tmp_path / key
+            _state_titles(root, {"shared-native": title})
+            cache.execute(
+                "INSERT INTO codex_source_roots (source_root_key,"
+                " canonical_root_path, first_seen_utc, last_seen_utc)"
+                " VALUES (?, ?, ?, ?)",
+                (key, str(root), NOW.isoformat(), NOW.isoformat()))
+            cache.execute(
+                "INSERT INTO codex_conversation_threads (conversation_key,"
+                " source_root_key, native_thread_id, root_thread_id,"
+                " source_path, cwd, last_seen_utc)"
+                " VALUES (?, ?, 'shared-native', 'shared-native', ?, ?, ?)",
+                (f"conv-{key}", key, f"/{key}/rollout.jsonl",
+                 f"/work/{key}", NOW.isoformat()))
+            cache.execute(
+                "INSERT INTO codex_session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, source_root_key,"
+                " last_native_thread_id) VALUES (?, 0, 0, 0, ?, ?,"
+                " 'shared-native')",
+                (f"/{key}/child.jsonl", NOW.isoformat(), key))
+        cache.commit()
+        metadata = source_module._codex_conversation_metadata(cache).metadata
+    finally:
+        cache.close()
+        stats.close()
+    assert [metadata[(key, f"/{key}/{name}.jsonl")]["title"]
+            for key in ("root-one", "root-two")
+            for name in ("rollout", "child")] == [
+        "Task in one", "Task in one", "Task in two", "Task in two"]
+
 def test_codex_session_start_comes_from_accounting_not_rebuild_observation(
     tmp_path, monkeypatch,
 ):
@@ -3268,9 +3432,14 @@ def test_codex_source_build_bounds_quota_reads_with_retained_history_and_exact_p
             if "FROM quota_window_snapshots" in statement
         ]
         assert quota_queries
-        assert all("unixepoch(captured_at_utc) >=" in statement for statement in quota_queries)
-        assert all("OR unixepoch(resets_at_utc) >" in statement for statement in quota_queries)
-        assert all("LIMIT 1000" in statement for statement in quota_queries)
+        # Each read is bounded by the capture cutoff or by active-at-now (the
+        # #862 recent read takes the active rows in their own statement), and
+        # by the observation cap.
+        for statement in quota_queries:
+            assert ("unixepoch(captured_at_utc) >=" in statement
+                    or "unixepoch(resets_at_utc) > unixepoch(" in statement), statement
+            limit = re.search(r"\bLIMIT (\d+)\b", statement)
+            assert limit and int(limit.group(1)) <= 1000, statement
         assert state.data["quota"]["summary"]["active_window_count"] > 0
         assert len(state.data["quota"]["histories"]) <= 250
     finally:

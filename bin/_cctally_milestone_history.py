@@ -802,6 +802,94 @@ def build_claude_week_index(conn: sqlite3.Connection, *, account_key=None,
     return entries
 
 
+# ── the week index memo (#862 §6 H2, §5.4) ─────────────────────────────
+#
+# The index reads only stats.db, and every stats input it reads is certified
+# by a dispatch-signature leg the build already holds: the content revision
+# (percent milestones, five-hour blocks, milestones and reset events, the
+# revision scopes, publication identity), the `weekly_usage_snapshots`
+# MAX(id) leg (inserts the revision does not track), the reset-event signal,
+# the weekly rejection digest and the account registry digest. A scoped index
+# is also cut by its scope's as-of instant (reset events effective at or
+# before it), so its entry holds only while the as-of stays inside the
+# interval between the last admitted and the next eligible effective instant.
+# One entry: the dashboard publishes one index per build.
+
+_WEEK_INDEX_MEMO: "dict[str, tuple]" = {}
+_WEEK_INDEX_LOCK = threading.Lock()
+
+
+def _epoch(iso: "str | None") -> "float | None":
+    if not iso:
+        return None
+    try:
+        return parse_iso_datetime(iso, "week_index.as_of").timestamp()
+    except ValueError:
+        return None
+
+
+def _eligibility_interval(conn, as_of_epoch: float) -> "tuple[float, float]":
+    """``[lo, hi)``: the as-of instants admitting exactly the reset events
+    the as-of ``as_of_epoch`` admits (every account, so it only
+    over-invalidates)."""
+    lo, hi = conn.execute(
+        "SELECT MAX(CASE WHEN unixepoch(effective_reset_at_utc) <= ?"
+        " THEN unixepoch(effective_reset_at_utc) END),"
+        " MIN(CASE WHEN unixepoch(effective_reset_at_utc) > ?"
+        " THEN unixepoch(effective_reset_at_utc) END)"
+        " FROM week_reset_events", (as_of_epoch, as_of_epoch)).fetchone()
+    return (float("-inf") if lo is None else float(lo),
+            float("inf") if hi is None else float(hi))
+
+
+def memoized_claude_week_index(build, conn, *, legs, store, account_key=None,
+                               cycle_scope=None) -> list:
+    """``build(conn[, account_key=, cycle_scope=])`` reused while ``legs``
+    (the certifying signature legs, ``None``: never reuse), ``store``, the
+    display zone, the scope and its eligibility interval are unchanged. A
+    copy is returned, so no caller can alter the retained value."""
+    import copy
+
+    def call():
+        if account_key is None and cycle_scope is None:
+            return build(conn)
+        return build(conn, account_key=account_key, cycle_scope=cycle_scope)
+
+    if legs is None:
+        return call()
+    tz = _resolve_display_tz()
+    scope = None
+    as_of = None
+    if cycle_scope is not None:
+        import dataclasses
+        if not dataclasses.is_dataclass(cycle_scope):
+            return call()
+        fields = {f.name: getattr(cycle_scope, f.name)
+                  for f in dataclasses.fields(cycle_scope)}
+        as_of = _epoch(fields.pop("as_of_utc", None))
+        if as_of is None:
+            return call()
+        scope = tuple(sorted(fields.items()))
+    key = (id(build), store, legs, None if tz is None else str(tz),
+           account_key, scope)
+    with _WEEK_INDEX_LOCK:
+        held = _WEEK_INDEX_MEMO.get("claude")
+    if held is not None and held[0] == key and (
+            as_of is None or held[1][0] <= as_of < held[1][1]):
+        return copy.deepcopy(held[2])
+    interval = ((float("-inf"), float("inf")) if as_of is None
+                else _eligibility_interval(conn, as_of))
+    value = call()
+    with _WEEK_INDEX_LOCK:
+        _WEEK_INDEX_MEMO["claude"] = (key, interval, copy.deepcopy(value))
+    return value
+
+
+def reset_week_index_memo() -> None:
+    with _WEEK_INDEX_LOCK:
+        _WEEK_INDEX_MEMO.clear()
+
+
 # ── Claude week detail (spec §1b) ──────────────────────────────────────
 
 
@@ -2212,6 +2300,35 @@ def _shape_codex_milestone(row, *, key_parts, block_key) -> dict:
     }
 
 
+def _projected_breakdown_rows(ident, reset, speed, cache_conn, stats_conn,
+                              account_key=None):
+    """#862 §5.4 H9: the route's crossings from the crossing projection
+    (exact sums, the card's warm policy) when the build's cut, or a matching
+    cut captured on the route's own pinned cache snapshot, covers Codex;
+    else None for the cold breakdown. A connection with no open read
+    transaction is never read from projections (its reads would not share
+    one snapshot with the cut)."""
+    import _cctally_read_model_query as rmq
+
+    def read(cut):
+        return _quota.projected_codex_quota_breakdown(
+            cut, ident, reset, speed=speed, cache_conn=cache_conn,
+            stats_conn=stats_conn, account_key=account_key)
+
+    if rmq.build_cut("codex") is not None:
+        projected = rmq.read_through("codex", read)
+        return None if projected is rmq.MISS else projected
+    if not getattr(cache_conn, "in_transaction", False):
+        return None
+    cut = rmq.capture_cut(cache_conn, ("codex",))
+    if cut is None:
+        return None
+    try:
+        return read(cut)
+    except rmq.CutMoved:
+        return None
+
+
 def _codex_breakdown_rows(ident, reset, speed, cache_conn, stats_conn,
                           account_key=None):
     try:
@@ -2222,9 +2339,15 @@ def _codex_breakdown_rows(ident, reset, speed, cache_conn, stats_conn,
         # correctness requirements and the single flag conflated them. The
         # accounting read stays strict, so a crossing whose spend is
         # unattributed renders $0.00 rather than adopting another scope's rows.
+        projected = _projected_breakdown_rows(
+            ident, reset, speed, cache_conn, stats_conn, account_key)
+        if projected is not None:
+            return projected
         return codex_quota_breakdown(
             ident, reset, speed=speed, cache_conn=cache_conn, stats_conn=stats_conn,
             account_key=account_key,
+            # #862 §5.8: the card's policy, so a card and its detail agree.
+            arithmetic=_quota.DASHBOARD_CROSSING_ARITHMETIC,
         )
     except sqlite3.Error:
         return None

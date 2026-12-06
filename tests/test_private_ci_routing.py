@@ -12,12 +12,15 @@ Each test interprets the checked-in `on:` blocks, `if:` conditions and
 file. Literal label assertions alone would miss a swapped branch, and a
 per-workflow reading would miss a second workflow that a trigger also starts.
 """
+import importlib.util
 import json
 import os
 import posixpath
+import random
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -339,6 +342,7 @@ SUPERVISOR_EXEC = ('exec "${CCTALLY_RUNNER_PYTHON:?is not set by the runner list
                    '"${CCTALLY_RUNNER_TOOL:?is not set by the runner listener environment}"')
 LOCAL_STEPS = {("ci.yml", "changed-checks"), ("ci.yml", "dashboard-build-stability"),
                ("broad-run.yml", "broad-run"), ("release-candidate.yml", "release-verify")}
+STRICT_LOCAL_STEPS = {("broad-run.yml", "broad-run"), ("release-candidate.yml", "release-verify")}
 
 
 def _local_steps():
@@ -402,6 +406,14 @@ def test_every_local_step_execs_the_supervisor_as_its_final_command():
         head = final.split(" -- ", 1)[0]
         assert "||" not in head and "|" not in head.replace("||", ""), (workflow, job, head)
         assert step.get("id") == "execute", (workflow, job)
+        # #1161 landing 2: the broad run and the release candidate are strict
+        # (a pressured host is refused, so no timing or memory result comes
+        # from a degraded runner); the post-push ci.yml jobs stay observed.
+        # The flag must sit among `local`'s own options, before `--`, or it
+        # reaches the workload and the run is silently only observed.
+        strict = (workflow, job) in STRICT_LOCAL_STEPS
+        assert ("--require-host-screen" in head.split()) == strict, (workflow, job, head)
+        assert "--require-host-screen" not in final.split(" -- ", 1)[1].split(), (workflow, job)
 
 
 @pytest.mark.parametrize("missing", ["CCTALLY_RUNNER_PYTHON", "CCTALLY_RUNNER_TOOL"])
@@ -849,8 +861,10 @@ _OPAQUE_NAMES = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
 _RUNNER_PROVIDED = {*_ROOT_NAMES, *_OPAQUE_NAMES, "GITHUB_ENV"}
 _EXPRESSION_VALUES = {"runner.temp": _JOB_TEMP, "github.run_id": _OPAQUE, "github.run_attempt": _OPAQUE}
 _ALLOWED_ACTION = re.compile(r"(?:actions/checkout|actions/upload-artifact)(?:@\S*)?")
-# A whole option: `--export-failure` is not a sink.
-_SINK = re.compile(r"(?<![\w-])--(export|out)(?=[\s=])")
+# A whole option: `--export-failure` is not a sink. suite-run's
+# `--browser-artifacts-dir` is one (#1160): Playwright writes hundreds of MiB
+# there, so in a payload it must stay inside the run directory.
+_SINK = re.compile(r"(?<![\w-])--(export|out|browser-artifacts-dir)(?=[\s=])")
 _SINK_VALUE = re.compile(r"""[ \t]+(?:"([^"\\`]*)"|([^\s"'\\`;&|()<>]+))(?=\s|$|[;&|)'])""")
 # A recognized supervisor invocation: `"${CCTALLY_RUNNER_TOOL:?…}" local` or
 # `"$CCTALLY_RUNNER_TOOL" local`; group 1 is the exempt `local` subcommand.
@@ -1034,7 +1048,7 @@ class _Evidence:
             self.findings.append(f"{where}: unresolved sink value {shown!r}")
         elif payload:
             if not all(self._beneath(path, _RUN_DIR) or self._contained(path) for path in resolved):
-                self.findings.append(f"{where}: payload --out outside the run directory {shown!r}")
+                self.findings.append(f"{where}: payload --{option} outside the run directory {shown!r}")
         elif not all(self._beneath(path, _JOB_TEMP) for path in resolved):
             self.findings.append(f"{where}: --{option} outside the job temp {shown!r}")
 
@@ -1139,6 +1153,11 @@ _SAFE_WRITE = """printf 'BROAD_OUT=%s\\n' "$RUNNER_TEMP/broad-run-$GITHUB_RUN_ID
 _LOCAL = ('exec "${CCTALLY_RUNNER_PYTHON:?unset}" -I -B "${CCTALLY_RUNNER_TOOL:?unset}" local --sha "$GITHUB_SHA" \\\n'
           '  --export %s \\\n  -- true\n')
 _SAFE_EXPORT = _LOCAL % '"out/broad=$BROAD_OUT"'
+# A payload that hands suite-run a browser artifacts directory (#1160).
+_ARTIFACTS_PAYLOAD = ('exec "${CCTALLY_RUNNER_PYTHON:?unset}" -I -B "${CCTALLY_RUNNER_TOOL:?unset}" local '
+                      '--sha "$GITHUB_SHA" \\\n  --export "out/broad=$BROAD_OUT" \\\n'
+                      '  -- bin/cctally-suite-run --out "$CCTALLY_RUNNER_RUN_DIR/out/broad" '
+                      '--browser-artifacts-dir %s\n')
 
 
 def _synthetic(*steps, runs_on=("self-hosted", "macOS")):
@@ -1205,6 +1224,8 @@ _EVIDENCE_CONTROLS = [
     ("test-remote export outside the job temp", lambda: _synthetic(
         "bin/cctally-test-remote --export out/x=/Volumes/x -- true\n")),
     ("real broad-run with an unsafe export", _real_broad_run_with_an_unsafe_export),
+    ("browser artifacts in the job temp, outside the run", lambda: _synthetic(
+        _ARTIFACTS_PAYLOAD % '"$RUNNER_TEMP/x"')),
 ]
 
 
@@ -1222,8 +1243,9 @@ def test_the_evidence_check_refuses_each_unsafe_form(make):
     assert any(repr(step) in finding for finding in findings), findings
 
 
-@pytest.mark.parametrize("run", [_SAFE_EXPORT, "# BROAD_OUT is set by setup\n" + _SAFE_EXPORT],
-                         ids=["base", "a full-line comment naming BROAD_OUT"])
+@pytest.mark.parametrize("run", [_SAFE_EXPORT, "# BROAD_OUT is set by setup\n" + _SAFE_EXPORT,
+                                 _ARTIFACTS_PAYLOAD % '"$CCTALLY_RUNNER_RUN_DIR/out/broad-artifacts"'],
+                         ids=["base", "a full-line comment naming BROAD_OUT", "browser artifacts in the run"])
 def test_the_evidence_check_accepts_the_safe_synthetic_base(run):
     """The negative controls differ from this base only in their unsafe form."""
     jobs = _self_hosted_jobs(_synthetic({"name": "execute", "run": run}))
@@ -1264,3 +1286,448 @@ def test_the_home_path_check_refuses_each_home_form(job, refused):
     assert bool(findings) is refused, findings
     where = "job defaults" if "defaults" in job else "'control'"
     assert all(where in finding for finding in findings), findings
+
+
+# ------------------------------------------- the #1121 watched-node report
+#
+# A passing hosted run publishes no per-node outcome, so the post-landing
+# closure check of #1121 reads a success-only step that reports the seven
+# freshness nodes from the suite's own per-node durations artifact (spec §7).
+# The step's program is executed here, in process and in the workflow's own
+# argument shape, over synthetic records and over a merged artifact built by
+# the real recorder and the real merge.
+
+_WATCHED_MODULE = "tests/test_968_gate_reader_contracts.py"
+_WATCHED_FUNCTIONS = (
+    "test_codex_read_scope_retained_evidence_is_reused_at_the_bound",
+    "test_codex_read_scope_retained_evidence_expires_past_the_bound",
+    "test_codex_read_scope_root_changes_rediscover_at_once",
+    "test_codex_read_scope_sync_scope_is_used_at_the_bound",
+    "test_codex_read_scope_evidence_retained_from_a_sync_is_reused_at_the_bound",
+    "test_codex_read_scope_sync_scope_expires_past_the_bound",
+    "test_codex_read_scope_targeted_sync_exposes_no_whole_walk_scope",
+)
+_WATCHED_IDS = tuple(f"{_WATCHED_MODULE}::{name}" for name in _WATCHED_FUNCTIONS)
+_WATCHED_ARTIFACT = (
+    "${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}"
+    "-${{ github.run_id }}-${{ github.run_attempt }}/timings/pytest-tests.jsonl.gz")
+_WATCHED_OPENER = 'python3 - "$CCTALLY_WATCHED_ARTIFACT" <<\'WATCHED_PY\''
+_WATCHED_PHASES = ("setup", "call", "teardown")
+_PHASE_TOKENS = {"passed", "failed", "skipped", "other", "repeated", "absent"}
+_SIDE_TOKENS = {"watched", "ordinary", "none", "unknown"}
+#: Every field of a node line, in printed order, with its closed vocabulary.
+_WATCHED_FIELDS = {
+    "leg": {"bulk", "serial", "other", "absent"},
+    "worker": {"single", "split", "unknown"},
+    "setup": _PHASE_TOKENS, "call": _PHASE_TOKENS, "teardown": _PHASE_TOKENS,
+    "before": _SIDE_TOKENS, "after": _SIDE_TOKENS,
+}
+_SUMMARY_FIELDS = {
+    "artifact": {"complete", "incomplete", "unknown", "unreadable"},
+    "shown": {"yes", "no"},
+}
+#: The synthetic worker ids and the ordinary neighbours. A well-shaped
+#: lookalike of a watched id is among them: it is classified, never named.
+_SECRET_WORKER = "gw7"
+_OTHER_WORKER = "gw3"
+_ORDINARY = tuple(
+    f"{_WATCHED_MODULE}::test_codex_read_scope_lookalike_neighbour" if index == 3
+    else f"tests/test_zz_private_neighbour.py::test_secret_case[{index}]"
+    for index in range(8))
+_ODD_LEG = "mystery-leg"
+#: Substrings no output line may carry: names, worker ids and leg names from
+#: the inputs, and any node-id syntax.
+_SECRETS = ("zz_private", "secret_case", "lookalike", _SECRET_WORKER,
+            _OTHER_WORKER, "worker-x", "not-a-record", _ODD_LEG, "pytest",
+            "benchmark", "::", "tests/", "@")
+
+
+def _watched_step():
+    steps = _jobs("ci-linux-matrix.yml")["test-linux"]["steps"]
+    names = [step.get("name") for step in steps]
+    assert "Report the watched nodes" in names, names
+    at = names.index("Report the watched nodes")
+    return steps, at
+
+
+def _watched_program(run):
+    """The heredoc body: the lines strictly between the opener and the
+    terminator, which must close the script."""
+    lines = run.splitlines()
+    (opener,) = [i for i, line in enumerate(lines) if line.endswith("<<'WATCHED_PY'")]
+    assert lines[opener] == _WATCHED_OPENER, lines[opener]
+    closer = lines.index("WATCHED_PY", opener + 1)
+    assert not "".join(lines[:opener] + lines[closer + 1:]).strip(), run
+    return "\n".join(lines[opener + 1:closer]) + "\n"
+
+
+def _phase_records(node, worker, start, leg="pytest"):
+    return [{"nodeId": node, "phase": phase, "outcome": "passed", "leg": leg,
+             "workerId": worker, "startedAt": start + 0.01 * index,
+             "finishedAt": start + 0.01 * index + 0.005, "durationSeconds": 0.005}
+            for index, phase in enumerate(_WATCHED_PHASES)]
+
+
+def _watched_layout():
+    """`{node: records}` on one bulk worker, ordinary and watched alternating:
+    O0 W0 O1 W1 … W6 O7, with setups 10 s apart."""
+    order = []
+    for index, node in enumerate(_WATCHED_IDS):
+        order += [_ORDINARY[index], node]
+    order.append(_ORDINARY[7])
+    return {node: _phase_records(node, _SECRET_WORKER, 10.0 * (position + 1))
+            for position, node in enumerate(order)}
+
+
+def _set(records, phase, **fields):
+    for record in records:
+        if record["phase"] == phase:
+            record.update(fields)
+
+
+def _watched_line(function, **fields):
+    values = dict(leg="bulk", worker="single", setup="passed", call="passed",
+                  teardown="passed", before="ordinary", after="ordinary")
+    values.update(fields)
+    return "watched %s: %s" % (function, " ".join(f"{key}={values[key]}" for key in _WATCHED_FIELDS))
+
+
+_UNPLACED = {"before": "unknown", "after": "unknown"}
+
+
+def _case_shown(nodes):
+    return {}
+
+
+def _case_failed_call(nodes):
+    _set(nodes[_WATCHED_IDS[1]], "call", outcome="failed")
+    return {1: {"call": "failed"}}
+
+
+def _case_other_outcome(nodes):
+    _set(nodes[_WATCHED_IDS[0]], "setup", outcome="error")
+    return {0: {"setup": "other"}}
+
+
+def _case_split_workers(nodes):
+    _set(nodes[_WATCHED_IDS[2]], "teardown", workerId=_OTHER_WORKER)
+    return {2: dict(_UNPLACED, worker="split")}
+
+
+def _case_missing_worker_id(nodes):
+    # A bulk record without a valid worker could belong to any worker, so it
+    # unplaces every watched node in the leg.
+    _set(nodes[_WATCHED_IDS[3]], "call", workerId=None)
+    expected = {index: dict(_UNPLACED) for index in range(7)}
+    expected[3]["worker"] = "unknown"
+    return expected
+
+
+def _case_invalid_worker_elsewhere_in_the_leg(nodes):
+    stray = "tests/test_zz_private_neighbour.py::test_secret_case[stray]"
+    nodes[stray] = _phase_records(stray, "worker-x", 5.0)
+    return {index: dict(_UNPLACED) for index in range(7)}
+
+
+def _case_watched_start_missing(nodes):
+    # An unplaceable execution on the worker unplaces every watched node there.
+    _set(nodes[_WATCHED_IDS[4]], "setup", startedAt=None)
+    return {index: dict(_UNPLACED) for index in range(7)}
+
+
+def _case_ordinary_start_missing(nodes):
+    _set(nodes[_ORDINARY[0]], "setup", startedAt=None)
+    return {index: dict(_UNPLACED) for index in range(7)}
+
+
+def _case_unplaceable_elsewhere(nodes):
+    # Control: an unplaceable execution on another worker, and one on the same
+    # worker in another leg, place nothing on this worker and leg.
+    other = "tests/test_zz_private_neighbour.py::test_secret_case[other]"
+    nodes[other] = _phase_records(other, _OTHER_WORKER, 5.0)
+    _set(nodes[other], "setup", startedAt=None)
+    serial = "tests/test_zz_private_neighbour.py::test_secret_case[serial]"
+    nodes[serial] = _phase_records(serial, _SECRET_WORKER, 5.0, leg="benchmark")
+    _set(nodes[serial], "setup", startedAt="soon")
+    return {}
+
+
+def _case_tie_with_the_watched_node(nodes):
+    # O5 starts with W5: W5's order against O5 is unknown on both sides, and
+    # W4's successor slot is held by two executions.
+    start = nodes[_WATCHED_IDS[5]][0]["startedAt"]
+    _set(nodes[_ORDINARY[5]], "setup", startedAt=start)
+    return {4: {"after": "unknown"}, 5: dict(_UNPLACED)}
+
+
+def _case_tie_at_a_neighbour_slot(nodes):
+    extra = "tests/test_zz_private_neighbour.py::test_secret_case[tie]"
+    nodes[extra] = _phase_records(extra, _SECRET_WORKER, nodes[_ORDINARY[6]][0]["startedAt"])
+    return {5: {"after": "unknown"}, 6: {"before": "unknown"}}
+
+
+def _case_unknown_leg(nodes):
+    for record in nodes[_WATCHED_IDS[6]]:
+        record["leg"] = _ODD_LEG
+    return {6: {"leg": "other", "before": "none", "after": "none"}}
+
+
+def _case_two_legs(nodes):
+    _set(nodes[_WATCHED_IDS[0]], "call", leg="benchmark")
+    return {0: dict(_UNPLACED, leg="other")}
+
+
+def _case_repeated_phase(nodes):
+    nodes[_WATCHED_IDS[1]].append(dict(nodes[_WATCHED_IDS[1]][1]))
+    return {1: {"call": "repeated"}}
+
+
+def _case_missing_node(nodes):
+    del nodes[_WATCHED_IDS[2]]
+    return {2: dict(_UNPLACED, leg="absent", worker="unknown",
+                    setup="absent", call="absent", teardown="absent")}
+
+
+def _case_watched_neighbours(nodes):
+    del nodes[_ORDINARY[4]]
+    return {3: {"after": "watched"}, 4: {"before": "watched"}}
+
+
+_RUN_MIDDLE = {"before": "watched", "after": "watched"}
+
+
+def _case_consecutive_run(nodes):
+    # The scheduler ran all seven back to back between two ordinary nodes:
+    # the run is judged by what ran just outside it, so it shows.
+    for index in range(1, 7):
+        del nodes[_ORDINARY[index]]
+    expected = {index: dict(_RUN_MIDDLE) for index in range(1, 6)}
+    expected[0], expected[6] = {"after": "watched"}, {"before": "watched"}
+    return expected
+
+
+def _case_run_without_ordinary(nodes):
+    for index in range(8):
+        del nodes[_ORDINARY[index]]
+    expected = {index: dict(_RUN_MIDDLE) for index in range(1, 6)}
+    expected[0] = {"before": "none", "after": "watched"}
+    expected[6] = {"before": "watched", "after": "none"}
+    return expected
+
+
+def _case_run_closed_by_a_tie(nodes):
+    # Nothing before the run, and a tie in the slot after it: neither end of
+    # the run is proven ordinary.
+    for index in range(7):
+        del nodes[_ORDINARY[index]]
+    extra = "tests/test_zz_private_neighbour.py::test_secret_case[tie]"
+    nodes[extra] = _phase_records(extra, _SECRET_WORKER, nodes[_ORDINARY[7]][0]["startedAt"])
+    expected = {index: dict(_RUN_MIDDLE) for index in range(1, 6)}
+    expected[0] = {"before": "none", "after": "watched"}
+    expected[6] = {"before": "watched", "after": "unknown"}
+    return expected
+
+
+def _case_run_ordinary_only_beyond_the_far_end(nodes):
+    # Nothing before the run and one ordinary node after it: the first node
+    # reaches it only by walking the whole run, so a shorter walk fails here.
+    for index in range(7):
+        del nodes[_ORDINARY[index]]
+    expected = {index: dict(_RUN_MIDDLE) for index in range(1, 6)}
+    expected[0] = {"before": "none", "after": "watched"}
+    expected[6] = {"before": "watched"}
+    return expected
+
+
+def _case_run_tie_then_ordinary(nodes):
+    # A tied pair right after the run, then a uniquely timed ordinary node:
+    # the walk stops at the tie, it never skips the slot to search farther.
+    for index in range(7):
+        del nodes[_ORDINARY[index]]
+    after = nodes[_WATCHED_IDS[6]][0]["startedAt"] + 5.0
+    for label in ("tie-a", "tie-b"):
+        extra = f"tests/test_zz_private_neighbour.py::test_secret_case[{label}]"
+        nodes[extra] = _phase_records(extra, _SECRET_WORKER, after)
+    expected = {index: dict(_RUN_MIDDLE) for index in range(1, 6)}
+    expected[0] = {"before": "none", "after": "watched"}
+    expected[6] = {"before": "watched", "after": "unknown"}
+    return expected
+
+
+def _case_non_string_node_id(nodes):
+    records = _phase_records("placeholder", _SECRET_WORKER, 5.0)
+    for record in records:
+        record["nodeId"] = 7
+    nodes["non-string"] = records
+    return {index: dict(_UNPLACED) for index in range(7)}
+
+
+def _bad_start_case(value, label):
+    def case(nodes):
+        _set(nodes[_ORDINARY[0]], "setup", startedAt=value)
+        return {index: dict(_UNPLACED) for index in range(7)}
+    case.__name__ = f"_case_start_{label}"
+    return case
+
+
+def _case_non_object_record(nodes):
+    nodes["junk"] = ["not-a-record"]
+    return {}
+
+
+def _case_second_footer(nodes):
+    nodes["footer"] = [{"footer": True, "complete": True, "records": 0, "legs": []}]
+    return {}
+
+
+_COMPLETE = {"footer": True, "complete": True, "records": 0, "legs": []}
+#: `(case, footer, summary)`: each case edits the layout and returns the
+#: expected field overrides by watched index.
+_WATCHED_CASES = (
+    (_case_shown, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_failed_call, _COMPLETE, "artifact=complete shown=no"),
+    (_case_other_outcome, _COMPLETE, "artifact=complete shown=no"),
+    (_case_split_workers, _COMPLETE, "artifact=complete shown=no"),
+    (_case_missing_worker_id, _COMPLETE, "artifact=complete shown=no"),
+    (_case_watched_start_missing, _COMPLETE, "artifact=complete shown=no"),
+    (_case_ordinary_start_missing, _COMPLETE, "artifact=complete shown=no"),
+    (_case_unplaceable_elsewhere, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_tie_with_the_watched_node, _COMPLETE, "artifact=complete shown=no"),
+    (_case_tie_at_a_neighbour_slot, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_unknown_leg, _COMPLETE, "artifact=complete shown=no"),
+    (_case_two_legs, _COMPLETE, "artifact=complete shown=no"),
+    (_case_repeated_phase, _COMPLETE, "artifact=complete shown=no"),
+    (_case_missing_node, _COMPLETE, "artifact=complete shown=no"),
+    (_case_watched_neighbours, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_invalid_worker_elsewhere_in_the_leg, _COMPLETE, "artifact=complete shown=no"),
+    (_case_consecutive_run, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_run_without_ordinary, _COMPLETE, "artifact=complete shown=no"),
+    (_case_run_closed_by_a_tie, _COMPLETE, "artifact=complete shown=no"),
+    (_case_run_ordinary_only_beyond_the_far_end, _COMPLETE, "artifact=complete shown=yes"),
+    (_case_run_tie_then_ordinary, _COMPLETE, "artifact=complete shown=no"),
+    (_case_non_string_node_id, _COMPLETE, "artifact=complete shown=no"),
+    (_bad_start_case(float("nan"), "nan"), _COMPLETE, "artifact=complete shown=no"),
+    (_bad_start_case(float("inf"), "inf"), _COMPLETE, "artifact=complete shown=no"),
+    (_bad_start_case(True, "bool"), _COMPLETE, "artifact=complete shown=no"),
+    (_case_non_object_record, _COMPLETE, "artifact=unknown shown=no"),
+    (_case_second_footer, _COMPLETE, "artifact=unknown shown=no"),
+    (_case_shown, dict(_COMPLETE, complete=False), "artifact=incomplete shown=no"),
+    (_case_shown, dict(_COMPLETE, complete="yes"), "artifact=unknown shown=no"),
+    (_case_shown, None, "artifact=unknown shown=no"),
+)
+
+
+def _assert_closed_vocabulary(lines, extra_secrets=()):
+    for line in lines:
+        if line.startswith("watched summary: "):
+            rest, fields = line[len("watched summary: "):], _SUMMARY_FIELDS
+        else:
+            match = re.fullmatch(r"watched (\w+): (.*)", line)
+            assert match and match.group(1) in _WATCHED_FUNCTIONS, line
+            rest, fields = match.group(2), _WATCHED_FIELDS
+        tokens = [token.partition("=") for token in rest.split(" ")]
+        assert [key for key, _eq, _value in tokens] == list(fields), line
+        for key, eq, value in tokens:
+            assert eq == "=" and value in fields[key], line
+    text = "\n".join(lines)
+    for secret in _SECRETS + tuple(extra_secrets):
+        assert secret not in text, (secret, text)
+
+
+def _load_file_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_leg(plugin, path, leg, nodes):
+    """One leg file, written by the real per-node recorder."""
+    writer = plugin._DurationsWriter(str(path), leg, distributed=True)
+    for node, records in nodes.items():
+        for record in records:
+            writer.pytest_runtest_logreport(types.SimpleNamespace(
+                nodeid=node, when=record["phase"], duration=record["durationSeconds"],
+                outcome=record["outcome"], worker_id=record["workerId"],
+                start=record["startedAt"], stop=record["finishedAt"]))
+    writer.pytest_sessionfinish(None, 0)
+
+
+def test_hosted_matrix_reports_the_1121_watched_nodes(tmp_path):
+    """#1121 closure evidence: the hosted Linux leg's success-only report of
+    the seven freshness nodes. Failure it detects: a closure read-back that
+    reports a node shown when it did not run, ran split across workers, ran
+    unplaced among its neighbours or failed a phase; a report that publishes
+    artifact text (a node id, worker id, leg name or path) in the public log;
+    and a step whose argument index, artifact path or condition would make
+    the report read nothing, or change the promotion gate's job outcome."""
+    steps, at = _watched_step()
+    step = steps[at]
+    assert steps[at - 1].get("name") == "Run the suite", steps[at - 1]
+    assert step["if"] == "success()", step
+    assert step["continue-on-error"] is True, step
+    assert step["timeout-minutes"] == 2, step
+    assert step["env"] == {"CCTALLY_WATCHED_ARTIFACT": _WATCHED_ARTIFACT}, step
+    program = _watched_program(step["run"])
+
+    namespace = {"__name__": "watched_report"}
+    exec(compile(program, "<watched-report>", "exec"), namespace)
+    watched, report = namespace["WATCHED"], namespace["report"]
+    assert watched == _WATCHED_IDS and len(set(watched)) == 7, watched
+    module_text = (ROOT / _WATCHED_MODULE).read_text(encoding="utf-8")
+    for name in _WATCHED_FUNCTIONS:
+        assert re.search(rf"^def {name}\(", module_text, re.M), name
+
+    # The pure report, over records in two shuffled orders: file order never
+    # decides a line.
+    outputs = []
+    for case, footer, summary in _WATCHED_CASES:
+        nodes = _watched_layout()
+        overrides = case(nodes)
+        expected = [_watched_line(name, **overrides.get(index, {}))
+                    for index, name in enumerate(_WATCHED_FUNCTIONS)]
+        expected.append(f"watched summary: {summary}")
+        records = [record for group in nodes.values() for record in group]
+        if footer is not None:
+            records.append(dict(footer))
+        for seed in (1121, 8):
+            shuffled = list(records)
+            random.Random(seed).shuffle(shuffled)
+            lines = report(shuffled)
+            assert lines == expected, (case.__name__, seed, lines)
+        outputs.extend(lines)
+    _assert_closed_vocabulary(outputs)
+
+    # `__main__` in the workflow's argument shape, over a merged artifact the
+    # real recorder and the real merge produced: the bulk leg (each watched id
+    # carrying the `@<group>` suffix `--dist loadgroup` adds, which the
+    # recorder strips) and a serial leg.
+    plugin = _load_file_module("_watched_durations_plugin",
+                               ROOT / "tests" / "_pytest_durations_plugin.py")
+    evidence = _load_file_module("_watched_test_evidence", ROOT / "bin" / "_lib_test_evidence.py")
+    bulk = {(f"{node}@codex" if node in _WATCHED_IDS else node): records
+            for node, records in _watched_layout().items()}
+    serial_node = "tests/test_zz_private_neighbour.py::test_secret_case[serial]"
+    serial = {serial_node: _phase_records(serial_node, None, 900.0, leg="benchmark")}
+    legs = tmp_path / "legs"
+    legs.mkdir()
+    _write_leg(plugin, legs / "bulk.jsonl.gz", "pytest", bulk)
+    _write_leg(plugin, legs / "serial.jsonl.gz", "benchmark", serial)
+    merged = tmp_path / "pytest-tests.jsonl.gz"
+    result = evidence.merge_duration_legs(
+        [str(legs / "bulk.jsonl.gz"), str(legs / "serial.jsonl.gz")], str(merged))
+    assert result["complete"] is True, result
+    truncated = tmp_path / "truncated.jsonl.gz"
+    data = merged.read_bytes()
+    truncated.write_bytes(data[:len(data) // 2])
+    unreadable = ["watched summary: artifact=unreadable shown=no"]
+    runs = [(merged, [_watched_line(name) for name in _WATCHED_FUNCTIONS]
+             + ["watched summary: artifact=complete shown=yes"]),
+            (truncated, unreadable),
+            (tmp_path / "missing.jsonl.gz", unreadable)]
+    for path, expected in runs:
+        done = subprocess.run([sys.executable, "-", str(path)], input=program,
+                              text=True, capture_output=True, timeout=60)
+        assert done.returncode == 0, (path.name, done.returncode, done.stderr)
+        assert done.stdout.splitlines() == expected, (path.name, done.stdout, done.stderr)
+        _assert_closed_vocabulary(done.stdout.splitlines(), extra_secrets=(str(tmp_path),))

@@ -70,6 +70,10 @@ export interface Envelope {
   // Privacy-safe server classification. Older Python servers omit it; the
   // client then retains the generic legacy server-error label.
   sync_failure?: SyncFailure | null;
+  // #1156 spec §5.7: true when a failed Projects read will be retried by the
+  // server's periodic publisher without a data change. Absent otherwise,
+  // including every `--no-sync` frame and every older server.
+  projects_retry_pending?: boolean;
   header: HeaderEnvelope;
   current_week: CurrentWeekEnvelope | null;
   forecast: ForecastEnvelope | null;
@@ -2368,6 +2372,11 @@ export interface ClaudeBlockDetailBody {
   cache_creation_tokens: number;
   cache_read_tokens: number;
   cache_hit_pct: number | null;
+  // As on `/api/block`: whether the headline figures are a frozen closed
+  // block's retained facts or computed now. `samples` is always computed, so
+  // on a retained block the two can disagree (#1153). Optional for servers
+  // that predate it.
+  facts_source?: BlockFactsSource;
   models: ModelCostRow[];
   burn_rate: BlockDetailBurnRate | null;
   projection: BlockDetailProjection | null;

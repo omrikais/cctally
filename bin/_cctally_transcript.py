@@ -78,7 +78,7 @@ def _cmd_transcript_export(args) -> int:
     session_id = args.session_id
     scope = getattr(args, "scope", "all")
     raw = bool(getattr(args, "raw", False))
-    output = getattr(args, "output", None)
+    output = getattr(args, "transcript_output", None)
     speed_arg = getattr(args, "speed", None)   # None sentinel = flag omitted
 
     if session_id.startswith("v1."):

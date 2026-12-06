@@ -69,11 +69,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import _cctally_core
 import _lib_conversation_fts_integrity as _fts_integrity
+import _lib_process_memory
 import _lib_reclaim_planner as _planner
 import _lib_sqlite_close
 import _lib_write_budget as _budget
@@ -91,6 +93,37 @@ _RETENTION_THROTTLE_SECONDS = 24 * 60 * 60
 #: The extended #780 record: balance, ledger, episode and progress. The key is
 #: unchanged so an older binary still reads its legacy fields.
 RECLAIM_PENDING_KEY = "conversation_retention_reclaim_pending"
+
+#: #1157 spec §3.8 rule 5: armed (write-if-absent) by a sliced Codex
+#: conversation walk in its first transaction that changes transcript rows,
+#: and cleared only by a whole-scope pass that did not stop. While it is
+#: present every retention visit, ordinary or forced, defers for both
+#: providers: a conversation may have committed an old contributor while a
+#: recent one still waits, unread, for a later slice.
+SLICE_FENCE_KEY = "codex_conversation_slice_open"
+#: #1157 spec §3.8 rule 6 (corrected): every arming writes a NEW generation
+#: token (`arm_forced_retention_debt`, replacing any earlier one): in the
+#: transaction that commits a Codex conversation batch or unit containing a
+#: reset, in the rebuild clear's transaction, and, in a dashboard process, at
+#: a from-zero Claude replay's retention site. It owes one complete retention
+#: enumeration started after it was last armed. It makes retention due, and
+#: the visit completing an enumeration started under token T deletes it in
+#: its completion-stamp transaction only while the stored token is still T
+#: (or, with retention disabled, a forced visit deletes it under the same
+#: locks, compare-and-delete as well).
+FORCED_RETENTION_DEBT_KEY = "codex_conversation_forced_retention_owed"
+
+
+def arm_forced_retention_debt(conn: sqlite3.Connection) -> str:
+    """Arm the forced-retention debt with a new generation token, inside the
+    caller's transaction (the caller commits). A replace, never
+    write-if-absent: rows restored now may lie behind an enumeration already
+    under way, so only an enumeration started after this arming may settle
+    it (#1157 spec §3.8 rule 6, "Freshness")."""
+    token = uuid.uuid4().hex
+    conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
+                 (FORCED_RETENTION_DEBT_KEY, token))
+    return token
 RETENTION_POLICY_VERSION = 1
 _LEGACY_RECORD_KEYS = ("freelist_count", "unreclaimed_bytes", "attempted_at",
                        "made_progress", "deadline_hit")
@@ -127,8 +160,20 @@ I4_FALLBACK_PER_ROW_BYTES = 40 * KiB
 #: Q5: a group above this many rows keeps the cache cap but uses the file
 #: temp store for its statement journal, bounded at 40 KiB per deleted row.
 DELETION_FALLBACK_ROW_THRESHOLD = 60_000
-#: `PRAGMA cache_size = -262144`: a 256 MiB cap, used only as pages dirty.
-DELETION_CACHE_SIZE_KIB = 262_144
+#: #1157 spec §3.6: the deletion connection's cache while it enumerates
+#: (`PRAGMA cache_size = -8192`, 8 MiB). Whole-group deletion raises it to
+#: `DELETION_GROUP_CACHE_KIB` for the group's one transaction only.
+DELETION_CACHE_SIZE_KIB = 8_192
+#: #1157 spec §3.6: the `main` cache target for one whole-group deletion, with
+#: spill explicitly enabled (a target, not a byte ceiling: pages are allocated
+#: only as the group dirties them).
+DELETION_GROUP_CACHE_TARGET_KIB = 131_072
+#: The pre-#1157 256 MiB cap, kept as the decided fallback: selected (by
+#: pointing `DELETION_GROUP_CACHE_KIB` at it) only if the off-merge-path probe
+#: of the 128 MiB target breaks a WAL re-spill or reservation bound.
+DELETION_GROUP_CACHE_FALLBACK_KIB = 262_144
+#: The active whole-group deletion cache.
+DELETION_GROUP_CACHE_KIB = DELETION_GROUP_CACHE_TARGET_KIB
 
 RECLAIM_START_BYTES = 2 * GiB
 RECLAIM_START_RATIO = 0.20
@@ -183,6 +228,12 @@ class PruneStats:
     codex_conversations: int = 0
     codex_events: int = 0
     complete: bool = True
+    #: #1157 spec §3.8 rule 6: this visit deleted the forced-retention debt
+    #: (compare-and-delete on the generation token it enumerated under) in
+    #: its completion transaction (or, retention disabled, under its locks);
+    #: ``disabled`` marks that disposition.
+    debt_settled: bool = False
+    disabled: bool = False
 
     @property
     def total_rows(self) -> int:
@@ -833,9 +884,10 @@ def _apply_connection_settings(conn: sqlite3.Connection) -> None:
 
 
 def open_deletion_connection(db_path) -> sqlite3.Connection:
-    """The per-visit deletion connection: 256 MiB cache, in-memory temp
+    """The per-visit deletion connection: an 8 MiB cache while it enumerates
+    (#1157; each group raises it for its own transaction), in-memory temp
     store, SQLite's automatic checkpoint and default close. Closed at the end
-    of the visit, so the enlarged cache never outlives it."""
+    of the visit, so no enlarged cache outlives it."""
     conn = sqlite3.connect(str(db_path),
                            timeout=_CONNECTION_BUSY_TIMEOUT_MS / 1000)
     try:
@@ -1006,6 +1058,123 @@ def expired_groups(conn: sqlite3.Connection, cutoff_iso: str) -> "list[ExpiredGr
                    for value in _prunable_null_identity_paths(
                        conn, table, key, cutoff_iso)]
     return groups
+
+
+# ── the budgeted, resumable enumeration (#862 Task B) ─────────────────────
+
+#: #862 Task B: the most wall time one budgeted (dashboard) visit spends
+#: enumerating expired groups before it deletes what it found and returns.
+#: At full size the whole enumeration was 21.7 s (Codex) plus 5.9 s (Claude)
+#: of cold page reads on the conversation thread, which published nothing
+#: meanwhile, and every visit repeated it to delete the one group the
+#: allowance funds. A budgeted visit reads at most this much and its next
+#: visit resumes from the last group it settled.
+SCAN_SLICE_SECONDS = 1.0
+
+_PROVIDER_ORDER = ("claude", "codex")
+
+
+@dataclass
+class _ScanCursor:
+    """Where a budgeted visit's enumeration resumes, in the order the
+    unbudgeted visit deletes: each provider's keyed groups in key order, then
+    its NULL-identity paths, Claude before Codex. In memory only: a restart
+    re-enumerates from the start, which is always correct."""
+    store: tuple                 # the store file's (st_dev, st_ino)
+    cutoff: str                  # the cutoff the whole enumeration uses
+    started: dt.datetime         # when its first slice ran
+    provider: int = 0            # index into _PROVIDER_ORDER
+    by_path: bool = False        # in the provider's NULL-identity step
+    after: object = None         # last settled key of the keyed step
+    #: The forced-retention debt token read when this enumeration started
+    #: (None: no debt armed). #1157 spec §3.8 rule 6.
+    debt_token: "str | None" = None
+
+
+#: Per store path; written only under the maintenance and provider flocks.
+_SCAN_CURSORS: "dict[str, _ScanCursor]" = {}
+
+
+def _store_identity(db_path) -> "tuple | None":
+    try:
+        st = os.stat(db_path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _last_prune_at(conn: sqlite3.Connection) -> "dt.datetime | None":
+    try:
+        row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                           (_RETENTION_LAST_PRUNE_KEY,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else _parse_utc(row[0])
+
+
+def _resume_cursor(conn, db_path, state, now, retention_days, *,
+                   debt_token: "str | None" = None) -> _ScanCursor:
+    """The enumeration this visit continues, or a new one. A kept cursor
+    must name the same store file, the durable continuation cutoff when one
+    exists, and must have started after the last completed visit and within
+    one throttle interval; its (earlier) cutoff is kept, so every slice of
+    one enumeration judges expiry by the same instant. It must also have
+    started under ``debt_token``, the forced-retention debt token this visit
+    read under its provider flocks (#1157 spec §3.8 rule 6): a re-arming
+    since may have restored rows behind it, so a new enumeration, tagged with
+    the current token, starts instead."""
+    store = _store_identity(db_path)
+    held = _SCAN_CURSORS.get(str(db_path))
+    if (held is not None and store is not None and held.store == store
+            and held.debt_token == debt_token):
+        last = _last_prune_at(conn)
+        if ((state.continuation_cutoff is None
+             or held.cutoff == state.continuation_cutoff)
+                and (last is None or held.started > last)
+                and (now - held.started).total_seconds()
+                < _RETENTION_THROTTLE_SECONDS):
+            return held
+    cutoff = state.continuation_cutoff or _cutoff_iso(
+        now - dt.timedelta(days=int(retention_days)))
+    cursor = _ScanCursor(store=store or (), cutoff=cutoff, started=now,
+                         debt_token=debt_token)
+    if store is not None:
+        _SCAN_CURSORS[str(db_path)] = cursor
+    else:
+        _SCAN_CURSORS.pop(str(db_path), None)
+    return cursor
+
+
+def _keyed_slice(conn: sqlite3.Connection, provider: str, cutoff: str,
+                 after, *, budget_s: float, clock, checkpoint
+                 ) -> "tuple[list, bool]":
+    """The provider's next groups after ``after`` (exclusive; None = from the
+    first) in key order, each with its expiry verdict, until ``budget_s`` of
+    wall time is spent (at least one group). Returns ``(rows, exhausted)``.
+
+    The verdict is ``_prunable_groups``'s HAVING evaluated by SQLite per
+    group, and ``key > ?`` in GROUP BY order resumes exactly where the
+    previous slice stopped (one key type order, SQLite's own collation)."""
+    table, key = _GROUP_TABLES[provider]
+    head = (f"SELECT {key}, MAX(timestamp_utc) IS NOT NULL "
+            f"AND MAX(timestamp_utc) < ? FROM {table} ")
+    tail = f" GROUP BY {key} ORDER BY {key}"
+    if after is None:
+        cur = conn.execute(head + f"WHERE {key} IS NOT NULL" + tail, (cutoff,))
+    else:
+        cur = conn.execute(head + f"WHERE {key} > ?" + tail, (cutoff, after))
+    started = clock()
+    rows: list = []
+    try:
+        for value, verdict in cur:
+            rows.append((value, bool(verdict)))
+            if clock() - started >= budget_s:
+                return rows, False
+            if checkpoint is not None:
+                checkpoint()
+        return rows, True
+    finally:
+        cur.close()
 
 
 def group_row_count(conn: sqlite3.Connection, group: ExpiredGroup) -> int:
@@ -1254,6 +1423,47 @@ def delete_group(conn: sqlite3.Connection, group: ExpiredGroup, *,
     # before the deletion so an unlisted build's delete still retracts the
     # tokenizer verification in this operation's transaction.
     _fts_integrity.install_conversation_fts_guard(conn)
+    # #1157 spec §3.6: the whole group's `main` cache target, spill enabled,
+    # for this one transaction; the connection's own values come back after.
+    group_cache = _raise_group_cache(conn)
+    try:
+        return _delete_group_locked(
+            conn, group, rows=rows, mode=mode, started_at=started_at,
+            cutoff_iso=cutoff_iso, clock=clock, visit_clock0=visit_clock0)
+    finally:
+        _restore_group_cache(conn, group_cache)
+
+
+def _raise_group_cache(conn: sqlite3.Connection):
+    """Raise ``main.cache_size`` to `DELETION_GROUP_CACHE_KIB` and enable
+    spill; return ``(cache_size, cache_spill)`` to restore (None when the
+    current values cannot be read: then nothing is changed)."""
+    try:
+        (size,) = conn.execute("PRAGMA main.cache_size").fetchone()
+        (spill,) = conn.execute("PRAGMA cache_spill").fetchone()
+    except sqlite3.Error:
+        return None
+    conn.execute(f"PRAGMA main.cache_size = -{int(DELETION_GROUP_CACHE_KIB)}")
+    conn.execute("PRAGMA cache_spill = ON")
+    return int(size), int(spill)
+
+
+def _restore_group_cache(conn: sqlite3.Connection, previous) -> None:
+    if previous is None:
+        return
+    size, spill = previous
+    try:
+        conn.execute(f"PRAGMA main.cache_size = {size}")
+        conn.execute(f"PRAGMA cache_spill = {'ON' if spill else 'OFF'}")
+    except sqlite3.Error:
+        pass
+
+
+def _delete_group_locked(conn: sqlite3.Connection, group: ExpiredGroup, *,
+                         rows: int, mode: str, started_at: dt.datetime,
+                         cutoff_iso: str, clock, visit_clock0
+                         ) -> OperationResult:
+    """`delete_group`'s one transaction under the group cache."""
     interval = _lib_write_io.begin_interval("maintenance")
     t0 = clock()
     op_started = _operation_start(started_at, t0, visit_clock0)
@@ -1343,9 +1553,12 @@ def _request_plan(db_path, *, page_size: int, page_count: int,
                "readBudgetBytes": _PLANNER_READ_BUDGET_BYTES,
                "deadlineMs": int(deadline_s * 1000)}
     try:
-        child = subprocess.run(
+        # #862 §5.11: through the lifecycle log, so a planner that lives
+        # between two process-tree samples is still on the record.
+        child = _lib_process_memory.run_child(
+            "reclaimPlanner",
             list(_PLANNER_COMMAND) + ["--plan"], input=json.dumps(request),
-            capture_output=True, text=True, close_fds=True,
+            text=True, close_fds=True,
             timeout=deadline_s + _PLANNER_STARTUP_SLACK_SECONDS)
     except subprocess.TimeoutExpired as exc:
         raise _ChunkRefused("helper_timeout") from exc
@@ -1604,11 +1817,18 @@ def _record_reclaim_failure(db_path, reason: str, now_utc: dt.datetime) -> None:
 
 
 def _stamp_retention_complete(conn: sqlite3.Connection, now_utc: dt.datetime,
-                              cutoff_iso: str) -> None:
+                              cutoff_iso: str, *,
+                              debt_token: "str | None" = None) -> bool:
     """Both providers finished: the daily stamp, the visit's ``cutoff_iso``
     merged into the applied cutoff (#1090 §5.1, before the continuation is
     cleared, so the proof never lapses), and the continuation cleared, in one
-    small transaction on the deletion connection."""
+    small transaction on the deletion connection. ``debt_token`` (#1157 spec
+    §3.8 rule 6), the forced-retention debt token the completed enumeration
+    started under, deletes the debt in that same transaction only while the
+    stored token is still that one (compare-and-delete), so a re-arming
+    during the enumeration survives it, a crash before the commit leaves the
+    debt, and one after it never repeats the visit. Returns whether the debt
+    was deleted."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         _stamp_retention_prune(conn, now_utc)
@@ -1616,20 +1836,47 @@ def _stamp_retention_complete(conn: sqlite3.Connection, now_utc: dt.datetime,
         record = read_reclaim_pending(conn)
         if isinstance(record, dict) and record.get("continuation_cutoff") is not None:
             _write_reclaim_pending(conn, {**record, "continuation_cutoff": None})
+        settled = debt_token is not None and conn.execute(
+            "DELETE FROM cache_meta WHERE key=? AND value=?",
+            (FORCED_RETENTION_DEBT_KEY, debt_token)).rowcount > 0
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
+    return settled
+
+
+def _debt_token(conn: sqlite3.Connection) -> "str | None":
+    """The forced-retention debt's generation token, or None when it is not
+    armed. Read under both provider flocks, after the fence check (which
+    already deferred an unreadable ``cache_meta``)."""
+    try:
+        row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                           (FORCED_RETENTION_DEBT_KEY,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else str(row[0])
+
+
+def _meta_armed(conn: sqlite3.Connection, key: str) -> bool:
+    """Whether ``key`` is present in this store's ``cache_meta``; an
+    unreadable table reads as armed (fail closed: defer, keep the debt)."""
+    try:
+        return conn.execute("SELECT 1 FROM cache_meta WHERE key=?",
+                            (key,)).fetchone() is not None
+    except sqlite3.Error:
+        return True
 
 
 def _run_deletion_visit(db_path, *, now, retention_days, state, record_phase,
-                        clock) -> PruneStats:
+                        clock, debt_token: "str | None" = None) -> PruneStats:
     visit_clock0 = clock()
     cutoff_iso = state.continuation_cutoff or _cutoff_iso(
         now - dt.timedelta(days=int(retention_days)))
     counts = {"claude_sessions": 0, "claude_messages": 0,
               "codex_conversations": 0, "codex_events": 0}
     complete = True
+    settled = False
     conn = _open_deletion_connection(db_path)
     try:
         groups = expired_groups(conn, cutoff_iso)
@@ -1653,10 +1900,112 @@ def _run_deletion_visit(db_path, *, now, retention_days, state, record_phase,
                 complete = False
                 break
         if complete:
-            _stamp_retention_complete(conn, now, cutoff_iso)
+            settled = _stamp_retention_complete(conn, now, cutoff_iso,
+                                                debt_token=debt_token)
     finally:
         conn.close()
-    return PruneStats(**counts, complete=complete)
+    return PruneStats(**counts, complete=complete, debt_settled=settled)
+
+
+def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
+                                 record_phase, clock, scan_budget_s,
+                                 scan_checkpoint,
+                                 debt_token: "str | None" = None) -> PruneStats:
+    """`_run_deletion_visit` with its enumeration bounded (#862 Task B).
+
+    The same groups are deleted in the same order by the same `delete_group`
+    operations; only the enumeration is read in key-ordered slices of at most
+    ``scan_budget_s`` of wall time, resumed across visits from the last
+    settled group (`_ScanCursor`). Each visit holds the provider flocks for
+    its own slice, as every visit does, so a group is judged and deleted
+    under one hold. A group ingested behind the cursor waits for the next
+    daily visit, exactly as one ingested after an unbudgeted visit does. The
+    visit is complete, and stamps, only when both providers' enumerations
+    have reached their ends; a negative balance stops it before the next
+    expired group, as before, and a visit that ends there with nothing left
+    to delete is complete. A held cursor is resumed only when it started
+    under ``debt_token`` (#1157 spec §3.8 rule 6), and the completing visit
+    settles the debt by compare-and-delete on that token."""
+    visit_clock0 = clock()
+    counts = {"claude_sessions": 0, "claude_messages": 0,
+              "codex_conversations": 0, "codex_events": 0}
+    complete = False
+    settled = False
+    in_debt = False
+    conn = _open_deletion_connection(db_path)
+    try:
+        cursor = _resume_cursor(conn, db_path, state, now, retention_days,
+                                debt_token=debt_token)
+
+        def delete(group: ExpiredGroup) -> bool:
+            """True to continue; False when the visit must stop here."""
+            nonlocal in_debt
+            if in_debt:
+                return False   # another group is due: not complete
+            result = delete_group(conn, group, now_utc=now,
+                                  cutoff_iso=cursor.cutoff, clock=clock,
+                                  visit_clock0=visit_clock0)
+            _report(record_phase, result)
+            if result.outcome != "ok":
+                return False
+            if group.provider == "claude":
+                counts["claude_sessions"] += 1
+                counts["claude_messages"] += result.rows
+            else:
+                counts["codex_conversations"] += 1
+                counts["codex_events"] += result.rows
+            if (result.balance_after_bytes is not None
+                    and result.balance_after_bytes < 0):
+                in_debt = True
+            return True
+
+        slice_clock0 = clock()
+        stopped = False
+        scanned = False
+        while cursor.provider < len(_PROVIDER_ORDER) and not stopped:
+            provider = _PROVIDER_ORDER[cursor.provider]
+            table, key = _GROUP_TABLES[provider]
+            if not cursor.by_path:
+                # The visit's first keyed slice always runs (at least one
+                # group), so every funded visit makes progress.
+                remaining = scan_budget_s - (clock() - slice_clock0)
+                if remaining <= 0 and scanned:
+                    break
+                scanned = True
+                rows, exhausted = _keyed_slice(
+                    conn, provider, cursor.cutoff, cursor.after,
+                    budget_s=remaining, clock=clock,
+                    checkpoint=scan_checkpoint)
+                for value, expired in rows:
+                    if expired and not delete(
+                            ExpiredGroup(provider, False, value)):
+                        stopped = True
+                        break
+                    cursor.after = value
+                if stopped or not exhausted:
+                    break
+                cursor.by_path, cursor.after = True, None
+                continue
+            # The NULL-identity step is one read (a legacy class; current
+            # ingest never writes it). It is redone whole after a stop.
+            for value in _prunable_null_identity_paths(
+                    conn, table, key, cursor.cutoff):
+                if not delete(ExpiredGroup(provider, True, value)):
+                    stopped = True
+                    break
+            if stopped:
+                break
+            cursor.provider, cursor.by_path, cursor.after = (
+                cursor.provider + 1, False, None)
+        if cursor.provider >= len(_PROVIDER_ORDER):
+            complete = True
+            settled = _stamp_retention_complete(
+                conn, now, cursor.cutoff, debt_token=cursor.debt_token)
+            _SCAN_CURSORS.pop(str(db_path), None)
+    finally:
+        conn.close()
+    return PruneStats(**counts, complete=complete, debt_settled=settled)
+
 
 
 #: A refused attempt writes nothing durable, so its next attempt time is
@@ -1763,6 +2112,8 @@ def _maybe_prune_conversation_retention(
     force: bool = False,
     record_phase: "Callable[[str, dict], None] | None" = None,
     clock: "Callable[[], float]" = time.monotonic,
+    scan_budget_s: "float | None" = None,
+    scan_checkpoint: "Callable[[], object] | None" = None,
 ) -> "PruneStats | None":
     """One paced, flock-serialized retention visit (F7 + F9 + #901).
 
@@ -1781,13 +2132,121 @@ def _maybe_prune_conversation_retention(
     flock is held for the whole visit. A visit with nothing due, or with the
     allowance in debt, takes no provider flock and writes nothing.
 
-    ``force`` bypasses only the 24 h throttle (a from-zero replay). It never
+    ``force`` bypasses only the 24 h throttle (a from-zero replay); armed
+    forced-retention debt does too (#1157 spec §3.8 rule 6). Neither
     bypasses the allowance. ``conn`` must hold no provider flock and no open
     transaction; the visit reads through it and opens its own deletion and
     reclaim connections. ``retention_days <= 0`` disables retention.
+
+    ``scan_budget_s`` (#862 Task B; the dashboard passes
+    `SCAN_SLICE_SECONDS`) bounds the visit's enumeration of expired groups
+    and resumes it on the next visit (`_run_budgeted_deletion_visit`);
+    ``scan_checkpoint`` is called between enumerated groups (the dashboard's
+    CPU pacer, bounded by the caller). None keeps the whole enumeration.
+
+    #1157 spec §3.8: an armed slice fence (`SLICE_FENCE_KEY`), read under
+    both provider flocks, defers the whole visit for both providers (None,
+    nothing deleted or stamped). The forced-retention debt's generation
+    token is read under both provider flocks before the enumeration: an
+    unbudgeted visit always enumerates from the beginning, a budgeted one
+    resumes only a cursor started under that token, and whichever visit
+    completes an enumeration settles the debt by compare-and-delete on its
+    token in the completion-stamp transaction (``PruneStats.debt_settled``);
+    with retention disabled a forced visit records that disposition and
+    deletes the debt under the same flocks (``PruneStats.disabled``).
     """
     if retention_days is None or retention_days <= 0:
+        if not force:
+            return None
+        return _settle_debt_retention_disabled(conn, record_phase=record_phase)
+    # #1157 §3.5: an ordinary visit (and the reclaim planner it may start)
+    # is a high-memory child's worth of work, so in a dashboard it first
+    # tries the admission slot, before its maintenance and provider flocks.
+    # A refused try is the maintenance-lock-busy deferral below: nothing
+    # read, nothing stamped, no allowance spent.
+    import _lib_child_admission
+    reservation = _lib_child_admission.admission().reserve(
+        "reclaim-planner", blocking=False)
+    if reservation is None:
         return None
+    try:
+        with reservation.bound():
+            return _admitted_retention_visit(
+                conn, now_utc=now_utc, retention_days=retention_days,
+                force=force, record_phase=record_phase, clock=clock,
+                scan_budget_s=scan_budget_s, scan_checkpoint=scan_checkpoint)
+    finally:
+        reservation.release()
+
+
+def _settle_debt_retention_disabled(
+    conn: sqlite3.Connection,
+    *,
+    record_phase: "Callable[[str, dict], None] | None" = None,
+) -> "PruneStats | None":
+    """A forced visit with retention disabled (#1157 spec §3.8 rule 6): no
+    row is deleted, but the forced-retention debt is settled under the same
+    serialization as an enabled visit (maintenance, then Claude, then Codex
+    flocks, non-blocking), compare-and-delete on the token read under them,
+    and its disposition recorded. With retention disabled the debt is inert
+    (nothing reads it as owed work); this records that it was serviced.
+    Contention or an armed slice fence returns None with the debt kept."""
+    core = _cctally_core
+    try:
+        core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    handles = []
+    try:
+        for lock_path in (core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
+                          core.CONVERSATIONS_LOCK_PATH,
+                          core.CONVERSATIONS_LOCK_CODEX_PATH):
+            fh = open(lock_path, "w")
+            handles.append(fh)
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                return None
+        if _meta_armed(conn, SLICE_FENCE_KEY):
+            return None
+        settled = False
+        token = _debt_token(conn)
+        if token is not None:
+            # Compare-and-delete: an arming that replaced the token since
+            # the read survives (#1157 spec §3.8 rule 6).
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                settled = conn.execute(
+                    "DELETE FROM cache_meta WHERE key=? AND value=?",
+                    (FORCED_RETENTION_DEBT_KEY, token)).rowcount > 0
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        if record_phase is not None:
+            record_phase("retention_disabled", {"debt_settled": settled})
+        return PruneStats(complete=True, debt_settled=settled, disabled=True)
+    finally:
+        for fh in reversed(handles):
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
+
+
+def _admitted_retention_visit(
+    conn: sqlite3.Connection,
+    *,
+    now_utc: dt.datetime,
+    retention_days: int,
+    force: bool,
+    record_phase: "Callable[[str, dict], None] | None",
+    clock: "Callable[[], float]",
+    scan_budget_s: "float | None",
+    scan_checkpoint: "Callable[[], object] | None",
+) -> "PruneStats | None":
+    """`_maybe_prune_conversation_retention` once its admission try held."""
     core = _cctally_core
     try:
         core.APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1806,8 +2265,12 @@ def _maybe_prune_conversation_retention(
         state = PacingState.from_record(record, now)
         episode = reclaim_episode_active(store_geometry(conn), state.eligible)
         episode_ended = state.eligible and not episode
+        # #1157 spec §3.8 rule 6: armed forced-retention debt makes the
+        # deletion due whatever the 24 h throttle says (an unreadable store
+        # reads as armed: the fence check below then defers).
         deletion_due = (force or state.continuation_cutoff is not None
-                        or _retention_due(conn, now))
+                        or _retention_due(conn, now)
+                        or _meta_armed(conn, FORCED_RETENTION_DEBT_KEY))
         reclaim_due = (episode and (state.next_attempt_at is None
                                     or now >= state.next_attempt_at)
                        and _refusal_due(db_path, now))
@@ -1830,6 +2293,16 @@ def _maybe_prune_conversation_retention(
                     fcntl.flock(codex_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except (BlockingIOError, OSError):
                     return None  # a Codex sync is mid-flight; retry next cycle
+                # #1157 spec §3.8 rule 5: a sliced Codex pass is open, so a
+                # conversation may hold an old committed contributor while a
+                # recent one waits unread; defer everything, for both
+                # providers (a Claude deletion would advance the shared
+                # applied cutoff that Codex verification reads).
+                if _meta_armed(conn, SLICE_FENCE_KEY):
+                    return None
+                # #1157 spec §3.8 rule 6: the debt generation this visit's
+                # enumeration runs under, read under both provider flocks.
+                debt_token = _debt_token(conn)
                 # Downgrade the maintenance flock to SHARED for the visit
                 # proper, AFTER both provider flocks (a flock conversion is not
                 # atomic; the provider flocks make the window harmless).
@@ -1840,10 +2313,18 @@ def _maybe_prune_conversation_retention(
                 if episode_ended:
                     _end_reclaim_episode(db_path)
                 stats = None
-                if funded and deletion_due:
+                if funded and deletion_due and scan_budget_s is not None:
+                    stats = _run_budgeted_deletion_visit(
+                        db_path, now=now, retention_days=retention_days,
+                        state=state, record_phase=record_phase, clock=clock,
+                        scan_budget_s=scan_budget_s,
+                        scan_checkpoint=scan_checkpoint,
+                        debt_token=debt_token)
+                elif funded and deletion_due:
                     stats = _run_deletion_visit(
                         db_path, now=now, retention_days=retention_days,
-                        state=state, record_phase=record_phase, clock=clock)
+                        state=state, record_phase=record_phase, clock=clock,
+                        debt_token=debt_token)
                 if funded and reclaim_due:
                     _run_reclaim_attempt(db_path, now=now,
                                          record_phase=record_phase, clock=clock)

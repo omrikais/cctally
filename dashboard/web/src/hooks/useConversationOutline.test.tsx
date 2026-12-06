@@ -10,8 +10,19 @@ import { useConversationOutline } from './useConversationOutline';
 // below keep exercising the every-tick fallback path unchanged.
 let mockGeneratedAt = 't0';
 let mockDataVersion: string | undefined = undefined;
+// #1154 — like the real store, hand back one snapshot object per accepted
+// envelope (identity changes only when generated_at / data_version / the epoch
+// does), so `mockEnvEpoch` can deliver an envelope that repeats both scalars.
+let mockEnvEpoch = 0;
+let mockEnvCache: { key: string; env: { generated_at: string; data_version: string | undefined } } | null = null;
 vi.mock('./useSnapshot', () => ({
-  useSnapshot: () => ({ generated_at: mockGeneratedAt, data_version: mockDataVersion }),
+  useSnapshot: () => {
+    const key = `${mockGeneratedAt}|${mockDataVersion ?? ''}|${mockEnvEpoch}`;
+    if (mockEnvCache?.key !== key) {
+      mockEnvCache = { key, env: { generated_at: mockGeneratedAt, data_version: mockDataVersion } };
+    }
+    return mockEnvCache.env;
+  },
 }));
 
 function outline(session_id: string, over: Record<string, unknown> = {}) {
@@ -34,7 +45,7 @@ function mockOnce(body: unknown, status = 200) {
 function sha256(bytes: Uint8Array) {
   return createHash('sha256').update(bytes).digest('hex');
 }
-beforeEach(() => { globalThis.fetch = vi.fn(); mockGeneratedAt = 't0'; mockDataVersion = undefined; });
+beforeEach(() => { globalThis.fetch = vi.fn(); mockGeneratedAt = 't0'; mockDataVersion = undefined; mockEnvEpoch = 0; mockEnvCache = null; });
 afterEach(() => vi.restoreAllMocks());
 
 function bumpTick(rerender: () => void, tag: string) {
@@ -613,5 +624,219 @@ describe('useConversationOutline', () => {
     mockOnce(outline('s', { stats: { ...outline('s').stats, cost_usd: 2 } }));
     await act(async () => { mockDataVersion = 'v2'; rerender(); await Promise.resolve(); });
     await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(2));
+  });
+});
+
+// #1154 — the outline of a conversation opened before its transcript exists.
+// With `recoverAbsent` (only the mounted single reader passes it) an absent
+// initial GET retries on live-tail signals and accepted envelopes, and
+// `recovering` holds until a usable outline lands, so the reader's deferred jump
+// waits for it.
+describe('useConversationOutline — absent recovery (#1154)', () => {
+  type Responder = (url: string) => Promise<Response>;
+  const fetchMock = () => globalThis.fetch as ReturnType<typeof vi.fn>;
+  function respond(body: unknown, status = 200): Promise<Response> {
+    return Promise.resolve({ ok: status < 400, status, json: async () => body } as Response);
+  }
+  function held() {
+    let release!: (body: unknown, status?: number) => void;
+    const promise = new Promise<Response>((resolve) => {
+      release = (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body } as Response);
+    });
+    return { release, responder: (() => promise) as Responder };
+  }
+  function queue(...responders: Responder[]) {
+    fetchMock().mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') return respond({}, 204);
+      const next = responders.shift();
+      return next ? next(String(url)) : Promise.reject(new Error(`unexpected request ${url}`));
+    });
+  }
+  const gets = () => fetchMock().mock.calls
+    .filter(([, init]) => (init as RequestInit | undefined)?.method !== 'DELETE')
+    .map(([url]) => String(url));
+  async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+  function acceptEnvelope(rerender: () => void) { mockEnvEpoch += 1; rerender(); }
+  function chunkFor(body: unknown) {
+    const bytes = new TextEncoder().encode(JSON.stringify(body));
+    return {
+      offset: 0, next_offset: bytes.length, total: bytes.length, sha256: sha256(bytes), done: true,
+      chunk: btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')),
+    };
+  }
+  function qualifiedOutline(key: string, cost: number) {
+    return {
+      status: 'ok', conversation_key: key, turns: [], files: [], children: [],
+      stats: { items: 0, kinds: {}, cost_usd: cost, tokens: { source: 'claude', input: 0, output: 0, cache_create: 0, cache_read: 0 } },
+    };
+  }
+
+  // Detects: the outline staying "No retained transcript" for a conversation
+  // that now exists, or `recovering` clearing at the summary (before the full
+  // outline), which lets a deferred jump run against a partial outline.
+  it('recovers a bare not_found outline', async () => {
+    const chunk = held();
+    const full = outline('s', { stats: { ...outline('s').stats, cost_usd: 2 } });
+    queue(
+      () => respond({ status: 'not_found' }),
+      () => respond({ progressive: 1, summary: outline('s'), transfer: { token: 'tok', chunk_size: 196608 } }),
+      chunk.responder,
+    );
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce, live: true, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.notFound).toBe(true));
+    expect(result.current.recovering).toBe(true);
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(0));
+    expect(result.current.recovering).toBe(true);
+    expect(result.current.notFound).toBe(false);
+    await act(async () => { chunk.release(chunkFor(full)); await flush(); });
+    await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(2));
+    expect(result.current.recovering).toBe(false);
+  });
+
+  // Detects: `recovering` clearing before the qualified Claude prompts step.
+  it('keeps recovering through the qualified prompts step', async () => {
+    const prompts = held();
+    const ref = { source: 'claude' as const, key: 'v1.claude-q' };
+    queue(() => respond({}, 404), () => respond(qualifiedOutline(ref.key, 3)), prompts.responder);
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline(ref, { growthNonce: nonce, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.recovering).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(gets()).toHaveLength(3));
+    expect(result.current.recovering).toBe(true);
+    await act(async () => { prompts.release({ prompts: [] }); await flush(); });
+    await waitFor(() => expect(result.current.recovering).toBe(false));
+    expect(result.current.outline?.stats.cost_usd).toBe(3);
+  });
+
+  // Detects: the only signal, arriving before the first GET settles, being lost.
+  it('replays once when the sole signal arrives during the held first GET', async () => {
+    const first = held();
+    queue(first.responder, () => respond(outline('s')));
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    expect(gets()).toHaveLength(1);
+    await act(async () => { first.release({ status: 'not_found' }); await flush(); });
+    await waitFor(() => expect(result.current.outline?.session_id).toBe('s'));
+    await act(async () => { await flush(); });
+    expect(gets()).toHaveLength(2);
+    expect(result.current.recovering).toBe(false);
+  });
+
+  // Detects: every reader-mounted open of a present conversation building its
+  // full outline twice, because the connect signals (ready, baselined, an
+  // envelope) recorded during the first request replay after it succeeded.
+  it('builds a present outline once when signals land during the first request', async () => {
+    const first = held();
+    queue(first.responder);
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce, live: true, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await act(async () => { acceptEnvelope(() => rerender({ nonce: 2 })); await flush(); });
+    await act(async () => { first.release(outline('s')); await flush(); });
+    await waitFor(() => expect(result.current.outline?.session_id).toBe('s'));
+    await act(async () => { await flush(); });
+    expect(gets().filter((u) => u.includes('/outline'))).toHaveLength(1);
+    expect(result.current.recovering).toBe(false);
+  });
+
+  // Detects: a prompt committed while a recovery read was in flight never
+  // reaching the outline, because the signal recorded then was discarded when
+  // that read succeeded.
+  it('replays once after a successful recovery request held across a signal', async () => {
+    const retry = held();
+    const later = outline('s', { stats: { ...outline('s').stats, cost_usd: 2 } });
+    queue(() => respond({ status: 'not_found' }), retry.responder, () => respond(later));
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.recovering).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    expect(gets()).toHaveLength(2);
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await act(async () => { retry.release(outline('s')); await flush(); });
+    await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(2));
+    await act(async () => { await flush(); });
+    expect(gets()).toHaveLength(3);
+    expect(result.current.recovering).toBe(false);
+  });
+
+  // Detects: one transient server error during the absent phase stranding the
+  // outline on an error with recovery over.
+  it('keeps recovering through a transient failure after absence', async () => {
+    queue(() => respond({ status: 'not_found' }), () => respond({}, 500), () => respond(outline('s')));
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.recovering).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    expect(result.current.recovering).toBe(true);
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });
+    await waitFor(() => expect(result.current.outline?.session_id).toBe('s'));
+    expect(result.current.recovering).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  // Detects: a qualified (404) absent outline never retrying, including on an
+  // accepted envelope that repeats generated_at and data_version.
+  it('retries a qualified initial 404', async () => {
+    const ref = { source: 'codex' as const, key: 'v1.codex-q' };
+    queue(() => respond({}, 404), () => respond({ ...qualifiedOutline(ref.key, 4), stats: { items: 0, kinds: {}, cost_usd: 4 } }));
+    const { result, rerender } = renderHook(() => useConversationOutline(ref, { live: true, recoverAbsent: true }));
+    await waitFor(() => expect(result.current.recovering).toBe(true));
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(4));
+    expect(result.current.recovering).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  // Detects: a failed transfer chunk or prompts request treated as absence, or
+  // replaying a pending absence retry after it, hammering a broken route.
+  it.each([
+    ['a transfer chunk', 'bare'],
+    ['the prompts request', 'qualified'],
+  ])('does not retry %s failure and drops the pending retry', async (_label, kind) => {
+    const failing = held();
+    const ref = kind === 'qualified' ? { source: 'claude' as const, key: 'v1.claude-f' } : 's';
+    queue(
+      () => respond(kind === 'qualified' ? {} : { status: 'not_found' }, kind === 'qualified' ? 404 : 200),
+      () => respond(kind === 'qualified'
+        ? qualifiedOutline('v1.claude-f', 1)
+        : { progressive: 1, transfer: { token: 'tok', chunk_size: 196608 } }),
+      failing.responder,
+    );
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline(ref, { growthNonce: nonce, recoverAbsent: true }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.recovering).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await waitFor(() => expect(gets()).toHaveLength(3));
+    await act(async () => { rerender({ nonce: 2 }); await flush(); });   // pending while the step is held
+    await act(async () => { failing.release({}, 404); await flush(); });
+    await act(async () => { await flush(); });
+    expect(gets()).toHaveLength(3);
+    expect(result.current.recovering).toBe(false);
+    if (kind === 'qualified') {
+      // A loaded outline keeps its ordinary growth path; only the absence retry is gone.
+      expect(result.current.outline).not.toBeNull();
+    } else {
+      await act(async () => { rerender({ nonce: 3 }); await flush(); });
+      expect(gets()).toHaveLength(3);
+    }
+  });
+
+  // Detects: recovery leaking into the comparison and cost-only callers, which
+  // must keep today's static absent outline.
+  it('never retries without recoverAbsent', async () => {
+    queue(() => respond({ status: 'not_found' }));
+    const { result, rerender } = renderHook(({ nonce }) => useConversationOutline('s', { growthNonce: nonce }),
+      { initialProps: { nonce: 0 } });
+    await waitFor(() => expect(result.current.notFound).toBe(true));
+    await act(async () => { rerender({ nonce: 1 }); await flush(); });
+    await act(async () => { acceptEnvelope(() => rerender({ nonce: 1 })); await flush(); });
+    expect(gets()).toHaveLength(1);
+    expect(result.current.recovering).toBe(false);
   });
 });

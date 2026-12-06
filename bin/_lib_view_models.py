@@ -107,6 +107,13 @@ def _load_lib(name: str):
 # ``stable_sum`` is the interpreter-stable
 # float-summation chokepoint (math.fsum) used for output-bound totals.
 stable_sum = _load_lib("_lib_fmt").stable_sum
+# #862 spec §5.3a: inside a dashboard/TUI build each view total below (a left
+# fold over its published, rounded rows) is the exact sum of those rows
+# rounded once; every other caller keeps the left fold.
+_exact = _load_lib("_lib_exact_sum")
+_money_zero = _exact.money_zero
+_money_add = _exact.money_add
+_money_value = _exact.money_value
 
 
 # === Row dataclasses (Task 2: moved verbatim from _cctally_tui.py) =========
@@ -407,7 +414,7 @@ def build_daily_view(entries, *, now_utc, display_tz=None, mode="auto",
     rows = []
     # buckets come oldest-first from _aggregate_daily; reverse for newest-first.
     reversed_buckets = list(reversed(buckets))
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     for b in reversed_buckets:
         denom = b.input_tokens + b.cache_creation_tokens + b.cache_read_tokens
@@ -430,7 +437,7 @@ def build_daily_view(entries, *, now_utc, display_tz=None, mode="auto",
             cache_hit_pct=cache_hit,
         )
         rows.append(row)
-        total_cost += b.cost_usd
+        total_cost = _money_add(total_cost, b.cost_usd)
         total_tok += b.total_tokens
 
     earliest = dt.date.fromisoformat(buckets[0].bucket)
@@ -440,7 +447,7 @@ def build_daily_view(entries, *, now_utc, display_tz=None, mode="auto",
     return DailyView(
         rows=tuple(rows),
         aggregated=tuple(reversed_buckets),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=period_start,
         period_end=now_utc,
@@ -522,7 +529,7 @@ def build_monthly_view(entries, *, now_utc, n=12, display_tz=None, mode="auto",
     ).strftime("%Y-%m")
 
     rows = []
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     for i, b in enumerate(buckets):
         prev = buckets[i + 1] if i + 1 < len(buckets) else None
@@ -543,7 +550,7 @@ def build_monthly_view(entries, *, now_utc, n=12, display_tz=None, mode="auto",
                 b.model_breakdowns, b.cost_usd,
             ),
         ))
-        total_cost += b.cost_usd
+        total_cost = _money_add(total_cost, b.cost_usd)
         total_tok += b.total_tokens
 
     # period_start = first day of the oldest visible month, UTC.
@@ -555,7 +562,7 @@ def build_monthly_view(entries, *, now_utc, n=12, display_tz=None, mode="auto",
     return MonthlyView(
         rows=tuple(rows),
         aggregated=tuple(buckets),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=period_start,
         period_end=now_utc,
@@ -788,7 +795,7 @@ def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
     asc_overlay: list = []
     asc_rows: list = []
     asc_label_items: list = []
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     for i, b in enumerate(buckets_asc):
         sw = week_by_key.get(b.bucket)
@@ -869,7 +876,7 @@ def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
             sw.start_date.isoformat(), asc_rows[-1].label,
             _parse_iso_or_none(sw.start_ts),
         ))
-        total_cost += b.cost_usd
+        total_cost = _money_add(total_cost, b.cost_usd)
         total_tok += b.total_tokens
 
     # D5 / §3.2a: two segments of one credited week whose display dates fall
@@ -899,7 +906,7 @@ def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
         rows=tuple(rows),
         aggregated=tuple(aggregated),
         overlay=tuple(overlay),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=period_start_dt,
         period_end=now_utc,
@@ -1423,7 +1430,7 @@ def build_sessions_view(entries, *, now_utc, limit=None, display_tz=None,
         aggregated = aggregated[:limit]
 
     rows = []
-    total_cost = 0.0
+    total_cost = _money_zero()
     for s in aggregated:
         duration_min = (
             (s.last_activity - s.first_activity).total_seconds() / 60.0
@@ -1449,13 +1456,13 @@ def build_sessions_view(entries, *, now_utc, limit=None, display_tz=None,
             # re-reading session_files.
             project_path=s.project_path or None,
         ))
-        total_cost += s.cost_usd
+        total_cost = _money_add(total_cost, s.cost_usd)
 
     return SessionsView(
         rows=tuple(rows),
         aggregated=tuple(aggregated),
         total_sessions=len(rows),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         period_start=(now_utc - dt.timedelta(days=365)),
         period_end=now_utc,
         display_tz_label=_display_tz_label(display_tz),
@@ -1514,9 +1521,16 @@ def build_blocks_view(
     display_tz=None,
     mode="auto",
     skip_rows: bool = False,
+    blocks=None,
+    model_costs=None,
 ):
     """Build a ``BlocksView`` from raw ``UsageEntry`` list (heuristic-
     aware path; spec §6 blocks follow-up).
+
+    ``blocks`` / ``model_costs`` (#862 T9, the dashboard's read-model path):
+    an already grouped block list and, per non-gap block's ``id``, its
+    ``(model, cost)`` pairs in first-seen order. ``entries`` is then unused
+    and no grouping or pricing runs here.
 
     ``aggregated`` carries the full Block list (gaps included), in
     oldest-first order — consumed by ``cmd_blocks`` via
@@ -1556,17 +1570,20 @@ def build_blocks_view(
     # overlapping entry into both windows and made the breakdown exceed its
     # own parent row.
     entry_membership: dict[int, list] = {}
-    blocks = _lib_blocks._group_entries_into_blocks(
-        entries,
-        mode=mode,
-        recorded_windows=recorded_windows,
-        block_start_overrides=block_start_overrides,
-        canonical_intervals=canonical_intervals,
-        now=now_utc,
-        _entry_membership=entry_membership,
-    )
+    if blocks is None:
+        blocks = _lib_blocks._group_entries_into_blocks(
+            entries,
+            mode=mode,
+            recorded_windows=recorded_windows,
+            block_start_overrides=block_start_overrides,
+            canonical_intervals=canonical_intervals,
+            now=now_utc,
+            _entry_membership=entry_membership,
+        )
+    else:
+        blocks = list(blocks)
     rows: list = []
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     if blocks:
         for b in blocks:
@@ -1578,11 +1595,19 @@ def build_blocks_view(
                 # block, through the single pricing chokepoint, so per-model
                 # costs reconcile exactly with `b.cost_usd`.
                 per_model: dict[str, float] = {}
+                if model_costs is not None:
+                    per_model = {
+                        name: _money_add(_money_zero(), cost)
+                        for name, cost in model_costs.get(id(b), ())
+                    }
                 for e in entry_membership.get(id(b), ()):
                     cost = _lib_pricing._calculate_entry_cost(
                         e.model, e.usage, mode=mode, cost_usd=e.cost_usd,
                     )
-                    per_model[e.model] = per_model.get(e.model, 0.0) + cost
+                    per_model[e.model] = _money_add(
+                        per_model.get(e.model, _money_zero()), cost)
+                per_model = {name: _money_value(cost)
+                             for name, cost in per_model.items()}
                 model_breakdowns = [
                     {"modelName": name, "cost": cost}
                     for name, cost in sorted(
@@ -1606,7 +1631,7 @@ def build_blocks_view(
                     ),
                     label=local_label,
                 ))
-            total_cost += b.cost_usd
+            total_cost = _money_add(total_cost, b.cost_usd)
             total_tok += b.total_tokens
     rows.sort(key=lambda r: r.start_at, reverse=True)
 
@@ -1621,7 +1646,7 @@ def build_blocks_view(
     return BlocksView(
         rows=tuple(rows),
         aggregated=tuple(blocks),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=period_start_dt,
         period_end=period_end_dt,
@@ -1674,7 +1699,7 @@ def build_blocks_view_from_table_rows(
     return BlocksView(
         rows=(),
         aggregated=tuple(rows_seq),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=period_start,
         period_end=period_end,
@@ -2074,12 +2099,12 @@ def _codex_tz_label(tz_name: "str | None") -> str:
 def _codex_bucket_totals(buckets) -> "tuple[float, int]":
     """Sum ``cost_usd`` and ``total_tokens`` across a
     ``CodexBucketUsage`` list."""
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     for b in buckets:
-        total_cost += b.cost_usd
+        total_cost = _money_add(total_cost, b.cost_usd)
         total_tok += b.total_tokens
-    return total_cost, total_tok
+    return _money_value(total_cost), total_tok
 
 
 def _codex_period_start_from_date_bucket(buckets) -> "dt.datetime | None":
@@ -2120,7 +2145,7 @@ def build_codex_daily_view(entries, *, now_utc, tz_name=None, speed="standard"):
     total_cost, total_tok = _codex_bucket_totals(buckets)
     return CodexDailyView(
         rows=tuple(buckets),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=_codex_period_start_from_date_bucket(buckets),
         period_end=now_utc,
@@ -2141,7 +2166,7 @@ def build_codex_monthly_view(entries, *, now_utc, tz_name=None, speed="standard"
     total_cost, total_tok = _codex_bucket_totals(buckets)
     return CodexMonthlyView(
         rows=tuple(buckets),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=_codex_period_start_from_month_bucket(buckets),
         period_end=now_utc,
@@ -2164,7 +2189,7 @@ def build_codex_weekly_view(entries, *, now_utc, tz_name=None,
     total_cost, total_tok = _codex_bucket_totals(buckets)
     return CodexWeeklyView(
         rows=tuple(buckets),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=_codex_period_start_from_date_bucket(buckets),
         period_end=now_utc,
@@ -2173,20 +2198,100 @@ def build_codex_weekly_view(entries, *, now_utc, tz_name=None,
     )
 
 
+@dataclass(frozen=True)
+class CodexCurrentWindowFacts:
+    """The facts `codex weekly --current-window` states about its window.
+
+    ``zone_name`` is the effective Codex tz name (``None`` = host-local);
+    share output resolves a concrete name from it at render time."""
+    start_at: dt.datetime
+    resets_at: dt.datetime
+    as_of: dt.datetime
+    used_percent: float
+    captured_at: dt.datetime
+    stale: bool
+    zone_name: "str | None" = None
+
+
+@dataclass(frozen=True)
+class CodexCurrentWindowView:
+    """One-bucket Codex view of the current native 7-day quota window.
+
+    ``rows`` holds exactly one ``CodexBucketUsage`` keyed by the window's
+    nominal start date in the effective zone (a zero bucket when the window
+    has no accounting). ``period_start``/``period_end`` are real instants
+    (``period_civil_bucket`` False): the window start and ``as_of``."""
+    rows: tuple = ()
+    total_cost_usd: float = 0.0
+    total_tokens: int = 0
+    period_start: "dt.datetime | None" = None
+    period_end: "dt.datetime | None" = None
+    display_tz_label: str = ""
+    period_civil_bucket: bool = False
+    current_window: "CodexCurrentWindowFacts | None" = None
+
+
+def build_codex_current_window_view(entries, *, window, as_of, zone_name=None,
+                                    speed="standard"):
+    """Build the `codex weekly --current-window` view (one bucket).
+
+    ``window`` is the resolver's ``CodexCurrentWindow``; ``entries`` are
+    exactly the rows it counts. Aggregation goes through the same
+    ``_aggregate_codex_buckets`` kernel as the calendar views, once, with a
+    constant key."""
+    _agg = _load_lib("_lib_aggregators")
+    start_at = window.block.nominal_start_at
+    if zone_name:
+        from zoneinfo import ZoneInfo
+        local_start = start_at.astimezone(ZoneInfo(zone_name))
+    else:
+        # internal fallback: host-local intentional (the weekly aggregator's
+        # host-local bucketing)
+        local_start = start_at.astimezone()
+    start_key = local_start.date().isoformat()
+    buckets = _agg._aggregate_codex_buckets(
+        list(entries), key_fn=lambda _entry: start_key, speed=speed)
+    if not buckets:
+        buckets = [_agg.CodexBucketUsage(
+            bucket=start_key, input_tokens=0, cached_input_tokens=0,
+            output_tokens=0, reasoning_output_tokens=0, total_tokens=0,
+            cost_usd=0.0, models=[], model_breakdowns=[],
+        )]
+    total_cost, total_tok = _codex_bucket_totals(buckets)
+    return CodexCurrentWindowView(
+        rows=tuple(buckets),
+        total_cost_usd=_money_value(total_cost),
+        total_tokens=total_tok,
+        period_start=start_at,
+        period_end=as_of,
+        display_tz_label=_codex_tz_label(zone_name),
+        period_civil_bucket=False,
+        current_window=CodexCurrentWindowFacts(
+            start_at=start_at,
+            resets_at=window.block.resets_at,
+            as_of=as_of,
+            used_percent=window.baseline.used_percent,
+            captured_at=window.baseline.captured_at,
+            stale=window.freshness.get("state") == "stale",
+            zone_name=zone_name or None,
+        ),
+    )
+
+
 def _build_codex_session_view_from_rows(sessions, *, now_utc, tz_name):
     """Wrap already-aggregated Codex sessions in the public view contract."""
-    total_cost = 0.0
+    total_cost = _money_zero()
     total_tok = 0
     earliest = None
     for s in sessions:
-        total_cost += s.cost_usd
+        total_cost = _money_add(total_cost, s.cost_usd)
         total_tok += s.total_tokens
         if earliest is None or s.last_activity < earliest:
             earliest = s.last_activity
     return CodexSessionView(
         rows=tuple(sessions),
         total_sessions=len(sessions),
-        total_cost_usd=total_cost,
+        total_cost_usd=_money_value(total_cost),
         total_tokens=total_tok,
         period_start=earliest,
         period_end=now_utc,

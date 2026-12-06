@@ -8,6 +8,7 @@ stats generation from the physical cache.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import json
 import math
 import os
 import secrets
+import shlex
 import sqlite3
 import sys
 import time
@@ -59,11 +61,13 @@ from _lib_jsonl import (
 )
 from _lib_codex_pools import (
     codex_history_is_model_scoped,
+    codex_key_model_pool,
     codex_model_scoped_quota_pool,
     is_model_scoped_codex_quota,
 )
 import _lib_quota_alert_axes as _axes
 import _lib_quota_ledger as _ledger
+from _lib_exact_sum import ExactSum
 
 
 UTC = dt.timezone.utc
@@ -185,6 +189,8 @@ PROJECTION_READ_CHOKEPOINTS: "frozenset[str]" = frozenset({
     "_cctally_dashboard_sources.py::_quota_wire::quota_window_blocks",
     "_cctally_dashboard_sources.py::_codex_block_account_keys::"
     "quota_window_blocks",
+    "_cctally_dashboard_sources.py::_codex_population_boundaries::"
+    "quota_window_blocks",
     "_cctally_milestone_history.py::_load_codex_cycles::quota_window_blocks",
     "_cctally_milestone_history.py::_codex_five_hour_rows::quota_window_blocks",
     "_lib_dashboard_sources.py::<module>::quota_projection_state",
@@ -229,6 +235,10 @@ PROJECTION_READ_SITE_ACTIONS: "dict[str, str]" = {
     "quota_projection_state": "gate",
     "_cctally_dashboard_sources.py::_quota_wire::quota_window_blocks": "gate",
     "_cctally_dashboard_sources.py::_codex_block_account_keys::"
+    "quota_window_blocks": "gate",
+    # #862 T10: the block boundaries a projected Codex population keeps
+    # whole (`_capture_projected_codex_accounting`).
+    "_cctally_dashboard_sources.py::_codex_population_boundaries::"
     "quota_window_blocks": "gate",
     "_cctally_milestone_history.py::_load_codex_cycles::quota_window_blocks":
         "gate",
@@ -405,14 +415,31 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # writer's ingest-evidence probe) reads `{schema}.cache_meta`, where
     # `{schema}` is `main` or the attached `cache_db` alias: a meta table,
     # never a projection family, so it needs no entry below.
-    "_cctally_cache.py": 35,
+    # Thirty-six since #789: `_codex_source_evidence` (the incarnation
+    # evidence a Codex walk compares, spec 5.6) reads `FROM {table}`, where
+    # its two callers pass the literal Codex cursor tables
+    # `codex_session_files` and `codex_conversation_source_files`: cursor
+    # rows, never a projection family, so it needs no entry below.
+    # Thirty-seven since #1157: `_meta_present` reads
+    # `FROM {schema}.cache_meta`, a parameter every caller leaves at `main`
+    # (a rebuild classifier's marker-key probe, never a projection family),
+    # so it needs no entry below either.
+    "_cctally_cache.py": 37,
     # One, not two, since #750 S4: `_get_latest_row_for_week` composed
     # its `WHERE` clauses instead of branching on `as_of_utc`, so its
     # two near-identical `FROM {table_name}` reads became one. The
     # target is still `weekly_usage_snapshots` or
     # `weekly_cost_snapshots`; neither is a projection table.
     "_cctally_core.py": 1,
-    "_cctally_dashboard.py": 3,
+    # Two, not three, since #862: the debug endpoint's two cache-side counts
+    # (`_debug_cache_table_counts` over `_DEBUG_CACHE_TABLES` and
+    # `_debug_source_counts` over `_DEBUG_SOURCE_CACHE_TABLES`, both fixed
+    # cache.db allowlists) now share `_debug_counter_reader`'s one `SELECT
+    # COUNT(*) FROM {table}{predicate}`, served from `read_model_counts` once
+    # the feed is armed, so two reads became one; neither allowlist names a
+    # projection table. The other is `_debug_source_counts`' stats-side read,
+    # classified `diagnostic` below.
+    "_cctally_dashboard.py": 2,
     "_cctally_dashboard_envelope.py": 5,
     # Six, not seven: `cctally: rebuilt stats.db from {} journal segment(s)` is
     # an operator line, not a statement, and no longer counts. Seven since
@@ -420,8 +447,15 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # `CODEX_IDENTITY_INVENTORY_FAMILIES` tuple, none a projection family.
     # Nine since #1068: `migration_fence_present` probes the `sqlite_master`
     # and `cache_meta` of `main` or `cache_db` for a migration fence row.
-    "_cctally_db.py": 9,
-    "_cctally_doctor.py": 2,
+    # Eleven since #862: migration 054's trigger generator reads the fed
+    # table it builds a trigger for (`FROM {t} AS cand`, the conflict probe,
+    # and `FROM {table.table} AS live`, the displaced-row check), iterating
+    # the fixed `ACCOUNTING_FED_TABLES` tuple, none a projection family.
+    "_cctally_db.py": 11,
+    # Three since #862 I8k: the doctor's cost-attribution memo reads the
+    # revision rows of cache 055 with `FROM {CLAUDE_ATTRIBUTION_REVISION_TABLE}`,
+    # the fixed `claude_attribution_revisions` table, not a projection family.
+    "_cctally_doctor.py": 3,
     "_cctally_five_hour.py": 1,
     # Sixteen, not eighteen: the two `event {} rev {} conflicts with effective
     # rev {} from {}` refusals are prose and no longer count.
@@ -455,6 +489,51 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # so no `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
     "_cctally_quota_model.py": 1,
     "_cctally_quota.py": 1,
+    # Six, all new with #862's incremental read models, all on the cache.db
+    # connection the owner holds: `Table`'s open-row read and the source of
+    # its in-place delete, both over `name`, one of the fixed versioned
+    # projection tables the module declares; the bootstrap page's read over
+    # the fixed `BOOTSTRAP_RELATIONS` base tables; and the
+    # `versions_collectable` probe and `_collect_table`'s delete with its
+    # subquery, over `VERSIONED_TABLES`
+    # (`_cctally_db.ACCOUNTING_VERSIONED_TABLES`). None is a projection
+    # table, so no `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
+    "_cctally_read_model_apply.py": 6,
+    # Six, all new with #862, on the owner's cache.db connection:
+    # `_count_sources`' seeding `SELECT COUNT(*) FROM {table.table}` over the
+    # fixed `ACCOUNTING_FED_TABLES` base tables, the shadow start's and the
+    # scope queue's upper-key reads (`MAX(rowid)`) over the fixed bootstrap
+    # and entry relations (`session_entries`, `codex_session_entries`,
+    # `codex_conversation_threads`, `codex_session_files`), the bootstrap
+    # page's row-width bound (its `width`-th rowid, M1 D2) over the same
+    # bootstrap relations, and the retiring-generation collection's delete
+    # with its subquery, over the 054 `ACCOUNTING_READ_MODEL_TABLES`. None is
+    # a projection table, so no `PROJECTION_DYNAMIC_READ_ACTIONS`
+    # classification applies.
+    # #862 §1 F3.9 Q8 adds five, replacing F1.6's TEMP overlay reads: the
+    # direct page's pending map (`PageRows`) reads one page table `T` of the
+    # applier's `page_tables` (`ACCOUNTING_VERSIONED_TABLES`, the 054
+    # versioned read-model tables) as `src.T`, in `_fetch` (a row by its
+    # key), `open_row` (a key's open row) and `select` (its snapshot-only
+    # and merged reads), on the preparer's private connection, whose `main`
+    # is `:memory:` and which has cache.db attached `mode=ro` as `src`. The
+    # fifth is the install's `DELETE FROM main.T WHERE <key> = ?`
+    # (`_table_shape`), run on the owner's cache.db connection. Every target
+    # is a 054 read-model table, never `quota_window_blocks` or
+    # `quota_projection_state`, so no `PROJECTION_DYNAMIC_READ_ACTIONS`
+    # classification applies.
+    # Seventeen since #1175's one-statement page installation, on the
+    # owner's cache.db connection: the generated trigger's delete (its target
+    # and its staged-key subquery), its keyed update's two staged reads and
+    # its ordered insert's staged read (`_trigger_statements`), plus
+    # `_stage_plan`'s clear of the staging table. Every target is a 054
+    # versioned read-model table, named unqualified as `"T"` because a
+    # trigger body cannot qualify its write targets (the installer refuses
+    # a TEMP object shadowing one, #1175 P4), or a reserved
+    # `temp."_cctally_rmi_s_…"` staging table; never `quota_window_blocks`
+    # or `quota_projection_state`, so no `PROJECTION_DYNAMIC_READ_ACTIONS`
+    # classification applies.
+    "_cctally_read_model_owner.py": 17,
     # Two, both #825/#832 revision 5 per-account row counts:
     # `_account_rows`' `SELECT COUNT(*) FROM {table}` behind the projection's
     # classification evidence, and `_tokens_from`'s `SELECT COUNT(*),
@@ -476,6 +555,12 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # fixed attachment alias. None is a projection family, so none needs an
     # entry below.
     "_cctally_store_access.py": 8,
+    # One, new with #1157: `_read_cursors` in the bulk-pass work estimate
+    # reads `FROM main.{table}`, where `table` is one of the three fixed
+    # `_CURSOR_TABLES` (`codex_session_files`,
+    # `codex_conversation_source_files`, `conversation_source_files`):
+    # cursor rows, never a projection family, so it needs no entry below.
+    "_lib_bulk_predicate.py": 1,
     # One, in `_codex_rollup_revision`: the table is selected from a hardcoded
     # pair of Codex conversation rollups. Neither is a quota projection table,
     # so no `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
@@ -501,8 +586,16 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # source path for a NULL-identity group). `{table}` comes from
     # `_GROUP_TABLES`, a hardcoded pair (`conversation_messages`,
     # `codex_conversation_events`); neither is a quota projection table, so no
-    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
-    "_lib_conversation_retention.py": 4,
+    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies. Five since
+    # #862 I8h: `_keyed_slice`, the dashboard's budgeted enumeration, reads
+    # `FROM {table}` over the same `_GROUP_TABLES` pair, so it needs no
+    # classification either.
+    "_lib_conversation_retention.py": 5,
+    # #862 Task B: the Codex stats digest's content key refuses when one of
+    # its relations' names also exists in an attached database, reading each
+    # attached `{schema}.sqlite_schema` (the schema catalog, never a
+    # projection family), so it needs no entry below.
+    "_lib_dashboard_sources.py": 1,
     # Five: `_target_has_cursor_gap` selects one of the two accounting source
     # tables, `_conversation_source_paths` and `_conversation_target_risk`
     # select one of the two transcript source tables, and #769 S6's
@@ -516,8 +609,13 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # pair the planner used to spell at its own call site. That function is
     # total over those two names and raises on anything else. Every choice here
     # is hardcoded; none is a quota projection table, so no
-    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
-    "_lib_ingest_frontier.py": 8,
+    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies. Nine since
+    # #789 fix 8: `_conversation_row_has_evidence` reads one evidence column
+    # of `{table}`, which `_conversation_source_table` returns as
+    # `conversation_source_files` or `codex_conversation_source_files` (and
+    # raises on anything else): transcript cursor rows, never a projection
+    # family, so no classification applies either.
+    "_lib_ingest_frontier.py": 9,
     "_lib_snapshot_cache.py": 1,
     # Three (#1050), each over a hardcoded Claude stats table set:
     # `_trigger_sql`'s below-max INSERT predicate `SELECT 1 FROM {table}` and
@@ -651,6 +749,14 @@ _CODEX_QUOTA_INTERPRETATION_VERSION = 3
 #: which is exactly what the full path is for.
 _MAX_INCREMENTAL_UNITS = 128
 
+#: #862 §1 F2.4(a): ledger rows the pass-scope check holds at once while it
+#: counts dirty units against ``_MAX_INCREMENTAL_UNITS``.
+_CODEX_LEDGER_SCAN_PAGE_ROWS = 512
+
+#: #862 §1 F2.4(b): quota history rows a loader holds at once when it reads
+#: through a store-access reader's unit (`_iter_shard_rows`).
+_CODEX_QUOTA_STREAM_PAGE_ROWS = 512
+
 #: Loading-unit keys per SQL ``IN`` chunk in the scoped sweep.
 _SWEEP_KEY_CHUNK = 400
 
@@ -677,6 +783,14 @@ CODEX_QUOTA_VERIFY_COMMAND = "_codex-quota-verify"
 #: cache.db because the decision is made with no cache write transaction open,
 #: and because a spawn is process state, not projection state.
 CODEX_QUOTA_VERIFY_MARKER_NAME = "codex-quota-verify.last-attempt"
+
+#: #862 §1 F2.4(c): how long a spawned verify waits for every live
+#: `_codex-prune-drain` to exit before it loads anything, and how often it
+#: looks. A drain lives about 100 s at full size (one under contention, over
+#: ten minutes); a verify whose wait ends runs nothing and stamps nothing, so
+#: the deadline stays due and the next tick requests it again.
+CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS = 1800.0
+_CODEX_VERIFY_DRAIN_POLL_SECONDS = 0.5
 
 #: Minimum spacing between deferred-verification spawns. Stamped on ATTEMPT,
 #: not on success: ``last_full_pass_at`` moves only when a pass COMPLETES, so
@@ -1464,7 +1578,11 @@ def _deferred_alert_obligations(
 def _defer_codex_quota_verification() -> str:
     """Hand the periodic whole-history pass to a detached worker.
 
-    Returns ``"spawned"``, ``"throttled"`` or ``"failed"``, and WRITES the two
+    Returns ``"spawned"``, ``"throttled"``, ``"failed"``, ``"deferred"``
+    (#862 §1 F2.4(d): a dashboard whose first full build attempt has not
+    exited drops the request, unstamped; its debt asks again) or
+    ``"handoff"`` (F2.4(e): inside a prune or replay drain, which becomes
+    the verify once its own work is done), and WRITES the two
     outcomes an operator would act on to ``hook-tick.log``. No caller
     distinguishes them — every one of them skips the pass regardless, because a
     missed pass is bounded staleness the next tick retries while running it
@@ -1483,6 +1601,35 @@ def _defer_codex_quota_verification() -> str:
     all — without it the spawn rate is unbounded, which is worse than a deferred
     verification.
     """
+    if _cache_module()._codex_maintenance_spawn_deferred():
+        return "deferred"
+    handoff = _CODEX_QUOTA_VERIFY_HANDOFF
+    if handoff is not None:
+        handoff.owed = True
+        return "handoff"
+    cache = _cache_module()
+    if cache._bulk_capture("quota-verify"):
+        # #1157 §3.3: a `_bulk-pass` child records it for the parent.
+        return "deferred"
+    with cache._launch_slot("quota-verify", CODEX_QUOTA_VERIFY_COMMAND) as slot:
+        if slot is None:
+            # #1157 §3.5: another high-memory child is live; unstamped.
+            return "deferred"
+        outcome = _reserve_codex_quota_verification()
+        if outcome != "reserved":
+            return outcome
+        from _cctally_update import _spawn_detached
+        if _spawn_detached(CODEX_QUOTA_VERIFY_COMMAND):
+            _log_codex_worker_outcome("quota-verify-spawn", "spawned")
+            return "spawned"
+    _log_codex_worker_outcome("quota-verify-spawn", "failed", "reason=spawn")
+    return "failed"
+
+
+def _reserve_codex_quota_verification() -> str:
+    """The verify's spawn throttle: ``"reserved"`` (the attempt marker is
+    stamped; the caller starts the verify), ``"throttled"`` or ``"failed"``
+    (logged)."""
     marker = _cctally_core.APP_DIR / CODEX_QUOTA_VERIFY_MARKER_NAME
     # #1070 (spec §5.6, Q16): every hook that observes pending alert work
     # requests the worker, so the marker's check and stamp are serialized by a
@@ -1516,12 +1663,189 @@ def _defer_codex_quota_verification() -> str:
             return "failed"
     finally:
         os.close(reservation)  # closing the descriptor releases the flock
-    from _cctally_update import _spawn_detached
-    if _spawn_detached(CODEX_QUOTA_VERIFY_COMMAND):
-        _log_codex_worker_outcome("quota-verify-spawn", "spawned")
-        return "spawned"
-    _log_codex_worker_outcome("quota-verify-spawn", "failed", "reason=spawn")
-    return "failed"
+    return "reserved"
+
+
+# ── #862 §1 F2.4(e): a drain becomes the verify it asks for ───────────────
+
+class _VerifyHandoff:
+    """A prune drain's verify request, made once its own work is done."""
+
+    __slots__ = ("owed",)
+
+    def __init__(self) -> None:
+        self.owed = False
+
+
+#: Set while this process runs a drain worker that hands off
+#: (`codex_quota_verify_handoff`: `_codex-prune-drain`, `_codex-replay-drain`):
+#: its verify requests become the hand-off.
+_CODEX_QUOTA_VERIFY_HANDOFF: "_VerifyHandoff | None" = None
+
+#: Set in the environment of a verify a drain hands off to, just before the
+#: drain's `execv`, and taken out of it at the verify's entry, which logs the
+#: hand-off's ``spawned`` outcome (`cmd_codex_quota_verify_internal`): a
+#: spawn is reported only once the verify is actually running, so an `execv`
+#: that raises leaves one ``failed`` outcome and no ``spawned``.
+CODEX_QUOTA_VERIFY_HANDOFF_ENV = "CCTALLY_CODEX_QUOTA_VERIFY_HANDOFF"
+
+#: The process-image replacement (a test seam): ``os.execv(path, argv)``.
+_EXEC_VERIFY = os.execv
+
+
+@contextlib.contextmanager
+def codex_quota_verify_handoff():
+    """Inside a drain worker that hands off: every verify request records the
+    hand-off (``"handoff"``) instead of spawning a second process, which
+    revision 4 launched from the dashboard and which then raced a hook for
+    the request; the drain makes it at its exit
+    (`exec_codex_quota_verify_handoff`)."""
+    global _CODEX_QUOTA_VERIFY_HANDOFF
+    previous = _CODEX_QUOTA_VERIFY_HANDOFF
+    handoff = _VerifyHandoff()
+    _CODEX_QUOTA_VERIFY_HANDOFF = handoff
+    try:
+        yield handoff
+    finally:
+        _CODEX_QUOTA_VERIFY_HANDOFF = previous
+
+
+def exec_codex_quota_verify_handoff() -> str:
+    """Replace this finished drain with ``_codex-quota-verify``
+    (``os.execv``: the same interpreter, entry point and environment, so
+    the verify keeps the drain's PID and parent). Called once the drain's
+    work is done, its locks are released and its attempt record ended, so
+    the verify's drain check (`_acquire_codex_quota_verify_pass`) does not
+    find the drain it replaces. Returns only when no verify was started:
+    ``"throttled"`` (the verify's throttle says it is not due — another
+    verify is running or ran just now — so the ledger's debt is left for
+    the next request) or ``"failed"`` (logged).
+
+    The log records the attempt (``attempt``) before the replacement, and
+    the verify logs ``spawned`` at its entry (`CODEX_QUOTA_VERIFY_HANDOFF_ENV`),
+    so a failed `execv` leaves exactly one outcome, ``failed``."""
+    outcome = _reserve_codex_quota_verification()
+    if outcome != "reserved":
+        return outcome
+    _log_codex_worker_outcome("quota-verify-spawn", "attempt", "handoff=exec")
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001 - a detached worker's /dev/null
+            pass
+    os.environ[CODEX_QUOTA_VERIFY_HANDOFF_ENV] = "1"
+    try:
+        _EXEC_VERIFY(sys.executable, [
+            sys.executable, os.path.realpath(sys.argv[0]),
+            CODEX_QUOTA_VERIFY_COMMAND])
+    except OSError:
+        os.environ.pop(CODEX_QUOTA_VERIFY_HANDOFF_ENV, None)
+        _log_codex_worker_outcome(
+            "quota-verify-spawn", "failed", "handoff=exec reason=exec")
+        return "failed"
+    os.environ.pop(CODEX_QUOTA_VERIFY_HANDOFF_ENV, None)
+    return "spawned"   # only a test seam returns here
+
+
+def _codex_prune_drain_alive() -> bool:
+    """Whether a `_codex-prune-drain` is requested or running (#862 §1
+    F2.4(c)): a live attempt record (`_lib_codex_worker_lifecycle`, whose
+    lifetime lock a spawned drain holds until it exits, the conversation
+    drain and the final checkpoints included) or a held drain worker lock (a
+    drain without a record, such as one run in process). Read-only: it
+    takes no lock a drain could wait for. A lock it cannot probe is not
+    evidence of a drain (fail open, so a verify is never held off forever
+    by a probe error)."""
+    import _lib_codex_worker_lifecycle as _worker_lifecycle
+    cache_module = _cache_module()
+    app_dir = _cctally_core.APP_DIR
+    if _worker_lifecycle.in_progress(
+            app_dir, cache_module.CODEX_PRUNE_DRAIN_COMMAND, now=time.time()):
+        return True
+    return _worker_lifecycle._lock_held(
+        app_dir / cache_module.CODEX_PRUNE_DRAIN_LOCK_NAME) is True
+
+
+#: #862 FIX5 item 1: held by a `_codex-quota-verify` for the whole of its
+#: pass. A prune drain waits for it to be free before its work, and the
+#: verify takes it only while no drain is alive.
+CODEX_QUOTA_VERIFY_PASS_LOCK_NAME = "codex-quota-verify-pass.lock"
+
+
+def _try_codex_quota_verify_pass_lock() -> "int | None":
+    try:
+        _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(_cctally_core.APP_DIR / CODEX_QUOTA_VERIFY_PASS_LOCK_NAME,
+                     os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_codex_quota_verify_pass(fd: int) -> None:
+    try:
+        os.close(fd)  # closing the descriptor releases the flock
+    except OSError:
+        pass
+
+
+def _acquire_codex_quota_verify_pass() -> "int | None":
+    """The verify pass lock, taken only while no prune drain is alive;
+    ``None`` when ``CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS`` passed first.
+
+    THE EXCLUSION IN BOTH ARRIVAL ORDERS (#862 FIX5 item 1). Each side
+    ANNOUNCES ITSELF BEFORE IT LOOKS FOR THE OTHER: the verify takes the
+    pass lock and only then checks for a drain; a drain is announced by its
+    attempt record (written by its spawner before the spawn) and its
+    lifetime and worker locks, and only then checks the pass lock
+    (`wait_for_codex_quota_verify_pass`). Whichever order they arrive in,
+    at least one sees the other. A verify that sees a drain releases the
+    lock and waits; a drain that sees the lock waits for the pass to end.
+    So a drain has priority, and the two never run their work together.
+
+    No deadlock: the verify waits holding nothing (it released the pass
+    lock), and probes the drain's locks without taking them; the drain
+    waits holding only its own locks, which the verify never acquires, and
+    probes the pass lock without taking it. Neither waits for a lock the
+    other holds while holding one the other waits for. Both waits are
+    bounded."""
+    deadline = time.monotonic() + CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS
+    while True:
+        if not _codex_prune_drain_alive():
+            fd = _try_codex_quota_verify_pass_lock()
+            if fd is not None:
+                if not _codex_prune_drain_alive():
+                    return fd
+                _release_codex_quota_verify_pass(fd)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_CODEX_VERIFY_DRAIN_POLL_SECONDS)
+
+
+def codex_quota_verify_pass_running() -> bool:
+    """Whether a verify holds its pass lock. Read-only; a lock it cannot
+    probe is not evidence of a pass (fail open)."""
+    import _lib_codex_worker_lifecycle as _worker_lifecycle
+    return _worker_lifecycle._lock_held(
+        _cctally_core.APP_DIR / CODEX_QUOTA_VERIFY_PASS_LOCK_NAME) is True
+
+
+def wait_for_codex_quota_verify_pass() -> bool:
+    """A prune drain's wait for a running verify pass to end (#862 FIX5
+    item 1); ``False`` when ``CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS`` passed
+    first. Called by the drain after it holds its worker lock, so it is
+    announced before it looks (see `_acquire_codex_quota_verify_pass`)."""
+    deadline = time.monotonic() + CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS
+    while codex_quota_verify_pass_running():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_CODEX_VERIFY_DRAIN_POLL_SECONDS)
+    return True
 
 
 def _request_codex_model_resolution() -> None:
@@ -1576,6 +1900,11 @@ def cmd_codex_quota_verify_internal(args) -> int:
     verification and every applicable requested alert work item completed.
     """
     started = time.monotonic()
+    if os.environ.pop(CODEX_QUOTA_VERIFY_HANDOFF_ENV, None):
+        # #862 §1 F2.4(e): this verify replaced a drain's image; its spawn
+        # is reported from here, where it is known to have happened.
+        _log_codex_worker_outcome(
+            "quota-verify-spawn", "spawned", "handoff=exec")
     # #1076 D5: every reconcile this invocation runs reports the Codex budget
     # reads its off-hook ingest deferred; the line names the first one.
     deferrals: "list[str]" = []
@@ -1593,6 +1922,29 @@ def cmd_codex_quota_verify_internal(args) -> int:
             f"blocks={int(getattr(result, 'blocks_upserted', 0) or 0)} "
             f"milestones={int(getattr(result, 'milestones_upserted', 0) or 0)}")
 
+    # #862 §1 F2.4(c), FIX5 item 1: never beside a live prune drain, in
+    # either arrival order. The pass runs holding the verify pass lock, taken
+    # only while no drain is alive (`_acquire_codex_quota_verify_pass`), and
+    # a drain waits for that lock before its work. A wait that ends leaves
+    # everything owed: the deadline unstamped, the alert obligations pending,
+    # the spawn throttle as it was.
+    pass_lock = _acquire_codex_quota_verify_pass()
+    if pass_lock is None:
+        _log("deferred", "projection=deferred reason=prune_drain_alive")
+        return 0
+    try:
+        # #862 §1 F2.4(e), revision 5: the pass works from the durable debt
+        # (the ledger's unsettled entries, the deadline, the alert
+        # obligations) and acknowledges nothing else: a pass that is
+        # contended, fails or raises leaves that debt for the next request.
+        return _cmd_codex_quota_verify_pass(_log, _counts, deferrals)
+    finally:
+        _release_codex_quota_verify_pass(pass_lock)
+
+
+def _cmd_codex_quota_verify_pass(_log, _counts, deferrals) -> int:
+    """The verify's pass, run under the verify pass lock
+    (`cmd_codex_quota_verify_internal`)."""
     now = _command_as_of().astimezone(UTC)
     obligations = _read_codex_alert_obligations()
     if obligations.damaged:
@@ -1667,6 +2019,10 @@ def cmd_codex_quota_verify_internal(args) -> int:
         _log("error", f"projection={status}")
         return 0
     _log("success", _counts(result))
+    # #862 FIX14 (M-FULL6): a successful whole-history pass settles whatever
+    # a drain's `deferred_verify` settlement left owed. The verify never runs
+    # beside a drain (the two-way exclusion), so no drain is mid-deletion.
+    _cache_module()._clear_codex_quota_settlement_owed()
     return 0
 
 
@@ -1834,30 +2190,64 @@ def _ledger_max_seq(cache_conn: sqlite3.Connection) -> int | None:
     return high
 
 
-def _ledger_rows_after(
-    cache_conn: sqlite3.Connection, low: int, high: int,
-) -> list[dict]:
-    """Every ledger entry in ``(low, high]``, as plain dicts for the kernel."""
+def _ledger_rows_after(cache_conn, low: int, high: int):
+    """Every ledger entry in ``(low, high]``, one at a time, as plain dicts for
+    the kernel.
+
+    #862 §1 F2.4(a): a generator, read a page at a time through the reader's
+    bounded cursor (`_streaming_reader`), so a caller that stops early never
+    holds the ledger: at full size the settlement's scope check held about
+    1.13 million rows as Rows and dict copies at once (822 MB) only to find
+    the limit passed. One dict lives at a time."""
     if high <= low:
-        return []
-    columns = ", ".join(
+        return
+    names = ("op", *(
         f"{side}{name}"
         for side in ("old_", "new_")
         for name in _ledger.LEDGER_GROUP_SUFFIXES
-    )
-    previous = cache_conn.row_factory
+    ))
+    sql = (f"SELECT {', '.join(names)} FROM quota_window_change_log "
+           " WHERE seq > ? AND seq <= ?")
+    params = (int(low), int(high))
+    reader = _streaming_reader(cache_conn)
+    rows = (reader.stream(sql, params, page_rows=_CODEX_LEDGER_SCAN_PAGE_ROWS)
+            if reader is not None else cache_conn.execute(sql, params))
+    for row in rows:
+        yield dict(zip(names, row))
+
+
+def _ledger_units_within(
+    cache_conn, low: int, high: int, seeds: "set[str]", limit: int,
+) -> "set[tuple] | None":
+    """The canonical loading units the ledger entries in ``(low, high]``
+    name, or ``None`` as soon as they and ``seeds`` (the attribution units'
+    keys) exceed ``limit`` distinct units (#862 §1 F2.4(a)).
+
+    The decision and the units are the ones `expand_dirty_groups` over the
+    whole range gave (`_side_group` per row, both sides), counted as
+    `_resolve_pass_scope` counts them; only the scan stops early, holding a
+    page of rows and the units found so far. An unreadable ledger names no
+    units, as before (a whole-range read that failed returned no rows);
+    once the limit is passed the scan has already decided and reads no
+    further."""
+    units: "set[tuple]" = set()
+    keys = set(seeds)
+    rows = _ledger_rows_after(cache_conn, low, high)
     try:
-        cache_conn.row_factory = sqlite3.Row
-        return [
-            dict(row) for row in cache_conn.execute(
-                f"SELECT op, {columns} FROM quota_window_change_log "
-                " WHERE seq > ? AND seq <= ?", (int(low), int(high)),
-            )
-        ]
+        for row in rows:
+            for group in _ledger.expand_dirty_groups((row,)):
+                unit = _ledger.loading_unit_from_raw(group)
+                if unit in units:
+                    continue
+                units.add(unit)
+                keys.add(_ledger.physical_group_key_text(unit))
+                if len(keys) > limit:
+                    return None
     except sqlite3.Error:
-        return []
+        return set()
     finally:
-        cache_conn.row_factory = previous
+        rows.close()
+    return units
 
 
 def _armed_identities(
@@ -2048,9 +2438,31 @@ def _normalized_physical_group(group: object) -> tuple[object, ...]:
     return (str(root), str(limit_key), str(slot), minutes, str(reset))
 
 
+def _streaming_reader(conn):
+    """``conn`` when it is a store-access reader inside an open read unit,
+    which can stream a read from the unit's snapshot (#862 §1 F2.4); else
+    ``None``. A raw connection already iterates its own cursor, and a reader
+    outside a unit runs each statement as a session of its own."""
+    import _cctally_store_access as _store_access
+    if type(conn) is _store_access.StatementReader and conn.in_transaction:
+        return conn
+    return None
+
+
 def _iter_shard_rows(conn, shards):
+    # #862 §1 F2.4(b): written as a stream, and now one on a reader too: the
+    # reader's `execute` materialized each shard's every row (the verify's
+    # whole history, 429 of 481 MB traced at full size) before the loader
+    # read the first one. `stream` reads the same statement from the same
+    # unit a page at a time.
+    reader = _streaming_reader(conn)
     for shard_sql, shard_params in shards:
-        yield from conn.execute(shard_sql, shard_params)
+        if reader is not None:
+            yield from reader.stream(
+                shard_sql, shard_params,
+                page_rows=_CODEX_QUOTA_STREAM_PAGE_ROWS)
+        else:
+            yield from conn.execute(shard_sql, shard_params)
 
 
 #: Every ``quota_window_snapshots`` column that must be present and non-blank
@@ -2093,8 +2505,48 @@ _CODEX_QUOTA_READ_OBJECTS = (
     "codex_quota_partition_latest", "idx_qws_partition_capture",
     "trg_qws_latest_ins", "trg_qws_latest_del", "trg_qws_latest_upd",
     "idx_qws_codex_load_order", "idx_qws_physical_group",
+    "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
+    "idx_qws_codex_anchor_capture",
 )
 _CODEX_QUOTA_SUMMARY_OBJECTS = frozenset(_CODEX_QUOTA_READ_OBJECTS[:5])
+#: Cache migration 057's index, whose two covering seeks bound the
+#: canonical-reset range read's load-order walk to the capture span of the
+#: rows the range admits (#862 I8t).
+_CODEX_QUOTA_ANCHOR_INDEX = "idx_qws_codex_anchor_capture"
+#: Cache migration 056's two expression indexes, which the bounded recent read
+#: (``captured_at_or_after`` + ``active_at`` + ``max_rows``) seeks instead of
+#: filtering and sorting the whole retained history (#862 Task B item 3).
+_CODEX_QUOTA_RECENT_INDEXES = (
+    "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
+)
+
+#: The bounded recent read's order after its active-first key. The trailing
+#: ``logical_limit_key`` completes the table's UNIQUE(source, source_path,
+#: line_offset, logical_limit_key) for Codex rows, so the order is total: two
+#: limits read from one line at the same instants used to tie, and a tie at
+#: the LIMIT left which of them was kept to the plan.
+_CODEX_QUOTA_RECENT_ORDER = (
+    "unixepoch(captured_at_utc) DESC, unixepoch(resets_at_utc) DESC, "
+    "source_path DESC, line_offset DESC, logical_limit_key DESC"
+)
+
+
+def _iter_recent_branch_rows(conn, branches, max_rows: int):
+    """The bounded recent read's rows, branch by branch, in its total order.
+
+    Each branch is one value of the active-first key ``unixepoch(
+    resets_at_utc) > unixepoch(active_at)`` (1, then 0, then NULL, which is how
+    ``DESC`` ranks them) and is read in the remaining order, so concatenating
+    them IS the single statement's order, and each takes only what the earlier
+    branches left of ``max_rows``.
+    """
+    remaining = max_rows
+    for branch_sql, branch_params in branches:
+        if remaining <= 0:
+            return
+        for row in conn.execute(branch_sql, (*branch_params, remaining)):
+            remaining -= 1
+            yield row
 
 #: The latest path's SELECT list over the summary join, aliased so every name
 #: the interpretation loop reads resolves exactly as it does on the window path.
@@ -3119,10 +3571,15 @@ def load_codex_quota_observations(
              WHERE source='codex' AND source_root_key IS NOT NULL
         """
         params: list[object] = []
+        # The filters every bound shares, kept apart so the bounded recent
+        # read's branches below can repeat them under their own index hints.
+        filters = ""
         if requested is not None:
             if not requested:
                 return ()
-            sql += " AND source_root_key IN (" + ",".join("?" for _ in requested) + ")"
+            filters += (
+                " AND source_root_key IN ("
+                + ",".join("?" for _ in requested) + ")")
             params.extend(sorted(requested))
         if canonical_resets_between is not None:
             # COALESCE, not the bare column: a pre-032 row (or one the backfill
@@ -3133,7 +3590,7 @@ def load_codex_quota_observations(
                 "COALESCE(canonical_resets_at_utc, resets_at_utc)"
                 if has_anchor else "resets_at_utc"
             )
-            sql += (
+            filters += (
                 f" AND unixepoch({reset_expr}) >= unixepoch(?)"
                 f" AND unixepoch({reset_expr}) <= unixepoch(?)"
             )
@@ -3141,6 +3598,36 @@ def load_codex_quota_observations(
                 _utc_iso(canonical_resets_between[0]),
                 _utc_iso(canonical_resets_between[1]),
             ))
+        sql += filters
+        filter_params = tuple(params)
+        if (
+            canonical_resets_between is not None and has_anchor
+            and requested is not None
+            and table_hint == " INDEXED BY idx_qws_codex_load_order"
+            and _CODEX_QUOTA_ANCHOR_INDEX in read_objects
+        ):
+            # #862 I8t: the walk above visits every retained entry of each
+            # root to apply the reset range, which its index cannot seek.
+            # Every row the range admits has a capture inside [MIN, MAX] of
+            # the captures of the rows the range admits (the same root and
+            # reset predicates, the same BINARY comparison; the column is
+            # NOT NULL), so bounding the walk on its second key by that span
+            # keeps exactly its rows, and the walk -- the same index, no
+            # sort -- keeps exactly its order. An empty range reads NULL and
+            # walks nothing. Both bounds are covering seeks of migration
+            # 057's index on the range's own expression, which a root filter
+            # makes ranges; an all-roots read keeps the walk.
+            span = (
+                f" FROM quota_window_snapshots INDEXED BY "
+                f"{_CODEX_QUOTA_ANCHOR_INDEX}"
+                " WHERE source='codex' AND source_root_key IS NOT NULL"
+                f"{filters})"
+            )
+            sql += (
+                f" AND captured_at_utc >= (SELECT MIN(captured_at_utc){span}"
+                f" AND captured_at_utc <= (SELECT MAX(captured_at_utc){span}"
+            )
+            params.extend(filter_params * 2)
         # When exact signatures are requested this first cursor must cover the
         # complete root history.  Otherwise apply dashboard presentation bounds
         # in SQL so only the capped evidence crosses the SQLite/Python boundary.
@@ -3162,8 +3649,7 @@ def load_codex_quota_observations(
                 if active_at is not None:
                     sql += (
                         " ORDER BY (unixepoch(resets_at_utc) > unixepoch(?)) DESC, "
-                        "unixepoch(captured_at_utc) DESC, unixepoch(resets_at_utc) DESC, "
-                        "source_path DESC, line_offset DESC"
+                        + _CODEX_QUOTA_RECENT_ORDER
                     )
                     params.append(_utc_iso(active_at))
                 else:
@@ -3255,11 +3741,50 @@ def load_codex_quota_observations(
             shard_sql = f"{head}{clause}{order_by}"
             for group in group_filter:
                 shards.append((shard_sql, (*params, *group)))
+        recent_branches = None
+        if (
+            sql_bounded and max_rows is not None
+            and captured_at_or_after is not None and active_at is not None
+            and group_filter is None and not latest_per_identity
+            and set(_CODEX_QUOTA_RECENT_INDEXES) <= read_objects
+        ):
+            # #862 Task B item 3: the single statement above filtered every
+            # retained Codex row through `unixepoch` and sorted the survivors.
+            # Its WHERE is "active at `now`, or captured since the cutoff", and
+            # its first ORDER BY key splits that set three ways, so each part
+            # is read on its own, already in the remaining order, from
+            # migration 056's expression indexes (the same expressions, so the
+            # same NULLs and spellings), and stops once `max_rows` are taken:
+            #   1  active: unixepoch(reset) > now, any capture;
+            #   0  closed: reset <= now, captured >= cutoff;
+            #   NULL unreadable reset, captured >= cutoff.
+            # Work is the active rows plus at most `max_rows`, not history.
+            now_text = _utc_iso(active_at)
+            cutoff_text = _utc_iso(captured_at_or_after)
+            head = f"SELECT {select_list} FROM quota_window_snapshots"
+            tail = f" ORDER BY {_CODEX_QUOTA_RECENT_ORDER} LIMIT ?"
+            base = " WHERE source='codex' AND source_root_key IS NOT NULL"
+            recent_branches = (
+                (f"{head} INDEXED BY idx_qws_codex_reset_epoch{base}{filters}"
+                 " AND unixepoch(resets_at_utc) > unixepoch(?)" + tail,
+                 (*filter_params, now_text)),
+                (f"{head} INDEXED BY idx_qws_codex_capture_epoch{base}"
+                 f"{filters} AND unixepoch(captured_at_utc) >= unixepoch(?)"
+                 " AND unixepoch(resets_at_utc) <= unixepoch(?)" + tail,
+                 (*filter_params, cutoff_text, now_text)),
+                (f"{head} INDEXED BY idx_qws_codex_reset_epoch{base}{filters}"
+                 " AND unixepoch(resets_at_utc) IS NULL"
+                 " AND unixepoch(captured_at_utc) >= unixepoch(?)" + tail,
+                 (*filter_params, cutoff_text)),
+            )
         if latest_per_identity and _codex_quota_latest_summary_ready(
                 read_objects):
             # #901 W1 (spec §5.1, T1): the maintained summary yields exactly
             # the rows the window query above selects, without sorting history.
             row_source = _codex_quota_latest_rows(conn, requested)
+        elif recent_branches is not None:
+            row_source = _iter_recent_branch_rows(
+                conn, recent_branches, max_rows)
         else:
             row_source = _iter_shard_rows(conn, shards)
         result: list[QuotaObservation] = []
@@ -3514,14 +4039,23 @@ def _group_digests(
     Only the units the pass LOADED appear, which is exactly right: a bounded
     pass re-derives the dirty units' digests and leaves every clean unit's
     stored value alone, and the root signature is then composed from the union.
+
+    One unit at a time (#862/#788): the observations are grouped by reference,
+    and each unit's signature tuples and ISO strings are built, digested and
+    dropped before the next unit's, so the pass never holds the whole
+    history's tuples at once (93.7 MB at 372k observations, which put the
+    verify worker at 424 MB). Each unit's digest depends only on its own tuples,
+    so the values and the mapping's first-seen order are unchanged.
     """
-    by_unit: dict[str, list[tuple[object, ...]]] = {}
+    by_unit: dict[str, list[QuotaObservation]] = {}
     for observation in observations:
         by_unit.setdefault(_observation_unit_text(observation), []).append(
-            _signature_tuple(observation))
-    return {
-        unit: _ledger.group_digest(tuples) for unit, tuples in by_unit.items()
-    }
+            observation)
+    digests: dict[str, str] = {}
+    for unit, members in by_unit.items():
+        digests[unit] = _ledger.group_digest(
+            _signature_tuple(observation) for observation in members)
+    return digests
 
 
 def _signature(
@@ -5163,8 +5697,6 @@ def _resolve_pass_scope(
         or stale_reverse_map
     ):
         return None, ledger_high
-    rows = _ledger_rows_after(cache_conn, watermark, ledger_high)
-    raw_groups = _ledger.expand_dirty_groups(rows)
     # Spec §2: "Liveness may narrow what the LOADER is asked to fetch, because
     # an inactive root's shard returns nothing anyway; it must never narrow what
     # the SWEEP is asked to reconcile." A dirty unit names a group to sweep even
@@ -5179,7 +5711,7 @@ def _resolve_pass_scope(
     # stored spellings of one window (its ordinary and its `modelPool` key)
     # are one unit, counted once against the ceiling before any spelling is
     # expanded for loading.
-    unit_tuples = {_ledger.loading_unit_from_raw(group) for group in raw_groups}
+    unit_tuples: "set[tuple]" = set()
     attribution_raw_groups: "frozenset[tuple]" = frozenset()
     if attribution_scope:
         # Union, never replace: the ledger's own dirty set is still owed.
@@ -5191,6 +5723,17 @@ def _resolve_pass_scope(
     seed_units = {_ledger.physical_group_key_text(unit) for unit in unit_tuples}
     if len(seed_units) > _MAX_INCREMENTAL_UNITS:
         return None, ledger_high
+    # #862 §1 F2.4(a): the attribution seeds are counted first and the
+    # ledger's units joined to them as the ledger streams past, so a burst is
+    # decided one unit past the ceiling — never by reading, and holding, the
+    # whole ledger (1.13 million rows, 822 MB, at full size). The units and
+    # the decision are the whole-ledger ones; the union is the same set.
+    ledger_units = _ledger_units_within(
+        cache_conn, watermark, ledger_high, seed_units, _MAX_INCREMENTAL_UNITS)
+    if ledger_units is None:
+        return None, ledger_high
+    unit_tuples |= ledger_units
+    seed_units = {_ledger.physical_group_key_text(unit) for unit in unit_tuples}
     # #1071 (Q18–Q20): the interleave closure. Another window of a unit's
     # identity captured inside the unit's span breaks its duplicate runs in
     # `build_history`, so the scope loads and sweeps every window connected to
@@ -6789,14 +7332,35 @@ def codex_entry_selection_aggregate(
     return (total_count, max_rowid, tuple(per_model))
 
 
+#: The arithmetic policy of the dashboard's Codex quota crossings (#862
+#: §4.2 item 1, §5.8): the H9 card, its cold build and the cycle-detail
+#: route all read it, so one switch moves them together and a card and its
+#: detail always publish identical money for one crossing. ``"exact"``: each
+#: marginal is its exact sum rounded once and each cumulative the exact sum of
+#: the rounded marginals before it, as at every other dashboard money node
+#: (§5.3a); the CLI keeps its own fold (``codex quota breakdown``).
+DASHBOARD_CROSSING_ARITHMETIC = "exact"
+
+
 def codex_quota_breakdown(
     identity: QuotaWindowIdentity,
     resets_at: str | dt.datetime,
     *, speed: str = "auto", cache_conn: sqlite3.Connection | None = None,
     stats_conn: sqlite3.Connection | None = None,
     account_key: str | None = None,
+    arithmetic: str = "cli",
 ) -> tuple[CodexQuotaBreakdownRow, ...]:
     """Correlate durable milestone boundaries with live-priced cache accounting.
+
+    ``arithmetic`` (#862 §4.2 item 1, §5.8) is the money policy of the
+    crossing nodes. ``"cli"`` (the default, kept by every CLI caller) is
+    today's arithmetic: each marginal is a builtin ``sum`` over the crossing's
+    per-entry costs and each cumulative a float prefix, so CLI output is
+    byte-identical. ``"exact"`` rounds each marginal's exact sum once (the
+    IEEE semantics of a former builtin-``sum`` node, §5.3) and makes each
+    cumulative the exact sum of the rounded marginals before it — the policy
+    the dashboard card and its cycle-detail route share, so both publish the
+    same money for one crossing. Token totals are integer sums under both.
 
     Each comparison is the full physical tuple ``(timestamp, path, offset)`` so
     same-timestamp records stay deterministic.  Pricing is deliberately read
@@ -6841,6 +7405,8 @@ def codex_quota_breakdown(
     The full rule, and the four stamping mechanisms it turns on, are in
     ``_codex_cache_account_predicate``.
     """
+    if arithmetic not in ("cli", "exact"):
+        raise ValueError(f"unknown arithmetic policy {arithmetic!r}")
     reset = _parse_utc(resets_at, "resets_at") if isinstance(resets_at, str) else resets_at
     if reset.tzinfo is None or reset.utcoffset() is None:
         raise ValueError("resets_at must be timezone-aware")
@@ -6899,6 +7465,7 @@ def codex_quota_breakdown(
     resolved_speed = sys.modules["cctally"]._resolve_codex_speed(speed)
     calculate_cost = sys.modules["cctally"]._calculate_codex_entry_cost
     prior_cumulative = 0.0
+    exact_cumulative = ExactSum()
     cumulative_input = 0
     cumulative_cached = 0
     cumulative_output = 0
@@ -6916,14 +7483,20 @@ def codex_quota_breakdown(
         output = sum(int(row[6]) for row in selected)
         reasoning = sum(int(row[7]) for row in selected)
         total = sum(int(row[8]) for row in selected)
-        marginal = sum(
+        costs = (
             calculate_cost(
                 str(row[3]), int(row[4]), int(row[5]), int(row[6]),
                 int(row[7]), speed=resolved_speed,
             )
             for row in selected
         )
-        cumulative = prior_cumulative + marginal
+        if arithmetic == "exact":
+            marginal = ExactSum.of(costs).value("ieee")
+            exact_cumulative = exact_cumulative.plus(marginal)
+            cumulative = exact_cumulative.value("ieee")
+        else:
+            marginal = sum(costs)
+            cumulative = prior_cumulative + marginal
         cumulative_input += input_tokens
         cumulative_cached += cached
         cumulative_output += output
@@ -6938,6 +7511,108 @@ def codex_quota_breakdown(
         ))
         prior_cumulative = cumulative
         start = end
+    return tuple(result)
+
+
+def codex_crossing_block_key(
+    identity: QuotaWindowIdentity, resets_at: dt.datetime,
+) -> str:
+    """The crossing projection's key of one canonical quota block (#862
+    §5.4 H9): the root first (the projection's entry-side seek prefix), then
+    every other field the milestone read selects on."""
+    return "\x1f".join((
+        str(identity.source_root_key), str(identity.logical_limit_key),
+        str(identity.observed_slot), str(int(identity.window_minutes)),
+        str(identity.account_key), str(identity.source),
+        _utc_iso(resets_at.astimezone(UTC)),
+    ))
+
+
+def projected_codex_quota_breakdown(
+    cut: object,
+    identity: QuotaWindowIdentity,
+    resets_at: str | dt.datetime,
+    *, speed: str = "auto", cache_conn: sqlite3.Connection,
+    stats_conn: sqlite3.Connection | None = None,
+    account_key: str | None = None,
+) -> "tuple[CodexQuotaBreakdownRow, ...] | None":
+    """``codex_quota_breakdown(..., arithmetic="exact")`` from the crossing
+    projection at ``cut`` (#862 §5.4 H9), or None when only the cold path
+    can answer.
+
+    The ladder is the product's own: the active milestones
+    (``_load_active_milestones``) and the opening tuple
+    (``_first_block_physical_tuple``, its widening account rule unchanged),
+    read exactly as the cold breakdown reads them; only the crossings'
+    accounting comes from the projection (``codex_crossings``: a stored
+    marginal when the maintained ladder matches, else the interval from
+    complete slots and edges), over ``account_key``'s partition read as
+    strictly as the cold cost read. Each marginal is its exact sum rounded
+    once and each cumulative the exact sum of the rounded marginals, the
+    ``"exact"`` policy. A ladder that was not fully stored is handed to the
+    owner (``note_crossing_ladders``), which stores it on its next tick when
+    its block is still current. ``cache_conn`` must hold the read snapshot the cut was
+    captured on. Raises ``CutMoved`` when that snapshot left the cut."""
+    import _cctally_read_model_owner as _rm_owner
+    import _cctally_read_model_query as _rmq
+    import _lib_read_models as _rm
+    reset = _parse_utc(resets_at, "resets_at") if isinstance(resets_at, str) else resets_at
+    if reset.tzinfo is None or reset.utcoffset() is None:
+        raise ValueError("resets_at must be timezone-aware")
+    reset = reset.astimezone(UTC)
+    resolved_speed = sys.modules["cctally"]._resolve_codex_speed(speed)
+    if resolved_speed not in _rm.CODEX_MONEY_LANES:
+        return None
+    milestones = _load_active_milestones(identity, reset, stats_conn=stats_conn)
+    if not milestones:
+        return ()
+    start = _first_block_physical_tuple(
+        identity, reset, cache_conn=cache_conn, account_key=account_key)
+    if start is None:
+        return ()
+    ends = []
+    crossings = []
+    for milestone in milestones:
+        captured = _parse_utc(str(milestone[1]), "captured_at_utc")
+        ends.append(captured)
+        try:
+            key = _rm.crossing_key(int(milestone[0]))
+        except ValueError:
+            return None
+        crossings.append((key, (_rmq.to_us(captured), str(milestone[2]),
+                                int(milestone[3]))))
+    block = _rm.CrossingBlock(
+        codex_crossing_block_key(identity, reset),
+        str(identity.source_root_key),
+        (_rmq.to_us(start[0]), str(start[1]), int(start[2])),
+        tuple(crossings))
+    partition = (_rm.MERGED_PARTITION if account_key is None
+                 else _rm.crossing_partition(account_key))
+    rows = _rmq.codex_crossings(cut, block, partition, conn=cache_conn)
+    if rows is None:
+        return None
+    if not all(r.stored for r in rows):
+        provider_cut = cut.of("codex")
+        _rm_owner.note_crossing_ladders(provider_cut.generation,
+                                        [(block, partition)])
+    exact_cumulative = ExactSum()
+    tokens = {lane: 0 for lane in _rmq.CROSSING_TOKEN_LANES}
+    result: list[CodexQuotaBreakdownRow] = []
+    for milestone, captured, row in zip(milestones, ends, rows):
+        marginal = row.money[resolved_speed].value("ieee")
+        exact_cumulative = exact_cumulative.plus(marginal)
+        for lane in tokens:
+            tokens[lane] += int(row.tokens.get(lane, 0))
+        result.append(CodexQuotaBreakdownRow(
+            percent=int(milestone[0]), captured_at=captured,
+            input_tokens=tokens["input"],
+            cached_input_tokens=tokens["cached_input"],
+            output_tokens=tokens["output"],
+            reasoning_output_tokens=tokens["reasoning_output"],
+            total_tokens=tokens["reported_total"],
+            cost_usd=exact_cumulative.value("ieee"),
+            marginal_cost_usd=marginal,
+        ))
     return tuple(result)
 
 
@@ -7224,6 +7899,19 @@ def _select_histories(
     return selected
 
 
+def _block_for_baseline(history: QuotaHistory, baseline: QuotaObservation):
+    """The native block of ``history`` that ``baseline`` reads, or ``None``.
+
+    The ``build_blocks`` block whose reset equals the baseline's CANONICAL
+    anchor (#416 §4.1; blocks are keyed on it, so at most one matches). Shared
+    by ``codex percent-breakdown``'s default cycle and ``codex weekly
+    --current-window``; each keeps its own eligibility policy."""
+    for block in build_blocks(history.physical_observations):
+        if block.resets_at == baseline.canonical_resets_at:
+            return block
+    return None
+
+
 def _sync_and_load(
     args, as_of: dt.datetime, *, current_fresh_only: bool = False,
     reconcile_projection: bool = True,
@@ -7243,7 +7931,10 @@ def _sync_and_load(
             cache_mod = c._load_sibling("_cctally_cache")
             sync_stats, cache = cache_mod._run_cache_operation_with_recovery(
                 cache,
-                lambda active_conn: c.sync_codex_cache(active_conn),
+                lambda active_conn: cache_mod.discovery_sync(
+                    active_conn, "codex", "accounting", role="one_shot",
+                    sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                        conn, **kw)).stats,
                 origin="codex.quota.sync",
             )
         finally:
@@ -7686,9 +8377,9 @@ def cmd_codex_percent_breakdown(args) -> int:
                             history.physical_observations, as_of,
                         ).state == "fresh"
                     )
-                    for block in build_blocks(history.physical_observations)
                     # CANONICAL on both sides (#416 §4.1) — see above.
-                    if block.resets_at == baseline.canonical_resets_at
+                    for block in (_block_for_baseline(history, baseline),)
+                    if block is not None
                 )
 
             population, matching = _narrow(histories, current_cycles)
@@ -7778,3 +8469,353 @@ def cmd_codex_percent_breakdown(args) -> int:
         tz=tz,
     ))
     return 0
+
+
+# === `cctally codex weekly --current-window` =================================
+#
+# The I/O-facing resolver (spec 2026-12-04-codex-weekly-current-window §5.4,
+# §5.5). The command module renders; everything that decides WHICH window and
+# WHICH accounting rows lives here.
+
+#: Interpreted window length of the native Codex 7-day quota window.
+CODEX_WEEKLY_WINDOW_MINUTES = 10_080
+
+CODEX_NO_CURRENT_WINDOW_MESSAGE = (
+    "No active Codex 7-day quota window. Codex records one with each request, "
+    "so use Codex once and run this again."
+)
+CODEX_AMBIGUOUS_CURRENT_WINDOW_HEADER = (
+    "cctally codex weekly: more than one Codex 7-day quota window is active. "
+    "Choose one with --account, --root-key or --limit-key:"
+)
+
+
+class CodexNoCurrentWindow(QuotaCLIError):
+    """No active native 7-day window matches (exit 2)."""
+
+    def __init__(self) -> None:
+        super().__init__(CODEX_NO_CURRENT_WINDOW_MESSAGE)
+
+
+class CodexAmbiguousCurrentWindow(QuotaCLIError):
+    """Several active native 7-day windows match (exit 2); the message is the
+    header plus one copyable selector line per candidate."""
+
+
+class CodexCurrentWindowReadError(RuntimeError):
+    """The store could not be opened, synced or read (exit 3)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class CodexCurrentWindow:
+    """The selected active window: its identity, block, winning reading and
+    the freshness of THAT reading (``_freshness_wire`` shape)."""
+
+    identity: QuotaWindowIdentity
+    block: QuotaBlock
+    baseline: QuotaObservation
+    freshness: dict
+    model_scoped: bool = False
+
+
+@dataclass(frozen=True)
+class CodexCurrentWindowReport:
+    """The window plus exactly the accounting rows its one row counts."""
+
+    window: CodexCurrentWindow
+    entries: tuple
+    as_of: dt.datetime
+
+
+def codex_exact_iso_z(value: dt.datetime) -> str:
+    """UTC ``…Z``: whole seconds when the microsecond is zero, else six
+    fractional digits, so a reading and an accounting cutoff are exact."""
+    value = value.astimezone(UTC)
+    if value.microsecond:
+        return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def codex_current_window_freshness(
+    baseline: QuotaObservation, *, as_of: dt.datetime, window_minutes: int,
+) -> dict:
+    """Freshness of the WINNING reading (never ``quota_freshness``, which may
+    see a later future capture): stale iff the exact age exceeds the native
+    bound, ``ageSeconds`` floored."""
+    age = (as_of - baseline.captured_at).total_seconds()
+    stale_after = _lib_quota.stale_after_seconds(window_minutes)
+    return {
+        "state": "stale" if age > stale_after else "fresh",
+        "source": "local-rollout",
+        "capturedAt": codex_exact_iso_z(baseline.captured_at),
+        "ageSeconds": math.floor(age),
+        "staleAfterSeconds": stale_after,
+    }
+
+
+def _codex_active_weekly_windows(as_of: dt.datetime):
+    """The activity predicate of one ``_narrow`` step: ``(history, baseline,
+    block)`` for each 7-day history whose latest reading at ``as_of`` names a
+    block that has begun and not yet reset. No backward search: an expired
+    winning reading makes its history ineligible.
+
+    ``_narrow`` evaluates the predicate over the current-root tier and again
+    over retained history, which contains the same histories; each history's
+    ``(baseline, block)`` is therefore computed once per resolution and
+    memoized on its identity, so ``build_blocks`` runs once per history."""
+    resolved: dict = {}
+
+    def baseline_and_block(history):
+        key = id(history)
+        if key not in resolved:
+            baseline = select_baseline(history.physical_observations, as_of)
+            block = (None if baseline is None
+                     else _block_for_baseline(history, baseline))
+            # Keep the history alive with its entry, so its id is never reused.
+            resolved[key] = (history, baseline, block)
+        _history, baseline, block = resolved[key]
+        return baseline, block
+
+    def active(candidates):
+        for history in candidates:
+            if history.identity.window_minutes != CODEX_WEEKLY_WINDOW_MINUTES:
+                continue
+            baseline, block = baseline_and_block(history)
+            if baseline is None or block is None:
+                continue
+            if block.nominal_start_at <= as_of < block.resets_at:
+                yield (history, baseline, block)
+    return active
+
+
+def _codex_account_key_of(identity) -> str:
+    return getattr(identity, "account_key", _lib_accounts.UNATTRIBUTED)
+
+
+def _codex_accounts_decorated() -> bool:
+    """The R8 gate for Codex (more than one REAL account)."""
+    import _cctally_account
+    import _cctally_store_access as _store_access
+    with _store_access.command_session("stats") as session:
+        return _cctally_account.provider_is_decorated(session.conn, "codex")
+
+
+def _codex_account_display_label(account_key: str) -> str:
+    import _cctally_account
+    import _cctally_store_access as _store_access
+    with _store_access.command_session("stats") as session:
+        return _cctally_account.display_account_label(session.conn, account_key)
+
+
+def _codex_ambiguous_window_text(candidates) -> str:
+    """W2: one copyable selector line per candidate, sorted by root key,
+    logical limit key and account key. ``--account`` (the full key, or
+    ``unattributed``) appears on every line when the candidates differ by
+    account; that selector is exempt from R8 because without it a line could
+    not be acted on. The label comment is decoration, so R8-gated."""
+    ordered = sorted(candidates, key=lambda candidate: (
+        candidate[0].identity.source_root_key,
+        candidate[0].identity.logical_limit_key,
+        _codex_account_key_of(candidate[0].identity),
+    ))
+    by_account = len({
+        _codex_account_key_of(candidate[0].identity) for candidate in ordered
+    }) > 1
+    decorated = _codex_accounts_decorated()
+    lines = [CODEX_AMBIGUOUS_CURRENT_WINDOW_HEADER]
+    for history, _baseline, block in ordered:
+        identity = history.identity
+        account = _codex_account_key_of(identity)
+        selector = (
+            f"  --root-key {identity.source_root_key}"
+            f" --limit-key {shlex.quote(identity.logical_limit_key)}"
+        )
+        if by_account:
+            selector += f" --account {account}"
+        comment = f"  # resets {codex_exact_iso_z(block.resets_at)}"
+        if decorated:
+            comment += f", {_codex_account_display_label(account)}"
+        lines.append(selector + comment)
+    return "\n".join(lines)
+
+
+def resolve_codex_current_window(args, histories, *, as_of: dt.datetime):
+    """Select the one active native 7-day window (spec §5.5).
+
+    Returns the ``CodexCurrentWindow``, or an ``int`` exit code when
+    ``--account`` resolution failed (its diagnostic already printed). Raises
+    ``QuotaCLIError`` for a selector zero-match, ``CodexNoCurrentWindow`` and
+    ``CodexAmbiguousCurrentWindow``."""
+    selected = _select_histories(
+        histories,
+        root_key=getattr(args, "root_key", None),
+        limit_key=getattr(args, "limit_key", None),
+    )
+    ref = getattr(args, "account", None)
+    if ref is not None:
+        loaded = getattr(histories, "retained", histories)
+        if ref == _lib_accounts.UNATTRIBUTED or any(
+                _codex_account_key_of(history.identity) == ref
+                for history in loaded):
+            # Exact-key path: a full key (as W2 prints it) or the literal
+            # sentinel selects that account directly, ahead of any label or
+            # email that happens to equal it and whether or not the registry
+            # knows the key.
+            _population, selected = _narrow(selected, lambda candidates: (
+                history for history in candidates
+                if _codex_account_key_of(history.identity) == ref
+            ))
+        else:
+            _acct_key, acct_exit, selected = _resolve_account_and_scope(
+                args, selected)
+            if acct_exit is not None:
+                return acct_exit
+    # One `_narrow` step over activity itself, so the retained-root fallback
+    # applies to it; the pool preference then works inside the tier it
+    # resolved on (an active current-root window of either pool beats every
+    # retained-root window).
+    _population, active = _narrow(selected, _codex_active_weekly_windows(as_of))
+    classified = [
+        (candidate, codex_history_is_model_scoped(candidate[0], baseline=candidate[1]))
+        for candidate in active
+    ]
+    standard = [candidate for candidate, scoped in classified if not scoped]
+    chosen = standard or [candidate for candidate, _scoped in classified]
+    if not chosen:
+        raise CodexNoCurrentWindow()
+    if len(chosen) > 1:
+        raise CodexAmbiguousCurrentWindow(_codex_ambiguous_window_text(chosen))
+    history, baseline, block = chosen[0]
+    window = CodexCurrentWindow(
+        identity=history.identity,
+        block=block,
+        baseline=baseline,
+        freshness=codex_current_window_freshness(
+            baseline, as_of=as_of, window_minutes=history.identity.window_minutes),
+        model_scoped=not standard,
+    )
+    return window
+
+
+def _codex_current_window_pool_filter(window: CodexCurrentWindow):
+    """The accounting rows the window's pool counts (spec §5.6)."""
+    if not window.model_scoped:
+        return lambda entry: codex_model_scoped_quota_pool(entry.model) is None
+    pool = (
+        codex_key_model_pool(window.identity.logical_limit_key)
+        or codex_model_scoped_quota_pool(window.baseline.identity.limit_name)
+    )
+    return lambda entry: codex_model_scoped_quota_pool(entry.model) == pool
+
+
+_CERTIFICATION_REASON_TEXT = {
+    "replay_pending": "replay pending",
+    "inventory_pending": "identity inventory pending",
+}
+
+
+def _certify_current_window_snapshot(cache_mod, pin, stats) -> None:
+    """Refuse (exit 3) unless the pinned snapshot is complete for strict
+    account-scoped spend (spec §5.4 step 3). Pending prune debt is allowed."""
+    where = None
+    if pin.snapshot is None or stats.lock_contended:
+        where = "concurrent ingest"
+    else:
+        reason = cache_mod._hook_codex_vendor_ineligibility(
+            pin.snapshot, stats, pin.scope, allow_prune_debt=True)
+        if reason is not None:
+            where = _CERTIFICATION_REASON_TEXT.get(reason, "ingest incomplete")
+        elif (stats.finalization_deferred
+              or not cache_mod.load_codex_finalization_debt(pin.snapshot).empty):
+            where = "account finalization pending"
+    if where is not None:
+        raise cache_mod.AccountAttributionUnavailable(
+            f"account attribution unavailable (cache required): {where}")
+
+
+def load_codex_current_window_report(
+    args, *, as_of: dt.datetime, speed: str,
+) -> "CodexCurrentWindowReport | int":
+    """The whole §5.4 data path: sync with a passive snapshot pin, certify
+    the pinned snapshot, load the complete quota population and select the
+    window on it, then read exactly that root, account and pool's accounting
+    in the closed interval ``[nominal start, as_of]``.
+
+    Returns the report, or an ``int`` exit code when ``--account``
+    resolution failed (its diagnostic already printed). Raises ``AccountAttributionUnavailable``
+    (certification), ``QuotaCLIError`` subclasses (selection) or
+    ``CodexCurrentWindowReadError`` (store open, sync or read failure)."""
+    c = _cctally()
+    cache_mod = c._load_sibling("_cctally_cache")
+    analytics = c._load_sibling("_cctally_source_analytics")
+    pin = cache_mod._CodexSnapshotPin()
+    try:
+        try:
+            conn = c.open_cache_db()
+        except (sqlite3.Error, OSError) as exc:
+            raise CodexCurrentWindowReadError(
+                _cctally_core.store_refusal_text(exc)) from exc
+
+        def op(active_conn):
+            # A failed attempt must not hold the snapshot while the recovery
+            # wrapper waits for the family's handles to drain; a re-run pins
+            # afresh, so only a successful attempt's pin survives. The sync
+            # goes through the discovery adapter in plain `codex weekly`'s
+            # role (get_codex_entries); the pin rides its forwarded kwargs.
+            try:
+                return cache_mod.discovery_sync(
+                    active_conn, "codex", "accounting", role="one_shot",
+                    sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                        conn, **kw),
+                    snapshot_pin=pin).stats
+            except BaseException:
+                pin.discard()
+                raise
+
+        try:
+            stats, conn = cache_mod._run_cache_operation_with_recovery(
+                conn, op, origin="codex.weekly.current_window")
+        except (sqlite3.Error, OSError) as exc:
+            raise CodexCurrentWindowReadError(
+                _cctally_core.store_refusal_text(exc)) from exc
+        finally:
+            conn.close()
+        # The same one-shot notices plain `codex weekly` prints after its
+        # sync (get_codex_entries): unreadable compressed rollouts, and
+        # maintenance continuing in the background. Notices only.
+        cache_mod._warn_compressed_unreadable_once(stats)
+        if stats.drain_requested:
+            cache_mod._note_maintenance_deferred_once()
+        try:
+            _certify_current_window_snapshot(cache_mod, pin, stats)
+            observations = load_codex_quota_observations(cache_conn=pin.snapshot)
+        except (sqlite3.Error, OSError) as exc:
+            raise CodexCurrentWindowReadError(str(exc)) from exc
+        histories = _current_root_population(
+            build_history(observations), sync_stats=stats)
+        window = resolve_codex_current_window(args, histories, as_of=as_of)
+        if isinstance(window, int):
+            return window
+        start = window.block.nominal_start_at
+        try:
+            rows = analytics.load_cached_rooted_codex_accounting_entries(
+                start - dt.timedelta(seconds=1), as_of + dt.timedelta(seconds=1),
+                speed=speed, cache_conn=pin.snapshot,
+                source_root_keys={window.identity.source_root_key},
+                account_key=_codex_account_key_of(window.identity),
+            )
+        except (sqlite3.Error, OSError, analytics.QualifiedMetadataUnavailable) as exc:
+            raise CodexCurrentWindowReadError(str(exc)) from exc
+        in_pool = _codex_current_window_pool_filter(window)
+        entries = tuple(
+            entry for entry in rows
+            if start <= entry.timestamp <= as_of and in_pool(entry)
+        )
+        return CodexCurrentWindowReport(
+            window=window, entries=entries, as_of=as_of)
+    finally:
+        pin.discard()

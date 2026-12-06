@@ -28,6 +28,7 @@ from typing import Any
 # parse_iso_datetime: bare import matches the established _lib_* convention
 # (_lib_aggregators.py:86, _lib_diff_kernel.py:123 do the same).
 from _cctally_core import parse_iso_datetime
+import _lib_exact_sum
 
 
 # format_display_dt: loaded via the file-path _load_lib helper, NOT a bare
@@ -283,8 +284,12 @@ def stable_sum(values):
     byte-identical across all CPython versions, unlike the built-in sum(),
     which switched to Neumaier compensated summation for floats in 3.12. Use at
     every float sum() whose result reaches byte-compared output.
+
+    Inside a dashboard/TUI build (``_lib_exact_sum.exact_money``) the node is
+    the exact sum rounded once: ``fsum``'s value and exceptions, except an
+    order-dependent intermediate overflow (#862 spec §4.2 item 6).
     """
-    return math.fsum(values)
+    return _lib_exact_sum.node_fsum(values)
 
 
 def _fmt_num(n: int) -> str:

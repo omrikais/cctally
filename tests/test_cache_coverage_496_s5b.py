@@ -1139,6 +1139,24 @@ _COMPUTED_TABLE_SITES = frozenset({
     "_cctally_journal._remove_opened_block",
     "_cctally_journal._replace_block_children",
     "_cctally_journal.run_cutover",
+    # #862 incremental read models: versioned projection writes and their
+    # collection. `Table.put` names one of the module-level `Table` specs
+    # (`accounting_contrib`, `accounting_rollup`, the `*_entry_order`,
+    # `*_session_proj`, path-state, membership, metadata, alias and
+    # crossing tables); `_collect_table` and `collect_step` iterate
+    # `ACCOUNTING_VERSIONED_TABLES`. All are read-model tables of cache
+    # migration 054, never a covered cache family.
+    # #1175's one-statement page installation: `_trigger_statements`
+    # generates the reserved TEMP trigger's DELETE, UPDATE and INSERT, whose
+    # target is a table of the registered applier's `page_tables` (the real
+    # applier's is `ACCOUNTING_VERSIONED_TABLES`); `_stage_plan` clears and
+    # fills only reserved `temp."_cctally_rmi_s_<table>_<digest>"` staging
+    # tables. Neither can name a covered cache family.
+    "_cctally_read_model_apply.Table.put",
+    "_cctally_read_model_apply._collect_table",
+    "_cctally_read_model_owner._stage_plan",
+    "_cctally_read_model_owner._trigger_statements",
+    "_cctally_read_model_owner.collect_step",
     # #1094 part 1: FTS5 special-command inserts ('rebuild', 'delete-all',
     # 'integrity-check') into a conversation search index. Every caller names
     # a fixed index (`conversation_fts`, `conversation_title_fts`,

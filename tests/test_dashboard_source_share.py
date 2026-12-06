@@ -23,6 +23,15 @@ from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
 
 
+def _installed_digest_version() -> int:
+    """The installed `_SHARE_DATA_DIGEST_VERSION` (#862 §4.2 item 3): every
+    landing part that redefines the digest bumps it, so a recipe stamped
+    "current" reads it rather than pinning a number."""
+    import importlib
+    return importlib.import_module(
+        "_cctally_dashboard_share")._SHARE_DATA_DIGEST_VERSION
+
+
 UTC = dt.timezone.utc
 
 
@@ -214,7 +223,7 @@ def _sessions_recipe(source):
                 "show_chart": True, "show_table": True,
             },
             "data_digest_at_add": "sha256:outdated",
-            "data_digest_version_at_add": 2,
+            "data_digest_version_at_add": _installed_digest_version(),
             "kernel_version": 1,
         },
     }
@@ -232,7 +241,7 @@ def _current_week_recipe(source, digest):
                 "show_chart": True, "show_table": True,
             },
             "data_digest_at_add": digest,
-            "data_digest_version_at_add": 2,
+            "data_digest_version_at_add": _installed_digest_version(),
             "kernel_version": 1,
         },
     }
@@ -1426,9 +1435,14 @@ _M5_SHARE_MODULES = (
 )
 
 # `(module, literal)` pairs that render something OTHER than a share
-# artifact and may keep a yearless date. Empty today; an entry here is an
-# explicit decision, which is the point of the tripwire.
-_M5_ALLOWED_YEARLESS_FORMATS: set = set()
+# artifact and may keep a yearless date. An entry here is an explicit
+# decision, which is the point of the tripwire.
+_M5_ALLOWED_YEARLESS_FORMATS: set = {
+    # The terminal window line of `codex weekly --current-window` (spec
+    # U3: `Window: Dec 03 09:26 → Dec 10 09:26 · 41% used`). Its share
+    # artifact states full dates through `%b %d, %Y %H:%M` (spec W3).
+    ("bin/_cctally_codex.py", "%b %d %H:%M"),
+}
 
 
 def test_no_share_builder_module_formats_a_yearless_date():
@@ -1454,6 +1468,8 @@ def test_no_share_builder_module_formats_a_yearless_date():
                     and isinstance(node.value, str)
                     and id(node) not in docstrings
                     and ("%b %d" in node.value or "%b %-d" in node.value)
+                    # A literal that also formats `%Y` states its year.
+                    and "%Y" not in node.value
                     and (rel, node.value) not in _M5_ALLOWED_YEARLESS_FORMATS):
                 offenders.append((rel, node.lineno, node.value))
     assert not offenders, offenders
@@ -1627,7 +1643,7 @@ def _s3_recipe(*, panel, template_id, source, digest, options=None):
                 **(options or {}),
             },
             "data_digest_at_add": digest,
-            "data_digest_version_at_add": 2,
+            "data_digest_version_at_add": _installed_digest_version(),
             "kernel_version": 1,
         },
     }
@@ -2170,16 +2186,21 @@ def test_s3_a_section_stored_under_an_older_digest_version_is_not_drifted(
             assert status == 200, composed
             return composed["snapshot"]["section_results"][0]
 
-        for version in (None, 1):
+        # 2 is the version a basket item saved before #862's exact-sum
+        # upgrade carries (§4.2 item 3): its digest hashed the old float
+        # spellings, so it must read as not comparable, never as drifted.
+        for version in (None, 1, 2):
             result = compose_with(version)
             assert result["digest_comparable"] is False
             assert result["drift_detected"] is False
             assert result["data_digest_now"] != stale
 
-        current = compose_with(2)
+        installed = _installed_digest_version()
+        assert installed > 2, "the exact-sum digest change bumps the version"
+        current = compose_with(installed)
         assert current["digest_comparable"] is True
         assert current["drift_detected"] is True
-        assert current["data_digest_version"] == 2
+        assert current["data_digest_version"] == installed
     finally:
         stop(server, thread)
 
@@ -2225,7 +2246,8 @@ def test_s3_a_failing_digest_projection_still_answers_with_an_empty_digest(
         assert status == 200, result
         assert result["body"]
         assert result["snapshot"]["data_digest"] == ""
-        assert result["snapshot"]["data_digest_version"] == 2
+        assert result["snapshot"]["data_digest_version"] == (
+                _installed_digest_version())
     finally:
         stop(server, thread)
 
@@ -2240,6 +2262,74 @@ def test_s3_render_stamps_the_digest_version(monkeypatch, tmp_path):
         for source_marker in (None, "claude", "codex", "all"):
             status, result = _render(server, source_marker=source_marker)
             assert status == 200, result
-            assert result["snapshot"]["data_digest_version"] == 2
+            assert result["snapshot"]["data_digest_version"] == (
+                _installed_digest_version())
     finally:
+        stop(server, thread)
+
+
+def test_a_codex_period_share_folds_off_the_marked_owner_thread(
+        monkeypatch, tmp_path):
+    """#862 FIX5 item 8 (probe P, through the real route). In production
+    the dashboard marks its sync thread as the snapshot-cache owner
+    (`_lib_snapshot_cache.mark_owner_thread`), and a share request runs on
+    an HTTP request thread. A Codex share over a period other than the
+    current one rebuilds the Codex read model on that thread; its fold
+    checkpointed the owner's accounting carrier, whose owner assertion
+    raised off the owner thread, so the share failed. Detects: a Codex
+    period share that raises (or answers an error) because it mutates
+    owner state from a request thread, or whose bytes differ from the
+    isolated fold's, or that changes the owner's accounting carrier."""
+    import _lib_snapshot_cache as sc
+    ns = load_script()
+    server, thread = _boot(ns, tmp_path, monkeypatch)
+    request = dict(source_marker="codex", panel="daily",
+                   template_id="daily-recap",
+                   options={"period": {"kind": "previous"}})
+    # The isolated fold: the same share with no owner thread marked.
+    monkeypatch.setattr(sc, "_OWNER_THREAD_IDENT", None)
+    isolated_status, isolated = _render(server, **request)
+    assert isolated_status == 200, (isolated_status, isolated)
+    # A LIVE owner thread: a finished thread's ident can be reused by the
+    # request thread, which would then pass the owner assertion.
+    marked, done = threading.Event(), threading.Event()
+
+    def owner_main():
+        sc.mark_owner_thread()
+        marked.set()
+        done.wait(PRESENCE_BACKSTOP_SECONDS)
+
+    owner = threading.Thread(target=owner_main, daemon=True)
+    owner.start()
+    assert marked.wait(PRESENCE_BACKSTOP_SECONDS)
+    assert sc._OWNER_THREAD_IDENT not in (None, threading.get_ident())
+    import importlib
+    sources = importlib.import_module("_cctally_dashboard_sources")
+    reached: list = []
+    for name in ("capture_codex_source_state",
+                 "build_codex_source_state_from_capture"):
+        real = getattr(sources, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            reached.append(_name)
+            return _real(*a, **k)
+
+        monkeypatch.setattr(sources, name, spy)
+    carrier = dict(sc._CODEX_ACCOUNTING_CACHE_STATE)
+    try:
+        status, result = _render(server, **request)
+        assert status == 200, ("the Codex period share failed off the "
+                               "owner thread", status, result)
+        assert result.get("body"), result
+        assert result == isolated, (
+            "the share's bytes differ from the isolated fold's")
+        state = sc._CODEX_ACCOUNTING_CACHE_STATE
+        assert state.keys() == carrier.keys() and all(
+            state[key] is carrier[key] for key in carrier), (
+            "the share changed the owner's accounting carrier")
+        assert "capture_codex_source_state" in reached, (
+            "non-vacuity: the route reached the Codex fold", reached)
+    finally:
+        done.set()
+        owner.join(PRESENCE_BACKSTOP_SECONDS)
         stop(server, thread)

@@ -1159,11 +1159,15 @@ def test_codex_cycle_detail_unions_member_milestones(ns, monkeypatch):
     r0, r1 = base, base + dt.timedelta(seconds=3)
 
     def fake_breakdown(ident, reset, *, speed, cache_conn, stats_conn,
-                       account_key=None):
+                       account_key=None, arithmetic="cli"):
         # #416: the merged route must keep reaching the breakdown unscoped —
         # asserting it here makes this double a byte-stability guard too, not
         # merely a signature mirror.
         assert account_key is None
+        # #862 §5.8: the cycle-detail route publishes the card's arithmetic
+        # policy, so the card and its detail agree on every crossing.
+        assert arithmetic == sys.modules[
+            "_cctally_quota"].DASHBOARD_CROSSING_ARITHMETIC
 
         def mk(pct, cap):
             return types.SimpleNamespace(
@@ -1380,6 +1384,242 @@ def test_week_index_built_on_non_idle_only(ns, monkeypatch):
     ns["_tui_build_snapshot"](**kw)  # non-idle: builds the index once
     ns["_tui_build_snapshot"](**kw)  # idle short-circuit: no new query
     assert calls["n"] == 1
+
+
+def _cache_only_change(ns, n):
+    """A Claude session entry: moves the dispatch signature (a non-idle
+    build) and no stats input of the week index."""
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model, msg_id, req_id, input_tokens,"
+            " output_tokens, cache_read_tokens, cache_create_tokens)"
+            " VALUES ('/p/a.jsonl', ?, '2026-05-17T08:00:00Z',"
+            " 'claude-sonnet-4-5', ?, ?, 10, 5, 0, 0)",
+            (n, f"m-{n}", f"r-{n}"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _index_mutations():
+    def milestone(ns, conn, mp):
+        _seed_percent_milestone(
+            conn, week_start_date="2026-05-15", week_end_date="2026-05-22",
+            percent_threshold=4, captured_at_utc="2026-05-17T11:00:00+00:00",
+            cumulative_cost_usd=4.0)
+
+    def usage(ns, conn, mp):
+        _seed_usage(conn, captured_at_utc="2026-05-23T09:00:00Z",
+                    week_start_date="2026-05-22", week_start_at=WK_A_END,
+                    week_end_at="2026-05-29T00:00:00+00:00",
+                    weekly_percent=3.0)
+
+    def reset(ns, conn, mp):
+        _seed_reset_event(
+            conn, old_week_end_at="2026-05-17T12:00:00+00:00",
+            new_week_end_at=WK_A_END, effective="2026-05-17T12:00:00+00:00",
+            observed_pre_credit_pct=20.0)
+
+    def block(ns, conn, mp):
+        _seed_block(conn, window_key=5160,
+                    block_start_at="2026-05-16T10:00:00+00:00",
+                    five_hour_resets_at="2026-05-16T15:00:00+00:00")
+
+    def update(ns, conn, mp):
+        conn.execute("UPDATE percent_milestones SET cumulative_cost_usd = 9.5"
+                     " WHERE week_start_date = '2026-05-15'"
+                     " AND percent_threshold = 3")
+
+    def display_zone(ns, conn, mp):
+        from zoneinfo import ZoneInfo
+        import _cctally_milestone_history as mh
+        mp.setattr(mh, "_resolve_display_tz",
+                   lambda: ZoneInfo("America/Los_Angeles"))
+
+    return {"milestone": milestone, "usage": usage, "reset": reset,
+            "block": block, "update": update, "display_zone": display_zone}
+
+
+@pytest.mark.parametrize("mutation", sorted(_index_mutations()))
+def test_week_index_memo_follows_every_stats_input(ns, monkeypatch,
+                                                   mutation):
+    """#862 §6 H2: a non-idle build whose change touched no stats input
+    reuses the week index (no builder call) byte for byte; a change to any
+    input it reads (a milestone, a usage row, a reset event, a five-hour
+    block, a tracked in-place update, the display zone) rebuilds it, equal to
+    a cold build. Detects: the full-size activity tick rebuilding the index
+    (~350 stats statements) on every Claude append, or a memo served across a
+    stats change its key missed."""
+    import _cctally_milestone_history as mh
+    mh.reset_week_index_memo()
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    calls = {"n": 0}
+    real = ns["build_claude_week_index"]
+
+    def counting(c, **kw):
+        calls["n"] += 1
+        return real(c, **kw)
+
+    monkeypatch.setitem(ns, "build_claude_week_index", counting)
+    kw = dict(now_utc=dt.datetime(2026, 5, 18, 12, 0, tzinfo=_UTC),
+              skip_sync=True, precompute_envelope=True,
+              runtime_bind="127.0.0.1")
+    before = ns["_tui_build_snapshot"](**kw).week_index
+    assert before and calls["n"] == 1, "non-vacuity: an index was built"
+    _cache_only_change(ns, 1)
+    again = ns["_tui_build_snapshot"](**kw).week_index
+    assert calls["n"] == 1, "a cache-only change rebuilt the week index"
+    assert again == before
+    conn = ns["open_db"]()
+    try:
+        _index_mutations()[mutation](ns, conn, monkeypatch)
+        conn.commit()
+    finally:
+        conn.close()
+    _cache_only_change(ns, 2)
+    after = ns["_tui_build_snapshot"](**kw).week_index
+    assert calls["n"] == 2, "a stats change was served the old index"
+    conn = ns["open_db"]()
+    try:
+        assert after == real(conn)
+    finally:
+        conn.close()
+    assert after != before, "non-vacuity: the change moved the index"
+
+
+def _bounds_mutations():
+    def credit_floor(conn):
+        conn.execute(
+            "INSERT INTO weekly_credit_floors (week_start_date,"
+            " effective_at_utc, observed_pre_credit_pct, applied_at_utc)"
+            " VALUES ('2026-05-15', '2026-05-16T12:00:00Z', 15.0,"
+            " '2026-05-16T12:00:00Z')")
+
+    def reset_event(conn):
+        _seed_reset_event(
+            conn, old_week_end_at="2026-05-17T12:00:00+00:00",
+            new_week_end_at=WK_A_END, effective="2026-05-17T12:00:00+00:00",
+            observed_pre_credit_pct=20.0)
+
+    def reset_moved(conn):
+        conn.execute("UPDATE week_reset_events SET effective_reset_at_utc ="
+                     " '2026-05-05T12:00:00+00:00'")
+
+    return {"credit_floor": credit_floor, "reset_event": reset_event,
+            "reset_moved": reset_moved}
+
+
+@pytest.mark.parametrize("mutation", sorted(_bounds_mutations()))
+def test_projects_segment_bounds_memo_follows_its_stats_inputs(
+        ns, monkeypatch, mutation):
+    """#862: the Projects panel's per-cycle capture bounds (one floor query
+    per segment) are reused across a non-idle build whose change touched no
+    stats input, and recomputed, equal to an unmemoized read, after a manual
+    credit floor, a reset event or an in-place reset rewrite. Detects: the
+    full-size activity tick re-reading every segment's floor (~145 ms), or
+    bounds served across a credit their key missed."""
+    import _cctally_core as core
+    core.reset_segment_bounds_memo()
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    floors = {"n": 0}
+    seen = []
+    real_floor = core._reset_aware_floor
+    real_bounds = core.segment_capture_bounds
+
+    def counting_floor(*a, **kw):
+        floors["n"] += 1
+        return real_floor(*a, **kw)
+
+    def checked_bounds(conn, subweeks, *, account_key, memo_legs=None):
+        got = real_bounds(conn, subweeks, account_key=account_key,
+                          memo_legs=memo_legs)
+        before = floors["n"]
+        cold = real_bounds(conn, subweeks, account_key=account_key)
+        floors["n"] = before
+        seen.append((memo_legs is not None, got, got == cold))
+        return got
+
+    monkeypatch.setattr(core, "_reset_aware_floor", counting_floor)
+    monkeypatch.setattr(core, "segment_capture_bounds", checked_bounds)
+    kw = dict(now_utc=dt.datetime(2026, 5, 18, 12, 0, tzinfo=_UTC),
+              skip_sync=True, precompute_envelope=True,
+              runtime_bind="127.0.0.1")
+    ns["_tui_build_snapshot"](**kw)
+    assert seen and all(memo and same for memo, _g, same in seen), seen
+    first = floors["n"]
+    assert first > 0, "non-vacuity: segments were floored"
+    _cache_only_change(ns, 1)
+    ns["_tui_build_snapshot"](**kw)
+    assert floors["n"] == first, "a cache-only change re-read the floors"
+    before = seen[-1][1]
+    conn = ns["open_db"]()
+    try:
+        _bounds_mutations()[mutation](conn)
+        conn.commit()
+    finally:
+        conn.close()
+    _cache_only_change(ns, 2)
+    ns["_tui_build_snapshot"](**kw)
+    assert floors["n"] > first, "a stats change was served the old bounds"
+    assert all(same for _m, _g, same in seen), "memoized != cold"
+    assert seen[-1][1] != before, "non-vacuity: the change moved the bounds"
+
+
+def test_scoped_week_index_memo_holds_only_within_its_eligibility(ns):
+    """A scoped index is reused while its as-of admits the same reset
+    events, and rebuilt once a reset becomes effective. Detects: a memo keyed
+    without the next eligibility instant (a credit that takes effect later
+    in the week never cutting the published index)."""
+    import _cctally_milestone_history as mh
+    import _cctally_forecast as fc
+    mh.reset_week_index_memo()
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+        calls = {"n": 0}
+
+        def build(c, **kw):
+            calls["n"] += 1
+            return mh.build_claude_week_index(c, **kw)
+
+        def scope(as_of):
+            return fc.ClaudeCycleScope(
+                account_key="unattributed", as_of_utc=as_of,
+                week_start_date="2026-05-01", week_start_at=WK_C_START,
+                week_end_at="2026-05-08T00:00:00Z",
+                effective_start_at="2026-05-01T00:00:00Z", reset_event_id=0)
+
+        def read(as_of):
+            got = mh.memoized_claude_week_index(
+                build, conn, legs=("fixed",), store="s",
+                account_key="unattributed", cycle_scope=scope(as_of))
+            cold = mh.build_claude_week_index(
+                conn, account_key="unattributed", cycle_scope=scope(as_of))
+            assert got == cold
+            return got
+
+        first = read("2026-05-04T00:00:00Z")
+        assert calls["n"] == 1
+        assert read("2026-05-04T06:00:00Z") == first
+        assert calls["n"] == 1, "same admitted resets: reused"
+        later = read("2026-05-05T00:00:00Z")
+        assert calls["n"] == 2, "a reset became effective: rebuilt"
+        assert later != first, "non-vacuity: the reset cut the index"
+    finally:
+        conn.close()
 
 
 # ── Task 4: GET /api/milestones/<source>/week/<key> route ──────────────

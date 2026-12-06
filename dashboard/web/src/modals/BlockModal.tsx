@@ -128,7 +128,7 @@ export function BlockModal() {
       headerExtras={
         <ShareIcon
           panel="blocks"
-          panelLabel="5-hour block"
+          placement="modal"
           triggerId="block-modal"
           onClick={() => dispatch(openShareModal('blocks', 'block-modal'))}
         />

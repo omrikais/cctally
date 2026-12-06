@@ -95,10 +95,20 @@ class TickRecord:
     published_at: str
     period_ns: "int | None"
     cache_pin_ns: int
+    cut_handle_ns: int
+    cut_handle_wal_peak_bytes: "int | None"
+    cut_handle_catchup_bytes: "int | None"
     cpu_ns: int
     process_write_bytes: "int | None"
     write_status: str
     write_overlap: bool
+    #: #862 §1 F1.4: the thread CPU the dashboard's read-model catch-up steps
+    #: spent since the previous record, so inside this record's backward
+    #: ``period_ns``. Kept apart from ``cpu_ns`` (the tick's own thread CPU,
+    #: which dashboard-perf reads as the build's cost); the main-duty
+    #: numerator is ``cpu_ns + catch_up_cpu_ns``. Charged by
+    #: ``charge_catch_up_cpu`` and taken by exactly one record.
+    catch_up_cpu_ns: int = 0
 
     def as_wire(self) -> dict:
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
@@ -281,6 +291,9 @@ class StatsSnapshot:
     standalone: "TickRecord | None"
     conversation_records: "tuple[ConversationSyncRecord, ...]" = ()
     maintenance_records: "tuple[MaintenancePhaseRecord, ...]" = ()
+    #: #862 §1 F1.4: catch-up thread CPU charged since the last ring record;
+    #: the next ring record takes it as ``catch_up_cpu_ns`` and zeroes it.
+    pending_catch_up_cpu_ns: int = 0
 
 
 def _frozen_counts(kinds, source=None) -> "types.MappingProxyType[str, int]":
@@ -385,7 +398,8 @@ class TickContext:
                  "_started_cpu_ns", "_spans", "_finished",
                  "_ingest_ns", "_builder_ns", "_ingest_ran", "_dispatch",
                  "_codex_regime", "_publication", "_cold", "_cache_pin_ns",
-                 "_write")
+                 "_cut_handle_ns", "_cut_handle_wal_peak",
+                 "_cut_handle_catchup", "_write")
 
     def __init__(self, *, monotonic_ns, thread_time_ns, standalone: bool):
         self._now = monotonic_ns
@@ -407,6 +421,9 @@ class TickContext:
         self._publication = "final"
         self._cold = False
         self._cache_pin_ns = 0
+        self._cut_handle_ns = 0
+        self._cut_handle_wal_peak: "int | None" = None
+        self._cut_handle_catchup: "int | None" = None
         self._write = _lib_write_io.begin_interval("tick")
 
     # ── measurement ──────────────────────────────────────────────────────
@@ -468,6 +485,42 @@ class TickContext:
         except (TypeError, ValueError):
             return
         self._cache_pin_ns += max(0, value)
+
+    def mark_cut_handle(self, ns: int, *, wal_peak_bytes=None,
+                        catchup_bytes=None) -> None:
+        """Attribute a build's read-model cut handle to this tick (#862 §5.5
+        amendment 5a): the one held cache.db snapshot a build reads its cut,
+        projection and stamp inputs in, from its open after the owner phase
+        to its release before installation; with the peak WAL size seen
+        across the hold and the checkpoint catch-up since the previous
+        handle (how far the WAL shrank between that handle's release and
+        this one's open).
+
+        The hold accumulates and clamps exactly as `mark_cache_pin` does,
+        for the same reasons (several builds in one refresh; a diagnostic
+        never raises); the WAL peak is the largest seen in the tick and the
+        catch-up a sum. The source bundle's cache pin lies inside this hold
+        when both are recorded, so the two are not added together."""
+        try:
+            value = int(ns)
+        except (TypeError, ValueError):
+            return
+        self._cut_handle_ns += max(0, value)
+        try:
+            peak = None if wal_peak_bytes is None else int(wal_peak_bytes)
+        except (TypeError, ValueError):
+            peak = None
+        if peak is not None and peak >= 0 and (
+                self._cut_handle_wal_peak is None
+                or peak > self._cut_handle_wal_peak):
+            self._cut_handle_wal_peak = peak
+        try:
+            catchup = None if catchup_bytes is None else int(catchup_bytes)
+        except (TypeError, ValueError):
+            catchup = None
+        if catchup is not None and catchup >= 0:
+            self._cut_handle_catchup = (self._cut_handle_catchup or 0) \
+                + catchup
 
     def _add(self, kind: str, ns: int) -> None:
         if kind == _INGEST:
@@ -576,10 +629,17 @@ class TickContext:
                 published_at=published_at,
                 period_ns=period,
                 cache_pin_ns=self._cache_pin_ns,
+                cut_handle_ns=self._cut_handle_ns,
+                cut_handle_wal_peak_bytes=self._cut_handle_wal_peak,
+                cut_handle_catchup_bytes=self._cut_handle_catchup,
                 cpu_ns=max(0, ended_cpu_ns - self._started_cpu_ns),
                 process_write_bytes=written.process_write_bytes,
                 write_status=written.status,
                 write_overlap=written.overlap,
+                # #862 F1.4: a standalone build is outside the ring's
+                # periods, so it leaves the pending charge for the next one.
+                catch_up_cpu_ns=(0 if self._standalone
+                                 else prior.pending_catch_up_cpu_ns),
             )
             if self._standalone:
                 _STATE = dataclasses.replace(prior, standalone=record)
@@ -603,6 +663,8 @@ class TickContext:
                 # comment above describes, on the run that added it: 128 ticks
                 # wiped it 128 times and the suite reported one record.
                 maintenance_records=prior.maintenance_records,
+                # #862 F1.4: taken by this record, exactly once.
+                pending_catch_up_cpu_ns=0,
             )
         # A completed main publication: the per-publication denominator,
         # warm admission and the hysteresis step (outside this module's lock).
@@ -621,6 +683,41 @@ def _safe_write(process_write_bytes, write_status) -> "tuple[int | None, str]":
     if value < 0:
         return None, "not_sampled"
     return value, "ok"
+
+
+def charge_catch_up_cpu(cpu_ns: int) -> None:
+    """Charge one read-model catch-up step's thread CPU to main duty (#862
+    §1 F1.4).
+
+    The step runs on the refresh thread between ticks, after one record's
+    publication and before the next, so its CPU falls inside the NEXT
+    record's backward ``period_ns``; that record takes the pending sum as
+    ``catch_up_cpu_ns`` when it finishes. A tick record closes only after the
+    final publication, so before this charge the step's CPU was in no
+    record and invisible to the combined-duty gate."""
+    value = max(0, int(cpu_ns))
+    if not value:
+        return
+    global _STATE
+    with _LOCK:
+        prior = _STATE
+        _STATE = dataclasses.replace(
+            prior,
+            pending_catch_up_cpu_ns=prior.pending_catch_up_cpu_ns + value,
+        )
+
+
+def conversation_duty() -> float:
+    """The conversation loop's recent CPU duty, as a fraction of one core
+    (#862 §1 F1.4): ``sum(cpu_ns) / sum(period_ns)`` over the retained passes
+    whose forward period has closed, or 0.0 before any has. The dashboard
+    loop subtracts it from the combined-duty allowance before it funds a
+    catch-up step."""
+    rows = [(r.cpu_ns, r.period_ns) for r in _STATE.conversation_records
+            if r.period_ns is not None and r.period_ns > 0]
+    if not rows:
+        return 0.0
+    return sum(cpu for cpu, _ in rows) / sum(period for _, period in rows)
 
 
 def record_conversation_pass(

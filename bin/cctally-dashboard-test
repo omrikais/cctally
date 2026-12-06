@@ -59,7 +59,9 @@ BIN="$REPO_ROOT/bin/cctally"
 # builder shipped no production-shaped in-place credit, so the assembled
 # wire and render contract of a credited week had no byte-compared
 # coverage. `reset-week` stays the BOUNDARY-SHIFT control beside them.
-fixture_scenarios=(ok warn over reset-week credited-week credited-week-same-day no-data utc-tz tz-override projected-alerts command-secret codex-cache-active codex-cache-idle all-combined all-combined-decorated all-combined-account-unresolved all-budget-account-focus codex-account-fallback non-monday-anchor block-week-straddle alerts-weekly alerts-five-hour alerts-project-budget)
+# `all-decorated-live` / `codex-partial-metadata` (#862): the populated states
+# the field matrix listed as code-only (`field-matrix.md`).
+fixture_scenarios=(ok warn over reset-week credited-week credited-week-same-day no-data utc-tz tz-override projected-alerts command-secret codex-cache-active codex-cache-idle all-combined all-combined-decorated all-combined-account-unresolved all-budget-account-focus all-decorated-both codex-account-fallback non-monday-anchor block-week-straddle alerts-weekly alerts-five-hour alerts-project-budget all-decorated-live codex-partial-metadata)
 
 # Test regime reset, session 2 (spec 4.3). A normal run excludes the cases
 # tests/quarantine.json lists for this harness (`harness:dashboard::<case>`),
@@ -479,6 +481,7 @@ EXPECTED = {
     "projected-alerts": 50.0,
     "cache-report-qa": 50.0,
     "all-budget-account-focus": 180.0,
+    "codex-partial-metadata": 60.0,
 }
 scenario = os.environ["CCTALLY_SCENARIO"]
 d = json.load(sys.stdin)

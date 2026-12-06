@@ -1,0 +1,254 @@
+{
+  "expectedPopulation": "expected-population.json",
+  "scenarios": {
+    "app": {
+      "artifacts": {
+        "app-db": "inputs/app/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000001.db",
+        "app-jsonl": "inputs/app/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "DB usage with an absent cache-write field, a JSONL mirror, and synthetic viewer text and tool steps.",
+      "evidence": "retained_shape",
+      "home": "inputs/app/home",
+      "sources": [
+        "docs/antigravity-parity.md",
+        "https://github.com/ccusage/ccusage/blob/b1ccd4343e528a031da1f270e15f21bb788c6e04/rust/adapters/antigravity/src/parser/proto.rs"
+      ]
+    },
+    "backup": {
+      "artifacts": {
+        "app-db": "inputs/backup/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000009.db",
+        "app-jsonl": "inputs/backup/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000009/.system_generated/logs/transcript.jsonl",
+        "backup-db": "inputs/backup/home/.gemini/antigravity-backup/conversations/00000000-0000-4000-8000-000000000009.db",
+        "backup-jsonl": "inputs/backup/home/.gemini/antigravity-backup/brain/00000000-0000-4000-8000-000000000009/.system_generated/logs/transcript.jsonl",
+        "backup-only-db": "inputs/backup/home/.gemini/antigravity-backup/conversations/00000000-0000-4000-8000-00000000000a.db",
+        "backup-only-jsonl": "inputs/backup/home/.gemini/antigravity-backup/brain/00000000-0000-4000-8000-00000000000a/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "A backup byte copy with matching strong evidence and a backup-only conversation.",
+      "evidence": "synthetic_only",
+      "home": "inputs/backup/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "cli": {
+      "artifacts": {
+        "cli-db": "inputs/cli/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000002.db",
+        "cli-jsonl": "inputs/cli/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000002/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "CLI 1.5.18 root with the observed generation, step and JSONL projections; all values are synthetic.",
+      "evidence": "retained_shape",
+      "home": "inputs/cli/home",
+      "sources": [
+        "docs/antigravity-parity.md",
+        "https://github.com/ccusage/ccusage/blob/b1ccd4343e528a031da1f270e15f21bb788c6e04/rust/adapters/antigravity/src/parser/proto.rs"
+      ]
+    },
+    "hooks": {
+      "artifacts": {
+        "PostInvocation": "payloads/hooks/PostInvocation.json",
+        "PostToolUse": "payloads/hooks/PostToolUse.json",
+        "PreInvocation": "payloads/hooks/PreInvocation.json",
+        "PreToolUse": "payloads/hooks/PreToolUse.json",
+        "SessionStart": "payloads/hooks/SessionStart.json",
+        "Stop": "payloads/hooks/Stop.json"
+      },
+      "description": "SessionStart, PreInvocation, PostInvocation and Stop delivered on all three tested clients. Tool hooks are documentation-shaped only.",
+      "evidence": "observed_and_documented_shapes",
+      "home": "inputs/hooks/home",
+      "sources": [
+        "https://antigravity.google/docs/hooks/",
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "ide": {
+      "artifacts": {
+        "ide-db": "inputs/ide/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000003.db",
+        "ide-jsonl": "inputs/ide/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000003/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "IDE 2.8.0 used the App root. Its interrupted generation carried only a model enum. The keyed completed call also appears in step metadata and the planner mirror.",
+      "evidence": "retained_shape",
+      "home": "inputs/ide/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "ide-separate-root": {
+      "artifacts": {
+        "alternate-db": "inputs/ide-separate-root/home/.gemini/antigravity-ide/conversations/00000000-0000-4000-8000-000000000003.db",
+        "alternate-jsonl": "inputs/ide-separate-root/home/.gemini/antigravity-ide/brain/00000000-0000-4000-8000-000000000003/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "Alternate IDE-specific discovery root. Current IDE writes were observed in the App root.",
+      "evidence": "synthetic_only",
+      "home": "inputs/ide-separate-root/home",
+      "sources": [
+        "https://antigravity.google/docs/hooks/",
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "jsonl-only": {
+      "artifacts": {
+        "jsonl": "inputs/jsonl-only/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000012/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "Partial transcript counters without the full accounting evidence from the DB.",
+      "evidence": "synthetic_only",
+      "home": "inputs/jsonl-only/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "mirror": {
+      "artifacts": {
+        "app-db": "inputs/mirror/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000008.db",
+        "app-jsonl": "inputs/mirror/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000008/.system_generated/logs/transcript.jsonl",
+        "cli-db": "inputs/mirror/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000008.db",
+        "cli-jsonl": "inputs/mirror/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000008/.system_generated/logs/transcript.jsonl",
+        "independent-db": "inputs/mirror/independent/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000008.db",
+        "independent-jsonl": "inputs/mirror/independent/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000008/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "Matching conversation and response identity in App and CLI. An independent controlled root has the same conversation ID and counters with a different response ID.",
+      "evidence": "synthetic_only",
+      "home": "inputs/mirror/home",
+      "independentHome": "inputs/mirror/independent",
+      "sources": [
+        "https://github.com/ccusage/ccusage/blob/b1ccd4343e528a031da1f270e15f21bb788c6e04/rust/adapters/antigravity/src/parser/proto.rs"
+      ]
+    },
+    "placeholder": {
+      "artifacts": {
+        "named-db": "inputs/placeholder/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-00000000000b.db",
+        "named-jsonl": "inputs/placeholder/home/.gemini/antigravity/brain/00000000-0000-4000-8000-00000000000b/.system_generated/logs/transcript.jsonl",
+        "unnamed-db": "inputs/placeholder/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-00000000000c.db"
+      },
+      "description": "An unmapped numeric model placeholder both with and without the named response-model field.",
+      "evidence": "synthetic_only",
+      "home": "inputs/placeholder/home",
+      "sources": [
+        "https://github.com/ccusage/ccusage/blob/b1ccd4343e528a031da1f270e15f21bb788c6e04/rust/adapters/antigravity/src/parser/proto.rs"
+      ]
+    },
+    "quota": {
+      "artifacts": {
+        "four-buckets": "payloads/statusline/four-buckets.json",
+        "missing-account": "payloads/statusline/missing-account.json",
+        "other-account": "payloads/statusline/other-account.json",
+        "reset-jitter": "payloads/statusline/reset-jitter.json",
+        "unsupported-values": "payloads/statusline/unsupported-values.json",
+        "weekly-documentation": "payloads/statusline/weekly-documentation.json",
+        "weekly-only-plus": "payloads/statusline/weekly-only-plus.json"
+      },
+      "description": "CLI 1.5.18 four-bucket shape plus documented weekly-only and synthetic edge cases; these files do not establish live reset jitter, identity presence, or credit overage behavior.",
+      "documentedPayloads": [
+        "weekly-documentation"
+      ],
+      "evidence": "documented_shape_with_synthetic_variants",
+      "home": "inputs/quota/home",
+      "observedShapePayloads": [
+        "four-buckets"
+      ],
+      "sources": [
+        "https://antigravity.google/docs/cli/statusline/",
+        "docs/antigravity-parity.md"
+      ],
+      "syntheticOnlyPayloads": [
+        "missing-account",
+        "other-account",
+        "reset-jitter",
+        "unsupported-values",
+        "weekly-only-plus"
+      ]
+    },
+    "retention": {
+      "artifacts": {
+        "original-db": "inputs/retention/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000013.db",
+        "pruned-db": "inputs/retention/pruned/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000013.db",
+        "relocated-db": "inputs/retention/relocated/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000013.db"
+      },
+      "description": "Stage the original conversation, a relocated copy, and the same row after usage pruning.",
+      "evidence": "synthetic_only",
+      "home": "inputs/retention/home",
+      "prunedHome": "inputs/retention/pruned",
+      "relocatedHome": "inputs/retention/relocated",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "retry": {
+      "artifacts": {
+        "retry-db": "inputs/retry/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000004.db",
+        "retry-jsonl": "inputs/retry/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000004/.system_generated/logs/transcript.jsonl",
+        "unkeyed-db": "inputs/retry/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-000000000005.db"
+      },
+      "description": "One primary, its same-ID retry-info echo, and a distinct retry with identical counters. A second conversation stages an ID-less ambiguity.",
+      "evidence": "synthetic_only",
+      "home": "inputs/retry/home",
+      "sources": [
+        "https://github.com/ccusage/ccusage/blob/b1ccd4343e528a031da1f270e15f21bb788c6e04/rust/adapters/antigravity/src/parser/proto.rs"
+      ]
+    },
+    "subagent": {
+      "artifacts": {
+        "child-db": "inputs/subagent/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000007.db",
+        "child-jsonl": "inputs/subagent/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000007/.system_generated/logs/transcript.jsonl",
+        "parent-db": "inputs/subagent/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000006.db",
+        "parent-jsonl": "inputs/subagent/home/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000006/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "App 2.36.0 stored parent and child in separate DBs. The synthetic child ID is linked in the parent's tool result and trajectory metadata.",
+      "evidence": "retained_shape",
+      "home": "inputs/subagent/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "third-party": {
+      "artifacts": {
+        "claude-db": "inputs/third-party/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-00000000000d.db",
+        "claude-jsonl": "inputs/third-party/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-00000000000d/.system_generated/logs/transcript.jsonl",
+        "gpt-oss-db": "inputs/third-party/home/.gemini/antigravity-cli/conversations/00000000-0000-4000-8000-00000000000e.db",
+        "gpt-oss-jsonl": "inputs/third-party/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-00000000000e/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "Third-party model strings and raw counters. Input/cache relation and cache-write duration remain unproven for these families.",
+      "evidence": "synthetic_only",
+      "home": "inputs/third-party/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    },
+    "unknown-schema": {
+      "artifacts": {
+        "opaque-pb": "inputs/unknown-schema/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000011.pb",
+        "unknown-db": "inputs/unknown-schema/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000010.db"
+      },
+      "description": "A future table-column layout plus a legacy opaque PB marker. Both require coverage disclosure.",
+      "evidence": "synthetic_only",
+      "home": "inputs/unknown-schema/home",
+      "sources": []
+    },
+    "wal": {
+      "artifacts": {
+        "base-db": "inputs/wal/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000014.db",
+        "update-db": "inputs/wal/update/.gemini/antigravity/conversations/00000000-0000-4000-8000-000000000014.db"
+      },
+      "description": "Stage a WAL-only follow-up by inserting the update DB's gen_metadata row into a scratch copy of the base DB with auto-checkpoint disabled. Keep the producer connection open.",
+      "evidence": "synthetic_only",
+      "home": "inputs/wal/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ],
+      "updateHome": "inputs/wal/update"
+    },
+    "workspace-less": {
+      "artifacts": {
+        "workspace-less-db": "inputs/workspace-less/home/.gemini/antigravity/conversations/00000000-0000-4000-8000-00000000000f.db",
+        "workspace-less-jsonl": "inputs/workspace-less/home/.gemini/antigravity/brain/00000000-0000-4000-8000-00000000000f/.system_generated/logs/transcript.jsonl"
+      },
+      "description": "A local conversation with no workspace URI, Git root, or project evidence.",
+      "evidence": "synthetic_only",
+      "home": "inputs/workspace-less/home",
+      "sources": [
+        "docs/antigravity-parity.md"
+      ]
+    }
+  },
+  "schemaVersion": 1,
+  "synthetic": true
+}

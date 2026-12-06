@@ -19,6 +19,7 @@ every ratio the detector forms, which is why no scale constant is needed.
 from __future__ import annotations
 
 import bisect
+import _lib_exact_sum
 import dataclasses
 import datetime as dt
 import decimal
@@ -1858,7 +1859,12 @@ def aggregate_composition(entries, *, era: CoefficientEra) -> tuple | None:
         for name, qty in quantities.items():
             raw[name] += qty
         units = class_units(quantities, era)
-        families[family] = families.get(family, 0.0) + units
+        # #862 §5.3a: inside a dashboard/TUI build a family's units are an
+        # exact sum rounded once (`aggregate_lane_composition`'s tree).
+        families[family] = _lib_exact_sum.money_add(
+            families.get(family, _lib_exact_sum.money_zero()), units)
+    families = {family: _lib_exact_sum.money_value(total)
+                for family, total in families.items()}
     raw_total = _float_total(raw.values())
     unit_total = _float_total(families.values())
     if not _finite_quantity(raw_total) or not _finite_quantity(unit_total):
@@ -1866,6 +1872,41 @@ def aggregate_composition(entries, *, era: CoefficientEra) -> tuple | None:
     if raw_total <= 0.0 or unit_total <= 0.0:
         return None
     return ({f: v / unit_total for f, v in families.items()},
+            {n: v / raw_total for n, v in raw.items()})
+
+
+def aggregate_lane_composition(population, *, era: CoefficientEra
+                               ) -> tuple | None:
+    """`aggregate_composition` over a population summed per model (#862).
+
+    `population` holds `_lib_quota_calibration.LanePopulation` rows: per
+    model, the entries `token_class_units` keeps, their exact raw class
+    quantities and their exact weighted units under `era`. The tree is
+    `aggregate_composition`'s: general families only, raw class quantities
+    summed (integers, exact), family units as the exact sum of the per-entry
+    weighted units rounded once, and the two totals and the shares by the
+    same `_float_total` and divisions. The caller guarantees every entry lies
+    inside `era`.
+    """
+    _require_era(era)
+    raw = {name: 0.0 for name in TOKEN_CLASSES}
+    families: dict = {}
+    for lane in population:
+        family = normalize_family(lane.model)
+        if family_participation(family) != "general" or lane.entries <= 0:
+            continue
+        for name in TOKEN_CLASSES:
+            raw[name] += lane.quantities[name].value("ieee")
+        families[family] = (lane.units if family not in families
+                            else families[family] + lane.units)
+    units = {family: total.value("ieee") for family, total in families.items()}
+    raw_total = _float_total(raw.values())
+    unit_total = _float_total(units.values())
+    if not _finite_quantity(raw_total) or not _finite_quantity(unit_total):
+        return None
+    if raw_total <= 0.0 or unit_total <= 0.0:
+        return None
+    return ({f: v / unit_total for f, v in units.items()},
             {n: v / raw_total for n, v in raw.items()})
 
 

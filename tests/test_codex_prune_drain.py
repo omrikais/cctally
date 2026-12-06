@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import importlib
 import json
 import os
 import pathlib
@@ -140,7 +141,7 @@ def _requests(ns):
 
 
 def _cache_mod():
-    return sys.modules["_cctally_cache"]
+    return importlib.import_module("_cctally_cache")
 
 
 def _executor():
@@ -920,7 +921,9 @@ _ARCHIVE_CONVERSATION_ROWS = (
 
 def _identity_state(ns, path) -> dict:
     """Every derived row of one identity in both stores, plus each cursor
-    without ``container_path`` (the one column a move may write)."""
+    without ``container_path`` (the one column a move may write) and
+    without ``source_ctime_ns`` (#789 D7: a rename moves the ctime, and a
+    metadata-only change refreshes that evidence by design)."""
     out = {}
     for opener, tables, cursor in (
             (_cache, _ARCHIVE_CACHE_ROWS, "codex_session_files"),
@@ -933,7 +936,7 @@ def _identity_state(ns, path) -> dict:
                     f"SELECT * FROM {table} WHERE {column}=? ORDER BY rowid",
                     (str(path),))]
             cols = [r[1] for r in conn.execute(f"PRAGMA table_info({cursor})")
-                    if r[1] != "container_path"]
+                    if r[1] not in ("container_path", "source_ctime_ns")]
             out[cursor] = [tuple(r) for r in conn.execute(
                 f"SELECT {', '.join(cols)} FROM {cursor} WHERE path=?",
                 (str(path),))]
@@ -1786,7 +1789,7 @@ def _enable_codex_hooks(home: pathlib.Path, *, enabled: bool = True) -> None:
 
 
 def _record():
-    return sys.modules["_cctally_record"]
+    return importlib.import_module("_cctally_record")
 
 
 @pytest.fixture
@@ -2329,8 +2332,19 @@ _TOKEN_CASES = {
 }
 
 
+@pytest.fixture
+def loaded(tmp_path, monkeypatch):
+    """The script loaded with redirected paths, for the pure settlement
+    mapping tests: they read the record and cache siblings, which nothing
+    else in such a test loads, so alone or on an xdist worker that ran no
+    store test first they raised ``KeyError: '_cctally_record'``."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    return ns
+
+
 @pytest.mark.parametrize("case", sorted(_TOKEN_CASES))
-def test_post_reconcile_outcomes_map_to_their_tokens(case):
+def test_post_reconcile_outcomes_map_to_their_tokens(loaded, case):
     """Detects a post-reconcile outcome reported as ``not_ready`` or without
     the reconcile's own status (#1034 V1): a committed publication followed
     by a budget deferral, pending alert work or a budget failure must stay
@@ -2347,7 +2361,7 @@ def test_post_reconcile_outcomes_map_to_their_tokens(case):
     assert result.settle_counts.blocks == 2 and result.settle_held_ms == 250
 
 
-def test_a_pre_reconcile_decline_maps_to_not_ready():
+def test_a_pre_reconcile_decline_maps_to_not_ready(loaded):
     """The other half of the phase rule: a ``noop`` before the reconcile is
     ``not_ready`` and carries no projection status."""
     cache = _cache_mod()
@@ -2358,6 +2372,48 @@ def test_a_pre_reconcile_decline_maps_to_not_ready():
         cache.PruneDrainResult("drained", ORPHANS, 0, 0, 0),
         cache.SettlementReport("not_ready", core, core.reason, 0.0))
     assert (result.settle_projection, result.settle_counts) == ("", None)
+
+
+@pytest.mark.parametrize("token,owed", [
+    ("not_ready", True), ("locks_busy", True), ("error", True),
+    ("contended", True),
+    ("deferred_verify", True),
+    ("published", False), ("hooks_disabled", False),
+])
+def test_the_owed_record_follows_the_settlement_token(loaded, token, owed):
+    """Detects a drain's quota settlement that is silently lost (#862 §1
+    F2.4(d), FIX14 item 1): a settlement that applied nothing for a
+    transient reason, a ``contended`` ingest lock included, must leave the
+    settlement owed for the next caught-up tick, and one that ran or
+    declined for a terminal reason must clear an earlier record. A
+    ``deferred_verify`` settlement handed its over-limit range to the verify,
+    which runs only when the drain ends (F2.4(e), about 100 s later at full
+    size, M-FULL6), so it stays owed until the verify succeeds."""
+    cache = _cache_mod()
+    cache._record_codex_quota_settlement(
+        cache.SettlementReport("not_ready", None, "inventory_pending", 0.0))
+    assert cache.codex_quota_settlement_owed()
+    cache._record_codex_quota_settlement(
+        cache.SettlementReport(token, None, "", 0.0))
+    assert cache.codex_quota_settlement_owed() is owed
+
+
+def test_a_drain_interrupted_before_its_settlement_still_owes_it(
+        settle_estate, monkeypatch):
+    """Detects a settlement lost to a drain that dies after committing its
+    deletions and before settling them (#862 FIX14 verification): the owed
+    record must already stand when the deletions commit, so the next
+    caught-up dashboard tick re-derives the settlement."""
+    cache = _cache_mod()
+    assert not cache.codex_quota_settlement_owed()
+
+    def killed():
+        raise KeyboardInterrupt("the drain died before its settlement")
+    monkeypatch.setattr(cache, "_settle_codex_quota_after_prune", killed)
+    with pytest.raises(KeyboardInterrupt):
+        _executor()(wait_for_requests=False, settle_projection=True)
+    assert cache.codex_quota_settlement_owed(), (
+        "a drain killed after its deletions left no owed settlement")
 
 
 # ── #1034 J3: the continuation after the settlement (spec §5.4) ──────────────
@@ -2492,6 +2548,11 @@ def test_debt_recorded_during_the_settlement_is_consumed(
     assert not _class_present(case, ns), (
         f"the continuation left the {case} work the settlement recorded")
     assert result.work_remaining is False, result
+    # #862 FIX14 verification: identities the continuation deletes after the
+    # settlement are themselves unsettled, so they leave the settlement owed;
+    # a continuation that deletes none keeps the settlement's own record.
+    assert _cache_mod().codex_quota_settlement_owed() is (
+        case in ("prune", "core_raises")), case
 
 
 def test_the_continuation_keeps_one_budget(settle_estate, monkeypatch):
@@ -2757,3 +2818,366 @@ def test_an_expired_marker_restamps_and_the_second_worker_is_busy(
     assert marker.stat().st_mtime > aged + 60, "the marker was not restamped"
     assert [r.outcome for r in second] == ["busy"], second
     assert result.identities_deleted == ORPHANS + 1 and result.remaining == 0
+
+
+# ── #862 §1 F2.4(d)-(e), final recheck: the drain's hand-off and the tick ──
+
+def _spawn_outcomes(ns):
+    log = pathlib.Path(ns["APP_DIR"]) / "logs" / "hook-tick.log"
+    try:
+        text = log.read_text()
+    except OSError:
+        return []
+    return [line.split(" result=", 1)[1].split()[0]
+            for line in text.splitlines() if "op=quota-verify-spawn " in line]
+
+
+def _handing_off_drain(estate, monkeypatch, *, write_wal=False):
+    """``estate`` with the prune drain's body replaced by one that (with
+    ``write_wal``) services owed ingest the W9 way, arming cache.db and
+    committing below the size trigger, then asks for the verify, as its
+    settlement does when it hands the ledger's work over. Returns the
+    drain's attempt-record probe."""
+    import _lib_codex_worker_lifecycle as lifecycle
+    ns, _paths, _spawned, _clock = estate
+    cache = _cache_mod()
+    quota = sys.modules["_cctally_quota"]
+    wal = sys.modules["_lib_wal_checkpoint"]
+    app_dir = ns["APP_DIR"]
+    command = cache.CODEX_PRUNE_DRAIN_COMMAND
+    attempt = lifecycle.begin_attempt(app_dir, command, time.time())
+    assert attempt, "precondition: the drain has an attempt record"
+    monkeypatch.setenv(lifecycle.ATTEMPT_ENV, attempt)
+
+    def body(_args):
+        if write_wal:
+            conn = _cache(ns)
+            try:
+                assert wal.arm(conn), "precondition: cache.db is W9-armed"
+                conn.execute(
+                    "INSERT OR REPLACE INTO cache_meta (key, value) "
+                    "VALUES ('fix12_wal_probe', '1')")
+                conn.commit()
+                wal.after_commit(conn)
+            finally:
+                conn.close()
+        assert quota._defer_codex_quota_verification() == "handoff"
+        return 0
+
+    monkeypatch.setattr(cache, "_cmd_codex_prune_drain_body", body)
+    return lambda: lifecycle.in_progress(app_dir, command, now=time.time())
+
+
+def test_a_handing_off_drain_finalizes_its_wal_before_it_execs(
+        estate, monkeypatch):
+    """#862 §1 F2.4(e), final recheck P2. Failure it detects: a prune drain
+    that serviced owed ingest (its cache.db armed for W9, frames below the
+    size trigger) replacing its image with the verify before the W9
+    finalizer's final PASSIVE attempt: `execv` discards the atexit
+    finalizer and the armed-store registry, so with a second connection
+    open (the close is not the store's last) its frames reach no
+    checkpoint. The attempt is made while the drain still owns its attempt
+    record, and before the same-PID verify is entered."""
+    ns, _paths, _spawned, _clock = estate
+    cache = _cache_mod()
+    quota = sys.modules["_cctally_quota"]
+    wal = sys.modules["_lib_wal_checkpoint"]
+    drain_alive = _handing_off_drain(estate, monkeypatch, write_wal=True)
+    other = _cache(ns)          # a second connection holds the WAL open
+    try:
+        other.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        attempts: list = []
+        real_passive = wal.run_passive_checkpoint
+
+        def recording_passive(conn):
+            attempts.append(drain_alive())
+            return real_passive(conn)
+
+        monkeypatch.setattr(wal, "run_passive_checkpoint", recording_passive)
+        entered: list = []
+        monkeypatch.setattr(
+            quota, "_EXEC_VERIFY",
+            lambda _exe, argv: entered.append((list(attempts), argv[-1])))
+        assert cache.cmd_codex_prune_drain_internal(None) == 0
+    finally:
+        other.close()
+    assert entered, "precondition: the drain handed off to the verify"
+    before_exec, verb = entered[0]
+    assert verb == quota.CODEX_QUOTA_VERIFY_COMMAND
+    assert before_exec, (
+        "the drain entered the verify without the final PASSIVE attempt on "
+        "its armed store")
+    assert all(before_exec), (
+        "the final checkpoint attempt ran after the drain gave up its "
+        "attempt record", before_exec)
+
+
+def test_a_failed_exec_leaves_one_unambiguous_failed_outcome(
+        estate, monkeypatch):
+    """#862 §1 F2.4(e), final recheck P3. Failure it detects: the hand-off
+    logging ``spawned`` before `execv`, so an `execv` that raises leaves a
+    successful spawn and a failure for one hand-off and doctor's reader sees
+    a verify start that never happened. The attempt is logged before the
+    replacement and success only from the verify's entry: a forced
+    `OSError` leaves exactly one outcome, ``failed``."""
+    ns, _paths, _spawned, _clock = estate
+    cache = _cache_mod()
+    quota = sys.modules["_cctally_quota"]
+    _handing_off_drain(estate, monkeypatch)
+
+    def refuse(_exe, _argv):
+        raise OSError("exec refused")
+
+    monkeypatch.setattr(quota, "_EXEC_VERIFY", refuse)
+    assert cache.cmd_codex_prune_drain_internal(None) == 0
+    outcomes = [o for o in _spawn_outcomes(ns) if o != "attempt"]
+    assert outcomes == ["failed"], _spawn_outcomes(ns)
+    assert quota.CODEX_QUOTA_VERIFY_HANDOFF_ENV not in os.environ, (
+        "a failed exec left the hand-off marker for a later verify to read")
+
+
+def _debt_held_dashboard_ticks(estate, monkeypatch):
+    """Real frontier-planned dashboard ticks behind the startup release, no
+    hook: returns ``(run, plans, release)``, where ``run()`` is one sync
+    iteration of `_make_run_sync_now_locked` and ``plans`` records each
+    Codex accounting plan's ``(mode, reason)``. The caller closes
+    ``release``."""
+    ns, _paths, _spawned, _clock = estate
+    import datetime as _dt
+    frontier_mod = ns["_load_sibling"]("_lib_ingest_frontier")
+    dash = ns["_load_sibling"]("_cctally_dashboard")
+    plans: list = []
+    real_plan = frontier_mod.DashboardIngestFrontier.plan_provider
+
+    def recording_plan(self, provider, *args, **kwargs):
+        plan = real_plan(self, provider, *args, **kwargs)
+        if provider == "codex":
+            plans.append((plan.mode, getattr(plan, "reason", None)))
+        return plan
+
+    monkeypatch.setattr(frontier_mod.DashboardIngestFrontier, "plan_provider",
+                        recording_plan)
+    monkeypatch.setitem(ns, "_tui_build_snapshot",
+                        lambda **_kw: ns["_empty_dashboard_snapshot"]())
+
+    class Hub:
+        def publish(self, snapshot):
+            pass
+
+    locked = ns["_make_run_sync_now_locked"](
+        ref=ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]()), hub=Hub(),
+        pinned_now=_dt.datetime(2026, 7, 21, tzinfo=_dt.timezone.utc),
+        display_tz_pref_override="utc")
+    release = dash._StartupMaintenanceRelease()
+    run = dash._startup_maintenance_iteration(
+        lambda **_kw: locked(skip_sync=False), release)
+    return run, plans, release
+
+
+def _set_inventory_state(ns, value):
+    db = ns["_load_sibling"]("_cctally_db")
+    conn = _cache(ns)
+    try:
+        conn.execute(
+            "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (db.CODEX_IDENTITY_INVENTORY_KEY, value))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_debt_held_dashboard_tick_rederives_the_deferred_prune_request(
+        estate, monkeypatch):
+    """#862 §1 F2.4(d), final recheck P2, two real frontier-planned
+    dashboard ticks with no hook. Failure it detects: the first build's full
+    walk records the orphans as prune debt and its prune request is dropped
+    by the startup deferral; the next tick's frontier holds the debt-only
+    store (``caught_up``, reason ``debt_hold``) for up to 120 s and skips
+    the sync, which was the only thing that asked for the drain, so the
+    next-tick guarantee fails. The debt-held tick requests the drain from
+    the durable debt itself, once."""
+    ns, _paths, spawned, _clock = estate
+    cache = _cache_mod()
+    run, plans, release = _debt_held_dashboard_ticks(estate, monkeypatch)
+    drain = cache.CODEX_PRUNE_DRAIN_COMMAND
+    spawned.clear()
+    try:
+        run()
+        assert plans and plans[0][0] == "full", plans
+        assert _count(ns, "SELECT COUNT(*) FROM codex_prune_debt") == ORPHANS
+        assert spawned == [], (
+            "a maintenance child spawned during the first build", spawned)
+        run()
+        assert plans[1] == ("caught_up", "debt_hold"), (
+            "non-vacuity: the second tick is the debt hold", plans)
+        assert spawned.count(drain) == 1, (
+            "the prune request the first build dropped was not re-derived "
+            "from the durable debt by the next frontier-planned tick",
+            spawned, plans)
+        run()
+        assert spawned.count(drain) == 1, (
+            "the debt-held tick requested the drain again inside its "
+            "throttle", spawned)
+    finally:
+        release.close()
+
+
+def test_a_debt_held_tick_bootstraps_a_pending_inventory_before_the_drain(
+        estate, monkeypatch):
+    """#862 §1 F2.4(d), M-FULL3 finding (a). Failure it detects: on the
+    production-shape upgrade the identity inventory is still pending when
+    the startup release lets requests through; the debt-held tick requested
+    the prune drain alone, whose settlement then found the inventory pending
+    (``settle=not_ready``, ``inventory_pending``) and left its owed unit for
+    a drain nothing requested again, so the over-limit settlement and the
+    verify never ran. While the inventory is pending the debt-held tick
+    re-derives the bootstrap the skipped walk would have requested, and no
+    drain; once the inventory is ready the next debt-held tick requests the
+    drain."""
+    ns, _paths, spawned, _clock = estate
+    cache = _cache_mod()
+    bootstrap = cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND
+    drain = cache.CODEX_PRUNE_DRAIN_COMMAND
+    _set_inventory_state(ns, "bootstrap:files:0")
+    run, plans, release = _debt_held_dashboard_ticks(estate, monkeypatch)
+    spawned.clear()
+    try:
+        run()
+        assert plans and plans[0][0] == "full", plans
+        assert _count(ns, "SELECT COUNT(*) FROM codex_prune_debt") == ORPHANS
+        assert spawned == [], (
+            "a maintenance child spawned during the first build", spawned)
+        run()
+        assert plans[1] == ("caught_up", "debt_hold"), (
+            "non-vacuity: the second tick is the debt hold", plans)
+        assert spawned == [bootstrap], (
+            "the debt-held tick with a pending inventory did not request the "
+            "inventory bootstrap alone, so its drain would settle not_ready",
+            spawned, plans)
+        _set_inventory_state(ns, "ready")
+        run()
+        assert plans[2] == ("caught_up", "debt_hold"), (
+            "non-vacuity: the third tick is still the debt hold", plans)
+        assert spawned == [bootstrap, drain], (
+            "the debt-held tick did not request the prune drain once the "
+            "inventory was ready", spawned, plans)
+    finally:
+        release.close()
+
+
+def test_the_conversation_pass_bootstraps_a_pending_inventory_before_the_drain(
+        estate):
+    """#862 §1 F2.4(d), M-FULL5 finding B. Failure it detects: in the
+    hook-free control U7PXN the conversation-sync pass requested the prune
+    drain while the identity inventory was still pending (FIX13's order
+    covered only the accounting tick), so the drain reached its settlement
+    first, declined it ``inventory_pending``, and nothing settled the quota
+    projection for the rest of the window. With conversation prune debt
+    pending and the inventory not ready, the conversation pass requests the
+    inventory bootstrap and no drain."""
+    ns, _paths, spawned, _clock = estate
+    cache = _cache_mod()
+    dash = ns["_load_sibling"]("_cctally_dashboard")
+    conv = ns["open_conversations_db"]()
+    try:
+        cache._record_codex_conversation_prune_debt(
+            conv, [("/fixture/gone/rollout-fix14.jsonl", "")])
+        conv.commit()
+    finally:
+        conv.close()
+    _set_inventory_state(ns, "bootstrap:files:0")
+    spawned.clear()
+    dash._conversation_sync_pass()
+    assert cache.CODEX_PRUNE_DRAIN_COMMAND not in spawned, (
+        "the conversation pass requested the prune drain while the identity "
+        "inventory was pending, so its settlement declines inventory_pending",
+        spawned)
+    assert spawned == [cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND], spawned
+
+
+def _age_drain_marker(ns):
+    """Model the passage of the drain's spawn throttle: the next request is
+    admitted."""
+    cache = _cache_mod()
+    marker = ns["APP_DIR"] / cache.CODEX_PRUNE_DRAIN_MARKER_NAME
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    old = time.time() - cache.CODEX_PRUNE_DRAIN_SPAWN_THROTTLE_SECONDS - 60
+    os.utime(marker, (old, old))
+
+
+@pytest.mark.parametrize("case", ["transient", "terminal"])
+def test_a_declined_settlement_is_rederived_by_real_dashboard_ticks(
+        settle_estate, monkeypatch, case):
+    """#862 §1 F2.4(d), review P1 R-SETTLE-RACE and P2 (the re-derivation
+    proved through real frontier-planned ticks, not a direct reconcile).
+    Failure it detects (``transient``): as in U7PXN, the drain reaches its
+    settlement while the identity inventory is pending and declines
+    ``inventory_pending``; once the bootstrap is ready nothing on a
+    hook-free dashboard asks for a drain or a settlement again. The
+    dashboard's own walk reconciles only for reporting (no alert-eligible
+    root, an over-limit range inline), so the lifecycle settlement of the
+    drain's removal is lost. The decline leaves the settlement owed; the
+    next real dashboard ticks request a drain whose settlement runs, with
+    the eligible roots, although no prune debt is left, and the owed state
+    clears. ``terminal`` (the paired control): a settlement declined
+    ``hooks_disabled`` owes nothing, and the ticks request no drain."""
+    import argparse
+    ns, _paths, spawned, _clock, home = settle_estate
+    cache = _cache_mod()
+    drain = cache.CODEX_PRUNE_DRAIN_COMMAND
+    bootstrap = cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND
+    if case == "terminal":
+        _enable_codex_hooks(home, enabled=False)
+    _set_inventory_state(ns, "bootstrap:files:0")
+    run, plans, release = _debt_held_dashboard_ticks(
+        settle_estate[:4], monkeypatch)
+    spawned.clear()
+    try:
+        run()
+        assert spawned == [], (
+            "a maintenance child spawned during the first build", spawned)
+        run()
+        assert plans[1] == ("caught_up", "debt_hold"), plans
+        assert spawned == [bootstrap], spawned
+        # The drain an earlier request started reaches its settlement before
+        # the bootstrap is ready.
+        assert cache._cmd_codex_prune_drain_body(argparse.Namespace()) == 0
+        fields = _drain_line(ns)
+        assert fields["deleted"] == str(ORPHANS), fields
+        if case == "terminal":
+            assert fields["settle"] == "hooks_disabled", fields
+        else:
+            assert (fields["settle"], fields.get("settle_reason")) == (
+                "not_ready", "inventory_pending"), fields
+        _set_inventory_state(ns, "ready")          # the bootstrap finished
+        _age_drain_marker(ns)
+        spawned.clear()
+        for _ in range(3):
+            run()
+            if drain in spawned:
+                break
+        if case == "terminal":
+            assert drain not in spawned, (
+                "a terminal decline owed a settlement", spawned, plans)
+            return
+        assert spawned.count(drain) == 1, (
+            "the declined settlement was not re-derived from durable state "
+            "by the next real dashboard ticks once its cause cleared",
+            spawned, plans)
+        assert cache._cmd_codex_prune_drain_body(argparse.Namespace()) == 0
+        fields = _drain_line(ns)
+        assert fields["deleted"] == "0", (
+            "non-vacuity: the owed drain had no prune debt left", fields)
+        assert (fields["settle"], fields.get("settle_eligible_roots")) == (
+            "published", "1"), ("the owed drain did not run the settlement",
+                                fields)
+        _age_drain_marker(ns)
+        spawned.clear()
+        run()
+        run()
+        assert drain not in spawned, (
+            "a settled drain left its settlement owed", spawned, plans)
+    finally:
+        release.close()

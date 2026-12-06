@@ -293,7 +293,15 @@ def _share_apply_period_override(panel: str, options: dict,
     # shaped reader that never creates, migrates or recovers), so no stats
     # SHARED lock outlives a statement while the builders compute.
     conn = _share_stats_reader()
+    # #862 T12 (§5.8): every panel is answered by the live panel's
+    # projection-backed assembly at the overridden instant, over one
+    # matching Claude cut read in this route's own query session (the
+    # builders' cold read of the requested window when no cut matches).
+    import contextlib as _contextlib
+    import _cctally_read_model_query as _rmq
+    route = _contextlib.ExitStack()
     try:
+        route.enter_context(_rmq.route_cut(("claude",)))
         if panel == "weekly":
             kwargs: dict = {"skip_sync": True}
             if n_override is not None:
@@ -350,7 +358,10 @@ def _share_apply_period_override(panel: str, options: dict,
         # override.
         return (snap, None)
     finally:
-        conn.close()
+        try:
+            route.close()
+        finally:
+            conn.close()
 
 
 def _share_apply_content_toggles(snap_built, options: dict):
@@ -424,75 +435,51 @@ def _share_top_projects_for_range(
     function is retained for backward compatibility and no production
     path calls it.)
     """
-    bucket: dict[str, float] = {}
+    # #1157 §3.1: the (up to twelve-month) joined read is folded into the
+    # per-project buckets inside its query session, never materialized.
+    fold_failed = False
+
+    def fold(entries) -> dict[str, float]:
+        nonlocal fold_failed
+        bucket: dict[str, float] = {}
+        try:
+            for entry in entries:
+                usage = claude_usage_dict(   # #195 chokepoint
+                    input_tokens=entry.input_tokens,
+                    output_tokens=entry.output_tokens,
+                    cache_creation_tokens=entry.cache_creation_tokens,
+                    cache_read_tokens=entry.cache_read_tokens,
+                    cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
+                    speed=getattr(entry, "speed", None),
+                )
+                cost = _calculate_entry_cost(
+                    entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
+                )
+                key = entry.project_path or "(unknown)"
+                bucket[key] = bucket.get(key, 0.0) + cost
+        except Exception:
+            fold_failed = True
+            raise
+        return bucket
+
     try:
         # late-binding: reach the dashboard module object so both the ns-patch (share tests)
         # and a dashboard-object patch (rebuild-parity) are honored (#279 S5 F1 / spec §3).
-        entries = sys.modules["_cctally_dashboard"].get_claude_session_entries(
-            range_start, range_end, skip_sync=skip_sync,
+        bucket = sys.modules["_cctally_dashboard"].get_claude_session_entries(
+            range_start, range_end, skip_sync=skip_sync, consume=fold,
         )
     except Exception:
+        if fold_failed:
+            # A failure inside the fold itself (pricing) propagates, as it
+            # did when the fold ran after the read.
+            raise
         # `get_claude_session_entries` already has its own fallback chain,
         # but if even that fails (e.g., HOME unset in a fixture run with
         # no monkeypatch), don't break the whole share render — just emit
         # an empty top_projects.
         return []
-    for entry in entries:
-        usage = claude_usage_dict(   # #195 chokepoint
-            input_tokens=entry.input_tokens,
-            output_tokens=entry.output_tokens,
-            cache_creation_tokens=entry.cache_creation_tokens,
-            cache_read_tokens=entry.cache_read_tokens,
-            cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
-            speed=getattr(entry, "speed", None),
-        )
-        cost = _calculate_entry_cost(
-            entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
-        )
-        key = entry.project_path or "(unknown)"
-        bucket[key] = bucket.get(key, 0.0) + cost
     ranked = sorted(bucket.items(), key=lambda kv: -kv[1])
     return [(path, cost) for path, cost in ranked[:_SHARE_TOP_PROJECTS_BUILDER_CAP]]
-
-
-def _share_all_projects_for_range(
-    range_start: "dt.datetime",
-    range_end: "dt.datetime",
-    *,
-    skip_sync: bool = True,
-) -> dict[str, float]:
-    """Like `_share_top_projects_for_range` but uncapped and unsorted.
-
-    Returns {project_path_or_'(unknown)': cost_usd} for every project
-    active in the range. Caller orders or caps as needed. Used by
-    `_share_per_block_per_project`'s fallback path so the fallback's
-    accuracy matches the canonical rollup-table path (spec §7.2.1,
-    issue #33).
-    """
-    bucket: dict[str, float] = {}
-    try:
-        # late-binding: reach the dashboard module object so both the ns-patch (share tests)
-        # and a dashboard-object patch (rebuild-parity) are honored (#279 S5 F1 / spec §3).
-        entries = sys.modules["_cctally_dashboard"].get_claude_session_entries(
-            range_start, range_end, skip_sync=skip_sync,
-        )
-    except Exception:
-        return bucket
-    for entry in entries:
-        usage = claude_usage_dict(   # #195 chokepoint
-            input_tokens=entry.input_tokens,
-            output_tokens=entry.output_tokens,
-            cache_creation_tokens=entry.cache_creation_tokens,
-            cache_read_tokens=entry.cache_read_tokens,
-            cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
-            speed=getattr(entry, "speed", None),
-        )
-        cost = _calculate_entry_cost(
-            entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
-        )
-        key = entry.project_path or "(unknown)"
-        bucket[key] = bucket.get(key, 0.0) + cost
-    return bucket
 
 
 def _share_per_day_per_project_for_range(
@@ -586,9 +573,9 @@ def _share_per_block_per_project_by_ownership(starts, iso_by_start_epoch):
 
     The rollup-table path above is the canonical source; this runs only
     when that table is empty or unreadable. It used to sweep each block's
-    raw ``[start, start + 5h]`` interval through
-    ``_share_all_projects_for_range``, which is an independent
-    reselection: two windows overlapping after a reset shift each claimed
+    raw ``[start, start + 5h]`` interval through a per-range project
+    helper (removed in #1157 once nothing called it), which is an
+    independent reselection: two windows overlapping after a reset shift each claimed
     the overlap entries, and the artifact's per-block per-project
     breakdown double-counted them (#751a review P2-1).
 
@@ -1402,13 +1389,18 @@ def _build_projects_share_panel_data(options: dict,
         # still names a real range instead of "Last 0 weeks".
         effective_weeks = max(1, take)
         rows = []
-        running_total = 0.0
+        # #862 F4 (§4.2 item 1, §5.3a): the multi-week total is a former
+        # left fold over the rounded project rows; on the share route
+        # (exact money, `_EXACT_MONEY_ROUTES`) it is their exact sum rounded
+        # once.
+        import _lib_exact_sum
+        running_total = _lib_exact_sum.money_zero()
         for tp in trend.get("projects") or []:
             wc = (tp.get("weekly_cost") or [])[-take:]
             wp = (tp.get("weekly_pct") or [])[-take:]
             ws = (tp.get("sessions_per_week") or [])[-take:]
             cost = float(stable_sum(wc))
-            running_total += cost
+            running_total = _lib_exact_sum.money_add(running_total, cost)
             valid_pct = [float(p) for p in wp if p is not None]
             attributed = stable_sum(valid_pct) if valid_pct else None
             # Sum per-week distinct session counts. Slight over-count when a
@@ -1426,7 +1418,7 @@ def _build_projects_share_panel_data(options: dict,
                 "sessions_count": int(sum(ws)),
             })
         rows.sort(key=lambda r: (-r["cost_usd"], r["key"]))
-        total_cost = running_total
+        total_cost = _lib_exact_sum.money_value(running_total)
 
     # Compute window bounds from the *effective* span — see the
     # `effective_weeks` note above. The rows in this panel_data are
@@ -1639,6 +1631,7 @@ def _share_codex_state_for_period(data_snap, *, panel: str, options: dict):
         DashboardReadContext,
         build_codex_source_state,
         resolve_dashboard_source_semantics,
+        route_private_codex_fold,
     )
 
     range_start = _share_codex_range_start(panel, now_override, start_override)
@@ -1657,27 +1650,40 @@ def _share_codex_state_for_period(data_snap, *, panel: str, options: dict):
     except BaseException:
         stats_conn.close()
         raise
+    import _cctally_read_model_query as _rmq
     try:
-        return build_codex_source_state(
-            DashboardReadContext(
-                cache_conn=cache_conn,
-                stats_conn=stats_conn,
-                range_start=range_start,
-                now_utc=now_override,
-                display_tz_name=semantics.display_tz_name,
-                week_start_idx=semantics.week_start_idx,
-                week_start_name=semantics.week_start_name,
-                speed=semantics.speed,
-                codex_budget=semantics.codex_budget,
-                # #1108 spec §3.2: the published snapshot's read scope; a
-                # request path never discovers.
-                codex_root_scope=getattr(data_snap, "codex_root_scope", None),
-            ),
-            data_version=(
-                f"share:codex:{panel}:{range_start.isoformat()}:"
-                f"{now_override.isoformat()}:{semantics.codex_identity}"
-            ),
-        )
+        # #862 T12 (§5.8): the requested range and the independent seven-day
+        # card population are read from the projections over one matching
+        # Codex cut captured in this route's own query session (the bounded
+        # cold capture when no cut matches).
+        #
+        # #862 FIX5 (items 5 and 8): the fold is a route fold whether or not
+        # a cut matches. Its accounting carrier is route-local, its journal
+        # never overlaps an owner build's, and its generation is discarded:
+        # nothing the owner thread holds is checkpointed, restored,
+        # published into or cleared from this request thread.
+        with route_private_codex_fold(), _rmq.route_cut(
+                ("codex",), conn=cache_conn):
+            return build_codex_source_state(
+                DashboardReadContext(
+                    cache_conn=cache_conn,
+                    stats_conn=stats_conn,
+                    range_start=range_start,
+                    now_utc=now_override,
+                    display_tz_name=semantics.display_tz_name,
+                    week_start_idx=semantics.week_start_idx,
+                    week_start_name=semantics.week_start_name,
+                    speed=semantics.speed,
+                    codex_budget=semantics.codex_budget,
+                    # #1108 spec §3.2: the published snapshot's read scope; a
+                    # request path never discovers.
+                    codex_root_scope=getattr(data_snap, "codex_root_scope", None),
+                ),
+                data_version=(
+                    f"share:codex:{panel}:{range_start.isoformat()}:"
+                    f"{now_override.isoformat()}:{semantics.codex_identity}"
+                ),
+            )
     finally:
         cache_conn.close()
         stats_conn.close()
@@ -2072,7 +2078,13 @@ def _share_apply_current_week_freshness(snapshot, state, panel: str):
 # older version is NOT COMPARABLE, which is not drifted — no badge, no third
 # badge state. `KERNEL_VERSION` is untouched: it versions the RENDERER
 # contract (`_lib_share.py`), which has not changed.
-_SHARE_DATA_DIGEST_VERSION = 2
+#
+# Version 3 (#862 §4.2 item 3): the dashboard's money nodes became exact sums
+# rounded once, so a hashed total can move by an ulp from the old left fold's
+# spelling. An item saved under 2 is therefore not comparable rather than a
+# false `drift_detected`. Every later change to a value the digest hashes bumps
+# it again, so one number never names two digest definitions.
+_SHARE_DATA_DIGEST_VERSION = 3
 
 
 def _share_digest_value(ls, value):
@@ -2265,6 +2277,14 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
     claude_snapshot = None
     claude_state = None
     panel_data = None
+    # #862 §5.6 (R4): a period override re-reads the provider's accounting
+    # from the store; while that provider is being refilled the request is
+    # refused (``SourceRebuilding``) rather than rendering a partial refill.
+    # The current period renders the published (frozen) snapshot.
+    _now_override, _start, _period_err = _share_resolve_period(panel, options)
+    if _period_err is None and _now_override is not None:
+        import _cctally_read_model_serving
+        _cctally_read_model_serving.refuse_rebuilding((source,))
     if source in ("claude", "all"):
         claude_data_snap, period_err = _share_apply_period_override(
             panel, options, data_snap,
@@ -2334,6 +2354,12 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         (claude_state, codex_state),
         panel_data,
     )
+
+
+def _share_source_rebuilding():
+    """The exception a share build raises for a provider being refilled."""
+    import _cctally_read_model_serving
+    return _cctally_read_model_serving.SourceRebuilding
 
 
 class _SharePeriodError(ValueError):
@@ -2569,6 +2595,9 @@ def _handle_share_render_post_impl(handler) -> None:
         )
     except _SharePeriodError as exc:
         handler._respond_json(400, exc.payload)
+        return
+    except _share_source_rebuilding():
+        sys.modules["_cctally_dashboard"]._send_source_rebuilding(handler)
         return
     except ValueError as exc:
         _share_public_failure(handler, exc, phase="render provider", capability=True)
@@ -2868,6 +2897,9 @@ def _handle_share_compose_post_impl(handler) -> None:
                 "error": f"sections[{idx}]: {exc.payload['error']}",
                 "field": f"sections[{idx}].snapshot.{exc.payload['field']}",
             })
+            return
+        except _share_source_rebuilding():
+            sys.modules["_cctally_dashboard"]._send_source_rebuilding(handler)
             return
         except ValueError as exc:
             _share_public_failure(

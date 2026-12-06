@@ -1315,3 +1315,274 @@ def test_965_the_dashboard_prune_keeps_expired_fixtures(tmp_path, monkeypatch, w
         _expect(conn, window, "codex")
     finally:
         conn.close()
+
+
+# ── #1157 spec §3.8: the slice fence and the forced-retention debt ─────────
+
+
+def _meta_value(conn, key):
+    row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                       (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _arm(conn, key):
+    conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, '1')",
+                 (key,))
+    conn.commit()
+
+
+def _seed_both_expired(conn):
+    _seed_msg(conn, "old-claude", OLD)
+    _seed_codex_event(conn, "conv-a", OLD, source_path="/a.jsonl",
+                      line_offset=1)
+    _seed_codex_msg(conn, "conv-a", OLD, source_path="/a.jsonl",
+                    line_offset=1, text="aged codex content")
+    conn.commit()
+
+
+def _expired_counts(conn):
+    return (
+        conn.execute("SELECT COUNT(*) FROM conversation_messages "
+                     "WHERE session_id='old-claude'").fetchone()[0],
+        conn.execute("SELECT COUNT(*) FROM codex_conversation_messages "
+                     "WHERE conversation_key='conv-a'").fetchone()[0])
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["ordinary", "forced"])
+def test_an_armed_slice_fence_defers_every_visit_for_both_providers(
+        tmp_path, monkeypatch, force):
+    """While a sliced Codex conversation pass is open, a conversation may
+    hold an old committed contributor while a recent one still waits,
+    unread, for a later slice; a visit then would expire it for good. So an
+    ordinary or a forced visit deletes nothing for EITHER provider and leaves
+    the shared continuation, the applied cutoff and the due state as they
+    were (a Claude deletion would advance the shared cutoff that Codex
+    verification reads as proof that absent rows expired). Detects: lost
+    Codex history across a slice boundary, or a cutoff that over-claims."""
+    ns, conn, retention = _env(tmp_path, monkeypatch)
+    _seed_both_expired(conn)
+    _arm(conn, retention.SLICE_FENCE_KEY)
+    record = retention.read_reclaim_pending(conn)
+    result = retention._maybe_prune_conversation_retention(
+        conn, now_utc=NOW, retention_days=180, force=force)
+    assert not (result and result.total_rows), result
+    assert _expired_counts(conn) == (1, 1)
+    assert _meta_value(conn, retention._RETENTION_LAST_PRUNE_KEY) is None
+    assert _meta_value(conn, retention.APPLIED_CUTOFF_KEY) is None
+    assert retention.read_reclaim_pending(conn) == record
+    conn.execute("DELETE FROM cache_meta WHERE key=?",
+                 (retention.SLICE_FENCE_KEY,))
+    conn.commit()
+    result = retention._maybe_prune_conversation_retention(
+        conn, now_utc=NOW, retention_days=180, force=force)
+    assert result is not None and result.complete, result
+    assert _expired_counts(conn) == (0, 0)
+
+
+def _conversations_env(tmp_path, monkeypatch):
+    """A real conversations store, as the production visits open it."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    ns["open_cache_db"]().close()
+    conn = ns["open_conversations_db"](attach_cache=False)
+    return ns, conn, importlib.import_module("_lib_conversation_retention")
+
+
+def _seed_claude_rows(conn, session_id, rows):
+    batch = []
+    for _ in range(rows):
+        _OFFSET[0] += 1
+        batch.append((session_id, f"u-{_OFFSET[0]}", f"/{session_id}.jsonl",
+                      _OFFSET[0], OLD, "assistant", "x" * 200))
+    conn.executemany(
+        "INSERT INTO conversation_messages (session_id, uuid, source_path, "
+        "byte_offset, timestamp_utc, entry_type, text, blocks_json) "
+        "VALUES (?,?,?,?,?,?,?,'[]')", batch)
+    conn.commit()
+
+
+def _session_rows(conn, session_id):
+    return conn.execute("SELECT COUNT(*) FROM conversation_messages "
+                        "WHERE session_id=?", (session_id,)).fetchone()[0]
+
+
+def _set_debt(conn, retention, token):
+    conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
+                 (retention.FORCED_RETENTION_DEBT_KEY, token))
+    conn.commit()
+
+
+def _production_visit(retention, conn, shape, now):
+    """The two call shapes that service the debt: the dashboard's ordinary
+    budgeted visit and the unbudgeted forced visit after a whole-scope
+    pass."""
+    if shape == "dashboard":
+        return retention._maybe_prune_conversation_retention(
+            conn, now_utc=now, retention_days=180,
+            scan_budget_s=retention.SCAN_SLICE_SECONDS)
+    return retention._maybe_prune_conversation_retention(
+        conn, now_utc=now, retention_days=180, force=True)
+
+
+_SHAPES = pytest.mark.parametrize("shape", ["dashboard", "forced"])
+
+
+@_SHAPES
+def test_a_held_cursor_from_before_the_arming_is_discarded(
+        tmp_path, monkeypatch, shape):
+    """A paced dashboard visit stops with its cursor past session ``s-m``;
+    a replay then restores the expired ``s-a`` behind that cursor and arms a
+    new debt generation. The next visit, in either production shape, must
+    judge ``s-a``: a budgeted visit keeps its held cursor only when it
+    started under the current generation, and an unbudgeted one always
+    enumerates from the beginning. Detects a replay-restored expired
+    transcript kept forever behind a held cursor by a visit that still
+    settles the debt."""
+    ns, conn, retention = _conversations_env(tmp_path, monkeypatch)
+    _seed_claude_rows(conn, "s-m", 400)
+    _seed_claude_rows(conn, "s-z", 1)
+    _set_debt(conn, retention, "gen-1")
+    first = _production_visit(retention, conn, "dashboard", NOW)
+    assert first is not None and not first.complete, first
+    assert (_session_rows(conn, "s-m"), _session_rows(conn, "s-z")) == (0, 1)
+    _seed_claude_rows(conn, "s-a", 1)
+    _set_debt(conn, retention, "gen-2")
+    later = _production_visit(retention, conn, shape,
+                              NOW + dt.timedelta(minutes=2))
+    assert later is not None and later.complete, later
+    assert _session_rows(conn, "s-a") == 0, (
+        "the visit resumed behind the replay-restored expired session")
+    assert _session_rows(conn, "s-z") == 0
+    assert later.debt_settled
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) is None
+    conn.close()
+
+
+@_SHAPES
+def test_a_rearm_during_an_enumeration_survives_its_completion(
+        tmp_path, monkeypatch, shape):
+    """A new debt generation armed while an enumeration runs (a dashboard's
+    Claude replay arms it outside the provider locks) may restore rows that
+    enumeration has already passed, so the enumeration's completion leaves
+    it armed (compare-and-delete), and the next visit, due because of the
+    debt though the daily throttle is not, settles it. Detects a re-armed
+    obligation dropped by the visit that was already under way."""
+    ns, conn, retention = _conversations_env(tmp_path, monkeypatch)
+    _seed_claude_rows(conn, "s-a", 1)
+    _seed_claude_rows(conn, "s-b", 1)
+    _set_debt(conn, retention, "gen-1")
+    real = retention.delete_group
+    rearmed = []
+
+    def rearm_then_delete(*args, **kwargs):
+        if not rearmed:
+            rearmed.append(1)
+            _set_debt(conn, retention, "gen-2")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(retention, "delete_group", rearm_then_delete)
+    result = _production_visit(retention, conn, shape, NOW)
+    assert result is not None and result.complete, result
+    assert rearmed and not result.debt_settled
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) == "gen-2"
+    assert _meta_value(conn, retention._RETENTION_LAST_PRUNE_KEY) is not None
+    monkeypatch.setattr(retention, "delete_group", real)
+    settling = _production_visit(retention, conn, shape,
+                                 NOW + dt.timedelta(minutes=1))
+    assert settling is not None and settling.complete, settling
+    assert settling.debt_settled
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) is None
+    conn.close()
+
+
+@pytest.mark.parametrize("entry", ["owner", "request"])
+def test_a_dashboard_claude_replay_arms_the_debt_instead_of_visiting(
+        tmp_path, monkeypatch, entry):
+    """In a dashboard process a from-zero Claude replay arms the debt at
+    the shared tail before the request-entry hand-over, and runs no visit
+    inline (the visit enumerates both providers); the dashboard's ordinary
+    budgeted visit then deletes the restored expired rows and settles the
+    debt. A request-entry replay also hands the prune over as pending.
+    Detects a full both-provider retention visit inside the dashboard, or
+    replay-restored expired Claude transcripts kept until the next daily
+    visit, including after a request-entry replay whose in-memory hand-over
+    makes nothing due (complete-diff review F3 and its verification)."""
+    import _cctally_core
+    ns, cache_mod, _ = _t3_env(tmp_path, monkeypatch, 30)
+    retention = importlib.import_module("_lib_conversation_retention")
+    monkeypatch.setattr(_cctally_core, "_DASHBOARD_PROCESS", True)
+    visits = []
+    monkeypatch.setattr(cache_mod, "_force_retention_prune_after_replay",
+                        lambda *a, **k: visits.append(1))
+    conn = ns["open_conversations_db"]()
+    try:
+        if entry == "request":
+            with _cctally_core.request_ingest_scope(
+                    "sync_claude_conversations") as request:
+                cache_mod.sync_claude_conversations(conn, rebuild=True)
+            assert "retention_prune_pending" in request.pending
+        else:
+            cache_mod.sync_claude_conversations(conn, rebuild=True)
+        assert visits == [], "the dashboard ran the forced visit inline"
+        assert _messages(conn, "claude") > 0
+        assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) is not None
+    finally:
+        conn.close()
+    importlib.import_module("_cctally_dashboard")._dashboard_maybe_prune_retention()
+    conn = ns["open_conversations_db"]()
+    try:
+        assert _messages(conn, "claude") == 0
+        assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("failure", ["contended", "failed"])
+def test_a_visit_that_does_not_complete_keeps_the_debt(
+        tmp_path, monkeypatch, failure):
+    """A contended or failing forced visit leaves the debt armed, so the
+    next eligible pass retries it. Detects the obligation dropped by a visit
+    that never ran to completion."""
+    import fcntl
+    import _cctally_core
+    ns, conn, retention = _env(tmp_path, monkeypatch)
+    _seed_both_expired(conn)
+    _arm(conn, retention.FORCED_RETENTION_DEBT_KEY)
+    held = None
+    if failure == "contended":
+        held = open(_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, "w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+    else:
+        def broken(*_a, **_k):
+            raise sqlite3.OperationalError("injected deletion failure")
+        monkeypatch.setattr(retention, "delete_group", broken)
+    try:
+        try:
+            retention._maybe_prune_conversation_retention(
+                conn, now_utc=NOW, retention_days=180, force=True)
+        except sqlite3.OperationalError:
+            assert failure == "failed"
+    finally:
+        if held is not None:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            held.close()
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) == "1"
+
+
+def test_disabled_retention_records_and_settles_the_debt(
+        tmp_path, monkeypatch):
+    """With retention disabled the forced visit deletes nothing, records its
+    disposition and deletes the debt under the provider locks; an ordinary
+    visit still does nothing at all. Detects armed debt that a disabled
+    store keeps forever (every whole-scope pass would fund a child for it)."""
+    ns, conn, retention = _env(tmp_path, monkeypatch)
+    _seed_both_expired(conn)
+    _arm(conn, retention.FORCED_RETENTION_DEBT_KEY)
+    assert retention._maybe_prune_conversation_retention(
+        conn, now_utc=NOW, retention_days=0) is None
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) == "1"
+    result = retention._maybe_prune_conversation_retention(
+        conn, now_utc=NOW, retention_days=0, force=True)
+    assert result is not None and result.disabled and result.debt_settled
+    assert _expired_counts(conn) == (1, 1)
+    assert _meta_value(conn, retention.FORCED_RETENTION_DEBT_KEY) is None

@@ -12,8 +12,12 @@ SQLite trigger can record and the INTERPRETED identity the read path produces.
 from __future__ import annotations
 
 import datetime as dt
+import gc
+import hashlib
 import importlib
 import json
+import random
+import tracemalloc
 
 import pytest
 
@@ -523,3 +527,176 @@ def test_an_update_moving_rows_between_units_keeps_both_units_owed(store):
         stats.close()
     assert vacated == [(1,)], "oracle premise: the vacated window is orphaned"
     assert scoped == oracle
+
+
+# ── the digest's memory is one unit's, not the population's (#862/#788) ────
+
+# BASE 5b9de471516ae94b5d0bde19e9fd856c8c0cf12d's `group_digest`
+# (`bin/_lib_quota_ledger.py`) and `_group_digests` (`bin/_cctally_quota.py`),
+# copied verbatim as the byte-identity oracle. Only their cross-module
+# references are rebound: `_ledger.group_digest` to `_base_group_digest`, and
+# `_observation_unit_text` / `_signature_tuple` to the live (unchanged) helpers.
+def _base_group_digest(tuples):
+    encoded = json.dumps(
+        sorted([list(item) for item in tuples]),
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _base_group_digests(observations):
+    import _cctally_quota as quota
+
+    by_unit = {}
+    for observation in observations:
+        by_unit.setdefault(quota._observation_unit_text(observation), []).append(
+            quota._signature_tuple(observation))
+    return {
+        unit: _base_group_digest(tuples) for unit, tuples in by_unit.items()
+    }
+
+
+# Strings the JSON encoder must escape or pass through raw (ensure_ascii=False).
+_DIGEST_PATHS = (
+    "/codex/root/rollout.jsonl",
+    "/codex/רוט/rollout-ü-日本.jsonl",
+    '/codex/q"uote\\back/slash.jsonl',
+    "/codex/ctl\n\t\x1f\x7f/line sep\U0001f600.jsonl",
+)
+_DIGEST_PERCENTS = (0.0, -0.0, 42.5, 1e-7, 100, 33.333333333333336, 7)
+_PLUS_0530 = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+def _digest_population(units, per_unit, *, seed=None, varied=True):
+    """``units`` loading units of ``per_unit`` observations each.
+
+    ``varied`` mixes the escaped and non-ASCII paths, int/float/-0.0 percents,
+    a non-UTC capture zone and a beyond-64-bit offset; ``seed`` interleaves the
+    units so grouping and first-seen order are exercised.
+    """
+    import _lib_quota
+
+    base = dt.datetime(2026, 7, 1, tzinfo=UTC)
+    population = []
+    for unit in range(units):
+        weekly = unit % 2 == 1
+        identity = _lib_quota.QuotaWindowIdentity(
+            source="codex", source_root_key=ROOT,
+            logical_limit_key=WEEK_KEY if weekly else FIVE_HOUR_KEY,
+            observed_slot=SLOT, window_minutes=10080 if weekly else 300,
+        )
+        resets = base + dt.timedelta(hours=5 * (unit + 1))
+        for index in range(per_unit):
+            captured = resets - dt.timedelta(
+                seconds=index + 1, microseconds=index % 997)
+            if varied and index % 5 == 0:
+                captured = captured.astimezone(_PLUS_0530)
+            population.append(_lib_quota.QuotaObservation(
+                identity=identity, captured_at=captured,
+                used_percent=(
+                    _DIGEST_PERCENTS[index % len(_DIGEST_PERCENTS)]
+                    if varied else 12.5),
+                resets_at=resets,
+                source_path=(
+                    _DIGEST_PATHS[index % len(_DIGEST_PATHS)]
+                    if varied else _DIGEST_PATHS[0]),
+                line_offset=(2 ** 70 + index) if varied and index % 7 == 3
+                else index,
+            ))
+    if seed is not None:
+        random.Random(seed).shuffle(population)
+    return population
+
+
+def _raw_tuples(count):
+    return [
+        (ROOT, WEEK_KEY, f"2026-07-31T{i % 24:02d}:{i % 60:02d}:00+00:00",
+         _DIGEST_PATHS[i % len(_DIGEST_PATHS)], (count - i) % 13, float(i % 3),
+         RESET)
+        for i in range(count)
+    ]
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: [], id="empty"),
+    pytest.param(lambda: _raw_tuples(1), id="one"),
+    pytest.param(lambda: _raw_tuples(2) * 3, id="duplicates"),
+    pytest.param(lambda: reversed(_raw_tuples(5)), id="reversed-iterator"),
+    pytest.param(lambda: (t for t in _raw_tuples(5)), id="generator"),
+    pytest.param(lambda: [list(t) for t in _raw_tuples(4)], id="list-items"),
+    pytest.param(
+        lambda: [list(t) if i % 2 else t for i, t in enumerate(_raw_tuples(6))],
+        id="mixed-list-and-tuple-items"),
+    pytest.param(
+        lambda: [(ROOT, "k", "a", "/p", 1, value, RESET) for value in (
+            float("nan"), float("inf"), -float("inf"), -0.0, 2 ** 80, True)],
+        id="non-finite-and-odd-scalars"),
+    pytest.param(lambda: _raw_tuples(511), id="511"),
+    pytest.param(lambda: _raw_tuples(512), id="512"),
+    pytest.param(lambda: _raw_tuples(513), id="513"),
+    pytest.param(lambda: _raw_tuples(1025), id="1025"),
+])
+def test_a_group_digest_is_byte_identical_to_the_base_encoding(make):
+    """Preservation control. Detects a streamed encoding that hashes different
+    bytes from ``json.dumps(sorted(lists))``: every stored
+    ``physical_group_digest`` would stop matching a freshly computed one, the
+    certificate would never short-circuit and every root would re-project."""
+    assert kernel.group_digest(make()) == _base_group_digest(make())
+
+
+def test_group_digests_are_byte_identical_to_the_base_per_unit():
+    """Preservation control. Detects a per-unit rewrite that changes any
+    unit's digest, drops or merges a unit, or reorders the returned mapping:
+    stored block digests and root signatures would diverge from the ones a
+    whole-history pass composes."""
+    import _cctally_quota as quota
+
+    population = _digest_population(12, 40, seed=862) + _digest_population(
+        1, 1500, seed=788)
+    got = quota._group_digests(population)
+    expected = _base_group_digests(population)
+    assert list(got.items()) == list(expected.items())
+    assert len(got) == 12  # the large unit shares the first unit's key
+    assert quota._group_digests(iter(population)) == expected
+
+
+def _traced_peak(fn):
+    gc.collect()
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        fn()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if started:
+            tracemalloc.stop()
+    return peak - before
+
+
+def test_group_digests_memory_is_one_units_not_the_populations():
+    """Detects a verify that holds every unit's tuples at once.
+
+    `_codex-quota-verify` digests 372k observations in 632 units at full size;
+    building the whole population's signature tuples and ISO strings before
+    digesting any (plus the largest unit's whole JSON string) took the worker
+    to 424 MB and the dashboard's process tree over R6's 1.5 GiB gate.
+
+    Factor 8: after the change the only population-scaled allocation is the
+    grouping's one 8-byte reference per observation, against roughly 300-400
+    bytes per observation of one unit's tuples, strings and encoding batch,
+    so 100 units cost about 1 + 100 * 8 / 350 = 3.3 single-unit peaks. A
+    whole-population structure costs about 100 of them.
+    """
+    import _cctally_quota as quota
+
+    units, per_unit = 100, 1000
+    population = _digest_population(units, per_unit, varied=False)
+    largest = population[:per_unit]  # every unit has `per_unit` observations
+    single = _traced_peak(lambda: quota._group_digests(largest))
+    full = _traced_peak(lambda: quota._group_digests(population))
+    assert full <= 8 * single, (
+        f"traced peak over {units} units was {full} B, "
+        f"{full / single:.1f}x one unit's {single} B")

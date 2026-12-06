@@ -198,7 +198,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
 
 def _cctally():
@@ -232,9 +232,11 @@ from _lib_fmt import _fmt_usd_accounting, stable_sum
 # stdlib leaf; near-noop when CCTALLY_PERF_TRACE is unset (phase() returns a
 # shared no-op singleton), so the _tui_build_snapshot seam wraps below cost
 # nothing on the default path.
+import _lib_cpu_pacer
 import _lib_perf as _perf
 import _lib_tick_stats as _tick_stats
 import _lib_write_io
+import _cctally_read_model_query
 import _lib_log
 
 import importlib.util as _ilu
@@ -273,16 +275,21 @@ from _lib_forecast import (
 _ensure_sibling_loaded("_lib_dashboard_sources")
 _ensure_sibling_loaded("_cctally_dashboard_sources")
 from _cctally_dashboard_sources import (
+    _CODEX_BUDGET_PROJECTED_KEY,
     DashboardReadContext,
     _claude_accounts_wire,
     _refresh_budget_status_clock,
     accounts_identity_digest,
     build_codex_source_state_from_capture,
     build_codex_source_state,
+    charge_legacy_source_states,
+    codex_accounting_pending,
     capture_codex_source_state,
     codex_decision_deadline_passed,
     read_account_registry,
     refresh_codex_source_clock,
+    refresh_codex_session_titles,
+    note_source_states,
     resolve_dashboard_source_semantics,
 )
 # #496 S5b §4.7. Module level rather than lazy, unlike this module's other
@@ -335,18 +342,28 @@ def load_config(*args, **kwargs):
 
 
 def get_claude_session_entries(range_start, range_end, *, project=None,
-                               skip_sync=False, account_key=None):
+                               skip_sync=False, account_key=None,
+                               consume=None):
     """The joined Claude entry read; a pure query read inside a query scope
     (#787 / #861 spec 5.11: the narrowed snapshot build, a request route),
-    the owner facade in an owner phase."""
+    the owner facade in an owner phase.
+
+    ``consume`` (#1157 §3.1, internal): fold the entries through this reducer
+    inside the read's query session and return its value. The owner phase
+    keeps its sync and recovery contract and honors ``skip_sync``."""
     import _cctally_store_access
+    cache = _cctally()._load_sibling("_cctally_cache")
     if _cctally_store_access.reads_through_query():
-        return _cctally()._load_sibling("_cctally_cache").query_entries(
+        return cache.query_entries(
             "claude_session_entries", range_start, range_end,
-            project=project, account_key=account_key)
-    return sys.modules["cctally"].get_claude_session_entries(
-        range_start, range_end, project=project, skip_sync=skip_sync,
-        account_key=account_key)
+            project=project, account_key=account_key, consume=consume)
+    facade = sys.modules["cctally"].get_claude_session_entries
+    if consume is None:
+        return facade(range_start, range_end, project=project,
+                      skip_sync=skip_sync, account_key=account_key)
+    return cache.consume_owner_read(
+        facade, consume, range_start, range_end, project=project,
+        skip_sync=skip_sync, account_key=account_key)
 
 
 def _resolve_display_tz_obj(*args, **kwargs):
@@ -423,6 +440,15 @@ def sync_cache(*args, **kwargs):
 
 def sync_codex_cache(*args, **kwargs):
     return sys.modules["cctally"].sync_codex_cache(*args, **kwargs)
+
+
+def _discovery_sync(*args, **kwargs):
+    """#789/#863 D12: every runtime sync goes through the cache module's
+    adapter. Callers pass a lambda calling their own ``sync_cache`` /
+    ``sync_codex_cache`` shim as ``sync_fn``, so this module's seam is
+    unchanged and the call stays visible to the detector-access call graph."""
+    return sys.modules["cctally"]._load_sibling(
+        "_cctally_cache").discovery_sync(*args, **kwargs)
 
 
 # ``_compute_forecast`` + the forecast dataclasses (``ForecastInputs`` /
@@ -1496,6 +1522,14 @@ def _tui_open_cache_read():
     one query session, handed back as a `HeldSessionConnection` whose
     ``close()`` ends it; its transaction is the read unit's snapshot. An
     owner phase (`process`) keeps the owner opener, unchanged."""
+    # #862 §5.5 amendment 5a: inside a build's open cut handle every cache
+    # read unit borrows the handle's snapshot (its rollback and close leave
+    # the snapshot to the handle's release), so the dispatch stamps, the
+    # read scope, the reconciles and the source bundle all describe the
+    # state the build's projections read.
+    held = _cctally_read_model_query.held_connection()
+    if held is not None:
+        return held
     access = _tui_store_access()
     if access.reads_through_query():
         return access.held_session("cache")
@@ -1550,7 +1584,12 @@ def _tui_build_owner_phase(*, skip_sync: bool):
                 # unreadable; each narrowed read then records its own
                 # failure leg, as today's reads did.
                 pass
-    return narrow, access.statement_reader("stats", startup=False)
+    # #862 Task B: the reader keeps its connection between read units (each
+    # unit still admitted, bound and ended), so the build's many small stats
+    # reads do not each re-open and re-parse the stats schema; the build's
+    # `finally` closes it.
+    return narrow, access.statement_reader("stats", startup=False,
+                                           reuse_connection=True)
 
 
 #: The snapshot build in progress on this thread, when it runs narrowed
@@ -1570,11 +1609,20 @@ class _TuiCodexReadScopeOwner:
     ingest frontier, and is reached only under that body's lock.
     """
 
-    __slots__ = ("retained", "sync_stats")
+    __slots__ = ("retained", "sync_stats", "codex_covered",
+                 "codex_scope_memo", "codex_census_memo")
 
     def __init__(self) -> None:
         self.retained = None
         self.sync_stats = None
+        # #789 spec 5.8: whether this owner's latest Codex accounting plan was
+        # covered (a fallback plan discards the read-scope memo), and the
+        # memo itself (`_cctally_cache.codex_read_scope_memo`).
+        self.codex_covered = False
+        self.codex_scope_memo = None
+        # #789 fix round 1: the Doctor census's memoized container listing
+        # (`_cctally_cache.codex_census_containers`), same validity.
+        self.codex_census_memo = None
 
 
 #: The owner state of the build running in this context (#1108). Set only by
@@ -1603,7 +1651,11 @@ def _tui_resolve_codex_read_scope_evidence(sync_stats=None):
     evidence carries the discovery the source build re-checks the no-lag gate
     with on its own pinned read (`_tui_build_source_bundle`).
     """
+    # #862 §5.5 amendment 5a: the read scope selects what the build
+    # publishes, so a held build reads it in its cut handle.
+    _cctally_read_model_query.require_handle("codex read scope")
     owner = _TUI_CODEX_SCOPE_OWNER.get()
+    long_lived = owner is not None
     if owner is None:
         owner = _TuiCodexReadScopeOwner()
     stats = sync_stats if sync_stats is not None else owner.sync_stats
@@ -1611,9 +1663,12 @@ def _tui_resolve_codex_read_scope_evidence(sync_stats=None):
     cache_mod = _cctally()._load_sibling("_cctally_cache")
     conn = _tui_open_cache_read()
     try:
+        # #789 spec 5.8: only a long-lived (dashboard) owner memoizes its
+        # discovery; a one-shot computes the scope once per invocation.
         scope, evidence = cache_mod.resolve_codex_read_scope(
             conn, sync_stats=stats, retained=owner.retained,
-            now_monotonic=now_monotonic)
+            now_monotonic=now_monotonic,
+            memo_owner=owner if long_lived else None)
     finally:
         conn.close()
     # Consumed only by a resolution that succeeded: one that raised leaves
@@ -1694,7 +1749,9 @@ def _tui_owner_precompute_scope():
     legs (keychain, lock state, filesystem facts) are owner work. Entered
     inside a query scope that is not the build's (a request route) the
     `process` scope is a widening and raises, as it must: a request never
-    gathers."""
+    gathers. #862 §5.5 amendment 5a: never inside a build's open cut handle
+    (`HeldSnapshotViolation`)."""
+    _cctally_read_model_query.forbid_owner_step("owner precompute")
     build = _TUI_BUILD_QUERY.get()
     with (build.outside() if build is not None
           else contextlib.nullcontext()):
@@ -1719,6 +1776,111 @@ def _tui_heal_post_query_stats(exc: Exception) -> bool:
     except Exception as heal_exc:  # noqa: BLE001 — snapshot must still degrade
         eprint(f"[heal] dashboard stats auto-heal failed: {heal_exc}")
         return False
+
+
+# ── #1156: bounded retry of a failed panel read on the idle path ──────────
+#: The wait after an unsuccessful retry, measured on `time.monotonic()`
+#: from the completion of its outermost build call (spec §5.3). The same
+#: interval as `_lib_source_retry.PARTIAL_RETRY_INTERVAL`.
+_TUI_PANEL_RETRY_INTERVAL_S = 120.0
+#: The read legs whose failure leaves a memoized frame's panels incomplete
+#: (spec §5.1). An owner-resolved refusal recorded per leg uses the same
+#: names. Refresh, dispatch, precompute and bookkeeping legs are absent on
+#: purpose: their failure leaves every panel as complete as it was.
+_TUI_PANEL_RETRY_LEGS = frozenset({
+    "current-week", "forecast", "trend", "sessions", "milestones",
+    "weekly-history", "weekly-periods", "monthly-periods",
+    "blocks-panel", "daily-panel", "alerts",
+    "meter_rate_changes", "quota_rate_change", "five-hour-milestones",
+    "week-index",
+    "projects-envelope", "projects-cross-nav-bind",
+    "cache-report", "evidence-eligibility",
+})
+#: The tail leg: a keyed build whose source bundle failed with no bundle to
+#: retain publishes none, so the source panels are incomplete (spec §5.1).
+_TUI_PANEL_RETRY_TAIL_LEG = "source-bundle"
+#: Legs the Claude source does not project from the legacy panels (spec
+#: §5.5): the cross-nav `project_key` is stripped, the cache report is not
+#: projected, evidence eligibility has its own `:e` version leg, and the
+#: tail leg is the bundle itself.
+_TUI_PANEL_RETRY_NOT_CLAUDE = frozenset({
+    "projects-cross-nav-bind", "cache-report", "evidence-eligibility",
+    _TUI_PANEL_RETRY_TAIL_LEG,
+})
+#: The carried entry's leg (spec §5.4). It matches none of the classifier's
+#: present-tense branches, so carried-only evidence classifies `server_sync`.
+_TUI_PANEL_RETRY_CARRIED_LEG = "panel-retry"
+
+
+@dataclass(frozen=True)
+class _TuiPanelRetry:
+    """The outstanding failed legs of a memoized frame and its episode
+    deadline (#1156 spec §5.1). Private: never journaled, stored or
+    published, except as the envelope's derived Projects flag (§5.7).
+
+    ``not_before`` is on `_tui_panel_retry_now()`'s clock: ``-inf`` is due
+    now (a new episode), ``+inf`` is pending settlement (an attempt in
+    flight, or a continuing frame its outermost call has not settled)."""
+    legs: tuple[str, ...]
+    not_before: float
+
+
+def _tui_panel_retry_now() -> float:
+    """The monotonic clock of the panel-retry episode (a test seam)."""
+    return time.monotonic()
+
+
+def _tui_claude_projection_legs(legs) -> tuple[str, ...]:
+    """The legs of ``legs`` the Claude source projects (spec §5.5), sorted
+    and unique: the qualifying legs minus `_TUI_PANEL_RETRY_NOT_CLAUDE`."""
+    return tuple(sorted({
+        leg for leg in legs
+        if leg in _TUI_PANEL_RETRY_LEGS
+        and leg not in _TUI_PANEL_RETRY_NOT_CLAUDE}))
+
+
+def _tui_panel_retry_legs(attributions, *, read_failures_start: int,
+                          tail_leg: bool,
+                          inherited: "tuple[str, ...]") -> tuple[str, ...]:
+    """A build's outstanding legs (spec §5.1), ordered and unique: its
+    failed qualifying read legs from ``read_failures_start`` on, then the
+    tail leg when ``tail_leg``, then ``inherited`` (the memo record's
+    Claude-projection legs when the published Claude state was not
+    constructed by this build)."""
+    legs: list[str] = []
+    for failure in list(attributions)[read_failures_start:]:
+        leg = getattr(failure, "leg", None)
+        if leg in _TUI_PANEL_RETRY_LEGS and leg not in legs:
+            legs.append(leg)
+    if tail_leg and _TUI_PANEL_RETRY_TAIL_LEG not in legs:
+        legs.append(_TUI_PANEL_RETRY_TAIL_LEG)
+    for leg in inherited:
+        if leg not in legs:
+            legs.append(leg)
+    return tuple(legs)
+
+
+def _tui_panel_retry_carried(rec: "_TuiPanelRetry") -> tuple:
+    """The one carried ``(error text, attribution)`` entry of a frame with
+    an outstanding record (spec §5.4). It names the legs, never a raw
+    historical exception text."""
+    return (
+        f"{_TUI_PANEL_RETRY_CARRIED_LEG}: {', '.join(rec.legs)} "
+        "awaiting recovery",
+        SyncFailureAttribution(leg=_TUI_PANEL_RETRY_CARRIED_LEG,
+                               database="other", corruption=False),
+    )
+
+
+def _tui_claude_failed_version_suffix(legs: "tuple[str, ...]") -> str:
+    """The Claude version's `:f` provenance suffix (spec §5.5): a short
+    stable digest of the sorted Claude-projection legs missing from the
+    inputs, or ``""`` for none (every other store keeps its bytes)."""
+    if not legs:
+        return ""
+    digest = hashlib.sha256(
+        ",".join(sorted(legs)).encode("utf-8")).hexdigest()[:12]
+    return f":f{digest}"
 
 
 @dataclass
@@ -1936,6 +2098,11 @@ class DataSnapshot:
     #: published; the detail route and the share render read it so a request
     #: path never discovers. Every copy of a frame carries it.
     codex_root_scope: Any | None = None
+    #: #1156 spec §5.1: the failed legs this frame's panels still miss and
+    #: their retry episode's deadline, or None for a complete frame. Private
+    #: and never serialized (the envelope derives only the §5.7 Projects
+    #: flag); every `dataclasses.replace` copy carries it.
+    panel_retry: "_TuiPanelRetry | None" = None
 
     @classmethod
     def synthesize_for_marketing(cls, *, as_of_iso: str) -> "DataSnapshot":
@@ -2925,7 +3092,26 @@ def _tui_build_sessions(
     range_start = now_utc - dt.timedelta(days=365)
     c = _cctally()
     aggregated_override = None
-    if use_session_cache and _SESSION_CACHE_ENABLED:
+    # #862 T9: a build with a matching cut reads the session projection
+    # (`claude_session_proj`), seeking the newest sessions instead of
+    # aggregating the 365-day window; the rows feed the same view kernel.
+    projected = _cctally_read_model_query.read_through(
+        "claude", lambda cut: _cctally_read_model_query.claude_sessions(
+            cut, now=now_utc, horizon_days=365, limit=limit))
+    dashboard_module = sys.modules.get("_cctally_dashboard")
+    if projected is not _cctally_read_model_query.MISS:
+        aggregated_override = list(projected)
+        # #862 T9: the SessionCache's watermark stops at its last cold tick
+        # while the projections serve, and its warm catch-up cannot see a
+        # non-maximum delete committed meanwhile; drop it once so a later
+        # fallback with no matching cut cold-starts instead.
+        if dashboard_module is not None:
+            dashboard_module._rm_drop_cold_cache(
+                "sessions", _cctally()._load_sibling(
+                    "_lib_snapshot_cache").reset_session_cache_state)
+    elif use_session_cache and _SESSION_CACHE_ENABLED:
+        if dashboard_module is not None:
+            dashboard_module._RM_COLD_CACHES_DROPPED.discard("sessions")
         try:
             aggregated_override = _tui_sessions_cached(
                 now_utc, range_start, limit, skip_sync,
@@ -2935,15 +3121,16 @@ def _tui_build_sessions(
             # from-scratch fetch so the pane still renders.
             aggregated_override = None
     if aggregated_override is None:
-        entries = get_claude_session_entries(range_start, now_utc, skip_sync=skip_sync)
-        view = c.build_sessions_view(
-            entries, now_utc=now_utc, limit=limit, display_tz=None,
-        )
-    else:
-        view = c.build_sessions_view(
-            (), now_utc=now_utc, limit=limit, display_tz=None,
-            aggregated_override=aggregated_override,
-        )
+        # #1157 §3.1: fold the 365-day window inside the read's query session
+        # (no materialized entry list); the panel limit applies after
+        # aggregation, in the view, exactly as before.
+        aggregated_override = get_claude_session_entries(
+            range_start, now_utc, skip_sync=skip_sync,
+            consume=_aggregate_claude_sessions)
+    view = c.build_sessions_view(
+        (), now_utc=now_utc, limit=limit, display_tz=None,
+        aggregated_override=aggregated_override,
+    )
     rows = list(view.rows)
     if not with_titles:
         # #320: transcript-derived titles are optional decoration, and the TUI
@@ -2998,10 +3185,12 @@ def _tui_sessions_cached(
     cache_conn = _tui_open_cache_read()
     try:
         def _aggregate_all():
-            entries = get_claude_session_entries(
+            # #1157 §3.1: the cold tick folds the 365-day stream inside the
+            # read's query session instead of materializing it.
+            return get_claude_session_entries(
                 range_start, now_utc, skip_sync=skip_sync,
+                consume=_aggregate_claude_sessions,
             )
-            return _aggregate_claude_sessions(entries)
 
         def _reaggregate(last_seen, _affected):
             entries = _fetch_affected_session_entries(
@@ -3264,18 +3453,20 @@ def _tui_build_session_detail(
     if match is None:
         # Fall back to the bulk-aggregate path. Same shape as before,
         # used only when the index lookup couldn't conclude.
+        # #1157 §3.1: the window is folded inside the read's query session.
         import _cctally_store_access as _store_access
         if _store_access.reads_through_query():
             # #787 / #861 spec 5.11: never the owner facade from a query
             # caller; a store the owner resolves raises (never "not found").
-            entries = _cctally()._load_sibling(
+            sessions = _cctally()._load_sibling(
                 "_cctally_cache").query_entries(
-                    "claude_session_entries", range_start, now_utc)
+                    "claude_session_entries", range_start, now_utc,
+                    consume=_aggregate_claude_sessions)
         else:
-            entries = get_claude_session_entries(
+            sessions = get_claude_session_entries(
                 range_start, now_utc, skip_sync=True,
+                consume=_aggregate_claude_sessions,
             )
-        sessions = _aggregate_claude_sessions(entries)
         for s in sessions:
             if s.session_id == session_id:
                 match = s
@@ -3326,7 +3517,116 @@ def _tui_build_session_detail(
     )
 
 
-def _snapshot_data_version(sig) -> str:
+def _tui_captured_retractions(sig) -> "tuple[int, int]":
+    """The build's ``(claude, codex)`` source-deletion counts (#862 §5.10).
+
+    A provider the build's matching cut covers takes the count captured with
+    that cut (its published state); any other provider takes the count the
+    signature read (the cold builder's state is no older). ``(0, 0)`` when
+    neither has one."""
+    legs = tuple(getattr(sig, "retraction_seq", None) or (0, 0))
+    cut = _cctally_read_model_query.build_cut()
+    out = []
+    for index, provider in enumerate(("claude", "codex")):
+        item = cut.of(provider) if cut is not None else None
+        out.append(int(item.retraction_seq) if item is not None
+                   else int(legs[index]))
+    return (out[0], out[1])
+
+
+#: The ``SnapshotSignature`` legs Codex's own cache rows move (#862 §1
+#: Amendment F1, F1.2): its entries, its physical and accounting mutation
+#: sequences and its ingest backlog, plus its deletion count
+#: (``retraction_seq[1]``). The stats-side Codex digest is not among them.
+_TUI_CODEX_SIGNATURE_LEGS = (
+    "max_codex_id", "codex_physical_mutation_seq",
+    "codex_accounting_mutation_seq", "codex_ingest_backlog_sig",
+)
+
+
+def _tui_with_codex_legs(sig, fresh):
+    """``sig`` with Codex's data legs replaced by ``fresh``'s (#862 §1
+    Amendment F1, F1.2): the signature a Codex read after the cut handle's
+    release is stamped with, every other leg as ``sig`` read it."""
+    legs = tuple(getattr(sig, "retraction_seq", None) or (0, 0))
+    fresh_legs = tuple(getattr(fresh, "retraction_seq", None) or (0, 0))
+    return sig._replace(
+        **{name: getattr(fresh, name) for name in _TUI_CODEX_SIGNATURE_LEGS},
+        retraction_seq=(legs[0], fresh_legs[1]))
+
+
+#: The ``SnapshotSignature`` legs Claude's own cache rows move (#862 §1
+#: Amendment F1, F1.2): its entries and their mutation sequence, plus its
+#: deletion count (``retraction_seq[0]``).
+_TUI_CLAUDE_SIGNATURE_LEGS = ("max_entry_id", "entry_mutation_seq")
+
+
+def _tui_with_claude_legs(sig, fresh):
+    """``sig`` with Claude's data legs replaced by ``fresh``'s (#862 §1
+    Amendment F1, F1.2): the legs an uncovered Claude capture after the cut
+    handle's release is stamped with, every other leg as ``sig`` read it."""
+    legs = tuple(getattr(sig, "retraction_seq", None) or (0, 0))
+    fresh_legs = tuple(getattr(fresh, "retraction_seq", None) or (0, 0))
+    return sig._replace(
+        **{name: getattr(fresh, name) for name in _TUI_CLAUDE_SIGNATURE_LEGS},
+        retraction_seq=(fresh_legs[0], legs[1]))
+
+
+class _TuiStatsLegs(NamedTuple):
+    """The stats-side signature legs a source build's post-build bracket
+    compares (``max_wus_id``, ``max_wcs_id``, ``reset_sig``)."""
+
+    max_wus_id: int
+    max_wcs_id: int
+    reset_sig: tuple
+
+
+def _tui_stats_signature_legs(stats_conn) -> _TuiStatsLegs:
+    """The post-build bracket's stats legs, read on ``stats_conn`` alone
+    (#862 §1 Amendment F1, F1.2): a held build re-reads none of the cache
+    legs its cut handle pinned."""
+    sc = _cctally()._load_sibling("_lib_snapshot_cache")
+    return _TuiStatsLegs(
+        max_wus_id=sc._max_id(stats_conn, "weekly_usage_snapshots"),
+        max_wcs_id=sc._max_id(stats_conn, "weekly_cost_snapshots"),
+        reset_sig=sc._reset_sig(stats_conn),
+    )
+
+
+def _tui_clock_after_release(clock, state, *, now_utc):
+    """``clock(state, now_utc=now_utc)`` for a state built (or degraded)
+    after the build's cut handle ended (#862 §1 Amendment F1, F1.2). A state
+    this build constructed is clocked at its own instant and reads nothing.
+    A prior one degraded after a failed fold reads its rolling budget day in
+    its own short session, as a clock outside a build does, instead of
+    through the released handle."""
+    if _cctally_read_model_query.held_build() \
+            and _cctally_read_model_query.build_handle() is None:
+        with _cctally_read_model_query.using_cut(None):
+            return clock(state, now_utc=now_utc)
+    return clock(state, now_utc=now_utc)
+
+
+def _tui_restamp_uncovered(dispatch_sig, codex_dependency, dispatch_key):
+    """``(dispatch_sig, codex_dependency, dispatch_key)`` restamped with
+    what the current attempt read for Codex after its cut handle's release
+    (#862 §1 Amendment F1, F1.2; ``_TUI_UNCOVERED_READ``): the published
+    Codex state was built from that snapshot, so the snapshot's
+    ``data_version``, its live legs and its dispatch key name it, never the
+    cut's older Codex legs. Unchanged when the attempt read no uncovered
+    Codex or has no dispatch signature."""
+    reads = _TUI_UNCOVERED_READ.get()
+    found = reads.get("codex") if reads else None
+    if found is None or dispatch_sig is None:
+        return dispatch_sig, codex_dependency, dispatch_key
+    sig = _tui_with_codex_legs(dispatch_sig, found[0])
+    dependency = found[1]
+    if dispatch_key is not None:
+        dispatch_key = (sig, dispatch_key[1], dependency, *dispatch_key[3:])
+    return sig, dependency, dispatch_key
+
+
+def _snapshot_data_version(sig, retractions=None) -> str:
     """#300 — compact, deterministic change-signal string from the DB dispatch
     signature (``_lib_snapshot_cache.SnapshotSignature``).
 
@@ -3348,6 +3648,18 @@ def _snapshot_data_version(sig) -> str:
     ))
     digest = getattr(sig, "codex_stats_digest", "")
     out = numeric_legs if not digest else f"{numeric_legs}.{digest}"
+    # #862 §5.10: the source-deletion count at the build's published cut
+    # (``retractions``, ``_tui_captured_retractions``; else the signature's
+    # own legs), summed over providers and appended only once a deletion was
+    # recorded, so every other store keeps its bytes. A non-maximum delete
+    # by any process moves no leg above, and the browser compares this
+    # string opaquely to refetch its open detail views. After the optional
+    # Codex digest and before `.a`; `k` is no hex digit, so it never reads
+    # as the unprefixed digest.
+    retracted = sum(int(x) for x in (
+        retractions if retractions is not None
+        else (getattr(sig, "retraction_seq", None) or (0, 0))))
+    out = out if retracted <= 0 else f"{out}.k{retracted}"
     # #341 finding 9: fold the account registry/active-identity digest so an
     # account switch with zero new rows still flips the SSE change-signal. Empty
     # for every <=1-account install (byte-neutral — never appended).
@@ -3789,6 +4101,65 @@ def _tui_claude_with_current_week_freshness(
     return state if refreshed == state else refreshed
 
 
+class _ProjectedBudgetEvents(tuple):
+    """#862 T9: the (empty) cost events of a budget built from the read-model
+    projections; the source build turns it into the server-private
+    ``_CLAUDE_BUDGET_PROJECTED_KEY`` flag (the state's ``clock_data`` is
+    frozen, which does not keep a tuple subclass)."""
+
+    __slots__ = ()
+
+
+#: #862 T9: server-private ``clock_data`` flag. Set when the published budget
+#: came from the projections: its rolling-24 h spend is then reclocked from
+#: them too (complete slots plus the two edge slots, §5.4,
+#: `_tui_claude_recent_24h_usd`), so neither the build nor the idle clock
+#: holds or re-reads the trailing day's rows.
+_CLAUDE_BUDGET_PROJECTED_KEY = "claude_budget_projected"
+
+
+def _tui_claude_parse_status_instant(value) -> dt.datetime:
+    return dt.datetime.fromisoformat(
+        str(value).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+
+
+def _tui_claude_recent_24h_usd(
+    status: Mapping[str, object], now_utc: dt.datetime,
+) -> float:
+    """The budget's rolling-24 h spend at ``now_utc``: entries in
+    ``[max(start, now - 24h), min(now, end))`` priced ``auto``, rounded with
+    the producer's ``fsum`` semantics.
+
+    Read over the build's matching cut when one is installed, else over a
+    cut captured in one short query session; with no matching cut (a
+    provider rebuilding, the feed behind) the same session reads the window's
+    base rows, the cold sum."""
+    query = _cctally_read_model_query
+    start_at = _tui_claude_parse_status_instant(status["window_start_at"])
+    end_at = _tui_claude_parse_status_instant(status["window_end_at"])
+    projected = query.read_through(
+        "claude", lambda cut: query.budget_recent_spend(
+            cut, start_at, now_utc, end=end_at))
+    if projected is not query.MISS:
+        return projected.value("fsum")
+    import _cctally_store_access
+    recent_start = max(start_at, now_utc - dt.timedelta(hours=24))
+    stop = max(recent_start, min(now_utc, end_at))
+    with _cctally_store_access.QueryService.session("cache") as session:
+        cut = query.capture_cut(session, ("claude",))
+        if cut is not None:
+            return query.budget_recent_spend(
+                cut, start_at, now_utc, end=end_at,
+                conn=session.conn).value("fsum")
+        rows = tuple(_cctally().iter_shared_range_entries(
+            session.conn, start=recent_start, end_exclusive=stop))
+    # The idle reclock may run outside a build: the node is the dashboard's,
+    # so it is the exact `fsum` node either way (spec §4.2 item 6).
+    import _lib_exact_sum
+    return _lib_exact_sum.money_fsum(
+        cost for _timestamp, cost in _tui_claude_budget_events_from_rows(rows))
+
+
 def _refresh_claude_budget_clock(
     state: SourceDashboardState,
     *,
@@ -3821,13 +4192,30 @@ def _refresh_claude_budget_clock(
     status = budget_domain.get("status")
     if not isinstance(status, Mapping):
         return state
+    clock_data = (
+        state.clock_data if isinstance(state.clock_data, Mapping) else {})
+    cost_events = clock_data.get("claude_budget_cost_events", ())
+    recent_24h_usd = None
+    if clock_data.get(_CLAUDE_BUDGET_PROJECTED_KEY):
+        # #862 §1 Amendment F1 (F1.2): at the state's own build instant the
+        # published status already is the answer (the rolling day was read
+        # from the build's cut), so a state built after the cut handle's end
+        # reads nothing, as the Codex twin's projected re-clock does.
+        if state.last_success_at == now_utc:
+            return state
+        try:
+            recent_24h_usd = _tui_claude_recent_24h_usd(status, now_utc)
+        except Exception:
+            _lib_log.get_logger("dashboard").error(
+                "claude budget rolling spend could not be reclocked",
+                exc_info=True,
+            )
+            return state
     refreshed = _refresh_budget_status_clock(
         status,
         now_utc,
-        cost_events=(
-            state.clock_data.get("claude_budget_cost_events", ())
-            if isinstance(state.clock_data, Mapping) else ()
-        ),
+        cost_events=cost_events,
+        recent_24h_usd=recent_24h_usd,
     )
     if refreshed is None or refreshed == status:
         return state
@@ -3987,6 +4375,9 @@ class _ClaudeAggregateCapture:
     optimized: object | None = None
     rows: tuple | None = None
     read_failed: bool = False
+    #: #862 T9: the finished ``(payload, outcomes)`` the build's matching cut
+    #: served from the read-model projections.
+    projected: tuple | None = None
 
 
 def _tui_capture_claude_aggregates(
@@ -4017,7 +4408,22 @@ def _tui_capture_claude_aggregates(
         and c.build_daily_aggregate_rows
         is dashboard_module.build_daily_aggregate_rows
     )
+    if cache_seams_unpatched:
+        try:
+            projected = dashboard_module._rm_claude_range_aggregates(
+                shared_start=shared_start,
+                shared_end_exclusive=shared_end_exclusive,
+                now_utc=now_utc, display_tz=display_tz,
+                legacy_labels=legacy_labels, generation=generation)
+        except Exception:
+            _lib_log.get_logger("dashboard").error(
+                "claude range aggregate projection failed", exc_info=True,
+            )
+        else:
+            if projected is not _cctally_read_model_query.MISS:
+                return _ClaudeAggregateCapture(projected=projected)
     if legacy_labels is not None and cache_seams_unpatched:
+        _tui_note_cold_claude_fold()  # #1135 (§5.9)
         try:
             return _ClaudeAggregateCapture(
                 optimized=c.capture_cached_claude_range_aggregates(
@@ -4084,6 +4490,8 @@ def _tui_build_claude_aggregates_from_capture(
             "projects": dict(_AGGREGATE_FOLD_FAILED),
             "daily": dict(_AGGREGATE_FOLD_FAILED),
         }
+    if capture.projected is not None:
+        return capture.projected
     if capture.optimized is not None:
         try:
             return c.build_cached_claude_range_aggregates_from_capture(
@@ -4426,6 +4834,9 @@ class _ClaudeBudgetCapture:
     window: tuple[dt.datetime, dt.datetime] | None = None
     rows: tuple = ()
     immediate_overlay: object | None = None
+    #: #862 T9: the projected spend (``budget_spend``) when the build had a
+    #: matching cut; ``rows`` is then empty (the reclock reads projections).
+    projected: object | None = None
 
 
 def _tui_capture_claude_budget_domain(
@@ -4467,6 +4878,19 @@ def _tui_capture_claude_budget_domain(
                 },
             )
         start_at, end_at = window
+        # #862 T9: with the build's matching cut the spend comes from the
+        # projections (`budget_spend`, exact, the same `fsum` node); only the
+        # trailing 24 hours the idle reclock re-prices are read as rows.
+        projected = _cctally_read_model_query.read_through(
+            "claude", lambda cut: _cctally_read_model_query.budget_spend(
+                cut, start_at, now_utc, rolling_24h=True, end=end_at))
+        if projected is not _cctally_read_model_query.MISS:
+            # No rows: the idle reclock re-reads the rolling spend from the
+            # projections (`_ProjectedBudgetEvents`), not from events.
+            return _ClaudeBudgetCapture(
+                config=config, target=target, period=period,
+                window=(start_at, end_at), projected=projected,
+            )
         rows = tuple(_cctally().iter_shared_range_entries(
             cache_conn, start=start_at, end_exclusive=end_at,
         ))
@@ -4504,19 +4928,27 @@ def _tui_build_claude_budget_domain_from_capture(
         c = _cctally()
         events = _tui_claude_budget_events_from_rows(capture.rows)
         recent_start = max(start_at, now_utc - dt.timedelta(hours=24))
+        if capture.projected is not None:
+            # Both nodes are `stable_sum`s today; the exact sum rounds once
+            # with `fsum` semantics (its ValueError/OverflowError included).
+            spent_usd = capture.projected.spent.value("fsum")
+            recent_24h_usd = capture.projected.recent_24h.value("fsum")
+        else:
+            spent_usd = stable_sum(
+                cost for timestamp, cost in events
+                if start_at <= timestamp < now_utc
+            )
+            recent_24h_usd = stable_sum(
+                cost for timestamp, cost in events
+                if recent_start <= timestamp < now_utc
+            )
         status = c.budget_status_payload(
             period=period,
             window_start_at=start_at,
             window_end_at=end_at,
             target_usd=target,
-            spent_usd=stable_sum(
-                cost for timestamp, cost in events
-                if start_at <= timestamp < now_utc
-            ),
-            recent_24h_usd=stable_sum(
-                cost for timestamp, cost in events
-                if recent_start <= timestamp < now_utc
-            ),
+            spent_usd=spent_usd,
+            recent_24h_usd=recent_24h_usd,
             now=now_utc,
             alert_thresholds=config["alert_thresholds"],
         )
@@ -4528,6 +4960,8 @@ def _tui_build_claude_budget_domain_from_capture(
             "status_unavailable": _tui_claude_budget_unavailable(
                 "budget_compute_failed", budget_usd=target, period=period),
         }, ()
+    if capture.projected is not None:
+        return {"status": status}, _ProjectedBudgetEvents()
     reclock_floor = now_utc - dt.timedelta(hours=24)
     retained = tuple(
         (timestamp, cost) for timestamp, cost in events
@@ -4682,6 +5116,159 @@ _CODEX_QUOTA_DEPENDENCY_KEY = "codex_quota_dependency"
 #: every reuse, degrade, retention and clock refresh, so a published bundle
 #: always names its own scope, never the scope a later attempt certified.
 _CODEX_ROOT_SCOPE_KEY = "codex_root_scope"
+#: #862 FIX3b (§5.9, §1 F1.5): the server-only ``clock_data`` key a provider
+#: generation carries when a legacy cold leg built it, that is, when its build
+#: had no cut covering that provider (a process that does not project, a
+#: provider still bootstrapping, F1.3's keep-plan retry, the cache-only
+#: fallback). It travels with the generation through every reuse, degrade and
+#: clock refresh. Once an owner build's cut covers the provider, such a
+#: generation is rebuilt once instead of reused (`_tui_cold_leg_retires`): the
+#: projected build retires the cold caches the reused generation kept pinned.
+#:
+#: #862 FIX5 (§1 F2.3, recheck P2): the mark follows the installed result's
+#: provenance, not only the cut. A covering cut can decline the projected
+#: Codex capture (a session identity missing from the population window, an
+#: identity without a class row) and the build then folds the cold capture;
+#: that generation carries a mark too, as ``{"declines": n, "retryAt": t}``
+#: (`_tui_cold_leg_mark`). It is rebuilt at the first covered build at or
+#: after ``retryAt``: the build right after the first decline, then backing
+#: off from ``_TUI_COLD_LEG_RETRY_BASE_SECONDS`` to
+#: ``_TUI_COLD_LEG_RETRY_MAX_SECONDS``, so a decline that persists over
+#: unchanged inputs costs one cold rebuild per backoff step, never one per
+#: build. A projected generation carries no mark.
+_TUI_COLD_LEG_KEY = "cold_leg"
+_TUI_COLD_LEG_RETRY_BASE_SECONDS = 30.0
+_TUI_COLD_LEG_RETRY_MAX_SECONDS = 600.0
+
+
+def _tui_cold_leg_mark(provider: str, clock_data=None, *,
+                       prior=None) -> dict:
+    """The ``clock_data`` fragment a generation this build constructs for
+    ``provider`` carries (`_TUI_COLD_LEG_KEY`): ``True`` when the build's
+    cut does not cover it; for Codex, the decline backoff when the cut
+    covers it but the installed result (``clock_data``) is not the
+    projected capture's (no ``_CODEX_BUDGET_PROJECTED_KEY``); else nothing.
+    A covered Claude build reads the projections with no cold fallback, so
+    its cut is its provenance. ``prior`` is the generation this one
+    replaces, whose decline count a repeated decline continues."""
+    query = _cctally_read_model_query
+    if query.build_cut(provider) is None:
+        return {_TUI_COLD_LEG_KEY: True}
+    if (provider != "codex" or not isinstance(clock_data, Mapping)
+            or clock_data.get(_CODEX_BUDGET_PROJECTED_KEY)):
+        return {}
+    previous = 0
+    prior_data = getattr(prior, "clock_data", None)
+    if isinstance(prior_data, Mapping):
+        mark = prior_data.get(_TUI_COLD_LEG_KEY)
+        if isinstance(mark, Mapping):
+            previous = int(mark.get("declines") or 0)
+    declines = previous + 1
+    delay = (0.0 if declines == 1 else min(
+        _TUI_COLD_LEG_RETRY_MAX_SECONDS,
+        _TUI_COLD_LEG_RETRY_BASE_SECONDS * (2 ** (declines - 2))))
+    return {_TUI_COLD_LEG_KEY: {"declines": declines,
+                                "retryAt": time.time() + delay}}
+
+
+def _tui_note_cold_claude_fold() -> None:
+    """Record, before the cold range capture that fills the shared
+    range-aggregate memo, an owner fold with no covering Claude cut in
+    `_TUI_COLD_CLAUDE_OWED` (#1135, §5.9). A full build or an idle tick's
+    bounded source adapter may run it, and the idle path never reaches
+    `_tui_note_cold_claude_build`; recording it before the capture keeps the
+    debt even when the fold raises after the memo is written. A capture
+    under a covering cut (a projection that missed) refills by design and
+    owes nothing, nor does a request route's."""
+    global _TUI_COLD_CLAUDE_OWED
+    query = _cctally_read_model_query
+    if not query.in_route() and query.build_cut("claude") is None:
+        _TUI_COLD_CLAUDE_OWED = True
+
+
+#: #1135 (§5.9): whether an owner build whose cut did not cover Claude has
+#: built the top-level Claude panels (a full build) or folded the Claude
+#: source (a full build or an idle tick's bounded adapter) cold, filling the
+#: session cache, the projects-envelope memos, the cache-report days or the
+#: shared range-aggregate memo, since the last owner build whose cut covered
+#: Claude retired them. Process state, like
+#: the owners themselves and `_RM_COLD_CACHES_DROPPED`, so it holds even
+#: for a build whose frame never reaches the dispatch memo (no dispatch
+#: key). Only the owner thread builds, so no lock guards it.
+_TUI_COLD_CLAUDE_OWED = False
+
+
+def _tui_note_cold_claude_build(claude_frozen: bool) -> None:
+    """Record, before a full build reads its top-level Claude panels and its
+    Claude source leg, that it reads them cold (#1135, §5.9): its cut does
+    not cover Claude and the panels are not frozen (§5.6), which read
+    nothing. A request route's
+    build serves only its request (§5.8) and owes nothing."""
+    global _TUI_COLD_CLAUDE_OWED
+    query = _cctally_read_model_query
+    if (not claude_frozen and not query.in_route()
+            and query.build_cut("claude") is None):
+        _TUI_COLD_CLAUDE_OWED = True
+
+
+def _tui_retire_cold_claude_owners() -> None:
+    """Run the drop points of the Claude owners a cold full build filled,
+    once they are owed (#1135, §5.9): the session cache, the
+    projects-envelope memos, the cache-report days and the shared
+    range-aggregate memo. A cold frame the dispatch memo holds is also
+    retired through its cold-leg mark (`_tui_cold_leg_retires`); this covers
+    one that never reached the memo, and each drop runs once
+    (`_rm_drop_cold_cache`). Called after the
+    build's cut handle ends, from `_tui_drop_retired_claude_owners`, so an
+    owner build whose cut covers Claude retires them whether it idled over
+    the panels or built them in full, and whatever each panel's own read
+    met. Each owner is in-memory; dropping one only makes a later fallback
+    with no matching cut start cold. Nothing published changes."""
+    global _TUI_COLD_CLAUDE_OWED
+    if not _TUI_COLD_CLAUDE_OWED:
+        return
+    sc = _cctally()._load_sibling("_lib_snapshot_cache")
+    dashboard_module = sys.modules.get("_cctally_dashboard")
+    if dashboard_module is not None:
+        dashboard_module._rm_drop_cold_cache(
+            "sessions", sc.reset_session_cache_state)
+        dashboard_module._rm_drop_cold_cache(
+            "projects", sc.reset_projects_env_state)
+        memo = dashboard_module._CLAUDE_RANGE_AGGREGATE_MEMO
+        dashboard_module._rm_drop_cold_cache(
+            "range_aggregates", lambda: memo.__setitem__("state", None))
+    # The cache-report days have no drop-once record; their projected branch
+    # resets only over an overlapping window, so a cold window older than
+    # the current one would otherwise stay.
+    sc.reset_cache_report_state()
+    _TUI_COLD_CLAUDE_OWED = False
+
+
+def _tui_cold_leg_retires(provider: str, state) -> bool:
+    """Whether this build rebuilds ``state``, a prior ``provider``
+    generation a legacy cold leg built, instead of reusing or retaining it
+    (#862 FIX3b, §5.9): the build's cut now covers ``provider``. Owner
+    builds only; a request route's cut serves only that request (§5.8)."""
+    if not isinstance(state, SourceDashboardState):
+        return False
+    clock_data = state.clock_data
+    if not isinstance(clock_data, Mapping) or not clock_data.get(
+            _TUI_COLD_LEG_KEY):
+        return False
+    query = _cctally_read_model_query
+    if query.in_route() or query.build_cut(provider) is None:
+        return False
+    mark = clock_data.get(_TUI_COLD_LEG_KEY)
+    if isinstance(mark, Mapping):
+        # A covered decline (#862 FIX5): rebuilt once its backoff ends; a
+        # retry time further out than the longest backoff (another clock)
+        # is not trusted.
+        try:
+            wait = float(mark.get("retryAt") or 0.0) - time.time()
+        except (TypeError, ValueError):
+            return True
+        return wait <= 0 or wait > _TUI_COLD_LEG_RETRY_MAX_SECONDS
+    return True
 
 
 def _tui_cache_file_before_open() -> "tuple[int, int] | None":
@@ -4691,8 +5278,13 @@ def _tui_cache_file_before_open() -> "tuple[int, int] | None":
     cannot be stat'ed — an absent file included. Taken immediately before the
     tick's cache handle is opened; it is the ``opened_file`` that
     `_tui_read_codex_quota_dependency` binds the identity read on that handle
-    to, and ``None`` binds nothing.
+    to, and ``None`` binds nothing. Inside a build's open cut handle it is
+    the file that handle bound to (#862 §5.5 amendment 5a), which every
+    cache read of the build reads.
     """
+    handle = _cctally_read_model_query.build_handle()
+    if handle is not None:
+        return handle.file
     try:
         return _cctally()._load_sibling(
             "_lib_snapshot_cache"
@@ -4927,8 +5519,25 @@ def _tui_build_source_bundle(
     codex_speed: str | None = None,
     codex_root_scope=None,
     codex_scope_evidence=None,
+    frozen_sources=None,
+    claude_failed_legs: "tuple[str, ...]" = (),
 ) -> SourceDashboardBundle:
     """Build one frozen source bundle after the dashboard's coordinated ingest.
+
+    ``claude_failed_legs`` (#1156 spec §5.5): the Claude-projection legs
+    whose panels ``claude_data`` misses because their read failed. A
+    non-empty value enters ``claude_version`` as the `:f` suffix, so the
+    state constructed from those inputs is never reused by exact version
+    once they recover. ``attempt["claude_constructed"]`` is set True only
+    when the Claude state of the bundle returned normally was constructed
+    in this call (never on reuse, retention, degradation or postvalidation's
+    retained return).
+
+    ``frozen_sources`` (#862 T11, §5.6): the providers this build serves
+    frozen because their base rows are being refilled, each with its last
+    coherent state (or an unavailable one). Their states are not built from
+    the store; the build's end (`_cctally_read_model_serving.finish`)
+    installs them with their original stamps.
 
     ``codex_root_scope`` (#1108 spec §3.2) is the tick's resolved current-root
     read scope: it reaches ``DashboardReadContext`` and its identity enters
@@ -5037,8 +5646,19 @@ def _tui_build_source_bundle(
         # no scope. An unreadable check withholds nothing either.
         if codex_root_scope is not None and codex_scope_evidence is not None:
             try:
-                if c._load_sibling("_cctally_cache").codex_read_scope_lags(
-                        cache_conn, codex_scope_evidence):
+                # #862 §5.4: inside a build whose cut covers Codex the
+                # verdict reads the retired cursors and the pending
+                # rollouts' own cursors on this pinned snapshot, never every
+                # configured cursor; otherwise the cold gate.
+                _rmq = c._load_sibling("_cctally_read_model_query")
+                lags = _rmq.read_through(
+                    "codex", lambda cut: _rmq.read_scope_verdicts(
+                        cut, codex_scope_evidence, conn=cache_conn).lags)
+                if lags is _rmq.MISS:
+                    lags = c._load_sibling(
+                        "_cctally_cache").codex_read_scope_lags(
+                            cache_conn, codex_scope_evidence)
+                if lags:
                     codex_root_scope = None
             except sqlite3.Error:
                 codex_root_scope = None
@@ -5159,14 +5779,6 @@ def _tui_build_source_bundle(
             cache_conn, opened_file=cache_file_before_open,
         )
         _acct_suffix = f":a{accounts_digest}" if accounts_digest else ""
-        # public #5: the hook's budgeted ingest can change what the Codex
-        # envelope owes without moving `codex_physical_mutation_seq` — a tick
-        # whose walk consumed only deduped or non-`token_count` bytes commits
-        # no row. Without this leg `reuse_coherent_source_state` hands back the
-        # prior Codex object and the `ingest_backlog` field never reaches the
-        # wire. Empty (and so byte-neutral) once the backlog has drained.
-        _backlog = getattr(signature, "codex_ingest_backlog_sig", "")
-        _backlog_suffix = f":b{_backlog}" if _backlog else ""
         # #556 S2 §3.6: the resolved range and the per-aggregate outcome enter
         # BOTH providers' version material. Both, so a shared-start change (a
         # display-day rollover) rebuilds them in lockstep and a coherent pair
@@ -5177,28 +5789,45 @@ def _tui_build_source_bundle(
         _aggregate_suffix = ":g" + aggregate_scope_identity(
             build_aggregate_scope(published_range),
         )
-        codex_version = (
-            f"codex:{signature.max_codex_id}:"
-            f"{signature.codex_physical_mutation_seq}:{stats_digest}:"
-            f"{semantics.codex_identity}{_acct_suffix}{_backlog_suffix}"
-            f"{_aggregate_suffix}"
-        )
         # #1108: a read scope names the Codex population, so it refuses exact
         # reuse of a generation built under another scope. Absent (and so
         # byte-neutral) whenever no scope is resolved.
         _scope_identity = _tui_codex_root_scope_identity(codex_root_scope)
-        if _scope_identity is not None:
-            codex_version = (
-                f"{codex_version}:s"
-                + hashlib.sha256(repr(_scope_identity).encode("utf-8"))
-                .hexdigest()[:16])
+
+        def _codex_version_of(sig) -> str:
+            # #862 §1 Amendment F1 (F1.2): a function of the signature, so a
+            # Codex read after the cut handle's release is stamped with the
+            # data legs its own snapshot read.
+            # public #5: the hook's budgeted ingest can change what the Codex
+            # envelope owes without moving `codex_physical_mutation_seq` — a
+            # tick whose walk consumed only deduped or non-`token_count`
+            # bytes commits no row. Without this leg
+            # `reuse_coherent_source_state` hands back the prior Codex object
+            # and the `ingest_backlog` field never reaches the wire. Empty
+            # (and so byte-neutral) once the backlog has drained.
+            _backlog = getattr(sig, "codex_ingest_backlog_sig", "")
+            _backlog_suffix = f":b{_backlog}" if _backlog else ""
+            version = (
+                f"codex:{sig.max_codex_id}:"
+                f"{sig.codex_physical_mutation_seq}:{stats_digest}:"
+                f"{semantics.codex_identity}{_acct_suffix}{_backlog_suffix}"
+                f"{_aggregate_suffix}"
+            )
+            if _scope_identity is not None:
+                version = (
+                    f"{version}:s"
+                    + hashlib.sha256(repr(_scope_identity).encode("utf-8"))
+                    .hexdigest()[:16])
+            return version
+
+        codex_version = _codex_version_of(signature)
         # #582: the dedicated accounting ledger is deliberately absent from
         # the published version string (byte-stable API contract), but an
         # id-stable token/account/project mutation still has to bypass exact
         # provider reuse so the incremental path can consume it.
-        _codex_accounting_pending = c._load_sibling(
-            "_lib_snapshot_cache"
-        ).codex_accounting_cache_pending(cache_conn)
+        # #862 T10: a projected population's ledger cursor lives beside its
+        # provenance (`codex_accounting_pending`), not in the dropped carrier.
+        _codex_accounting_pending = codex_accounting_pending(cache_conn)
         # #556 S1 §3.6: normalized period identity, so a nominal week rollover
         # invalidates the generation even when no database signature moved.
         _period_identity = _tui_claude_period_identity(claude_data)
@@ -5252,6 +5881,11 @@ def _tui_build_source_bundle(
         _owner_fragment = _tui_claude_owner_version_fragment(claude_data)
         if _owner_fragment:
             claude_version = f"{claude_version}:o{_owner_fragment}"
+        # #1156 spec §5.5: the failed-input provenance, appended only when
+        # set so a complete input keeps its version bytes.
+        claude_version = (
+            f"{claude_version}"
+            f"{_tui_claude_failed_version_suffix(tuple(claude_failed_legs))}")
         prior_claude = (
             prior_bundle.sources.get("claude")
             if prior_bundle is not None else None
@@ -5260,10 +5894,34 @@ def _tui_build_source_bundle(
             prior_bundle.sources.get("codex")
             if prior_bundle is not None else None
         )
+        # #862 §1 Amendment F1 (F1.2, F1.5): a cold Codex leg this coherent
+        # call already completed (an attempt that then could not install)
+        # stands in for the prior generation, so the ordinary provenance
+        # gates below reuse it while its version, deletion count, accounting
+        # provenance and quota dependency still hold, and fold it again only
+        # when one moved.
+        cold_legs = _TUI_COLD_LEGS.get()
+        cold_codex = cold_legs.get("codex") if cold_legs is not None else None
+        if cold_codex is not None:
+            prior_codex = cold_codex[0]
         claude_reuse_version = combined_accounting_version(
             claude_version,
             prior_claude.combined_accounting if prior_claude is not None else None,
         )
+        # #862 §5.10: the provider reuse leg. A non-maximum delete by any
+        # process moves no part of either provider version (whose bytes stay
+        # as they are), so a prior state is reused or retained only when the
+        # deletion count it was built at equals this build's captured one.
+        captured_retractions = _tui_captured_retractions(signature)
+        prior_retractions = tuple(
+            getattr(prior_bundle, "retractions", None) or (0, 0))
+        claude_retracted = (prior_bundle is not None
+                            and prior_retractions[0] != captured_retractions[0])
+        codex_retracted = (
+            cold_codex[1] != captured_retractions[1]
+            if cold_codex is not None
+            else prior_bundle is not None
+            and prior_retractions[1] != captured_retractions[1])
         codex_reuse_version = combined_accounting_version(
             codex_version,
             prior_codex.combined_accounting if prior_codex is not None else None,
@@ -5291,9 +5949,13 @@ def _tui_build_source_bundle(
                 else unavailable_source_state("claude", warning)
             )
         else:
-            claude = reuse_coherent_source_state(
-                prior_claude, data_version=claude_reuse_version,
-            )
+            # #862 FIX3b (§5.9): a cold-leg generation is rebuilt once the
+            # cut covers Claude, like a retraction, never reused or retained.
+            claude_cold_retires = _tui_cold_leg_retires("claude", prior_claude)
+            claude = None if claude_retracted or claude_cold_retires \
+                else reuse_coherent_source_state(
+                    prior_claude, data_version=claude_reuse_version,
+                )
             # #1059 ack (b): an exact-version reuse at this build's own
             # version is current; a retained refused partial is not.
             claude_published_current = claude is not None
@@ -5302,7 +5964,9 @@ def _tui_build_source_bundle(
             # may nonetheless be retained for this tick, so refusing reuse
             # does not turn one persistent structural cause into a full
             # rebuild on every tick for the life of the process.
-            if claude is None and _tui_retain_refused_partial(
+            if claude is None and not claude_retracted \
+                    and not claude_cold_retires \
+                    and _tui_retain_refused_partial(
                 prior_claude,
                 provider="claude",
                 now_utc=now_utc,
@@ -5369,8 +6033,12 @@ def _tui_build_source_bundle(
             # to be the process's consumed one: pending accounting that an
             # earlier, unpublished attempt already consumed no longer reads as
             # pending here, and only the token still sees it.
+            # #862 FIX3b (§5.9): so is a generation a legacy cold leg built,
+            # once the build's cut covers Codex (`_tui_cold_leg_retires`).
             _codex_forced_rebuild = prior_codex is not None and (
-                _codex_accounting_pending
+                codex_retracted
+                or _tui_cold_leg_retires("codex", prior_codex)
+                or _codex_accounting_pending
                 or codex_decision_deadline_passed(prior_codex, now_utc)
                 or not _tui_codex_dependency_current(
                     prior_codex, codex_dependency=codex_dependency,
@@ -5420,6 +6088,42 @@ def _tui_build_source_bundle(
             if codex is not None and aggregate_scope_failed(codex):
                 codex = None
             _tui_note_codex_regime("active" if codex is None else "idle")
+        # #862 T11 (§5.6): a provider whose base rows are being refilled is
+        # never built from them: it takes its frozen (or unavailable) state.
+        if frozen_sources:
+            if "claude" in frozen_sources:
+                claude = frozen_sources["claude"]
+                claude_published_current = False
+            if "codex" in frozen_sources:
+                codex = frozen_sources["codex"]
+        frozen_sources = frozen_sources or {}
+
+        # #862 §1 Amendment F1 (F1.2): inside a held build every covered read
+        # is made first, in the cut handle, and the handle ends at the last of
+        # them. A provider the cut does not cover is captured after that, in
+        # its own snapshot, bound to what the handle read for it. Folds,
+        # assembly and the post-build validation all run after the release,
+        # so work after it cannot expire a completed capture.
+        held_open = _cctally_read_model_query.build_handle() is not None
+        claude_uncovered = (claude is None and held_open
+                            and _cctally_read_model_query.build_cut(
+                                "claude") is None)
+        codex_uncovered = (codex is None and held_open
+                           and _cctally_read_model_query.build_cut(
+                               "codex") is None)
+        # #350 spec §3.3 / #556 S5 §3.7: a reused, retained, degraded or kept
+        # state is the PRIOR object, so it is clocked here: its re-clock reads
+        # the rolling budget day through the cut, a covered read. A frozen
+        # state keeps its original stamps and freshness (#862 T11). A state
+        # built below is clocked after the release (same-instant identity:
+        # it reads nothing).
+        claude_clocked = codex_clocked = False
+        if claude is not None and "claude" not in frozen_sources:
+            claude = _refresh_claude_budget_clock(claude, now_utc=now_utc)
+            claude_clocked = True
+        if codex is not None and "codex" not in frozen_sources:
+            codex = refresh_codex_source_clock(codex, now_utc=now_utc)
+            codex_clocked = True
 
         # Capture every cache-backed carrier while one read transaction names
         # the generation. Public view construction happens only after rollback.
@@ -5429,26 +6133,31 @@ def _tui_build_source_bundle(
         )
         claude_aggregate_capture = None
         claude_budget_capture = None
-        if claude is None:
+
+        def _capture_claude(conn, sig) -> None:
+            nonlocal claude_aggregate_capture, claude_budget_capture
             claude_aggregate_capture = _tui_capture_claude_aggregates(
-                cache_conn,
+                conn,
                 shared_start=common_range_start,
                 shared_end_exclusive=shared_end_exclusive,
                 now_utc=now_utc,
                 display_tz_name=semantics.display_tz_name,
                 legacy_labels=legacy_labels,
-                max_entry_id=signature.max_entry_id,
-                entry_mutation_seq=signature.entry_mutation_seq,
-                generation=signature.generation,
+                max_entry_id=sig.max_entry_id,
+                entry_mutation_seq=sig.entry_mutation_seq,
+                generation=sig.generation,
             )
             claude_budget_capture = _tui_capture_claude_budget_domain(
-                cache_conn,
+                conn,
                 stats_conn,
                 claude_budget=semantics.claude_budget,
                 now_utc=now_utc,
                 display_tz_name=semantics.display_tz_name,
                 week_start_name=semantics.week_start_name,
             )
+
+        if claude is None and not claude_uncovered:
+            _capture_claude(cache_conn, signature)
 
         codex_capture = None
         codex_capture_failed = False
@@ -5468,10 +6177,14 @@ def _tui_build_source_bundle(
             build_codex_source_state
             is sys.modules["_cctally_dashboard_sources"].build_codex_source_state
         )
-        if codex is None:
+        uncovered_codex_read = None
+
+        def _capture_codex(conn) -> None:
+            nonlocal codex_context, codex_capture, codex_capture_failed
+            nonlocal codex_scope_cm, codex_path_scope_value
             try:
                 codex_context = DashboardReadContext(
-                    cache_conn=cache_conn,
+                    cache_conn=conn,
                     stats_conn=stats_conn,
                     range_start=common_range_start,
                     now_utc=now_utc,
@@ -5499,6 +6212,60 @@ def _tui_build_source_bundle(
                     exc_info=True,
                 )
 
+        if codex is None and not codex_uncovered:
+            _capture_codex(cache_conn)
+        if claude_uncovered:
+            # #862 §1 Amendment F1 (F1.2): Claude has no serving generation in
+            # the cut (it bootstraps, during an upgrade, while Codex is
+            # covered), so its legacy capture is not covered work: the handle
+            # ends here, after the covered Codex capture above, and the
+            # capture reads its own session, bound to what the handle read for
+            # Claude (a moved one raises ``UncoveredReadMoved``). The capture
+            # is stamped with the Claude data legs and deletion count that
+            # snapshot reads. The Claude version keeps naming the dispatch
+            # read, which precedes every value it covers (#1050 spec 4.5).
+            cache_conn, _ = _tui_release_for_uncovered_claude(
+                cache_conn, opened_file=cache_file_before_open)
+            session_pin = getattr(cache_conn, "query_session_snapshot", False)
+            cache_read_tx = True
+            signature = _tui_with_claude_legs(signature, c.compute_signature(
+                cache_conn, stats_conn, generation=signature.generation))
+            captured_retractions = _tui_captured_retractions(signature)
+            _capture_claude(cache_conn, signature)
+        elif codex_uncovered:
+            # #862 §1 Amendment F1 (F1.2): Codex has no serving generation in
+            # the cut, so its legacy capture and cold fold are not covered
+            # work: the handle ends here, after the covered Claude capture
+            # above, before any uncovered SQL, and the capture reads its own
+            # session, bound to what the handle read for Codex (a moved one
+            # raises ``UncoveredReadMoved``).
+            cache_conn, codex_dependency = _tui_release_for_uncovered_codex(
+                cache_conn, opened_file=cache_file_before_open,
+                dependency=codex_dependency)
+            session_pin = getattr(cache_conn, "query_session_snapshot", False)
+            cache_read_tx = True
+            # Codex's data legs may have advanced since the cut: the Codex
+            # state is stamped with the ones this snapshot reads (its
+            # ``data_version``, its deletion count, its quota-dependency
+            # stamp above), and the caller restamps the snapshot's
+            # ``data_version`` and dispatch key with them
+            # (``_TUI_UNCOVERED_READ``).
+            signature = _tui_with_codex_legs(signature, c.compute_signature(
+                cache_conn, stats_conn, generation=signature.generation))
+            codex_version = _codex_version_of(signature)
+            captured_retractions = _tui_captured_retractions(signature)
+            uncovered_codex_read = (signature, codex_dependency)
+            _capture_codex(cache_conn)
+        elif held_open and not (codex_context is not None
+                                and not codex_split_seams_unpatched):
+            # #862 §1 Amendment F1 (F1.2): both providers are covered and the
+            # captures above were the build's last covered reads: the handle
+            # ends here, before the folds. (The patched-seam path, a test
+            # seam, folds from the handle's connection, so it keeps the
+            # handle to the build's own release point.)
+            with _perf.phase("read_model.release_covered") as _p_covered:
+                _tui_release_cut_handle(_p_covered)
+
         if cache_read_tx:
             _record_cache_pin()
             cache_conn.rollback()
@@ -5524,7 +6291,9 @@ def _tui_build_source_bundle(
                         codex_capture.context,
                         cache_conn=_tui_store_access().statement_reader(
                             "cache", startup=False)))
+        claude_constructed = False
         if claude is None:
+            claude_constructed = True
             claude_published_current = True
             claude_available = "ok" if (claude_cost_usd or claude_total_tokens) else "empty"
             # #341 Task 4 (Ruling C): the conditional per-account Claude wire,
@@ -5662,7 +6431,13 @@ def _tui_build_source_bundle(
                 # #556 S5 §3.7: server-private, NEVER published. The idle clock
                 # recomputes trailing-24h spend by iterating individual events,
                 # which the status aggregate cannot supply.
-                clock_data={"claude_budget_cost_events": claude_budget_events},
+                clock_data={
+                    "claude_budget_cost_events": claude_budget_events,
+                    **({_CLAUDE_BUDGET_PROJECTED_KEY: True}
+                       if isinstance(claude_budget_events,
+                                     _ProjectedBudgetEvents) else {}),
+                    **_tui_cold_leg_mark("claude"),
+                },
                 combined_accounting=claude_combined_accounting,
                 aggregate_scope=claude_aggregate_scope,
             )
@@ -5714,9 +6489,14 @@ def _tui_build_source_bundle(
                         _CODEX_QUOTA_DEPENDENCY_KEY: codex_dependency,
                         # #1108 V3: the scope this generation was built under.
                         _CODEX_ROOT_SCOPE_KEY: codex_root_scope,
+                        **_tui_cold_leg_mark("codex", codex.clock_data,
+                                             prior=prior_codex),
                     },
                 )
                 codex_built_this_tick = True
+                if cold_legs is not None and _cctally_read_model_query \
+                        .build_cut("codex") is None:
+                    cold_legs["codex"] = (codex, captured_retractions[1])
             except Exception:
                 _lib_log.get_logger("dashboard").error(
                     "codex_read_model source build failed",
@@ -5759,7 +6539,16 @@ def _tui_build_source_bundle(
         # path that returns the exact prior object (§2.5). Same-instant identity
         # is preserved by ``refresh_codex_source_clock``'s own data-equality
         # guard, so a freshly built state is handed back unchanged.
-        codex = refresh_codex_source_clock(codex, now_utc=now_utc)
+        # #862 T11: a frozen state keeps its original stamps and freshness
+        # and reads nothing from the refilling store. #862 §1 Amendment F1
+        # (F1.2): a prior state was clocked in the covered phase above; what
+        # is clocked here was built (or degraded) after the cut handle's end.
+        if "codex" not in frozen_sources and not codex_clocked:
+            codex = _tui_clock_after_release(
+                refresh_codex_source_clock, codex, now_utc=now_utc)
+        # #862 §7.3: a projected generation's task names are re-read before
+        # the bundle is installed (a rename reaches no feed).
+        codex = refresh_codex_session_titles(codex)
         # #556 S5 §3.7: Claude is clocked here too, on the same terms and for
         # the same reason. This comment used to say Claude was deliberately
         # untouched, and that was correct only while Claude published nothing
@@ -5769,7 +6558,9 @@ def _tui_build_source_bundle(
         # Only the budget leg runs here: the two freshness axes need the legacy
         # `current_week` object, which this builder does not hold, and they are
         # already advanced by the pure-idle clock that does.
-        claude = _refresh_claude_budget_clock(claude, now_utc=now_utc)
+        if "claude" not in frozen_sources and not claude_clocked:
+            claude = _tui_clock_after_release(
+                _refresh_claude_budget_clock, claude, now_utc=now_utc)
         # #556 S1 §3.8: the decoration fact reaches composition as authoritative
         # server-only metadata. It is attached HERE, after every build / reuse /
         # degrade / clock branch, so no branch can publish a state without it.
@@ -5794,7 +6585,19 @@ def _tui_build_source_bundle(
             default_source="claude",
             source_order=("claude", "codex", "all"),
             sources={"claude": claude, "codex": codex, "all": combined},
+            retractions=captured_retractions,
         )
+        # #862 §1 Amendment F1 (F1.5): a provider the build's cut does not
+        # cover was built by the legacy path (an uncovered capture, F1.3's
+        # cold fallback, or a process that does not project), and the graph
+        # its published state retains is an owner. A frozen state is a prior
+        # publication's own object. A reused one is already charged and only
+        # gains a holder.
+        charge_legacy_source_states(tuple(
+            state for provider, state in (("claude", claude),
+                                          ("codex", codex))
+            if provider not in frozen_sources
+            and _cctally_read_model_query.build_cut(provider) is None))
         # The cache pin ended after carrier capture. These cheap post-build
         # signatures intentionally reject only stats-side movement; a cache
         # commit during the pure folds belongs to the next generation.
@@ -5828,22 +6631,30 @@ def _tui_build_source_bundle(
             post_stats_digest = codex_stats_digest(stats_conn)
             post_accounts_digest = accounts_identity_digest(stats_conn)
             post_claude_digest = claude_stats_digest(stats_conn)
-            # #787 / #861 AD21: under query, the validation reads cache in a
-            # fresh session, so it observes every commit since the pin.
-            validation_conn = (_tui_open_cache_read() if session_pin
-                               else cache_conn)
-            try:
-                post_signature = c.compute_signature(
-                    validation_conn,
-                    stats_conn,
-                    generation=c.current_generation(),
-                    codex_stats_digest=post_stats_digest,
-                    accounts_digest=post_accounts_digest,
-                    claude_stats_digest=post_claude_digest,
-                )
-            finally:
-                if validation_conn is not cache_conn:
-                    validation_conn.close()
+            if _cctally_read_model_query.held_build():
+                # #862 §1 Amendment F1 (F1.2): a held build's cache inputs
+                # were all read in its cut handle, where nothing moves, and
+                # only stats-side movement rejects a build here, so only the
+                # stats legs are read again (stats.db, outside the handle).
+                post_signature = _tui_stats_signature_legs(stats_conn)
+            else:
+                # #787 / #861 AD21: under query, the validation reads cache
+                # in a fresh session, so it observes every commit since the
+                # pin.
+                validation_conn = (_tui_open_cache_read() if session_pin
+                                   else cache_conn)
+                try:
+                    post_signature = c.compute_signature(
+                        validation_conn,
+                        stats_conn,
+                        generation=c.current_generation(),
+                        codex_stats_digest=post_stats_digest,
+                        accounts_digest=post_accounts_digest,
+                        claude_stats_digest=post_claude_digest,
+                    )
+                finally:
+                    if validation_conn is not cache_conn:
+                        validation_conn.close()
             stats_generation_moved = (
                 post_signature.max_wus_id != signature.max_wus_id
                 or post_signature.max_wcs_id != signature.max_wcs_id
@@ -5870,6 +6681,14 @@ def _tui_build_source_bundle(
             attempt["claude_published_current"] = bool(
                 claude_published_current
                 and not aggregate_scope_failed(claude))
+            attempt["claude_constructed"] = claude_constructed
+        # #862 §1 Amendment F1 (F1.2): the published Codex was built from
+        # the uncovered read's snapshot, so the attempt restamps its
+        # snapshot's stamps with that read's Codex legs.
+        uncovered_reads = _TUI_UNCOVERED_READ.get()
+        if uncovered_codex_read is not None and codex_built_this_tick \
+                and uncovered_reads is not None:
+            uncovered_reads["codex"] = uncovered_codex_read
         return bundle
     finally:
         _record_cache_pin()
@@ -5878,6 +6697,112 @@ def _tui_build_source_bundle(
         if codex_scope_cm is not None:
             codex_scope_cm.__exit__(None, None, None)
         cache_conn.close()
+        # #862 T11 (§5.9): a build the Codex cut served to its end retains
+        # none of the derived view caches it filled from the projected
+        # population (the child rebuilds §5.9 retires): its next build derives
+        # them from the bounded projection read again, or reuses the prior
+        # Codex state by exact version. A build with no matching cut
+        # (bootstrap, a lost race) keeps them as its cold accelerators,
+        # within their own budgets. The retained projected report and
+        # session stores (#862 §1 F3.9 Q9) are not delta-advanced and
+        # certify each reuse themselves, so they survive the reset.
+        if _cctally_read_model_query.build_cut("codex") is not None:
+            sys.modules["_cctally_dashboard_sources"] \
+                .reset_codex_account_scope_cache(keep_counters=True,
+                                                 keep_retained=True)
+
+
+def _tui_uncovered_binding(conn, provider, *, opened_file,
+                           dependency) -> tuple:
+    """What an uncovered provider's read must find unchanged since the
+    build's cut (#862 §1 Amendment F1, F1.2): the store file and its
+    incarnation; ``provider``'s readiness and generation state (its rebuild
+    token, its serving generation and whether the cut would cover it now, so
+    a provider that became covered, or began or finished a refill, is a
+    mismatch); and its external dependency's file binding (for Codex, the
+    #857 quota-dependency identity's version and file legs; Claude has
+    none). Not the provider's own data counters, which may advance: its
+    state is stamped with the ones its own snapshot read. Read once in the
+    cut handle and once in the uncovered read's snapshot. ``opened_file`` is
+    the file observed before ``conn`` opened and ``dependency`` the
+    provider's dependency identity read on ``conn`` (None for Claude)."""
+    import _cctally_db
+    import _cctally_read_model_owner
+    generation = _cctally_read_model_owner.serving_generation(conn, provider)
+    return (
+        None if opened_file is None else tuple(opened_file),
+        _cctally_read_model_owner.store_incarnation(conn),
+        _cctally_db.accounting_provider_readiness(conn, provider),
+        None if generation is None
+        else (generation.generation, generation.feed_epoch),
+        _cctally_read_model_query.capture_cut(conn, (provider,)) is not None,
+        None if dependency is None else tuple(dependency[:3]),
+    )
+
+
+def _tui_release_for_uncovered(provider, cache_conn, *, opened_file,
+                               dependency):
+    """End the build's cut handle before ``provider``'s uncovered read and
+    return ``(conn, dependency)``: the cache connection that read uses, its
+    snapshot pinned, and the provider's dependency identity read on it (the
+    #857 quota dependency for Codex, None for Claude; #862 §1 Amendment F1,
+    F1.2).
+
+    ``cache_conn`` is the handle's view, ``opened_file`` the file the
+    handle bound to and ``dependency`` the identity read in it. The bound
+    identities (``_tui_uncovered_binding``) are read in the handle, the
+    handle is released and recorded, and a fresh read unit opens; the same
+    identities read there must equal the handle's. The provider's data legs
+    are not bound: the caller stamps its state with the ones read on the
+    returned connection. A difference (the store file was replaced, the
+    provider's readiness or generation state moved, or its dependency names
+    another file) installs nothing: ``UncoveredReadMoved`` keeps the
+    covered providers' publications as a lost lease does, before any
+    capture or fold of the provider."""
+    covered = tuple(
+        item.provider for item in _cctally_read_model_query.build_cut()
+        .providers)
+    expected = _tui_uncovered_binding(
+        cache_conn, provider, opened_file=opened_file, dependency=dependency)
+    with _perf.phase("read_model.release_uncovered") as phase:
+        _tui_release_cut_handle(phase)
+    fresh_file = _tui_cache_file_before_open()
+    conn = _tui_open_cache_read()
+    try:
+        if not getattr(conn, "query_session_snapshot", False) \
+                and not conn.in_transaction:
+            conn.execute("BEGIN")
+        fresh_dependency = (
+            _tui_read_codex_quota_dependency(conn, opened_file=fresh_file)
+            if provider == "codex" else None)
+        actual = _tui_uncovered_binding(
+            conn, provider, opened_file=fresh_file,
+            dependency=fresh_dependency)
+    except BaseException:
+        conn.close()
+        raise
+    if actual != expected:
+        conn.close()
+        import _cctally_read_model_owner
+        _cctally_read_model_owner._diagnostic(
+            "read-model-capture", "uncovered-moved", provider=provider)
+        raise _cctally_read_model_query.UncoveredReadMoved(provider, covered)
+    return conn, fresh_dependency
+
+
+def _tui_release_for_uncovered_codex(cache_conn, *, opened_file,
+                                     dependency):
+    """``_tui_release_for_uncovered`` for Codex, its #857 quota dependency
+    bound."""
+    return _tui_release_for_uncovered(
+        "codex", cache_conn, opened_file=opened_file, dependency=dependency)
+
+
+def _tui_release_for_uncovered_claude(cache_conn, *, opened_file):
+    """``_tui_release_for_uncovered`` for Claude, which has no external
+    dependency."""
+    return _tui_release_for_uncovered(
+        "claude", cache_conn, opened_file=opened_file, dependency=None)
 
 
 def _tui_hydrating_source_bundle() -> SourceDashboardBundle:
@@ -5972,6 +6897,11 @@ def _tui_source_bundle_can_idle(
         if not isinstance(state, SourceDashboardState):
             return False
         physical_states[source] = state
+    # #862 FIX3b (§5.9): a cold-leg generation never idles under a cut that
+    # covers its provider; the bounded source adapter rebuilds it once.
+    if any(_tui_cold_leg_retires(source, state)
+           for source, state in physical_states.items()):
+        return False
     retryable_carrier = False
     for source, state in physical_states.items():
         # #846 §4.6: the retryable carrier is authoritative and must be read
@@ -6132,59 +7062,269 @@ def _tui_build_snapshot_impl(
     precompute_envelope: bool = False,
     runtime_bind: "str | None" = None,
 ) -> DataSnapshot:
-    """The build-and-heal body. See ``_tui_build_snapshot`` for the boundary."""
+    """The build-and-heal body. See ``_tui_build_snapshot`` for the boundary.
 
+    #1156 spec §5.3: the outermost build call owns the panel-retry admission
+    (`_tui_panel_retry_claim`), so the stats-heal and cut retries inside it
+    are attempts of one call, charged once when it completes."""
+
+    retry_owner = _tui_panel_retry_claim()
     try:
-        return _tui_build_snapshot_once(
-            now_utc=now_utc,
-            skip_sync=skip_sync,
-            display_tz_pref_override=display_tz_pref_override,
-            precompute_envelope=precompute_envelope,
-            runtime_bind=runtime_bind,
-            stats_heal_attempted=False,
-        )
-    except _StatsSnapshotCorruption as fault:
-        # ``_tui_build_snapshot_once`` closes its live stats connection before
-        # this boundary. The replacement-capable hook can therefore satisfy
-        # the whole-family drain gate, and the retry opens the published family.
-        #
-        # #496 S3 §6: the heal now DEFERS, and its signal is a
-        # `BaseException`. This call sits before the retry's own `except`, so
-        # the shared deferral base is caught AT the heal-call boundary and the
-        # corruption-typed degraded frame is built directly. The retry must not
-        # spin: after deferral the index is still corrupt, so a second attempt
-        # would only fail again, and the frame converges on a later tick.
         try:
-            _tui_heal_post_query_stats(fault.cause)
-        except _cctally().StatsRebuildDeferred as deferred:
-            return _tui_stats_retry_degraded_snapshot(
-                now_utc=now_utc or dt.datetime.now(dt.timezone.utc),
-                exc=deferred,
-                precompute_envelope=precompute_envelope,
-                runtime_bind=runtime_bind,
-            )
-        try:
-            return _tui_build_snapshot_once(
+            return _tui_build_snapshot_coherent(
                 now_utc=now_utc,
-                # The first attempt already completed the one cache ingest plan.
-                skip_sync=True,
+                skip_sync=skip_sync,
                 display_tz_pref_override=display_tz_pref_override,
                 precompute_envelope=precompute_envelope,
                 runtime_bind=runtime_bind,
-                stats_heal_attempted=True,
+                stats_heal_attempted=False,
             )
-        except Exception as retry_exc:
-            # A fresh opener can still lose a race to damage/maintenance after
-            # the heal returns. Corruption on this one retry is a stable,
-            # typed degraded frame—not a third attempt or a dashboard crash.
-            if not _cctally()._is_sqlite_corruption_error(retry_exc):
-                raise
-            return _tui_stats_retry_degraded_snapshot(
-                now_utc=now_utc or dt.datetime.now(dt.timezone.utc),
-                exc=retry_exc,
-                precompute_envelope=precompute_envelope,
-                runtime_bind=runtime_bind,
-            )
+        except _StatsSnapshotCorruption as fault:
+            # ``_tui_build_snapshot_once`` closes its live stats connection before
+            # this boundary. The replacement-capable hook can therefore satisfy
+            # the whole-family drain gate, and the retry opens the published family.
+            #
+            # #496 S3 §6: the heal now DEFERS, and its signal is a
+            # `BaseException`. This call sits before the retry's own `except`, so
+            # the shared deferral base is caught AT the heal-call boundary and the
+            # corruption-typed degraded frame is built directly. The retry must not
+            # spin: after deferral the index is still corrupt, so a second attempt
+            # would only fail again, and the frame converges on a later tick.
+            try:
+                _tui_heal_post_query_stats(fault.cause)
+            except _cctally().StatsRebuildDeferred as deferred:
+                return _tui_stats_retry_degraded_snapshot(
+                    now_utc=now_utc or dt.datetime.now(dt.timezone.utc),
+                    exc=deferred,
+                    precompute_envelope=precompute_envelope,
+                    runtime_bind=runtime_bind,
+                )
+            try:
+                return _tui_build_snapshot_coherent(
+                    now_utc=now_utc,
+                    # The first attempt already completed the one cache ingest plan.
+                    skip_sync=True,
+                    display_tz_pref_override=display_tz_pref_override,
+                    precompute_envelope=precompute_envelope,
+                    runtime_bind=runtime_bind,
+                    stats_heal_attempted=True,
+                )
+            except Exception as retry_exc:
+                # A fresh opener can still lose a race to damage/maintenance after
+                # the heal returns. Corruption on this one retry is a stable,
+                # typed degraded frame—not a third attempt or a dashboard crash.
+                if not _cctally()._is_sqlite_corruption_error(retry_exc):
+                    raise
+                return _tui_stats_retry_degraded_snapshot(
+                    now_utc=now_utc or dt.datetime.now(dt.timezone.utc),
+                    exc=retry_exc,
+                    precompute_envelope=precompute_envelope,
+                    runtime_bind=runtime_bind,
+                )
+    finally:
+        _tui_panel_retry_release(retry_owner)
+
+
+#: #862 §1 Amendment F1 (F1.3): the providers a retry decides per provider
+#: whatever its cut handle holds (``keep_uncovered``'s ``keep``): those the
+#: cut handle of its previous attempt covered when that attempt could not
+#: install (``CutHandleExpired``). Each keeps its live publication or, with
+#: none, is built cold once.
+_TUI_KEEP_PLAN: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "_TUI_KEEP_PLAN", default=frozenset())
+#: #862 §1 Amendment F1 (F1.2, F1.5): the cold provider legs one coherent
+#: call (``_tui_build_snapshot_coherent``) completed, ``{provider: (state,
+#: retraction_seq)}``, so a retry reuses a completed leg through the
+#: ordinary provenance gates instead of building it again (at most one cold
+#: Codex build per coherent call). None outside a coherent call.
+_TUI_COLD_LEGS: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar(
+    "_TUI_COLD_LEGS", default=None)
+#: #862 §1 Amendment F1 (F1.2): what the current attempt read for a
+#: provider its cut did not cover, after the cut handle's release,
+#: ``{provider: (signature, dependency)}``: the signature with that
+#: provider's data legs as its own snapshot read them, and the #857
+#: identity read there. The attempt restamps its snapshot's ``data_version``
+#: and dispatch key with them (``_tui_restamp_uncovered``). None outside an
+#: attempt.
+_TUI_UNCOVERED_READ: "contextvars.ContextVar[dict | None]" = \
+    contextvars.ContextVar("_TUI_UNCOVERED_READ", default=None)
+#: #862 §5.5 amendment 5a: a build with no next tick (the single build of
+#: ``dashboard --no-sync``, ``_tui_single_build``): a pin past its ceiling
+#: falls back to the existing bounded cache-only initialization instead of
+#: keeping.
+_TUI_SINGLE_BUILD: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "_TUI_SINGLE_BUILD", default=False)
+#: Set for that fallback: the build opens no cut handle and reads cold.
+_TUI_COLD_PLAN: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "_TUI_COLD_PLAN", default=False)
+
+
+#: #1156 spec §5.3: the panel-retry admission of the outermost build call,
+#: ``{"reserved": DataSnapshot | None}``: the memo frame this call reserved
+#: (its record at ``+inf``) before running a full build, or None. A nested
+#: attempt (the stats-heal or cut retry) of a call that reserved runs the
+#: full build without idling and is not charged again. None outside a call.
+_TUI_PANEL_RETRY_ADMISSION: "contextvars.ContextVar[dict | None]" = \
+    contextvars.ContextVar("_TUI_PANEL_RETRY_ADMISSION", default=None)
+
+
+def _tui_panel_retry_claim():
+    """Own the panel-retry admission when no enclosing build call does
+    (spec §5.3): returns the token `_tui_panel_retry_release` settles and
+    resets, or None for a nested call."""
+    if _TUI_PANEL_RETRY_ADMISSION.get() is not None:
+        return None
+    return _TUI_PANEL_RETRY_ADMISSION.set({"reserved": None})
+
+
+def _tui_panel_retry_release(token) -> None:
+    """End an owned call (spec §5.3): settle the memo after every attempt
+    inside it ended, then drop the admission. A nested call does nothing."""
+    if token is None:
+        return
+    try:
+        _tui_panel_retry_settle()
+    finally:
+        _TUI_PANEL_RETRY_ADMISSION.reset(token)
+
+
+def _tui_panel_retry_reserve(memo_key, memo_snap) -> DataSnapshot:
+    """Reserve the memo frame's record before a full build (spec §5.3):
+    re-store the memo under its own key with ``not_before = +inf``, so no
+    admission overlaps the attempt and an aborted one is still charged."""
+    rec = memo_snap.panel_retry
+    reserved = dataclasses.replace(
+        memo_snap,
+        panel_retry=dataclasses.replace(rec, not_before=math.inf))
+    _cctally()._load_sibling("_lib_snapshot_cache").store_dispatch_state(
+        memo_key, reserved)
+    holder = _TUI_PANEL_RETRY_ADMISSION.get()
+    if holder is not None:
+        holder["reserved"] = reserved
+    return reserved
+
+
+def _tui_panel_retry_gate(ordinary_idle: bool, memo_key, memo_snap) -> bool:
+    """Whether a keyed dashboard build idles (#1156 spec §5.3), given
+    ``ordinary_idle`` (the existing four idle conditions) and the memo read
+    at dispatch. In order:
+
+    1. a nested attempt of a call that reserved never idles (no charge);
+    2. an ordinary idle whose memo record is due reserves and builds;
+    3. any other ordinary idle idles, as before;
+    4. a forced build reserves first when the memo has a record, so an
+       aborted forced attempt is charged too.
+    """
+    holder = _TUI_PANEL_RETRY_ADMISSION.get()
+    if holder is not None and holder["reserved"] is not None:
+        return False
+    rec = (getattr(memo_snap, "panel_retry", None)
+           if memo_key is not None else None)
+    if ordinary_idle and (
+            rec is None or _tui_panel_retry_now() < rec.not_before):
+        return True
+    if rec is not None:
+        _tui_panel_retry_reserve(memo_key, memo_snap)
+    return False
+
+
+def _tui_panel_retry_settle() -> None:
+    """Charge the owning call's attempts (spec §5.3): a memo frame whose
+    record is pending (``+inf``) — the reserved copy after an attempt that
+    installed nothing, or a continuing-episode frame this call installed —
+    becomes due 120 s after now, read here, after every attempt ended. A
+    clean, due, already settled or reset memo is left alone."""
+    sc = _cctally()._load_sibling("_lib_snapshot_cache")
+    key, snap = sc.dispatch_state()
+    rec = getattr(snap, "panel_retry", None)
+    if rec is None or rec.not_before != math.inf:
+        return
+    sc.store_dispatch_state(key, dataclasses.replace(
+        snap, panel_retry=dataclasses.replace(
+            rec, not_before=(_tui_panel_retry_now()
+                             + _TUI_PANEL_RETRY_INTERVAL_S))))
+
+
+@contextlib.contextmanager
+def _tui_single_build():
+    """Mark the builds inside as having no next tick (#862 §5.5 amendment
+    5a, *Lifetime*): ``dashboard --no-sync``'s single build."""
+    token = _TUI_SINGLE_BUILD.set(True)
+    try:
+        yield
+    finally:
+        _TUI_SINGLE_BUILD.reset(token)
+
+
+def _tui_first_attempt() -> bool:
+    """Whether the current build is a coherent call's first attempt, so it
+    may still be retried once (#862 §1 Amendment F1, F1.3): neither the
+    keep-plan retry nor the cache-only fallback of a build with no next
+    tick."""
+    return not _TUI_KEEP_PLAN.get() and not _TUI_COLD_PLAN.get()
+
+
+def _tui_build_attempt(**kwargs) -> DataSnapshot:
+    """One attempt of a coherent build: ``_tui_build_snapshot_once`` with
+    its own record of what it read uncovered (``_TUI_UNCOVERED_READ``), so a
+    discarded attempt's reads never restamp its retry."""
+    token = _TUI_UNCOVERED_READ.set({})
+    try:
+        return _tui_build_snapshot_once(**kwargs)
+    finally:
+        _TUI_UNCOVERED_READ.reset(token)
+
+
+def _tui_build_snapshot_coherent(**kwargs) -> DataSnapshot:
+    """``_tui_build_snapshot_once``, with the cut handle's pin ceiling and
+    the keep plan (#862 §5.5 amendment 5a, *Lifetime*, as §1 Amendment F1,
+    F1.2 and F1.3, replaces it).
+
+    A build reads every covered projection and stamp input in its cut
+    handle, so no commit can move what it reads and nothing re-verifies.
+    The handle is released at the last covered read, before any read of a
+    provider the cut does not cover. A build whose protected reads reach
+    the 60 s ceiling releases the handle and unwinds (``CutHandleExpired``);
+    so does a build whose generation lease is gone at installation
+    (``GenerationLeaseLost``) or whose uncovered read moved since the cut
+    (``UncoveredReadMoved``). It is then built once more, without
+    re-ingesting and without a handle, deciding each provider that handle
+    covered on its own (``keep_uncovered``): a live publication is kept
+    under its original stamps; a readable ``ready`` provider with none is
+    built cold once and published with its actual values; a refilling one
+    keeps §5.6's freeze or unavailable state. A cold leg the first attempt
+    completed is reused only while its provenance holds (``_TUI_COLD_LEGS``),
+    so one call builds the cold Codex leg at most once. The next tick
+    builds again. A build with no next tick (``_tui_single_build``) instead
+    falls back to the existing bounded cache-only initialization: the cold
+    build, with no handle."""
+    legs_token = _TUI_COLD_LEGS.set({})
+    try:
+        try:
+            snap = _tui_build_attempt(**kwargs)
+        except _cctally_read_model_query.CutHandleExpired as expired:
+            kwargs["skip_sync"] = True
+            if _TUI_SINGLE_BUILD.get():
+                token = _TUI_COLD_PLAN.set(True)
+                try:
+                    snap = _tui_build_attempt(**kwargs)
+                finally:
+                    _TUI_COLD_PLAN.reset(token)
+            else:
+                token = _TUI_KEEP_PLAN.set(frozenset(expired.providers))
+                try:
+                    snap = _tui_build_attempt(**kwargs)
+                finally:
+                    _TUI_KEEP_PLAN.reset(token)
+    finally:
+        _TUI_COLD_LEGS.reset(legs_token)
+    # #862 F1.5: a published copy of a charged legacy component (an idle
+    # re-clock, a reuse) keeps that component charged while it holds it.
+    bundle = getattr(snap, "source_bundle", None)
+    sources = getattr(bundle, "sources", None)
+    if isinstance(sources, Mapping):
+        note_source_states(tuple(sources.values()))
+    return snap
 
 
 def _tui_project_identity_now() -> float:
@@ -6307,12 +7447,24 @@ def _tui_acknowledge_project_regroup(
             return
         if aggregate_scope_failed(published_claude):
             return
-        state = sys.modules["_cctally_dashboard"]._CLAUDE_RANGE_AGGREGATE_MEMO.get(
-            "state")
-        base = state.get("base") if isinstance(state, dict) else None
-        if not isinstance(base, tuple) or len(base) < 4 or int(base[3]) < pending:
+        committed = sys.modules[
+            "_cctally_dashboard"].committed_range_aggregate_generation()
+        if committed is None or committed < pending:
             return
     sc.acknowledge_project_regroup()
+
+
+def _tui_week_index_legs(sig) -> "tuple | None":
+    """The dispatch-signature legs that certify the Claude week index (#862
+    §6 H2): every stats input it reads. ``None`` (never reuse) without a
+    signature or on an untrusted content revision (a fresh nonce)."""
+    if sig is None:
+        return None
+    revision = sig.claude_content_revision
+    if not isinstance(revision, str) or revision.startswith("?"):
+        return None
+    return (sig.max_wus_id, tuple(sig.reset_sig), revision,
+            sig.claude_weekly_retired_digest, sig.accounts_digest)
 
 
 def _tui_build_snapshot_once(
@@ -6378,6 +7530,12 @@ def _tui_build_snapshot_once(
         conn = open_db()
     build_query = _TuiBuildQueryScope()
     build_query_token = None
+    build_cut_token = None
+    cut_handle = None
+    # #1156 spec §5.3: a direct caller with no enclosing build call owns the
+    # panel-retry admission itself; inside `_tui_build_snapshot_impl` this
+    # is None and the outermost call settles.
+    retry_owner = _tui_panel_retry_claim()
     try:
         errors: list[str] = []
         sync_failures: list[SyncFailureAttribution] = []
@@ -6448,7 +7606,12 @@ def _tui_build_snapshot_once(
                     try:
                         def _claude_leg(active_conn):
                             try:
-                                return sync_cache(active_conn), None
+                                return _discovery_sync(
+                                    active_conn, "claude", "accounting",
+                                    role="one_shot",
+                                    sync_fn=lambda conn, **kw: sync_cache(
+                                        conn, **kw),
+                                ).stats, None
                             except sqlite3.DatabaseError as exc:
                                 if cache_mod._cctally_db_sib._is_sqlite_corruption_error(
                                     exc
@@ -6463,7 +7626,12 @@ def _tui_build_snapshot_once(
                         if precompute_envelope:
                             def _codex_leg(active_conn):
                                 try:
-                                    return sync_codex_cache(active_conn), None
+                                    return _discovery_sync(
+                                        active_conn, "codex", "accounting",
+                                        role="one_shot",
+                                        sync_fn=lambda conn, **kw: (
+                                            sync_codex_cache(conn, **kw)),
+                                    ).stats, None
                                 except sqlite3.DatabaseError as exc:
                                     if cache_mod._cctally_db_sib._is_sqlite_corruption_error(
                                         exc
@@ -6523,6 +7691,57 @@ def _tui_build_snapshot_once(
         # (`store_leg_failed`). A failed refresh above leaves the reads, and
         # so the frame, intact.
         read_failures_start = len(sync_failures)
+        # ---- #268 M4: doctor / config / update-state precompute (spec §6) ----
+        # Precompute the envelope's doctor / config / update-state reads ONCE
+        # here (dashboard callers only), so `snapshot_to_envelope` stays a pure
+        # renderer that never forks `security` / reads config.json per SSE
+        # client per tick. AD28: both precomputes are owner work, at
+        # `process`, outside the narrowed reads. #862 §5.5 amendment 5a: and
+        # before the build's cut handle opens, since no owner step runs
+        # inside it; the full and idle paths settle the outcomes below (a
+        # failure is recorded on `last_sync_error` where they publish it).
+        doctor_outcome = None
+        envelope_outcome = None
+        if precompute_envelope:
+            with _tui_owner_precompute_scope():
+                with _perf.phase("doctor"):
+                    doctor_outcome = _tui_precompute_outcome(
+                        _tui_precompute_doctor_payload, now_utc, runtime_bind)
+                with _perf.phase("envelope.precompute"):
+                    envelope_outcome = _tui_precompute_outcome(
+                        _tui_precompute_envelope_config, raw_config)
+        # #862 T9 (§5.5): project after this build's own ingest and BEFORE any
+        # read, then open the build's cut handle at the owner's authority,
+        # before the build narrows to `query`. A build that ingested nothing
+        # here (the dashboard tick projects between its own ingest and this
+        # build; `--no-sync` never projects) only captures. Its own phase:
+        # projection and the capture are store work that would otherwise
+        # land in the root's unattributed remainder.
+        serving_decisions = None
+        with _perf.phase("read_model"):
+            # #862 T11: a build whose own ingest failed does not project: the
+            # projector's open would retry the store the failure named.
+            if do_ingest and not (claude_ingest_failed
+                                  or codex_ingest_failed):
+                import _cctally_read_model_owner
+                _cctally_read_model_owner.owner_tick()
+            # #862 T11 (§5.6): which providers this build serves frozen (or
+            # unavailable) because their base rows are being refilled; owner
+            # work, before the cut handle opens and the build narrows. The
+            # TUI decides on the same terms as the dashboard (#862 F5).
+            serving_decisions = _tui_serving_owner_phase(now_utc)
+            # #862 §5.5 amendment 5a: the last owner step. It ends with the
+            # build's cut handle open (one held cache.db snapshot, the cut
+            # read in it); from here to its release before installation no
+            # owner step runs, and every projection and stamp read of the
+            # build reads in that snapshot.
+            build_cut_token = _tui_install_build_cut()
+            cut_handle = _cctally_read_model_query.opened_handle()
+            # §5.5 step 3: a provider the handle's cut does not cover although
+            # it has a compatible ready generation is kept at its last
+            # coherent publication (no store work).
+            serving_decisions = _tui_keep_uncovered(
+                serving_decisions, cut_handle)
         # #787 / #861 spec 5.12: the refresh is done; the rest of the build
         # reads under `query(interactive)` until the `finally` below leaves
         # it, before any post-query heal.
@@ -6591,6 +7810,8 @@ def _tui_build_snapshot_once(
         # The signature is computed AFTER the top-of-rebuild ingest so a fresh
         # tail-ingested row is reflected before the idle decision is made.
         dispatch_key = None
+        # #862 H2: read by the week index memo, set by the dispatch read.
+        dispatch_sig = None
         # #1050: `(dispatch_sig, its ContentRevision)`, set with the dispatch
         # read below; `None` when no dispatch identity was established.
         claude_input_identity = None
@@ -6630,6 +7851,7 @@ def _tui_build_snapshot_once(
             except Exception as exc:
                 capture_failure("prior-source-bundle", "other", exc)
             dispatch_sig = None
+            dispatch_retractions = None
             # #1050: the content revision read with `dispatch_sig`, or `None`.
             dispatch_content_revision = None
             # #857: the Codex quota-dependency identity, read on the
@@ -6716,6 +7938,12 @@ def _tui_build_snapshot_once(
                 # refreshes every config-derived envelope block.
                 render_key = _tui_render_key(
                     display_tz_pref_override, raw_config)
+                # #862 T11: a frozen build never idles past the end of its
+                # freeze (only while one is served, so other keys keep their
+                # bytes).
+                if serving_decisions is not None \
+                        and serving_decisions.identity():
+                    render_key = (*render_key, serving_decisions.identity())
                 # #857: the Codex quota-dependency identity — the dedicated
                 # quota change ledger, the attribution revision, the projection
                 # certificate and the cache file's identity, none of which the
@@ -6743,8 +7971,16 @@ def _tui_build_snapshot_once(
                 # #300: carry the change signal onto the non-idle snapshot built
                 # below. (The idle path returns `idle_snap`, which inherits the
                 # prior — equal, since idle ⇒ signature unchanged — value.)
-                data_version = _snapshot_data_version(dispatch_sig)
-                if (prior_snap is not None and prior_key is not None
+                # #862 F14 (§5.10): a provider served in place keeps the
+                # legs its publication was built at.
+                dispatch_retractions = _tui_captured_retractions(dispatch_sig)
+                data_version = _snapshot_data_version(
+                    *(serving_decisions.published(
+                        dispatch_sig, dispatch_retractions)
+                      if serving_decisions is not None
+                      else (dispatch_sig, dispatch_retractions)))
+                ordinary_idle = (
+                        prior_snap is not None and prior_key is not None
                         and dispatch_key == prior_key
                         and not any(
                             failure.database == "stats" and failure.corruption
@@ -6756,8 +7992,12 @@ def _tui_build_snapshot_once(
                             prior_snap, now_utc, _build_display_tz)
                         # #836 spec 5.7 item 2: evidence the prior build
                         # excluded by its as-of is eligible now.
-                        and not _tui_evidence_matured(prior_snap, now_utc)):
-                    with _perf.phase("idle-decision"):
+                        and not _tui_evidence_matured(prior_snap, now_utc))
+                # #1156 spec §5.3: a due panel retry of the memo frame turns
+                # an ordinary idle into a full build, and every full build
+                # reserves the memo's record while an episode is open.
+                if _tui_panel_retry_gate(ordinary_idle, prior_key, prior_snap):
+                    with _perf.phase("idle-decision") as _p_idle:
                         idle_snap = _tui_build_idle_snapshot(
                             prior_snap, now_utc=now_utc,
                             precompute_envelope=precompute_envelope,
@@ -6781,7 +8021,48 @@ def _tui_build_snapshot_once(
                             codex_speed=codex_speed,
                             codex_root_scope=codex_read_scope,
                             codex_scope_evidence=codex_read_evidence,
+                            frozen_sources=(
+                                serving_decisions.frozen_states()
+                                if serving_decisions is not None else None),
+                            owner_precomputes=(doctor_outcome,
+                                               envelope_outcome),
                         )
+                        # #862 §5.5 amendment 5a: the adapter's source build
+                        # was the last read in the cut handle; it ends here,
+                        # before the readiness bracket and the memo.
+                        _tui_release_cut_handle(_p_idle)
+                        _tui_revalidate_cut_leases()
+                        # #862 §1 Amendment F1 (F1.2): a Codex the adapter
+                        # built from its own read after the release names
+                        # that read's legs.
+                        restamped_sig, codex_dependency, dispatch_key = (
+                            _tui_restamp_uncovered(
+                                dispatch_sig, codex_dependency,
+                                dispatch_key))
+                        if restamped_sig is not dispatch_sig:
+                            dispatch_sig = restamped_sig
+                            dispatch_retractions = (
+                                _tui_captured_retractions(dispatch_sig))
+                            idle_snap = dataclasses.replace(
+                                idle_snap,
+                                data_version=_snapshot_data_version(
+                                    *(serving_decisions.published(
+                                        dispatch_sig, dispatch_retractions)
+                                      if serving_decisions is not None
+                                      else (dispatch_sig,
+                                            dispatch_retractions))))
+                        # #862 T11 (§5.6): the idle adapter rebuilds sources
+                        # too, so it serves the freezes on the same terms.
+                        if serving_decisions is not None:
+                            import _cctally_read_model_serving
+                            idle_snap = _cctally_read_model_serving.finish(
+                                idle_snap, serving_decisions,
+                                open_read=_tui_open_cache_read,
+                                now_utc=now_utc, sig=dispatch_sig,
+                                retractions=dispatch_retractions,
+                                restamp=_tui_restamp(
+                                    dispatch_sig, dispatch_retractions),
+                                retry_unlive=_tui_first_attempt())
                         assert _sc is not None
                         # #1108: the key records the scope the published
                         # Codex was built under, which the adapter's own
@@ -6872,70 +8153,86 @@ def _tui_build_snapshot_once(
                         _rc_cache_conn.close()
                 except Exception as exc:
                     capture_failure("snapshot-cache-reconcile", "cache", exc)
-        with _perf.phase("build.current_week"):
-            reading_errors: list[Exception] = []
-            try:
-                cw = _tui_build_current_week(
-                    conn, now_utc, skip_sync=skip_sync,
-                    reading_errors=reading_errors)
-            except Exception as exc:
-                capture_failure("current-week", "stats_or_cache", exc)
-            # #1018 twin review F1: the confirming-reading lookup's failure is
-            # recorded like the card's other reads (stats corruption raises
-            # the heal signal here, outside the builder's own handler) without
-            # costing the card, which keeps what the idle refresh retries.
-            for exc in reading_errors:
-                capture_failure("current-week-reading", "stats_or_cache", exc)
+        # #862 T11 (§5.6): while Claude's base rows are being refilled, its
+        # top-level panels are never read from them. They take the frozen
+        # values (or, with no freeze, the unavailable defaults), and only the
+        # stats-derived panels in between are built, over the frozen card.
+        claude_frozen = (serving_decisions is not None
+                         and "claude" in serving_decisions.frozen)
+        _tui_note_cold_claude_build(claude_frozen)  # #1135 (§5.9)
+        claude_freeze_panels = (
+            dict(serving_decisions.frozen["claude"].panels or {})
+            if claude_frozen else {})
+        if claude_frozen:
+            cw = claude_freeze_panels.get("current_week")
+        if not claude_frozen:
+            with _perf.phase("build.current_week"):
+                reading_errors: list[Exception] = []
+                try:
+                    cw = _tui_build_current_week(
+                        conn, now_utc, skip_sync=skip_sync,
+                        reading_errors=reading_errors)
+                except Exception as exc:
+                    capture_failure("current-week", "stats_or_cache", exc)
+                # #1018 twin review F1: the confirming-reading lookup's failure is
+                # recorded like the card's other reads (stats corruption raises
+                # the heal signal here, outside the builder's own handler) without
+                # costing the card, which keeps what the idle refresh retries.
+                for exc in reading_errors:
+                    capture_failure("current-week-reading", "stats_or_cache", exc)
         fc_view = None
-        with _perf.phase("build.forecast"):
-            try:
-                # Issue #57: build the ForecastView once so we capture both
-                # the legacy ``ForecastOutput`` (for ``snap.forecast``, which
-                # the many TUI panel consumers still read) and the surface
-                # fields the envelope adapter used to re-derive inline.
-                fc_view = _tui_build_forecast_view(
-                    conn, now_utc, skip_sync=skip_sync,
-                    use_weekref_cost_cache=use_weekref_cost_cache,
-                )
-                fc = fc_view.output if fc_view is not None else None
-            except Exception as exc:
-                capture_failure("forecast", "stats_or_cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.forecast"):
+                try:
+                    # Issue #57: build the ForecastView once so we capture both
+                    # the legacy ``ForecastOutput`` (for ``snap.forecast``, which
+                    # the many TUI panel consumers still read) and the surface
+                    # fields the envelope adapter used to re-derive inline.
+                    fc_view = _tui_build_forecast_view(
+                        conn, now_utc, skip_sync=skip_sync,
+                        use_weekref_cost_cache=use_weekref_cost_cache,
+                    )
+                    fc = fc_view.output if fc_view is not None else None
+                except Exception as exc:
+                    capture_failure("forecast", "stats_or_cache", exc)
         # Trend: source from build_trend_view so we capture the 3-sample
         # avg_dollars_per_pct alongside the rows. The TUI build path
         # historically called _tui_build_trend (which now wraps the
         # builder); calling the builder directly here saves one
         # `_aggregate_*` round-trip.
         trend_avg_dpp = None
-        with _perf.phase("build.trend"):
-            try:
-                c = _cctally()
-                _trend_view = c.build_trend_view(
-                    conn, now_utc=now_utc, n=8, display_tz=_build_display_tz,
-                    skip_sync=skip_sync,
-                    use_weekref_cost_cache=use_weekref_cost_cache,
-                )
-                trend = list(_trend_view.rows)
-                trend_avg_dpp = _trend_view.avg_dollars_per_pct
-            except Exception as exc:
-                capture_failure("trend", "stats_or_cache", exc)
-        with _perf.phase("build.sessions"):
-            try:
-                # The sessions aggregator goes through
-                # `get_claude_session_entries`, which runs `sync_cache` unless
-                # `skip_sync=True` is threaded through. Honor the caller's
-                # intent so `--no-sync` and the initial cache-only paint
-                # both avoid ingest latency/lock contention.
-                sessions = _tui_build_sessions(
-                    now_utc, skip_sync=skip_sync, use_session_cache=True,
-                    # ``precompute_envelope`` is this build's documented
-                    # DASHBOARD marker (set by the sync-thread rebuild + the
-                    # initial snapshot, never by the terminal TUI), and the
-                    # Session-column title is a dashboard-only field — so it
-                    # also gates the bounded transcript-store title read.
-                    with_titles=precompute_envelope,
-                )
-            except Exception as exc:
-                capture_failure("sessions", "cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.trend"):
+                try:
+                    c = _cctally()
+                    _trend_view = c.build_trend_view(
+                        conn, now_utc=now_utc, n=8, display_tz=_build_display_tz,
+                        skip_sync=skip_sync,
+                        use_weekref_cost_cache=use_weekref_cost_cache,
+                    )
+                    trend = list(_trend_view.rows)
+                    trend_avg_dpp = _trend_view.avg_dollars_per_pct
+                except Exception as exc:
+                    capture_failure("trend", "stats_or_cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.sessions"):
+                try:
+                    # The sessions aggregator goes through
+                    # `get_claude_session_entries`, which runs `sync_cache` unless
+                    # `skip_sync=True` is threaded through. Honor the caller's
+                    # intent so `--no-sync` and the initial cache-only paint
+                    # both avoid ingest latency/lock contention.
+                    sessions = _tui_build_sessions(
+                        now_utc, skip_sync=skip_sync, use_session_cache=True,
+                        # ``precompute_envelope`` is this build's documented
+                        # DASHBOARD marker (set by the sync-thread rebuild + the
+                        # initial snapshot, never by the terminal TUI), and the
+                        # Session-column title is a dashboard-only field — so it
+                        # also gates the bounded transcript-store title read.
+                        with_titles=precompute_envelope,
+                    )
+                except Exception as exc:
+                    capture_failure("sessions", "cache", exc)
         # ---- v2 additions ----
         with _perf.phase("build.milestones"):
             try:
@@ -6952,21 +8249,22 @@ def _tui_build_snapshot_once(
                 capture_failure("milestones", "stats", exc)
         history: list = []
         history_median_dpp: "float | None" = None
-        with _perf.phase("build.weekly_history"):
-            try:
-                # Issue #59: build the full TrendView so we capture the
-                # pre-computed 4-week-median-non-current scalar alongside
-                # the row list; the dashboard envelope adapter surfaces
-                # the scalar as ``trend.history_median_dpp`` so
-                # TrendModal.tsx stops re-deriving it client-side.
-                history_view = _tui_build_weekly_history_view(
-                    conn, now_utc, skip_sync=skip_sync, display_tz=_build_display_tz,
-                    use_weekref_cost_cache=use_weekref_cost_cache,
-                )
-                history = list(history_view.rows)
-                history_median_dpp = history_view.median_dpp_non_current_4w
-            except Exception as exc:
-                capture_failure("weekly-history", "stats_or_cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.weekly_history"):
+                try:
+                    # Issue #59: build the full TrendView so we capture the
+                    # pre-computed 4-week-median-non-current scalar alongside
+                    # the row list; the dashboard envelope adapter surfaces
+                    # the scalar as ``trend.history_median_dpp`` so
+                    # TrendModal.tsx stops re-deriving it client-side.
+                    history_view = _tui_build_weekly_history_view(
+                        conn, now_utc, skip_sync=skip_sync, display_tz=_build_display_tz,
+                        use_weekref_cost_cache=use_weekref_cost_cache,
+                    )
+                    history = list(history_view.rows)
+                    history_median_dpp = history_view.median_dpp_non_current_4w
+                except Exception as exc:
+                    capture_failure("weekly-history", "stats_or_cache", exc)
         # ---- v2.1 additions: dashboard Weekly / Monthly panels ----
         # Sync-thread view-model totals (spec §6.6): sum directly over
         # the panel rows the dashboard ACTUALLY renders, rather than calling
@@ -6978,23 +8276,24 @@ def _tui_build_snapshot_once(
         # ``test_weekly_envelope_total_matches_sum_of_visible_rows``.
         weekly_total_cost_usd = 0.0
         weekly_total_tokens = 0
-        with _perf.phase("build.weekly_periods"):
-            try:
-                weekly_periods = _dashboard_build_weekly_periods(
-                    conn, now_utc, n=12, skip_sync=skip_sync,
-                    use_group_a_cache=True,
-                )
-                # ``stable_sum`` (math.fsum) returns float ``0.0`` on empty rows,
-                # so the envelope stays byte-stable with the pre-fix ``0.0`` shape
-                # (the dashboard fixture goldens assert exact JSON match).
-                weekly_total_cost_usd = stable_sum(
-                    r.cost_usd for r in weekly_periods
-                )
-                weekly_total_tokens = sum(
-                    (r.total_tokens for r in weekly_periods), 0,
-                )
-            except Exception as exc:
-                capture_failure("weekly-periods", "stats_or_cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.weekly_periods"):
+                try:
+                    weekly_periods = _dashboard_build_weekly_periods(
+                        conn, now_utc, n=12, skip_sync=skip_sync,
+                        use_group_a_cache=True,
+                    )
+                    # ``stable_sum`` (math.fsum) returns float ``0.0`` on empty rows,
+                    # so the envelope stays byte-stable with the pre-fix ``0.0`` shape
+                    # (the dashboard fixture goldens assert exact JSON match).
+                    weekly_total_cost_usd = stable_sum(
+                        r.cost_usd for r in weekly_periods
+                    )
+                    weekly_total_tokens = sum(
+                        (r.total_tokens for r in weekly_periods), 0,
+                    )
+                except Exception as exc:
+                    capture_failure("weekly-periods", "stats_or_cache", exc)
         # Sync-thread view-model totals (spec §6.6): sum-over-visible-rows
         # (same invariant as weekly above). Monthly has no credit-split
         # analogue, but coupling the footer total to the panel-row source of
@@ -7002,21 +8301,22 @@ def _tui_build_snapshot_once(
         # same arithmetic with no behavioral upside.
         monthly_total_cost_usd = 0.0
         monthly_total_tokens = 0
-        with _perf.phase("build.monthly_periods"):
-            try:
-                monthly_periods = _dashboard_build_monthly_periods(
-                    conn, now_utc, n=12, skip_sync=skip_sync,
-                    use_group_a_cache=True,
-                    display_tz=_build_display_tz,
-                )
-                monthly_total_cost_usd = stable_sum(
-                    r.cost_usd for r in monthly_periods
-                )
-                monthly_total_tokens = sum(
-                    (r.total_tokens for r in monthly_periods), 0,
-                )
-            except Exception as exc:
-                capture_failure("monthly-periods", "cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.monthly_periods"):
+                try:
+                    monthly_periods = _dashboard_build_monthly_periods(
+                        conn, now_utc, n=12, skip_sync=skip_sync,
+                        use_group_a_cache=True,
+                        display_tz=_build_display_tz,
+                    )
+                    monthly_total_cost_usd = stable_sum(
+                        r.cost_usd for r in monthly_periods
+                    )
+                    monthly_total_tokens = sum(
+                        (r.total_tokens for r in monthly_periods), 0,
+                    )
+                except Exception as exc:
+                    capture_failure("monthly-periods", "cache", exc)
         # ---- v2.2 additions: dashboard Blocks / Daily panels ----
         # Issue #56: build the BlocksView once and read both rows
         # (presentation) and totals (envelope scalars) from the same
@@ -7025,21 +8325,22 @@ def _tui_build_snapshot_once(
         # kept as a thin shim for monkeypatch surfaces).
         blocks_total_cost_usd = 0.0
         blocks_total_tokens = 0
-        with _perf.phase("build.blocks"):
-            try:
-                if cw is not None:
-                    _blocks_view = _dashboard_build_blocks_view(
-                        conn, now_utc,
-                        week_start_at=cw.week_start_at,
-                        week_end_at=cw.week_end_at,
-                        skip_sync=skip_sync,
-                        display_tz=_build_display_tz,
-                    )
-                    blocks_panel = list(_blocks_view.rows)
-                    blocks_total_cost_usd = _blocks_view.total_cost_usd
-                    blocks_total_tokens = _blocks_view.total_tokens
-            except Exception as exc:
-                capture_failure("blocks-panel", "stats_or_cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.blocks"):
+                try:
+                    if cw is not None:
+                        _blocks_view = _dashboard_build_blocks_view(
+                            conn, now_utc,
+                            week_start_at=cw.week_start_at,
+                            week_end_at=cw.week_end_at,
+                            skip_sync=skip_sync,
+                            display_tz=_build_display_tz,
+                        )
+                        blocks_panel = list(_blocks_view.rows)
+                        blocks_total_cost_usd = _blocks_view.total_cost_usd
+                        blocks_total_tokens = _blocks_view.total_tokens
+                except Exception as exc:
+                    capture_failure("blocks-panel", "stats_or_cache", exc)
         # Sync-thread view-model totals (Bundle 1 / spec §6.6):
         # sum-over-visible-rows (same invariant as weekly/monthly above).
         # Gap days in the materialized panel carry ``cost_usd=0.0`` /
@@ -7048,21 +8349,22 @@ def _tui_build_snapshot_once(
         # ``build_daily_view`` pass that did the same arithmetic.
         daily_total_cost_usd = 0.0
         daily_total_tokens = 0
-        with _perf.phase("build.daily"):
-            try:
-                daily_panel = _dashboard_build_daily_panel(
-                    conn, now_utc, n=30, skip_sync=skip_sync,
-                    use_group_a_cache=True,
-                    display_tz=_build_display_tz,
-                )
-                daily_total_cost_usd = stable_sum(
-                    r.cost_usd for r in daily_panel
-                )
-                daily_total_tokens = sum(
-                    (r.total_tokens for r in daily_panel), 0,
-                )
-            except Exception as exc:
-                capture_failure("daily-panel", "cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.daily"):
+                try:
+                    daily_panel = _dashboard_build_daily_panel(
+                        conn, now_utc, n=30, skip_sync=skip_sync,
+                        use_group_a_cache=True,
+                        display_tz=_build_display_tz,
+                    )
+                    daily_total_cost_usd = stable_sum(
+                        r.cost_usd for r in daily_panel
+                    )
+                    daily_total_tokens = sum(
+                        (r.total_tokens for r in daily_panel), 0,
+                    )
+                except Exception as exc:
+                    capture_failure("daily-panel", "cache", exc)
         # ---- threshold-actions T5: alerts envelope array ----
         # Precomputed at sync time so `snapshot_to_envelope` stays a pure
         # renderer (no DB I/O on the dashboard hot path; mirrors how
@@ -7146,15 +8448,23 @@ def _tui_build_snapshot_once(
                 # with no card publishes no index (it rides `current_week`),
                 # so the merged one is not built for it (review F9); the
                 # extra predicate runs only when there is no card.
+                #
+                # #862 §6 H2: reused while the stats legs of the dispatch
+                # signature that certify it hold (`_tui_week_index_legs`).
+                import _cctally_milestone_history as _mh_memo
+                build_index = sys.modules["cctally"].build_claude_week_index
+                index_legs = _tui_week_index_legs(dispatch_sig)
+                index_store = str(_cctally_core.DB_PATH)
                 if cw is not None and getattr(cw, "account_decorated", False):
-                    week_index = sys.modules["cctally"].build_claude_week_index(
-                        conn, account_key=cw.account_key,
+                    week_index = _mh_memo.memoized_claude_week_index(
+                        build_index, conn, legs=index_legs, store=index_store,
+                        account_key=cw.account_key,
                         cycle_scope=cw.cycle_scope)
                 elif cw is None and _decorated_claude(conn):
                     week_index = []
                 else:
-                    week_index = sys.modules["cctally"].build_claude_week_index(
-                        conn)
+                    week_index = _mh_memo.memoized_claude_week_index(
+                        build_index, conn, legs=index_legs, store=index_store)
             except Exception as exc:
                 capture_failure("week-index", "stats", exc)
         # ---- Projects panel + modal envelope (spec §5.2, plan Task 1) -----
@@ -7174,85 +8484,87 @@ def _tui_build_snapshot_once(
         # #276 perf: time the projects-envelope build (ATTACH + walk + DETACH).
         # CM protocol, not a ``with`` block, to avoid reindenting the ~40-line
         # try/except/finally; the broad except + finally guarantee no escape.
-        _p_pe = _perf.phase("build.projects_envelope")
-        _p_pe.__enter__()
-        # #787 / #861 AD21: under query, a per-statement stats reader with
-        # cache attached read-only as `cache_db` (spec 5.13's attachment
-        # name), whose every session carries the two TEMP views; the owner
-        # path attaches cache to its own connection, as before.
-        pe_conn = (
-            _tui_store_access().statement_reader(
-                "stats", attach=("cache",), startup=False,
-                on_session=_tui_projects_cache_views)
-            if _tui_store_access().reads_through_query() else None)
-        try:
-            c = _cctally()
-            if pe_conn is None:
-                pe_conn = conn
-                cache_db_path = _cctally_core.CACHE_DB_PATH
-                conn.execute(
-                    "ATTACH DATABASE ? AS cache_db",
-                    (str(cache_db_path),),
+        if not claude_frozen:
+            _p_pe = _perf.phase("build.projects_envelope")
+            _p_pe.__enter__()
+            # #787 / #861 AD21: under query, a per-statement stats reader with
+            # cache attached read-only as `cache_db` (spec 5.13's attachment
+            # name), whose every session carries the two TEMP views; the owner
+            # path attaches cache to its own connection, as before.
+            pe_conn = (
+                _tui_store_access().statement_reader(
+                    "stats", attach=("cache",), startup=False,
+                    on_session=_tui_projects_cache_views)
+                if _tui_store_access().reads_through_query() else None)
+            try:
+                c = _cctally()
+                if pe_conn is None:
+                    pe_conn = conn
+                    cache_db_path = _cctally_core.CACHE_DB_PATH
+                    conn.execute(
+                        "ATTACH DATABASE ? AS cache_db",
+                        (str(cache_db_path),),
+                    )
+                    _tui_projects_cache_views(conn)
+                projects_envelope_block = c._build_projects_envelope(
+                    pe_conn,
+                    now_utc=now_utc,
+                    current_week=cw,
+                    weeks_back=12,
+                    use_projects_env_cache=use_projects_env_cache,
+                    # #1050 spec 4.5 item 7: the dispatch leg, read before the
+                    # memo lookup; `None` (no dispatch read, the TUI) reads it.
+                    content_revision_leg=(
+                        claude_input_identity[0].claude_content_revision
+                        if claude_input_identity is not None else None),
+                    # #1059: this owner build retains the result through the
+                    # envelope memo, so its resolutions feed the identity sweep.
+                    project_resolver_cache=c._load_sibling(
+                        "_lib_snapshot_cache").observing_project_memo(),
+                    stats_legs=_tui_week_index_legs(dispatch_sig),
                 )
-                _tui_projects_cache_views(conn)
-            projects_envelope_block = c._build_projects_envelope(
-                pe_conn,
-                now_utc=now_utc,
-                current_week=cw,
-                weeks_back=12,
-                use_projects_env_cache=use_projects_env_cache,
-                # #1050 spec 4.5 item 7: the dispatch leg, read before the
-                # memo lookup; `None` (no dispatch read, the TUI) reads it.
-                content_revision_leg=(
-                    claude_input_identity[0].claude_content_revision
-                    if claude_input_identity is not None else None),
-                # #1059: this owner build retains the result through the
-                # envelope memo, so its resolutions feed the identity sweep.
-                project_resolver_cache=c._load_sibling(
-                    "_lib_snapshot_cache").observing_project_memo(),
-            )
-            projects_envelope_built = True
-        except Exception as exc:
-            capture_failure("projects-envelope", "stats_or_cache", exc)
-            # #787 / #861 revision 35, R35-1: a live cache.db repair refuses
-            # this leg as `maintenance`, and only cache.db can answer it (N2
-            # forbids reading it during the repair). Carry the last published
-            # build's Projects envelope forward, as the idle path reuses that
-            # snapshot's heavy rows, so a running dashboard keeps its Projects
-            # data through a repair that finishes by itself. The failure stays
-            # recorded above, so the frame is still not coherent
-            # (`store_leg_failed`) and the sync chip still names the repair;
-            # the memo holds no earlier envelope for a dashboard started
-            # during the repair, which keeps `None`. `projects_envelope_built`
-            # stays False: this build resolved no project identity.
-            # The reuse takes the idle path's guards too: the prior frame's
-            # render key (display zone override and config) must match this
-            # tick's, and no day/week/5h period may have rolled over since it
-            # was built. Otherwise nothing is carried, and the panel shows its
-            # loading skeleton under `maintenance_active`.
-            if (prior_snap is not None
-                    and _tui_is_query_maintenance(exc, "cache")
-                    and isinstance(prior_key, tuple) and len(prior_key) > 1
-                    and prior_key[1] == _tui_render_key(
-                        display_tz_pref_override, raw_config)
-                    and not _snapshot_period_rolled_over(
-                        prior_snap, now_utc, _build_display_tz)):
-                projects_envelope_block = getattr(
-                    prior_snap, "projects_envelope", None)
-        finally:
-            if pe_conn is not None and pe_conn is not conn:
-                pe_conn.close()
-            else:
-                try:
-                    conn.execute("DROP VIEW IF EXISTS session_entries")
-                    conn.execute("DROP VIEW IF EXISTS session_files")
-                except Exception:
-                    pass
-                try:
-                    conn.execute("DETACH DATABASE cache_db")
-                except Exception:
-                    pass
-        _p_pe.__exit__(None, None, None)
+                projects_envelope_built = True
+            except Exception as exc:
+                capture_failure("projects-envelope", "stats_or_cache", exc)
+                # #787 / #861 revision 35, R35-1: a live cache.db repair refuses
+                # this leg as `maintenance`, and only cache.db can answer it (N2
+                # forbids reading it during the repair). Carry the last published
+                # build's Projects envelope forward, as the idle path reuses that
+                # snapshot's heavy rows, so a running dashboard keeps its Projects
+                # data through a repair that finishes by itself. The failure stays
+                # recorded above, so the frame is still not coherent
+                # (`store_leg_failed`) and the sync chip still names the repair;
+                # the memo holds no earlier envelope for a dashboard started
+                # during the repair, which keeps `None`. `projects_envelope_built`
+                # stays False: this build resolved no project identity.
+                # The reuse takes the idle path's guards too: the prior frame's
+                # render key (display zone override and config) must match this
+                # tick's, and no day/week/5h period may have rolled over since it
+                # was built. Otherwise nothing is carried, and the panel shows its
+                # loading skeleton under `maintenance_active`.
+                if (prior_snap is not None
+                        and _tui_is_query_maintenance(exc, "cache")
+                        and isinstance(prior_key, tuple) and len(prior_key) > 1
+                        and prior_key[1] == _tui_render_key(
+                            display_tz_pref_override, raw_config)
+                        and not _snapshot_period_rolled_over(
+                            prior_snap, now_utc, _build_display_tz)):
+                    projects_envelope_block = getattr(
+                        prior_snap, "projects_envelope", None)
+            finally:
+                if pe_conn is not None and pe_conn is not conn:
+                    pe_conn.close()
+                else:
+                    try:
+                        conn.execute("DROP VIEW IF EXISTS session_entries")
+                        conn.execute("DROP VIEW IF EXISTS session_files")
+                    except Exception:
+                        pass
+                    try:
+                        conn.execute("DETACH DATABASE cache_db")
+                    except Exception:
+                        pass
+            _p_pe.__exit__(None, None, None)
         # Late-bind disambiguated `project_key` onto each SessionsPanel
         # row so the SessionsPanel → ProjectsModal cross-nav (spec §4.1)
         # routes by the same identity the Projects envelope emits.
@@ -7323,27 +8635,55 @@ def _tui_build_snapshot_once(
         # on the DataSnapshot field and the client renders the empty
         # state.
         cache_report_block = None
-        with _perf.phase("build.cache_report"):
-            try:
-                cfg_cr = load_config().get("cache_report") or {}
-                threshold_pp = _cctally()._load_sibling(
-                    "_lib_cache_report"
-                ).resolve_cache_report_threshold(
-                    cfg_cr.get("anomaly_threshold_pp")
-                )
-                _dash_mod = sys.modules["_cctally_dashboard"]
-                _bcr = _dash_mod.build_cache_report_snapshot
-                cache_report_block = _bcr(
-                    now_utc=now_utc,
-                    anomaly_threshold_pp=threshold_pp,
-                    # Hardcoded for v1; F10 tracks lifting via cache_report.anomaly_window_days config.
-                    anomaly_window_days=_dash_mod.CACHE_REPORT_ANOMALY_WINDOW_DAYS,
-                    display_tz=_build_display_tz,
-                    skip_sync=skip_sync,
-                    use_cache_report_cache=use_cache_report_cache,
-                )
-            except Exception as exc:
-                capture_failure("cache-report", "cache", exc)
+        if not claude_frozen:
+            with _perf.phase("build.cache_report"):
+                try:
+                    cfg_cr = load_config().get("cache_report") or {}
+                    threshold_pp = _cctally()._load_sibling(
+                        "_lib_cache_report"
+                    ).resolve_cache_report_threshold(
+                        cfg_cr.get("anomaly_threshold_pp")
+                    )
+                    _dash_mod = sys.modules["_cctally_dashboard"]
+                    _bcr = _dash_mod.build_cache_report_snapshot
+                    cache_report_block = _bcr(
+                        now_utc=now_utc,
+                        anomaly_threshold_pp=threshold_pp,
+                        # Hardcoded for v1; F10 tracks lifting via cache_report.anomaly_window_days config.
+                        anomaly_window_days=_dash_mod.CACHE_REPORT_ANOMALY_WINDOW_DAYS,
+                        display_tz=_build_display_tz,
+                        skip_sync=skip_sync,
+                        use_cache_report_cache=use_cache_report_cache,
+                    )
+                except Exception as exc:
+                    capture_failure("cache-report", "cache", exc)
+        if claude_frozen:
+            # The finish step installs the same values on the snapshot; the
+            # locals feed the shared range start the Codex source reads.
+            import _cctally_read_model_serving
+            _defaults = _cctally_read_model_serving.CLAUDE_FIELDS
+            _panel = {name: (claude_freeze_panels[name]
+                             if name in claude_freeze_panels else make())
+                      for name, make in _defaults.items()}
+            (cw, fc, trend, sessions, history, weekly_periods,
+             monthly_periods, blocks_panel, daily_panel) = (
+                _panel["current_week"], _panel["forecast"], _panel["trend"],
+                _panel["sessions"], _panel["weekly_history"],
+                _panel["weekly_periods"], _panel["monthly_periods"],
+                _panel["blocks_panel"], _panel["daily_panel"])
+            daily_total_cost_usd = _panel["daily_total_cost_usd"]
+            daily_total_tokens = _panel["daily_total_tokens"]
+            monthly_total_cost_usd = _panel["monthly_total_cost_usd"]
+            monthly_total_tokens = _panel["monthly_total_tokens"]
+            weekly_total_cost_usd = _panel["weekly_total_cost_usd"]
+            weekly_total_tokens = _panel["weekly_total_tokens"]
+            blocks_total_cost_usd = _panel["blocks_total_cost_usd"]
+            blocks_total_tokens = _panel["blocks_total_tokens"]
+            trend_avg_dpp = _panel["trend_avg_dollars_per_pct"]
+            history_median_dpp = _panel["trend_history_median_dpp"]
+            fc_view = _panel["forecast_view"]
+            projects_envelope_block = _panel["projects_envelope"]
+            cache_report_block = _panel["cache_report"]
 
         # ---- #268 M4: doctor / config / update-state precompute (spec §6) ----
         # Precompute the envelope's doctor / config / update-state reads ONCE
@@ -7355,16 +8695,13 @@ def _tui_build_snapshot_once(
         doctor_payload_block: "dict | None" = None
         envelope_precompute_block: "dict | None" = None
         if precompute_envelope:
-            # AD28: both precomputes are owner work, at `process`, outside
-            # the narrowed reads; the Doctor precompute always yields a block.
-            with _tui_owner_precompute_scope():
-                with _perf.phase("doctor"):
-                    doctor_payload_block = _tui_doctor_precompute_leg(
-                        now_utc, runtime_bind, capture_failure)
-                with _perf.phase("envelope.precompute"):
-                    envelope_precompute_block = (
-                        _tui_envelope_config_precompute_leg(
-                            raw_config, capture_failure))
+            # AD28: computed by the owner before the cut handle opened (top of
+            # the build); the Doctor precompute always yields a block.
+            doctor_payload_block = _tui_doctor_precompute_leg(
+                now_utc, runtime_bind, capture_failure,
+                outcome=doctor_outcome)
+            envelope_precompute_block = _tui_envelope_config_precompute_leg(
+                raw_config, capture_failure, outcome=envelope_outcome)
 
         # Determine the shared visible interval before publishing either source.
         # The actual source bundle is built after ``snap`` exists, so Claude's
@@ -7430,6 +8767,12 @@ def _tui_build_snapshot_once(
         )
         if precompute_envelope:
             source_bundle: SourceDashboardBundle | None = None
+            # #1156 spec §5.1, §5.5: the qualifying legs this build's reads
+            # failed, captured before the tail, and whether the tail failed.
+            build_failed_legs = _tui_panel_retry_legs(
+                sync_failures, read_failures_start=read_failures_start,
+                tail_leg=False, inherited=())
+            tail_failed = False
             try:
                 # ``snapshot_to_envelope`` is a pure snapshot projection when
                 # its precomputed doctor/config blocks are present. If the
@@ -7488,10 +8831,19 @@ def _tui_build_snapshot_once(
                         attempt=source_attempt,
                         codex_root_scope=codex_read_scope,
                         codex_scope_evidence=codex_read_evidence,
+                        frozen_sources=(
+                            serving_decisions.frozen_states()
+                            if serving_decisions is not None else None),
+                        # #1156 spec §5.5: the Claude legs `claude_data`
+                        # misses, so a failed-input state is never reused
+                        # by exact version once its inputs recover.
+                        claude_failed_legs=_tui_claude_projection_legs(
+                            build_failed_legs),
                     )
                 if source_bundle is None:
                     raise RuntimeError("source bundle builder returned no bundle")
             except QuotaProjectionIncomplete as exc:
+                tail_failed = True
                 # #496 S5b §4.7: ahead of the generic handler on purpose. Below
                 # it the refusal was sanitized into a generic stats-or-cache
                 # failure and the bundle fell back to `prior_source_bundle`,
@@ -7509,6 +8861,7 @@ def _tui_build_snapshot_once(
                 # before the retention below; the prior generation's accounting
                 # provenance token refuses it on the heal's retry if this
                 # build consumed accounting.
+                tail_failed = True
                 capture_failure("source-bundle", "stats_or_cache", exc)
                 source_bundle = _tui_retain_failed_source_bundle(
                     prior_source_bundle, dispatch_key=dispatch_key,
@@ -7521,16 +8874,96 @@ def _tui_build_snapshot_once(
             codex_read_scope = _tui_published_codex_root_scope(
                 source_bundle,
                 source_attempt.get("codex_root_scope_applied", codex_read_scope))
+            # #862 §1 Amendment F1 (F1.2): a Codex built from its own read
+            # after the cut handle's release names that read's legs.
+            restamped_sig, codex_dependency, dispatch_key = (
+                _tui_restamp_uncovered(
+                    dispatch_sig, codex_dependency, dispatch_key))
+            if restamped_sig is not dispatch_sig:
+                dispatch_sig = restamped_sig
+                dispatch_retractions = _tui_captured_retractions(dispatch_sig)
+                data_version = _snapshot_data_version(
+                    *(serving_decisions.published(
+                        dispatch_sig, dispatch_retractions)
+                      if serving_decisions is not None
+                      else (dispatch_sig, dispatch_retractions)))
             if dispatch_key is not None:
                 dispatch_key = _tui_dispatch_key_with_applied_scope(
                     dispatch_key, codex_read_scope)
+            # #1156 spec §5.2: the frame's record, final here. The Claude
+            # state was constructed by this build only on the tail's normal
+            # return (§5.5); otherwise the memo record's Claude legs are
+            # still the published projection's.
+            claude_constructed = (not tail_failed and bool(
+                source_attempt.get("claude_constructed")))
+            memo_retry = getattr(prior_snap, "panel_retry", None)
+            retry_legs = _tui_panel_retry_legs(
+                sync_failures, read_failures_start=read_failures_start,
+                tail_leg=(tail_failed and dispatch_key is not None
+                          and source_bundle is None),
+                inherited=(
+                    () if claude_constructed or memo_retry is None
+                    else _tui_claude_projection_legs(memo_retry.legs)))
+            panel_retry = None
+            frame_errors = list(errors)
+            frame_failures = list(sync_failures)
+            if retry_legs:
+                # A new episode is due at once; a continuing one is pending
+                # until its outermost call settles it (§5.3).
+                panel_retry = _TuiPanelRetry(
+                    legs=retry_legs,
+                    not_before=(-math.inf if memo_retry is None
+                                else math.inf))
+                carried_text, carried_failure = _tui_panel_retry_carried(
+                    panel_retry)
+                frame_errors.append(carried_text)
+                frame_failures.append(carried_failure)
             snap = dataclasses.replace(
                 snap,
-                last_sync_error=("; ".join(errors) if errors else None),
-                sync_failures=tuple(sync_failures),
+                last_sync_error=(
+                    "; ".join(frame_errors) if frame_errors else None),
+                sync_failures=tuple(frame_failures),
                 source_bundle=source_bundle,
                 codex_root_scope=codex_read_scope,
+                data_version=data_version,
+                panel_retry=panel_retry,
             )
+            # #862 §5.5 amendment 5a: the source bundle was the last read in
+            # the cut handle; it ends here, before the readiness bracket, the
+            # memo and any output.
+            with _perf.phase("read_model.release") as _p_release:
+                _tui_release_cut_handle(_p_release)
+                _tui_revalidate_cut_leases()
+            # #862 T11 (§5.6): bracket the owner phase's readiness, serve
+            # each frozen provider's last coherent result (or unavailable)
+            # in place of anything read from a refilling store, and record
+            # the providers that stayed ready as the live publication.
+            if serving_decisions is not None:
+                import _cctally_read_model_serving
+                with _perf.phase("read_model.finish"):
+                    snap = _cctally_read_model_serving.finish(
+                        snap, serving_decisions,
+                        open_read=_tui_open_cache_read, now_utc=now_utc,
+                        sig=dispatch_sig, retractions=dispatch_retractions,
+                        restamp=_tui_restamp(
+                            dispatch_sig, dispatch_retractions),
+                        retry_unlive=_tui_first_attempt())
+        else:
+            # #862 §5.5 amendment 5a: the Claude panels were the last reads
+            # in the cut handle (the TUI publishes no source bundle).
+            with _perf.phase("read_model.release_panels") as _p_release:
+                _tui_release_cut_handle(_p_release)
+                _tui_revalidate_cut_leases()
+            if serving_decisions is not None:
+                # #862 F5: the TUI's Claude panels are served on the same
+                # terms (it publishes no source bundle and no
+                # ``data_version``).
+                import _cctally_read_model_serving
+                with _perf.phase("read_model.finish_panels"):
+                    snap = _cctally_read_model_serving.finish(
+                        snap, serving_decisions,
+                        open_read=_tui_open_cache_read, now_utc=now_utc,
+                        retry_unlive=_tui_first_attempt())
         # #268 M5.1: record the (signature+render key, snapshot) so the next
         # dashboard tick can idle-short-circuit when nothing changed. Full-build
         # path only sets it when the key was computed (precompute_envelope); the
@@ -7570,10 +9003,15 @@ def _tui_build_snapshot_once(
                 generated_at=now_utc.isoformat(),
             )
         return snap
-    except _StatsSnapshotCorruption:
+    except (_StatsSnapshotCorruption,
+            _cctally_read_model_query.CutHandleExpired,
+            _cctally_read_model_query.HeldSnapshotViolation):
         _p_snapshot.__exit__(*sys.exc_info())
         raise
     except _TuiStoreRefusalPending as pending:
+        # #862 §5.5 amendment 5a: the cut handle ends before the kept
+        # frame's owner precomputes below.
+        _tui_release_cut_handle(None)
         # #787 / #861 spec 5.11: the publisher keeps its last coherent frame.
         # The Doctor and envelope precomputes read no refused store (AD28):
         # run them as the build would have, so the kept frame carries the
@@ -7606,42 +9044,233 @@ def _tui_build_snapshot_once(
             _p_snapshot.__exit__(*sys.exc_info())
         raise
     finally:
+        if build_cut_token is not None:
+            # A build that raised before its release point still ends (and
+            # records) its cut handle before the scopes unwind.
+            _tui_release_cut_handle(None)
         build_query.exit()
         if build_query_token is not None:
             _TUI_BUILD_QUERY.reset(build_query_token)
-        conn.close()
+        try:
+            if build_cut_token is not None:
+                try:
+                    _tui_drop_retired_claude_owners()
+                finally:
+                    _cctally_read_model_query.uninstall_build_cut(
+                        build_cut_token)
+        finally:
+            try:
+                conn.close()
+            finally:
+                _tui_panel_retry_release(retry_owner)
+
+
+def _tui_serving_owner_phase(now_utc: dt.datetime):
+    """#862 T11: the build's rebuild-serving decisions (§5.6), at the
+    owner's authority before the cut handle opens."""
+    import _cctally_read_model_serving
+    return _cctally_read_model_serving.owner_phase(now=now_utc)
+
+
+def _tui_keep_uncovered(decisions, handle):
+    """#862 §5.5 step 3: ``decisions`` plus a kept publication for each
+    provider the build's cut handle does not cover although it has a
+    compatible ready generation, and for each provider of a retry's keep
+    plan that has a live publication (§1 Amendment F1, F1.3; one without
+    is built cold). No store work."""
+    if decisions is None:
+        return None
+    import _cctally_read_model_owner
+    import _cctally_read_model_serving
+    return _cctally_read_model_serving.keep_uncovered(
+        decisions, handle,
+        projecting=bool(_cctally_read_model_owner._PROJECTING[0]),
+        keep=_TUI_KEEP_PLAN.get())
+
+
+def _tui_release_cut_handle(phase) -> None:
+    """End the build's cut handle at its release point (the last read that
+    selects, stamps or authorizes reuse returned; installation and output
+    follow) and record it, once: the hold, the peak WAL size and the
+    checkpoint catch-up since the previous handle, on the tick
+    (``/api/debug/backend``) and as ``phase``'s metadata. A build that holds
+    none records nothing."""
+    handle = _cctally_read_model_query.release_build_handle()
+    if handle is None:
+        return
+    tick = _tick_stats.current()
+    if tick is not None:
+        tick.mark_cut_handle(handle.held_ns,
+                             wal_peak_bytes=handle.wal_peak_bytes,
+                             catchup_bytes=handle.catchup_bytes)
+    if phase is not None:
+        phase.set_meta(held_ms=round(handle.held_ns / 1e6, 3),
+                       wal_peak_bytes=handle.wal_peak_bytes,
+                       checkpoint_catchup_bytes=handle.catchup_bytes,
+                       expired=handle.expired)
+
+
+def _tui_revalidate_cut_leases() -> None:
+    """#862 §5.5 amendment 5a (*Lifetime*): the generation lease is
+    revalidated before installation. Right after the cut handle's release,
+    in a fresh read, every generation the build's cut read must still carry
+    this process's unexpired reader lease and admit a reader; otherwise
+    (another owner collected or took it over during a long build, or the
+    lease cannot be read) nothing the build read is installed:
+    ``GenerationLeaseLost`` keeps every provider the handle covered at its
+    last coherent publication, as an expiry does. A build with no held cut
+    checks nothing."""
+    if not _cctally_read_model_query.held_build():
+        return
+    cut = _cctally_read_model_query.build_cut()
+    if cut is None:
+        return
+    import _cctally_read_model_owner
+    providers = tuple(item.provider for item in cut.providers)
+    try:
+        conn = _tui_open_cache_read()
+        try:
+            held = _cctally_read_model_owner.reader_leases_held(
+                conn, cut.generations)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 — unvalidated: never installed
+        _cctally_read_model_owner._diagnostic(
+            "read-model-capture", "lease-unverified", exc=exc)
+        raise _cctally_read_model_query.GenerationLeaseLost(
+            providers, cut.generations) from exc
+    lost = [item.generation for item in cut.providers
+            if item.generation not in held]
+    if lost:
+        _cctally_read_model_owner._diagnostic(
+            "read-model-capture", "lease-lost",
+            detail="generations=" + ",".join(str(g) for g in lost))
+        raise _cctally_read_model_query.GenerationLeaseLost(providers, lost)
+
+
+def _tui_restamp(sig, retractions):
+    """The ``data_version`` re-derivation the end of a build applies when it
+    serves a provider in place that its start did not (#862 F14)."""
+    if sig is None:
+        return None
+    import _cctally_read_model_serving
+
+    def restamp(frozen):
+        return _snapshot_data_version(
+            *_cctally_read_model_serving.published_signature(
+                frozen, sig, retractions))
+    return restamp
+
+
+def _tui_drop_retired_claude_owners() -> None:
+    """#862 T11 (§5.9): a build the Claude cut served to its end retains no
+    Group A bucket cache or current-bucket accumulator, which only a build
+    with no matching cut fills. Its watermarks stop at that build while the
+    projections serve, and its warm catch-up cannot see a non-maximum delete
+    committed meanwhile, so a later cold build starts it from scratch (the
+    T9 `SessionCache` rule, once per cold use). The weekref cost cache stays:
+    the reset-event trend and history weeks still read it on a warm build."""
+    if _cctally_read_model_query.build_cut("claude") is None:
+        return
+    # #1135 (§5.9): and the top-level panels' owners, when a cold build
+    # filled them; after the handle ends, so no cleanup spends the pin.
+    if not _cctally_read_model_query.in_route():
+        _tui_retire_cold_claude_owners()
+    dashboard_module = sys.modules.get("_cctally_dashboard")
+    if dashboard_module is None:
+        return
+    sc = _cctally()._load_sibling("_lib_snapshot_cache")
+    dashboard_module._rm_drop_cold_cache("group_a", sc.reset_group_a_state)
+
+
+def _tui_install_build_cut():
+    """Open the build's cut handle (#862 §5.5 amendment 5a) and install its
+    cut held for the build; returns the token the build's ``finally``
+    resets (the handle: ``_cctally_read_model_query.opened_handle``).
+
+    Each provider is decided on its own: the cut, read in the handle's
+    snapshot, covers the providers whose generation matches its head, and
+    each provider's consumers read projections only through it
+    (``_cctally_read_model_query.read_through``), in that snapshot. A
+    provider the cut does not cover (disarmed, bootstrapping, rebuilding, a
+    capture the fallback could not make) is kept at its last coherent
+    publication or keeps its cold paths, so a publication is never built
+    from a partial or mixed cut. A handle whose cut covers nothing is
+    released at once: such a build reads no projection, and the stamps of
+    a kept provider are its publication's. A keep-plan retry
+    (``_TUI_KEEP_PLAN``) and the cache-only fallback of a build with no
+    next tick (``_TUI_COLD_PLAN``) open none. Every handle pins under the
+    one ceiling (``PIN_CEILING_SECONDS``, §1 Amendment F1, F1.2). A step-2
+    handoff that committed and then could not pin its cut opens no second
+    cut (§1 F2.2, revision 5): ``HandoffRefused`` unwinds this attempt, and
+    the coherent build publishes through the keep plan."""
+    import _cctally_read_model_owner
+    handle = None
+    if not _TUI_KEEP_PLAN.get() and not _TUI_COLD_PLAN.get():
+        refused: list = []
+        handle = _cctally_read_model_owner.open_build_cut(
+            ("claude", "codex"), refused=refused)
+        if refused:
+            if handle is not None:
+                handle.release()
+            raise _cctally_read_model_query.HandoffRefused(tuple(refused))
+    cut = handle.cut if handle is not None else None
+    if handle is not None and cut is None:
+        handle.release()
+    return _cctally_read_model_query.install_build_cut(
+        cut, handle=handle if cut is not None else None, opened=handle)
+
+
+def _tui_precompute_outcome(compute, *args) -> tuple:
+    """``(value, None)`` from ``compute(*args)``, or ``(None, exc)`` when it
+    raised: an owner precompute run before the cut handle opens (#862 §5.5
+    amendment 5a), whose failure is recorded where the build publishes it."""
+    try:
+        return compute(*args), None
+    except Exception as exc:  # noqa: BLE001 — settled by the publishing leg
+        return None, exc
 
 
 def _tui_doctor_precompute_leg(now_utc: dt.datetime,
-                               runtime_bind: "str | None", capture) -> dict:
+                               runtime_bind: "str | None", capture, *,
+                               outcome: "tuple | None" = None) -> dict:
     """The dashboard build's Doctor block (#268 M4 spec §6), which always
     yields one: a failure is recorded through ``capture(leg, database,
     exc)`` and yields the fail block.
 
-    AD28: owner work, run by `_tui_build_snapshot_once` inside
-    `_tui_owner_precompute_scope()` and its own "doctor" phase, which the
-    caller opens so the perf audit sees the phase at the call site."""
-    try:
-        return _tui_precompute_doctor_payload(now_utc, runtime_bind)
-    except Exception as exc:
-        fail_block = _tui_doctor_fail_block(now_utc, exc)
-        capture("doctor-precompute", "other", exc)
-        return fail_block
+    AD28: owner work, inside `_tui_owner_precompute_scope()` and a "doctor"
+    phase its caller opens. ``outcome``: a `_tui_precompute_outcome` the
+    build computed before its cut handle opened (#862 §5.5 amendment 5a),
+    settled here without computing again."""
+    if outcome is None:
+        outcome = _tui_precompute_outcome(
+            _tui_precompute_doctor_payload, now_utc, runtime_bind)
+    value, exc = outcome
+    if exc is None:
+        return value
+    fail_block = _tui_doctor_fail_block(now_utc, exc)
+    capture("doctor-precompute", "other", exc)
+    return fail_block
 
 
-def _tui_envelope_config_precompute_leg(raw_config: dict,
-                                        capture) -> "dict | None":
+def _tui_envelope_config_precompute_leg(raw_config: dict, capture, *,
+                                        outcome: "tuple | None" = None
+                                        ) -> "dict | None":
     """The dashboard build's config / update-state precompute (#268 M4 spec
     §6). A failure is recorded through ``capture(leg, database, exc)`` and
     yields None, so the envelope falls back to its inline reads.
 
-    AD28: owner work, run inside `_tui_owner_precompute_scope()` and the
-    caller's "envelope.precompute" phase, as the Doctor leg is."""
-    try:
-        return _tui_precompute_envelope_config(raw_config)
-    except Exception as exc:
-        capture("envelope-precompute", "other", exc)
-        return None
+    AD28: owner work, inside `_tui_owner_precompute_scope()` and an
+    "envelope.precompute" phase, as the Doctor leg is; ``outcome`` as
+    there."""
+    if outcome is None:
+        outcome = _tui_precompute_outcome(
+            _tui_precompute_envelope_config, raw_config)
+    value, exc = outcome
+    if exc is None:
+        return value
+    capture("envelope-precompute", "other", exc)
+    return None
 
 
 def _tui_kept_frame_precomputes(now_utc: dt.datetime,
@@ -7687,7 +9316,17 @@ def _tui_precompute_doctor_payload(
     def _compute(now: dt.datetime, bind: "str | None") -> dict:
         try:
             _ld = c._load_sibling("_lib_doctor")
-            with _perf.phase("doctor.gather"), _tui_doctor_gather_scope():
+            # #789 fix round 1: a dashboard build's owner lends the census its
+            # memoized Codex listing (spec 5.8), so an idle covered dashboard
+            # does not re-walk every Codex location each memo period. Without
+            # one, a caller's own `codex_census_owner` (the update thread's,
+            # read-only) stands, or the census lists once, as a one-shot.
+            owner = _TUI_CODEX_SCOPE_OWNER.get()
+            census_owner = (
+                c._load_sibling("_cctally_cache").codex_census_owner(owner)
+                if owner is not None else contextlib.nullcontext())
+            with _perf.phase("doctor.gather"), _tui_doctor_gather_scope(), \
+                    census_owner:
                 _doc_state = c.doctor_gather_state(
                     now_utc=now, runtime_bind=bind)
             with _perf.phase("doctor.checks"):
@@ -7925,6 +9564,8 @@ def _tui_compute_dispatch_signature(stats_conn, *, with_codex_dependency=False,
     failure capture. An unreadable revision never idles the tick: its leg is a
     fresh nonce, like every untrusted state's.
     """
+    # #862 §5.5 amendment 5a: a held build stamps only from its cut handle.
+    _cctally_read_model_query.require_handle("dispatch signature")
     c = _cctally()
     sc = c._load_sibling("_lib_snapshot_cache")
     # Same gate as `_tui_build_source_bundle`, for the same reason: this is the
@@ -8010,6 +9651,39 @@ def _tui_render_key(display_tz_pref_override, raw_config) -> tuple:
     )
 
 
+def _snapshot_next_day_start(prior, display_tz):
+    """The UTC instant at which ``prior``'s display-tz day ends (#789 spec
+    5.9): the forward day-change boundary `_snapshot_period_rolled_over`
+    tests by day label. None without a build instant."""
+    prev = getattr(prior, "generated_at", None)
+    if prev is None:
+        return None
+    if display_tz is not None:
+        local = prev.astimezone(display_tz)
+        nxt = dt.datetime.combine(local.date() + dt.timedelta(days=1),
+                                  dt.time(0), tzinfo=display_tz)
+    else:
+        local = prev.astimezone()  # internal fallback: host-local intentional
+        nxt = dt.datetime.combine(
+            local.date() + dt.timedelta(days=1), dt.time(0)
+        ).astimezone()  # internal fallback: host-local intentional
+    return nxt.astimezone(dt.timezone.utc)
+
+
+def _snapshot_forward_boundaries(prior):
+    """The absolute instants at or after which `_snapshot_period_rolled_over`
+    holds for ``prior``'s current week (#789 spec 5.9): the week end and the
+    5-hour reset. One source for the idle gate and the dashboard's deadline
+    scheduler, so the two cannot diverge."""
+    cw = getattr(prior, "current_week", None)
+    if cw is None:
+        return ()
+    return tuple(
+        instant for instant in (getattr(cw, "week_end_at", None),
+                                getattr(cw, "five_hour_resets_at", None))
+        if instant is not None)
+
+
 def _snapshot_period_rolled_over(prior, now_utc, display_tz):
     """True if a day/week/month boundary was crossed since ``prior`` was built.
 
@@ -8044,21 +9718,17 @@ def _snapshot_period_rolled_over(prior, now_utc, display_tz):
         return True
     cw = getattr(prior, "current_week", None)
     if cw is not None:
-        week_end = getattr(cw, "week_end_at", None)
         week_start = getattr(cw, "week_start_at", None)
-        if week_end is not None and now_utc >= week_end:
-            return True
         if week_start is not None and now_utc < week_start:
             return True
-        # 5h block rollover (#268 M5 Finding 4): the reset instant is the
-        # reset-anchored UTC end of the active block (already suppressed to None
-        # by `_tui_build_current_week` once it has elapsed, so a non-None value is
-        # a future boundary at build time). Once now crosses it, force a full
-        # rebuild so the blocks panel re-anchors even with zero new usage.
-        five_hour_reset = getattr(cw, "five_hour_resets_at", None)
-        if five_hour_reset is not None and now_utc >= five_hour_reset:
-            return True
-    return False
+    # The week end, and the 5h block rollover (#268 M5 Finding 4): the reset
+    # instant is the reset-anchored UTC end of the active block (already
+    # suppressed to None by `_tui_build_current_week` once it has elapsed, so
+    # a non-None value is a future boundary at build time). Once now crosses
+    # it, force a full rebuild so the blocks panel re-anchors even with zero
+    # new usage. #789: the same instants schedule the dashboard's due tick.
+    return any(now_utc >= boundary
+               for boundary in _snapshot_forward_boundaries(prior))
 
 
 def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
@@ -8077,7 +9747,9 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                              claude_input_identity,
                              codex_speed=None,
                              codex_root_scope=None,
-                             codex_scope_evidence=None):
+                             codex_scope_evidence=None,
+                             frozen_sources=None,
+                             owner_precomputes=None):
     """Fresh snapshot reusing ``prior``'s heavy rows, re-patching only the
     time-derived fields + the doctor payload / envelope precompute on each idle
     tick (spec §3 idle path).
@@ -8120,14 +9792,25 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
     doctor_payload = prior.doctor_payload
     envelope_precompute = prior.envelope_precompute
     if precompute_envelope:
-        try:
-            doctor_payload = _tui_precompute_doctor_payload(now_utc, runtime_bind)
-        except Exception as exc:  # noqa: BLE001 — never crash the rebuild
-            errors.append(f"doctor-precompute: {exc}")
-        try:
-            envelope_precompute = _tui_precompute_envelope_config(raw_config)
-        except Exception as exc:  # noqa: BLE001 — never crash the rebuild
-            errors.append(f"envelope-precompute: {exc}")
+        # #862 §5.5 amendment 5a: ``owner_precomputes`` is the
+        # ``(doctor, envelope)`` pair of `_tui_precompute_outcome`s the build
+        # computed before its cut handle opened; a caller without them
+        # computes them here.
+        doctor_outcome, envelope_outcome = owner_precomputes or (None, None)
+        if doctor_outcome is None:
+            doctor_outcome = _tui_precompute_outcome(
+                _tui_precompute_doctor_payload, now_utc, runtime_bind)
+        if envelope_outcome is None:
+            envelope_outcome = _tui_precompute_outcome(
+                _tui_precompute_envelope_config, raw_config)
+        if doctor_outcome[1] is None:
+            doctor_payload = doctor_outcome[0]
+        else:
+            errors.append(f"doctor-precompute: {doctor_outcome[1]}")
+        if envelope_outcome[1] is None:
+            envelope_precompute = envelope_outcome[0]
+        else:
+            errors.append(f"envelope-precompute: {envelope_outcome[1]}")
     idle_failures = failures if failures is not None else []
     # #1018 twin spec 5.5: the idle tick re-runs the card's confirming-reading
     # lookup and re-derives its freshness at this instant, because a flat
@@ -8194,7 +9877,8 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                     raw_config=raw_config,
                     refresh_current_week=not current_week_refresh_failed,
                 )
-                codex = refresh_codex_source_clock(prior_codex, now_utc=now_utc)
+                codex = refresh_codex_session_titles(
+                    refresh_codex_source_clock(prior_codex, now_utc=now_utc))
                 if claude is not prior_claude or codex is not prior_codex:
                     source_bundle = SourceDashboardBundle(
                         source_schema_version=source_bundle.source_schema_version,
@@ -8205,6 +9889,9 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                             "codex": codex,
                             "all": compose_all_state(claude, codex),
                         },
+                        # #862 §5.10: a reclock rebuilds no provider, so
+                        # the counts the providers were built at carry over.
+                        retractions=source_bundle.retractions,
                     )
             elif source_stats_conn is not None:
                 # A provider can become coherent without changing the global
@@ -8261,6 +9948,14 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                     codex_speed=codex_speed,
                     codex_root_scope=codex_root_scope,
                     codex_scope_evidence=codex_scope_evidence,
+                    frozen_sources=frozen_sources,
+                    # #1156 spec §5.5: the held panels miss the legs the
+                    # prior frame's record names, so a Claude state built
+                    # from them carries the same `:f` as the full build's.
+                    claude_failed_legs=(
+                        _tui_claude_projection_legs(prior.panel_retry.legs)
+                        if getattr(prior, "panel_retry", None) is not None
+                        else ()),
                 )
         except _StatsSnapshotCorruption:
             raise
@@ -8316,6 +10011,16 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
         codex_root_scope = _tui_published_codex_root_scope(
             source_bundle,
             source_attempt.get("codex_root_scope_applied", codex_root_scope))
+    # #1156 spec §5.4: an idle copy of a frame with an outstanding record
+    # still serves its incomplete panels, so it carries exactly one entry
+    # naming them after this tick's own, rebuilt from the record (the
+    # prior's lists are discarded, so copies of copies never stack). The
+    # error keeps the prior stamp below.
+    prior_retry = getattr(prior, "panel_retry", None)
+    if prior_retry is not None:
+        carried_text, carried_failure = _tui_panel_retry_carried(prior_retry)
+        errors.append(carried_text)
+        idle_failures.append(carried_failure)
     return dataclasses.replace(
         prior,
         current_week=current_week,
@@ -8826,6 +10531,9 @@ class _TuiSyncThread:
                 _lib_log.get_logger("tui").error(
                     "tui sync rebuild refused by store authority",
                     exc_info=True)
+            # #862 T9: the read-model projector runs inside the build,
+            # after its ingest and before its reads
+            # (`_tui_build_snapshot_once`), never after the build.
             # Wait up to interval, or until forced.
             for _ in range(int(max(1, self._interval * 10))):
                 if self._stop.is_set():
@@ -10863,8 +12571,16 @@ def _make_a2_progress_cb(*, ref, hub, build_partial, throttle, monotonic,
         now = monotonic()
         if not throttle.should_fire(now):
             return
+        # #1156 spec §5.4: `last_sync_at` means the last SUCCESSFUL
+        # validation, and the build stamps it unconditionally. An erroring
+        # partial (one with an outstanding panel-retry record carries an
+        # error) keeps the stamp held before it was built, on the stored
+        # frame as well as on the published copy.
+        prior_sync_at = getattr(ref.get(), "last_sync_at", None)
         with perf.isolated_thread_state():
             snap = build_partial()
+        if snap.last_sync_error:
+            snap = dataclasses.replace(snap, last_sync_at=prior_sync_at)
         # #583 S2 §6.2 publication point 3: publish what the reference now
         # HOLDS, not the local build. A request accepted while `build_partial`
         # ran is on the reference and absent from `snap`, so publishing `snap`
@@ -10875,8 +12591,52 @@ def _make_a2_progress_cb(*, ref, hub, build_partial, throttle, monotonic,
     return cb
 
 
+def _tui_codex_scope_owner_of(locked):
+    """The read-scope owner a dashboard's locked rebuild body keeps beside its
+    ingest frontier (#1108), created on first use."""
+    owner = getattr(locked, "_codex_read_scope_owner", None)
+    if owner is None:
+        owner = _TuiCodexReadScopeOwner()
+        locked._codex_read_scope_owner = owner
+    return owner
+
+
+@contextlib.contextmanager
+def _tui_walk_report_scope(provider, collect, reports):
+    """Collect a full walk's report into ``reports[provider]`` (#789 spec
+    5.5) when ``collect``; otherwise a no-op."""
+    if not collect:
+        yield None
+        return
+    cache_mod = _cctally()._load_sibling("_cctally_cache")
+    with cache_mod.collect_walk_report(provider) as report:
+        reports[provider] = report
+        yield report
+
+
+def _tui_bulk_dispatch(conn, operation, **kwargs):
+    """#1157 spec §3.2: route one sync call to a bulk child when the
+    dashboard's coordinator is installed and the pass is bulk; None keeps it
+    in-process (always, in the TUI, which installs no coordinator)."""
+    bulk_pass = sys.modules.get("_lib_bulk_pass")
+    if bulk_pass is None or bulk_pass.coordinator() is None:
+        return None
+    import _lib_bulk_operations
+    return _lib_bulk_operations.dispatch(conn, operation, **kwargs)
+
+
+def _tui_discovery_reason_code(reason):
+    """A plan reason as a closed code (#789 spec 5.11): an exception's text
+    carried in a fallback reason (it may name a path) becomes ``other``."""
+    try:
+        return _cctally()._load_sibling(
+            "_cctally_dashboard").discovery_reason_code(reason)
+    except Exception:  # noqa: BLE001
+        return "other"
+
+
 def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
-                              runtime_bind=None):
+                              runtime_bind=None, discovery_role="holder"):
     """Return a closure that does the snapshot-rebuild + SSE-publish work.
 
     Caller MUST hold sync_lock around the call. The naming convention
@@ -10904,6 +12664,16 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
     the same post-sync dispatch signature, so it is byte-identical to today's
     ``_tui_build_snapshot(skip_sync=False)``. The ``skip_sync=True`` path (POST
     /api/settings) stays the single-build path.
+
+    ``discovery_role`` (#789/#863 D12) is the role this owner's accounting
+    syncs take through ``discovery_sync``: ``holder`` for a dashboard owner,
+    or a callable returning ``holder`` or ``observer`` (the dashboard's lease
+    state at each tick). While discovery is engaged (`_discovery_engaged`:
+    whenever the mechanism is available, spec D11) the
+    frontier plans covered or fallback (`discovery_plan`, spec 5.5/5.8),
+    each result is completed before acknowledgement (`discovery_complete`)
+    and the covered derived work runs (`discovery_derived_triggers`).
+    Otherwise the plan, the syncs and the certificate are today's.
     """
     def _build(skip_sync: bool):
         # Resolve _tui_build_snapshot via cctally's namespace so the eager
@@ -10918,10 +12688,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
         tick = _tick_stats.current()
         # #1108 spec §3.2: the owner's retained read-scope evidence lives
         # beside the ingest frontier and is visible only to this lock's builds.
-        scope_owner = getattr(_locked, "_codex_read_scope_owner", None)
-        if scope_owner is None:
-            scope_owner = _TuiCodexReadScopeOwner()
-            _locked._codex_read_scope_owner = scope_owner
+        scope_owner = _tui_codex_scope_owner_of(_locked)
         scope_token = _TUI_CODEX_SCOPE_OWNER.set(scope_owner)
         try:
             if tick is None:
@@ -10988,6 +12755,106 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
         tick.mark_degraded()
         _tui_publish_final(tick, hub, pending, publication="degraded")
 
+    # #862 Task B: the CPU each provider's last sync of a mode spent, the
+    # pacer's reservation for the next one (its flocked body cannot pause).
+    ingest_costs: "dict[tuple[str, str], float]" = {}
+
+    # #862 Task B (I8y): each provider's mode in the last tick, the
+    # prediction the tick's admission before `sync_lock` books.
+    last_modes: "dict[str, str]" = {}
+
+    def _paced_ingest_reserve(provider: str, mode: str) -> None:
+        # Inside `sync_lock` this is a consumption report against the
+        # tick's admission (`_ingest_prediction`): it never waits. A mode not
+        # measured yet in this process (the startup sync, the first
+        # certificate walk) reports its cold cost, never nothing (I8z).
+        _lib_cpu_pacer.reserve(ingest_costs.get(
+            (provider, mode), _lib_cpu_pacer.cold_cost(mode)))
+
+    def _paced_ingest_record(provider: str, mode: str, cpu: float) -> None:
+        ingest_costs[(provider, mode)] = max(0.0, cpu)
+        last_modes[provider] = mode
+
+    def _ingest_prediction(skip_sync: bool) -> float:
+        """The CPU this closure's next ingest is expected to spend under its
+        writer flocks: each provider's last measured sync of the mode it ran
+        last. A certificate walk (``full``) is scheduled, not predicted: it
+        is predicted as ``targeted`` and its in-lock report re-sizes the
+        booking when its plan says ``full``. Nothing for a no-ingest build
+        (it paces itself)."""
+        if skip_sync:
+            return 0.0
+        total = 0.0
+        for provider in ("claude", "codex"):
+            mode = last_modes.get(provider)
+            if mode in (None, "full"):
+                mode = "targeted"
+            total += ingest_costs.get((provider, mode), 0.0)
+        return total
+
+    def _startup_publication() -> None:
+        """#862 §1 F3.10 (Q12): the startup owner's first populated
+        publication, before its first refresh ingests anything.
+
+        The required schema open and the 054 owner phase come first: on a
+        complete 053 store they apply 054, arm the feed and decide each
+        provider's readiness, so the build's serving phase holds the rebuild
+        tokens a live publication is recorded under (§5.6). Then one
+        no-ingest build over the committed data: each provider's installable
+        projection when the build's cut covers it, otherwise its bounded
+        cache-only cold build (F1.3), with the cut, provider identity,
+        readiness token and dependencies validated as every build validates
+        them; a provider genuinely refilled is served its live or
+        token-compatible persisted freeze, or is unavailable
+        (``source_ingest_contended``). A coherent result is published, both
+        providers, Claude's top-level panels and the recomposed
+        ``sources.all``, through the normal publisher as its own tick; the
+        full refresh, any clear or refill it performs and the first
+        projector page all come after it, and it keeps its stamps until
+        that refresh's validated publication replaces it. Its CPU is the
+        refresh's (it runs inside the refresh's owner unit and lock).
+        Anything else (a deferral, a refused or failed store read, an
+        error) publishes nothing here: the refresh that follows publishes
+        its outcome as it always has."""
+        import _cctally_read_model_owner
+        _cctally_read_model_owner.owner_phase_step()
+        _lib_cpu_pacer.pace()
+        tick = _tick_stats.begin_tick()
+        try:
+            try:
+                with _tui_keeping_last_coherent(False):
+                    snap = _build(skip_sync=True)
+            except (Exception, _cctally().StatsRebuildDeferred):
+                return
+            if (getattr(snap, "hydrating", False)
+                    or not _tui_dashboard_frame_is_coherent(snap)
+                    or _tui_snapshot_is_stats_deferral(snap)):
+                return
+            # #862 R3-E R8: a publishing error is handled as a build error
+            # is: nothing of it stays held or published, and the first
+            # refresh still runs now, in this tick (it escaped `_locked`
+            # before, with the one-shot flag spent: a one-interval slip).
+            held = ref.get()
+            try:
+                snap = ref.set(snap)   # #583 S2 §6.2: publish what is held
+                _tui_publish_final(tick, hub, snap)
+            except Exception as exc:  # noqa: BLE001 — the refresh follows
+                if ref.get() is not held:
+                    try:
+                        ref.set(held)
+                    except Exception:  # noqa: BLE001
+                        pass
+                _cctally_read_model_owner._diagnostic(
+                    "startup-publication", "error", exc=exc)
+                return
+        finally:
+            if not tick.finished:
+                tick.mark_degraded()
+                tick.finish(
+                    published_ns=time.monotonic_ns(),
+                    published_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                )
+
     def _locked(skip_sync: bool) -> None:
         # #279 S5 F6.3 (gate P1-1): arm the snapshot-cache owner-thread tripwire
         # for whichever thread holds sync_lock for THIS rebuild — the periodic
@@ -10995,6 +12862,15 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
         # on-call, so ownership transfers to the current rebuilder; the guards in
         # _lib_snapshot_cache then catch a lock-bypassing foreign-thread mutation.
         _cctally()._load_sibling("_lib_snapshot_cache").mark_owner_thread()
+        # #862 §1 F3.10 (Q12): the dashboard arms ``startup_publication`` (a
+        # one-shot flag shared by its publishers); the first ingesting tick
+        # over a frame that is not yet populated publishes the cache-only
+        # build before it refreshes.
+        startup = getattr(_locked, "startup_publication", None)
+        if not skip_sync and startup and startup[0]:
+            startup[0] = False
+            if not _tui_dashboard_frame_is_coherent(ref.get()):
+                _startup_publication()
         # #583 S1 §1.2: the tick opens here and closes after the final publish,
         # so the progressive, final, deferred and crash publication paths are
         # all inside it. The A1 pre-bind seed is deliberately outside, because
@@ -11119,6 +12995,12 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                     effective_modes = {}
                     trusted_results = {}
                     result_by_provider = {}
+                    # #789 spec 5.8: per provider, whether this tick plans
+                    # through discovery, and a full walk's report.
+                    engaged = {}
+                    walk_reports = {}
+                    role = (discovery_role() if callable(discovery_role)
+                            else discovery_role)
 
                     def _effective_mode(provider, plan, active_conn):
                         if (
@@ -11130,17 +13012,68 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                         return plan.mode
 
                     def _plan(provider, active_conn, roots, guards):
+                        cache_mod = _cctally()._load_sibling("_cctally_cache")
+                        engaged[provider] = (
+                            role in ("holder", "observer")
+                            and cache_mod._discovery_engaged(
+                                active_conn, provider))
                         with _perf.phase(f"ingest.{provider}"):
                             with _perf.phase("frontier") as frontier_phase:
-                                plan = frontier.plan_provider(
-                                    provider, active_conn, roots=roots,
-                                    guard_paths=guards,
-                                )
+                                if engaged[provider]:
+                                    plan = cache_mod.discovery_plan(
+                                        frontier, provider, "accounting",
+                                        active_conn, role=role,
+                                        fallback=lambda: frontier.plan_provider(
+                                            provider, active_conn,
+                                            roots=roots, guard_paths=guards))
+                                else:
+                                    plan = frontier.plan_provider(
+                                        provider, active_conn, roots=roots,
+                                        guard_paths=guards,
+                                    )
+                                if provider == "codex":
+                                    # #789 spec 5.8: a fallback plan
+                                    # discards the read-scope memo.
+                                    scope_owner = _tui_codex_scope_owner_of(
+                                        _locked)
+                                    scope_owner.codex_covered = bool(
+                                        engaged[provider]
+                                        and getattr(plan.discovery,
+                                                    "covered", False))
+                                    if not scope_owner.codex_covered:
+                                        # #789 fix round 1: and the Doctor
+                                        # census's listing, at once (the
+                                        # census runs once per memo period,
+                                        # so it may not see this plan).
+                                        scope_owner.codex_census_memo = None
+                                # #862 M1 D1: the plan's reason, and for an
+                                # unseeded plan why the last seed failed,
+                                # so a full plan on an idle tick is a
+                                # measured cause. Bounded tokens only: an
+                                # exception's text (it may name a path)
+                                # is cut to its type.
+                                seed_failure = str(
+                                    (getattr(frontier, "last_seed_failure",
+                                             None) or {}).get(provider)
+                                    or "").split(":", 1)[0]
                                 frontier_phase.set_meta(
                                     result=plan.mode,
                                     targets=len(plan.paths),
+                                    # #789 spec 5.11: a closed reason code,
+                                    # never an exception's text.
+                                    reason=_tui_discovery_reason_code(
+                                        plan.reason),
+                                    **({"seed_failure": seed_failure}
+                                       if plan.reason == "unseeded"
+                                       and seed_failure else {}),
                                 )
                         plans[provider] = plan
+                        if plan.reason == "certificate_expired":
+                            # #862 Task B: the tick that owes the walk may
+                            # pause past its budget once, for both
+                            # providers and the build that follows; the
+                            # grant itself never sleeps.
+                            _lib_cpu_pacer.extend_walk_unit()
                         mode = _effective_mode(provider, plan, active_conn)
                         effective_modes[provider] = mode
                         if mode == "full":
@@ -11172,15 +13105,28 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                         if mode == "caught_up":
                             result_by_provider["claude"] = None
                             return None
-                        with _perf.phase("ingest.claude"):
-                            result = sync_cache(
-                                active_conn,
+                        # #862 Task B: the sync holds the cache writer flocks
+                        # throughout, where the pacer may not sleep, so its
+                        # expected CPU is reserved before it.
+                        _paced_ingest_reserve("claude", mode)
+                        cpu0 = _time.thread_time()
+                        with _perf.phase("ingest.claude"), \
+                                _tui_walk_report_scope(
+                                    "claude", engaged.get("claude")
+                                    and mode == "full", walk_reports):
+                            result = _discovery_sync(
+                                active_conn, "claude", "accounting",
+                                role=role,
+                                sync_fn=lambda conn, **kw: sync_cache(
+                                    conn, **kw),
                                 progress=cb,
                                 only_paths=(
                                     set(plan.paths)
                                     if mode == "targeted" else None
                                 ),
-                            )
+                            ).stats
+                        _paced_ingest_record("claude", mode,
+                                             _time.thread_time() - cpu0)
                         result_by_provider["claude"] = result
                         return result
 
@@ -11191,15 +13137,72 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                         )
                         if mode == "caught_up":
                             result_by_provider["codex"] = None
+                            # #862 §1 F2.4(d): a caught-up tick skips the
+                            # walk that asks for Codex maintenance, so the
+                            # requests (dropped while the first build ran,
+                            # or throttled) are re-derived here from durable
+                            # state: a debt-only store's prune debt (the
+                            # hold, reason ``debt_hold``), and a quota
+                            # settlement an earlier drain declined for a
+                            # transient reason (FIX14 item 1, M-FULL5
+                            # finding B: on a dashboard with no Codex
+                            # activity no hook settles it). Both ask through
+                            # `request_codex_prune_drain_in_order`: the
+                            # inventory bootstrap and no drain while the
+                            # identity inventory is pending, so the drain's
+                            # settlement does not decline
+                            # ``inventory_pending``; the drain once it is
+                            # ready (or when the read fails). The drain's
+                            # spawn throttle bounds the requests. Bounded
+                            # too: the hold lasts at most
+                            # FRONTIER_DEBT_HOLD_SECONDS after its last full
+                            # walk, and that walk requests the drain from
+                            # the durable debt.
+                            cache_mod = _cctally()._load_sibling(
+                                "_cctally_cache")
+                            if (plan.reason == frontier_mod.DEBT_HOLD_REASON
+                                    or cache_mod
+                                    .codex_quota_settlement_owed()):
+                                cache_mod.request_codex_prune_drain_in_order(
+                                    active_conn)
                             return None
-                        with _perf.phase("ingest.codex"):
-                            result = sync_codex_cache(
-                                active_conn,
-                                only_paths=(
-                                    set(plan.paths)
-                                    if mode == "targeted" else None
-                                ),
-                            )
+                        _paced_ingest_reserve("codex", mode)
+                        cpu0 = _time.thread_time()
+                        only_paths = (set(plan.paths)
+                                      if mode == "targeted" else None)
+                        with _perf.phase("ingest.codex"), \
+                                _tui_walk_report_scope(
+                                    "codex", engaged.get("codex")
+                                    and mode == "full",
+                                    walk_reports) as walk_report:
+                            # #1157 spec §3.2: a bulk walk runs in an exiting
+                            # child this thread waits for (or, on an HTTP
+                            # request thread, is handed to the owner).
+                            routed = _tui_bulk_dispatch(
+                                active_conn, "codex-accounting",
+                                only_paths=only_paths, args={"role": role},
+                                report=walk_report)
+                            if routed is not None:
+                                result = routed.stats
+                            else:
+                                result = _discovery_sync(
+                                    active_conn, "codex", "accounting",
+                                    role=role,
+                                    sync_fn=lambda conn, **kw:
+                                        sync_codex_cache(conn, **kw),
+                                    only_paths=only_paths,
+                                ).stats
+                        if routed is None:
+                            _paced_ingest_record("codex", mode,
+                                                 _time.thread_time() - cpu0)
+                            # #1157 spec §3.2: an in-process walk's
+                            # decode-error skips feed the bulk predicate's
+                            # memo, as a child's reply does.
+                            import _lib_bulk_predicate
+                            _lib_bulk_predicate.remember_decode_errors(result)
+                        elif not (routed.handed_off or routed.failed):
+                            # The child's actual CPU (`wait4`).
+                            _paced_ingest_record("codex", mode, routed.cpu_s)
                         result_by_provider["codex"] = result
                         return result
 
@@ -11220,6 +13223,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             residuals[provider] = (
                                 None if mode == "caught_up"
                                 else frontier_mod.accounting_residual(stats))
+                        cache_mod = _cctally()._load_sibling("_cctally_cache")
                         for provider, roots, guards in (
                             ("claude", claude_roots, claude_guards),
                             ("codex", codex_roots, codex_guards),
@@ -11227,6 +13231,21 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             plan = plans[provider]
                             mode = effective_modes[provider]
                             stats = result_by_provider.get(provider)
+                            covered_plan = bool(
+                                engaged.get(provider)
+                                and getattr(plan.discovery, "covered", False))
+                            if (engaged.get(provider)
+                                    and provider not in recovery_full):
+                                # #789 spec 5.5: completion before
+                                # acknowledgement, which also arms the
+                                # escalation of an uncertifiable covered
+                                # result (F11).
+                                cache_mod.discovery_complete(
+                                    frontier, provider, "accounting",
+                                    active_conn, plan, stats,
+                                    walk_report=walk_reports.get(provider))
+                                cache_mod.discovery_derived_triggers(
+                                    "accounting", provider, plan)
                             certifiable = (
                                 frontier_mod.provider_sync_certifiable(
                                     mode, stats)
@@ -11234,6 +13253,9 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             if not certifiable:
                                 if provider in recovery_full:
                                     publish_prior = True
+                                continue
+                            if covered_plan and mode != "full":
+                                # A covered plan's certificate is its ack.
                                 continue
                             if mode == "full":
                                 seeded = frontier.seed_provider(
@@ -11315,6 +13337,19 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                 # mid-ingest cannot split one ingest across two tracing states,
                 # and A2 partial builds never consume it.
                 _perf.apply_pending()
+                # #862 T7: the read-model projector advances after the ingest
+                # and before the build, at this owner thread's authority.
+                # #862 T11: not in a tick that already surfaced a sync or
+                # store error: its open would meet the same unreadable family
+                # and start a second recovery in one tick (one per tick).
+                import _cctally_read_model_owner
+                # #862 Task B: every writer flock of the ingest is released
+                # and its connection closed; the owner tick and the build
+                # start from a paced level.
+                _lib_cpu_pacer.pace()
+                if sync_error is None:
+                    _cctally_read_model_owner.owner_tick()
+                    _lib_cpu_pacer.pace()
                 # #1108 spec §3.2 step 3: this tick's Codex sync stats reach
                 # the build below, which uses its whole-walk scope only when
                 # that walk discovered every configured root recently enough.
@@ -11469,11 +13504,12 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                     published_ns=time.monotonic_ns(),
                     published_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                 )
+    _locked._ingest_prediction = _ingest_prediction
     return _locked
 
 
 def _make_run_sync_now(*, sync_lock, ref, hub, pinned_now,
-                       display_tz_pref_override):
+                       display_tz_pref_override, discovery_role="holder"):
     """Return a closure that acquires sync_lock then runs the locked variant.
 
     Used by the periodic background thread and by anything else that needs
@@ -11485,9 +13521,16 @@ def _make_run_sync_now(*, sync_lock, ref, hub, pinned_now,
     locked = _make_run_sync_now_locked(
         ref=ref, hub=hub, pinned_now=pinned_now,
         display_tz_pref_override=display_tz_pref_override,
+        discovery_role=discovery_role,
     )
     def _public(skip_sync: bool) -> None:
-        with sync_lock:
+        # #862 Task B (Codex Q2, I8y): the tick queues in the owner class
+        # BEFORE it takes sync_lock, booking its expected ingest; holding the
+        # lock is a store scope, where its reservations are consumption
+        # reports against that booking and nothing waits.
+        _lib_cpu_pacer.admit_owner(
+            locked._ingest_prediction(skip_sync), "refresh")
+        with sync_lock, _lib_cpu_pacer.store_scope():
             locked(skip_sync)
     # Dashboard diagnostics need the frontier retained by the periodic public
     # wrapper. The independently-created manual locked closure owns a different

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { useSnapshot } from '../hooks/useSnapshot';
 import { useKeymap } from '../hooks/useKeymap';
@@ -14,7 +14,7 @@ import { ComparisonView } from './ComparisonView';
 import { OutlinePanel } from './OutlinePanel';
 import { OutlineResizer } from '../components/OutlineResizer';
 import { ChatIcon } from './ConvIcons';
-import type { ConversationRef } from '../types/conversation';
+import { conversationRefKey, type ConversationRef } from '../types/conversation';
 
 // Two-pane Conversations workspace (spec §4). Mounted by App.tsx only
 // when view==='conversations', so its keymap bindings exist only while
@@ -69,9 +69,41 @@ export function ConversationsView() {
   // single-reader session (null in comparison mode, mirroring the outline gate so
   // the comparison stays static), and feed { growthNonce, live } into BOTH the
   // outline hook and (via props) the reader's useConversation.
-  const liveSid = compare !== null ? null : selected;
-  const { growthNonce, live } = useConversationLiveTail(liveSid);
-  const { outline, loading: outlineLoading, error: outlineError, degraded: outlineDegraded, notFound: outlineNotFound } = useConversationOutline(liveSid, { growthNonce, live });
+  // #1154 — the single reader is mounted only when transcripts are enabled, no
+  // comparison is open, a conversation is selected, and the compact workspace is
+  // not showing its rail for a comparison pick (the branches below). The live
+  // tail follows the MOUNTED reader: a compact pick or a comparison closes the
+  // subscription, and cancel or close opens a fresh one. The outline keeps its
+  // own ref gate and opts into absence recovery only while the reader is mounted.
+  const readerMounted = transcriptsEnabled(env) && compare === null && selected != null
+    && !(compactWorkspace && comparePick != null);
+  const liveSid = readerMounted ? selected : null;
+  const outlineSid = compare !== null ? null : selected;
+  const selectedKey = selected ? conversationRefKey(selected) : null;
+  // #1154 — the reader reports `(identityKey, present)`; only a report for the
+  // currently selected ref, while that reader is mounted, counts as presence.
+  const [presence, setPresence] = useState<{ key: string; present: boolean } | null>(null);
+  const onPresenceChange = useCallback((key: string, present: boolean) => {
+    setPresence((prev) => (prev?.key === key && prev.present === present ? prev : { key, present }));
+  }, []);
+  const present = readerMounted && presence != null && presence.key === selectedKey && presence.present;
+  const { growthNonce, live } = useConversationLiveTail(liveSid, { present });
+  // #1154 — growth an account-scoped reconciliation read found (its stream may
+  // have suppressed the `tail`). Counted for the selected ref only: every ref
+  // change resets it to 0 (during render, so no commit carries a stale count),
+  // and A→B→A comes back to A with 0, not A's old count. Fed to the OUTLINE
+  // only; the reader keeps the live-tail nonce, so its own report can never
+  // re-trigger it.
+  const [reconciled, setReconciled] = useState<{ key: string | null; count: number }>({ key: selectedKey, count: 0 });
+  if (reconciled.key !== selectedKey) setReconciled({ key: selectedKey, count: 0 });
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
+  const onReconciledGrowth = useCallback(() => {
+    const key = selectedKeyRef.current;
+    setReconciled((prev) => ({ key, count: prev.key === key ? prev.count + 1 : 1 }));
+  }, []);
+  const reconciledGrowth = reconciled.key === selectedKey ? reconciled.count : 0;
+  const { outline, loading: outlineLoading, error: outlineError, degraded: outlineDegraded, notFound: outlineNotFound, recovering: outlineRecovering } = useConversationOutline(outlineSid, { growthNonce: growthNonce + reconciledGrowth, live, recoverAbsent: readerMounted });
 
   useKeymap(CONVERSATIONS_BINDINGS);
   // #217 S4 / I-1.5 — Cmd/Ctrl+F intercept (capture-phase; the central keymap
@@ -155,7 +187,7 @@ export function ConversationsView() {
         {comparePick != null || selected == null
           ? <ConversationRail />
           : <>
-              <ConversationReader conversationRef={selected} outline={outline} outlineLoading={outlineLoading} growthNonce={growthNonce} live={live} mobileBack />
+              <ConversationReader conversationRef={selected} outline={outline} outlineLoading={outlineLoading} outlineRecovering={outlineRecovering} growthNonce={growthNonce} live={live} onPresenceChange={onPresenceChange} onReconciledGrowth={onReconciledGrowth} mobileBack />
               {outlineSheet(selected)}
             </>}
       </div>
@@ -174,7 +206,7 @@ export function ConversationsView() {
     >
       <ConversationRail />
       {selected != null
-        ? <ConversationReader conversationRef={selected} outline={outline} outlineLoading={outlineLoading} growthNonce={growthNonce} live={live} />
+        ? <ConversationReader conversationRef={selected} outline={outline} outlineLoading={outlineLoading} outlineRecovering={outlineRecovering} growthNonce={growthNonce} live={live} onPresenceChange={onPresenceChange} onReconciledGrowth={onReconciledGrowth} />
         : <div className="conv-reader conv-reader--empty">
             <div className="conv-state"><span className="conv-state-glyph" aria-hidden="true"><ChatIcon /></span>
               <div className="conv-state-title">Select a conversation</div>

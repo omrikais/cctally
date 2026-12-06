@@ -1060,6 +1060,7 @@ def _build_codex_weekly_parser(subparsers, name, *, help_text, xref):
               cctally codex-weekly --breakdown
               cctally codex-weekly --json
               cctally codex-weekly --order desc
+              cctally codex-weekly --current-window
         """),
     )
     _add_since_until_args(
@@ -1073,6 +1074,12 @@ def _build_codex_weekly_parser(subparsers, name, *, help_text, xref):
     _add_codex_shared_args(p)
     p.add_argument("--config", default=None, metavar="PATH",
                    help="Read configuration from PATH without writing it.")
+    p.add_argument(
+        "--current-window", dest="current_window", action="store_true",
+        help="Report the current Codex 7-day quota window, from its start "
+             "until now, instead of calendar weeks.")
+    _add_codex_quota_selector_args(p)
+    _add_account_arg(p)
     _add_share_args(p)
     p.set_defaults(func=c.cmd_codex_weekly)
     return p
@@ -1108,8 +1115,10 @@ def _build_codex_session_parser(subparsers, name, *, help_text, xref):
     return p
 
 
-def _add_codex_quota_common_args(parser, *, sync_by_default: bool = True) -> None:
-    """Attach the shared exact-selector/reporting surface for native quotas."""
+def _add_codex_quota_selector_args(parser) -> None:
+    """Attach the exact native-quota selectors (``--root-key``/``--limit-key``),
+    shared by the quota leaves, `codex percent-breakdown` and
+    `codex weekly --current-window`."""
     parser.add_argument(
         "--root-key", dest="root_key", metavar="FULL_SOURCE_ROOT_KEY",
         help="Exact case-sensitive sourceRootKey selector (no prefix matching).",
@@ -1118,6 +1127,11 @@ def _add_codex_quota_common_args(parser, *, sync_by_default: bool = True) -> Non
         "--limit-key", dest="limit_key", metavar="FULL_LOGICAL_LIMIT_KEY",
         help="Exact case-sensitive logicalLimitKey selector (no prefix matching).",
     )
+
+
+def _add_codex_quota_common_args(parser, *, sync_by_default: bool = True) -> None:
+    """Attach the shared exact-selector/reporting surface for native quotas."""
+    _add_codex_quota_selector_args(parser)
     if sync_by_default:
         parser.add_argument(
             "--no-sync", action="store_true",
@@ -3008,6 +3022,10 @@ def _build_transcript_parser(subparsers, name, *, help_text, xref=None):
         help="Restrict the export to one account (label, email, or key prefix)")
     t_export.add_argument(
         "-o", "--output", metavar="PATH", default=None,
+        # Own destination (#1178): `main` runs `_share_validate_args` for
+        # every subcommand, and it refuses a truthy `args.output` without
+        # `--format`. Keep this flag off the share destinations.
+        dest="transcript_output",
         help="Write to PATH instead of stdout (same exact bytes)")
     t_export.set_defaults(func=c.cmd_transcript)
 
@@ -3871,6 +3889,32 @@ def _build_codex_replay_drain_parser(subparsers, name, *, help_text, xref=None):
     )
     rd.set_defaults(func=c.cmd_codex_replay_drain_internal)
 
+def _build_bulk_pass_parser(subparsers, name, *, help_text, xref=None):
+    """Build the `_bulk-pass` parser (#1157 §3.3). `main` dispatches the
+    child before any parsing; this entry keeps it in the command table."""
+    bp = subparsers.add_parser(
+        name,
+        help=help_text,
+        formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+                    """\
+                    Internal subcommand: the dashboard's exiting child for one
+                    corpus-scale pass. It requires the control pipe on stdin
+                    and the result pipe its parent passes; without them it
+                    exits 2.
+                    """
+                ),
+    )
+    bp.add_argument("--result-fd", type=int, default=None,
+                    help=argparse.SUPPRESS)
+
+    def _run(args):
+        import _lib_bulk_pass
+        argv = ([] if args.result_fd is None
+                else ["--result-fd", str(args.result_fd)])
+        return _lib_bulk_pass.child_main(argv)
+    bp.set_defaults(func=_run)
+
 def _build_codex_prune_drain_parser(subparsers, name, *, help_text, xref=None):
     """Build the `_codex-prune-drain` parser (#968 spec 5.7)."""
     c = _cctally()
@@ -4014,6 +4058,7 @@ _REGISTRATION = (
     _Reg('_statusline-continue', _build_statusline_continue_parser, argparse.SUPPRESS, None, None),
     _Reg('_artifact-retention', _build_artifact_retention_parser, argparse.SUPPRESS, None, None),
     _Reg('_codex-replay-drain', _build_codex_replay_drain_parser, argparse.SUPPRESS, None, None),
+    _Reg('_bulk-pass', _build_bulk_pass_parser, argparse.SUPPRESS, None, None),
     _Reg('_codex-prune-drain', _build_codex_prune_drain_parser, argparse.SUPPRESS, None, None),
     _Reg('_quota-index-rebuild', _build_quota_index_rebuild_parser, argparse.SUPPRESS, None, None),
     _Reg('_codex-inventory-bootstrap', _build_codex_inventory_bootstrap_parser, argparse.SUPPRESS, None, None),

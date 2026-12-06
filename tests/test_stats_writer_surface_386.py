@@ -605,10 +605,58 @@ FROZEN_WRITE_SITES = {
 # test_seeded_stale_posting_is_detected_and_repaired observes the step's
 # connection with an SQLite authorizer: no database is attached to it, and
 # every write lands in `main` or `temp`.
+# #862 adds four to `_cctally_db.py`, all migration 054 DDL: `_rm_trigger`'s
+# `DROP TRIGGER IF EXISTS {name}` and `CREATE TRIGGER {name}` (names built
+# from the fixed `ACCOUNTING_FED_TABLES` stems, each `ON` one of those base
+# tables), and `_apply_accounting_read_models`' recreate loop's `DROP TRIGGER
+# IF EXISTS {name}` / `DROP TABLE IF EXISTS {name}` over the fixed
+# `ACCOUNTING_READ_MODEL_TRIGGERS` / `ACCOUNTING_READ_MODEL_TABLES`. All run
+# on a cache.db connection. The trigger bodies write only 054 tables, which
+# test_codex_container_transitions' authorizer tests observe by origin.
+# #862 adds six more in the incremental read-model runtime, all on the owner's
+# cache.db connection. `_cctally_read_model_apply.py`'s five: `Table`'s
+# in-place `DELETE FROM {self.name}` and `UPDATE {self.name} SET …`, its
+# versioned `UPDATE {self.name} SET v_to`, its `INSERT INTO {self.name}`
+# (`name` is one of the module's fixed versioned projection tables) and
+# `_collect_table`'s `DELETE FROM {table}` over `VERSIONED_TABLES`.
+# `_cctally_read_model_owner.py`'s one: the retiring-generation collection's
+# `DELETE FROM {table}` over the 054 `ACCOUNTING_READ_MODEL_TABLES`.
+# test_read_model_oracle's
+# test_owner_and_applier_write_only_cache_db_read_model_tables reaches all
+# six under an SQLite authorizer: nothing is attached to the connection,
+# and every write lands in a 054 table or `cache_meta` of cache.db.
+# #862 §1 F3.9 Q8 replaced F1.6's TEMP overlay (five sites in
+# `_PagePreparer._overlay`) with a direct page's pending map, adding three to
+# `_cctally_read_model_owner.py`, all in `_table_shape` over one page table `T`
+# of `ReadModelApplier.page_tables` (`ACCOUNTING_VERSIONED_TABLES`, the 054
+# versioned read-model tables of cache.db): the installation statements
+# `PageRows.plan` hands the owner's cache.db connection, `INSERT INTO main.T`
+# (one row or a chunk), `DELETE FROM main.T WHERE <key> = ?` and the
+# `UPDATE main.T SET` prefix of an update of the changed columns. The
+# preparation connection writes nothing. None writes stats.db. The oracle
+# world's bootstrap installs its pages this way, under
+# test_owner_and_applier_write_only_cache_db_read_model_tables' authorizer.
+# #1175 adds six to `_cctally_read_model_owner.py`, the one-statement page
+# installation on the owner's cache.db connection. Three are the generated
+# trigger's body statements (`_trigger_statements`): `DELETE FROM {target}`,
+# `UPDATE {target} SET` and `INSERT INTO {target}`, where `target` is the
+# unqualified `"T"` for a page table `T` of `ReadModelApplier.page_tables`
+# (the 054 `ACCOUNTING_VERSIONED_TABLES`): a trigger body cannot qualify its
+# write targets, so the installer refuses a TEMP object shadowing one
+# (#1175 P4); only the trigger's reads say `main.`. Three are the TEMP
+# staging writes
+# (`_stage_plan`): `DELETE FROM {stage}` and the chunked and per-row
+# `INSERT INTO {stage}`, where `stage` is a reserved
+# `temp."_cctally_rmi_s_<table>_<digest>"` table. None writes stats.db; the
+# extended authorizer test admits the TEMP writes by reserved name only and
+# observes every `main` write inside an installation with the reserved
+# trigger as its origin.
 FROZEN_DYNAMIC_SITES = {
     "_cctally_cache.py": 21,
-    "_cctally_db.py": 9,
+    "_cctally_db.py": 13,
     "_cctally_journal.py": 11,
+    "_cctally_read_model_apply.py": 5,
+    "_cctally_read_model_owner.py": 10,
     "_cctally_store.py": 1,
     "_lib_conversation_fts_integrity.py": 4,
     "_lib_stats_content_revision.py": 5,

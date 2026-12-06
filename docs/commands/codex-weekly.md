@@ -9,18 +9,14 @@ Codex (OpenAI) usage grouped by week (week-start day from `config.json`).
 
 ## Config and sharing
 
-`codex-weekly` remains the calendar-week Codex accounting view (using the
-configured week-start day), not a native quota-window report. It now accepts
-read-only `--config PATH` plus the common share flags. Those flags add a new
-artifact path only; without `--format`, its legacy terminal/JSON/empty output
-is unchanged. Shared artifacts label Codex and should be reviewed before
-distribution; see [share.md](share.md).
+By default `codex-weekly` is the calendar-week Codex accounting view (using the configured week-start day); with [`--current-window`](#current-reset-window) it reports the native Codex 7-day quota window instead. It accepts read-only `--config PATH` plus the common share flags. Those flags add a new artifact path only; without `--format`, its legacy terminal/JSON/empty output is unchanged. Shared artifacts label Codex and should be reviewed before distribution; see [share.md](share.md).
 
 ## Synopsis
 
 ```
 cctally codex-weekly
     [-s YYYY-MM-DD] [-u YYYY-MM-DD]
+    [--current-window [--root-key KEY] [--limit-key KEY] [--account REF]]
     [-b] [-o {asc,desc}]
     [--speed {auto,standard,fast}]
     [--json]
@@ -36,6 +32,10 @@ cctally codex-weekly
 | --- | --- |
 | `-s, --since YYYY-MM-DD` | Filter from date (inclusive). |
 | `-u, --until YYYY-MM-DD` | Filter until date (inclusive). |
+| `--current-window` | Report the current Codex 7-day quota window, from its start until now, instead of calendar weeks. Can't be combined with `--since` or `--until`. See [Current reset window](#current-reset-window). |
+| `--root-key KEY` | With `--current-window`: choose the window of this Codex root when more than one is active. |
+| `--limit-key KEY` | With `--current-window`: choose the window of this logical limit when more than one is active. |
+| `--account REF` | With `--current-window`: choose this account's window and count only its usage. Takes a label, an email, a full account key or `unattributed`. |
 | `-b, --breakdown` | Show per-model cost breakdown sub-rows. |
 | `-o, --order {asc,desc}` | Sort direction by week (default `asc`). |
 | `--speed {auto,standard,fast}` | Codex pricing tier. `auto` (default) reads `service_tier` from `~/.codex/config.toml`; `fast`\|`priority` there selects fast-tier pricing. `fast`/`standard` force the tier. |
@@ -56,6 +56,8 @@ cctally codex-weekly --since 20260301
 cctally codex-weekly --breakdown
 cctally codex-weekly --json
 cctally codex-weekly --order desc
+cctally codex-weekly --current-window
+cctally codex weekly --current-window --json
 ```
 
 ## Pricing tier (`--speed`)
@@ -75,12 +77,30 @@ the tier.
 > `ccusage-codex` binary has no `--speed`. The canonical `cctally codex <cmd>`
 > subgroup mirrors `ccusage codex <cmd>`, which does.
 
+## Current reset window
+
+`--current-window` replaces the calendar weeks with one row: the Codex 7-day quota window you are in now, from its start until now. Codex records the window, its reset time and the percent used with each request, so the report needs no configuration.
+
+- **The latest reading picks the window.** Among the 7-day readings Codex recorded, the newest one at or before now decides which window is current, and that window is active while now is before its reset. An older reading whose reset is still ahead never brings an earlier window back.
+- **The window starts 7 days before its reset.** Usage from that start until now counts, both ends included. When Codex reset the limit early and an older window still overlaps the new one, usage in the overlap counts once, for the current window.
+- **Scope is strict.** The row counts only the chosen window's Codex root and, when the window belongs to an account, only that account's usage; unattributed usage is not added. A window for a separate model pool (such as GPT-5.3-Codex-Spark) counts only that model's usage, and a standard window never counts it.
+- **More than one active window** (two Codex homes, two accounts, or two limits) is never summed. The command lists each candidate as a line of `--root-key`, `--limit-key` and, when the accounts differ, `--account` flags you can paste back to choose it.
+- **The banner states the window**, for example `Window: Jul 13 09:00 → Jul 20 09:00 · 41% used`, and adds `(as of <time>)` when the percent comes from a reading older than the window's freshness limit. `--json` adds a `window` object (`startAt`, `resetsAt`, `asOf`, `usedPercent`, `capturedAt`, `freshness`, `identity`) after `totals`. Shared artifacts (`--format`) name the window and one time zone and carry no root, limit or account identifier.
+
+The command reads only data that its own sync just finished writing. If Codex data is still being written or reconciled, it refuses rather than showing a partial total; run it again a moment later.
+
+Exit codes with `--current-window`:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The current window was reported (an active window with no usage yet is one zero row). |
+| `1` | `-z, --timezone` is not a valid IANA zone. |
+| `2` | No active 7-day window, more than one active window, a `--root-key` or `--limit-key` that matches no quota identity, an unknown `--account`, invalid share flags, or a flag conflict (`--since`/`--until` with `--current-window`, or a selector without it). |
+| `3` | Codex data could not be read, or it was still being written or reconciled (a concurrent ingest, an incomplete walk, pending account attribution). These are retryable. |
+
 ## How week boundaries are picked
 
-Unlike Claude `weekly`, there's no Codex equivalent of the status-line
-`--resets-at` anchor. Week boundaries here come straight from
-`config.json → collector.week_start` (default `monday`). Set it to
-match your Codex billing cycle if you have one.
+Without `--current-window`, week boundaries come straight from `config.json → collector.week_start` (default `monday`): calendar weeks, not Codex quota windows. To see the 7-day window Codex actually counts against your limit, use [`--current-window`](#current-reset-window), which takes its boundaries from the reset times Codex records.
 
 ## Notes
 

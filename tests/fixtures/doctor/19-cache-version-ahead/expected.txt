@@ -21,13 +21,13 @@ Auth
   ✓ OAuth token              present
 Database
   ✓ stats.db                 version 0 / 13 known
-  ✓ cache.db                 version 99 / 53 known
+  ✓ cache.db                 version 99 / 58 known
   ✓ Integrity                quick_check ok
-  ⚠ Version ahead            cache.db ahead (v99 > known v53) — auto-heals
+  ⚠ Version ahead            cache.db ahead (v99 > known v58) — auto-heals
       → Auto-heals on next command, or run `cctally db recover --db cache`
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               0/66 applied
-  ⚠ Pending migrations       66 pending
+  ✓ Migrations               0/71 applied
+  ⚠ Pending migrations       71 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit

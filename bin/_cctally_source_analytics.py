@@ -962,10 +962,35 @@ def load_codex_project_metadata_health(
         raise RuntimeError("Codex project metadata health query returned no partition")
     try:
         counts = tuple(int(value) for value in row)
-        total_rows, missing_key_rows, missing_join_rows = counts[:3]
-        malformed_rows = counts[3] if has_operands else 0
     except (TypeError, ValueError) as exc:
         raise RuntimeError("Codex project metadata health query returned invalid counts") from exc
+    return codex_project_metadata_health_from_counts(
+        cache_conn,
+        counts if has_operands else (*counts, 0),
+        include_probe_reasons=has_operands,
+        bound_start=bound_start,
+        bound_end=bound_end,
+        inventory=inventory,
+        root_scope=root_scope,
+    )
+
+
+def codex_project_metadata_health_from_counts(
+    cache_conn: sqlite3.Connection,
+    counts: "tuple[int, int, int, int]",
+    *,
+    include_probe_reasons: bool,
+    bound_start: "str | None" = None,
+    bound_end: "str | None" = None,
+    inventory: "CodexThreadMetadataInventory | None" = None,
+    root_scope: "object | None" = None,
+) -> CodexProjectMetadataHealth:
+    """Complete the partition from its four SQL counts (total, missing key,
+    missing join, malformed). Shared by the one-read loader above and by
+    doctor's per-path reuse (#862 I8k), which sums the same counts over the
+    ledger's physical paths, so both validate and compose identically."""
+    total_rows, missing_key_rows, missing_join_rows, malformed_rows = counts
+    has_operands = include_probe_reasons
     # #845 §4.3. The same partition over the same population, with a third
     # reason. Doctor's all-history call omits both timestamp predicates, which
     # is exactly the nullable-bound shape this function already answers for.
@@ -994,6 +1019,90 @@ def load_codex_project_metadata_health(
         undecodable_metadata_rows=undecodable_rows,
         malformed_accounting_rows=malformed_rows,
     )
+
+
+#: The current-shape partition grouped by physical path (#862 I8k). The
+#: grouping is the only difference from ``_CODEX_PROJECT_METADATA_HEALTH_SQL``:
+#: each count is a per-row CASE, so the per-path counts sum to the whole.
+_CODEX_PROJECT_METADATA_PATH_PARTITION_SQL = (
+    _CODEX_PROJECT_METADATA_HEALTH_SQL.replace(
+        "SELECT\n      COUNT(*) AS total_rows,",
+        "SELECT\n      entries.source_root_key, entries.source_path,\n"
+        "      COUNT(*) AS total_rows,", 1)
+)
+if _CODEX_PROJECT_METADATA_PATH_PARTITION_SQL == (
+        _CODEX_PROJECT_METADATA_HEALTH_SQL):
+    raise RuntimeError("the path partition lost its grouping columns")
+
+
+def codex_project_metadata_partition_supported(
+        cache_conn: sqlite3.Connection) -> bool:
+    """Whether the per-path partition reads this store's current shape (the
+    accounting operands and native file aliases); any other shape keeps the
+    one-read loader."""
+    entry_columns = {
+        str(row[1]) for row in cache_conn.execute(
+            "PRAGMA table_info(codex_session_entries)")
+    }
+    return (set(_CODEX_TOKEN_OPERANDS).issubset(entry_columns)
+            and _supports_native_file_aliases(cache_conn))
+
+
+def load_codex_project_metadata_path_partition(
+    cache_conn: sqlite3.Connection,
+    *,
+    paths: "Iterable[tuple[str, str]] | None" = None,
+) -> "dict[tuple[str, str], tuple[int, int, int, int]]":
+    """The all-history partition's four counts per physical path (#862 I8k).
+
+    Keys are ``(COALESCE(source_root_key, ''), source_path)``, the spelling
+    the Codex accounting ledger (cache 044) records a dirty path under, so a
+    NULL and an empty root share one key exactly as they share one ledger
+    row. ``paths`` re-reads only those keys, each through
+    ``idx_codex_entries_root_path``; a key with no rows left is absent from
+    the result. A root or path stored as anything but text raises
+    ``ValueError``: its ledger spelling is not this key, so the caller must
+    not reuse a partition containing it.
+    """
+    _register_codex_accounting_probe(cache_conn)
+    bounds = (None, None, None, None)
+    if paths is None:
+        statements = [(
+            _CODEX_PROJECT_METADATA_PATH_PARTITION_SQL
+            + " GROUP BY entries.source_root_key, entries.source_path",
+            bounds)]
+    else:
+        statements = []
+        for root_key, path in sorted(set(paths)):
+            statements.append((
+                _CODEX_PROJECT_METADATA_PATH_PARTITION_SQL
+                + " AND entries.source_root_key = ?"
+                " AND entries.source_path = ?"
+                " GROUP BY entries.source_root_key, entries.source_path",
+                (*bounds, root_key, path)))
+            if root_key == "":
+                statements.append((
+                    _CODEX_PROJECT_METADATA_PATH_PARTITION_SQL
+                    + " AND entries.source_root_key IS NULL"
+                    " AND entries.source_path = ?"
+                    " GROUP BY entries.source_root_key, entries.source_path",
+                    (*bounds, path)))
+    partition: "dict[tuple[str, str], tuple[int, int, int, int]]" = {}
+    for sql, params in statements:
+        for row in cache_conn.execute(sql, params):
+            root_key, path = row[0], row[1]
+            if root_key is None:
+                root_key = ""
+            if type(root_key) is not str or type(path) is not str:
+                raise ValueError("Codex accounting path is not text")
+            counts = tuple(int(value) for value in row[2:])
+            if len(counts) != 4:
+                raise RuntimeError(
+                    "Codex project metadata path partition is malformed")
+            prior = partition.get((root_key, path))
+            partition[(root_key, path)] = counts if prior is None else tuple(
+                a + b for a, b in zip(prior, counts))
+    return partition
 
 
 def load_cached_rooted_codex_accounting_entries(
@@ -1340,7 +1449,10 @@ def load_qualified_codex_entries(
             cache_mod = c._load_sibling("_cctally_cache")
             stats, conn = cache_mod._run_cache_operation_with_recovery(
                 conn,
-                lambda active_conn: c.sync_codex_cache(active_conn),
+                lambda active_conn: cache_mod.discovery_sync(
+                    active_conn, "codex", "accounting", role="one_shot",
+                    sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                        conn, **kw)).stats,
                 origin="source.analytics.codex_sync",
             )
             if stats.lock_contended:
@@ -1700,6 +1812,163 @@ def resolve_codex_project_scope(
     )
 
 
+#: The accounting read of given entry ids (``__IDS__``: their placeholders)
+#: inside the cold scoped reads' text window, the qualifier's own SELECT
+#: list and join: the projected Codex project detail's base-row fetch.
+_ID_SCOPED_CODEX_ENTRIES_SQL = _require_sql_replace(
+    _require_sql_replace(
+        _require_sql_replace(
+            _QUALIFIED_CODEX_ENTRIES_SQL,
+            "INDEXED BY idx_codex_entries_ts_root_conversation",
+            "",
+        ),
+        "     WHERE entries.timestamp_utc >= ?",
+        "     WHERE entries.id IN (__IDS__)\n"
+        "       AND entries.timestamp_utc >= ?",
+    ),
+    "     ORDER BY entries.timestamp_utc ASC, entries.source_root_key ASC,\n"
+    "              entries.conversation_key ASC, entries.id ASC\n",
+    "",
+)
+
+
+def _projected_codex_project_rows(
+    conn, start: dt.datetime, end: dt.datetime, *, matches_project_key,
+    projects: "_CodexProjectResolution", root_scope,
+) -> "tuple[dict[int, sqlite3.Row], dict] | None":
+    """The rows the cold two-stage project read selects, and the inherited
+    metadata of their paths, over a matching Codex cut (#862 T12, §5.8);
+    None for the cold read.
+
+    The identities whose activity overlaps the window come from
+    ``codex_metadata_class`` (``codex_window_identities``; an expired one is
+    never visited). Each is kept exactly when the cold stage one would
+    reach it: its conversation's own thread metadata resolves to the
+    requested project (the conversation shard), or its path's inherited
+    metadata does (the path shard), both resolved live through the
+    qualifier's resolution, so a #1059 filesystem regroup moves them exactly
+    as it moves the cold read; the stored project key is never consulted.
+    Threads are read by primary key and a path's inherited winner through
+    the ``codex_thread_alias`` membership, never the whole tables. A kept
+    identity's rows are read by time-range seeks (``codex_entry_order``)
+    and fetched by id under the cold text predicate, so the same rows reach
+    the same qualification and final gate, refusals included.
+
+    A refused row (``rm.codex_row_usable``) reaches no projection; when one
+    in the window belongs to an identity the cold read would select, the
+    cold read answers, so its refusal is the route's."""
+    import _cctally_read_model_query as rmq
+    start_utc = start.astimezone(UTC)
+    end_utc = end.astimezone(UTC)
+    start_iso = start_utc.isoformat()
+    end_iso = end_utc.isoformat()
+    # Whole-second text bounds widened outward (the shared range contract,
+    # `rm.outward_text_bounds`): every row the text predicate admits.
+    lo_us = rmq.to_us(start_utc.replace(microsecond=0)) - 1_000_000
+    hi_us = rmq.to_us(end_utc.replace(microsecond=0)) + 2_000_000
+    aliases = _supports_native_file_aliases(conn)
+    direct_memo: "dict[tuple[str, str], object]" = {}
+    inherited_memo: "dict[tuple[str, str], object]" = {}
+
+    def read(cut):
+        def direct(root: str, conversation: str):
+            key = (root, conversation)
+            if key not in direct_memo:
+                row = conn.execute(
+                    "SELECT CAST(cwd AS BLOB), CAST(git_json AS BLOB)"
+                    " FROM codex_conversation_threads"
+                    " WHERE conversation_key = ? AND source_root_key = ?",
+                    (conversation, root)).fetchone()
+                direct_memo[key] = (
+                    None if row is None
+                    else decode_codex_project_metadata(row[0], row[1]))
+            return direct_memo[key]
+
+        def inherited(root: str, path: str):
+            # `load_codex_thread_metadata_inventory`'s alias leg for one
+            # path: its file alias's native id, and the best thread sharing
+            # it (`_alias_winner_sort_key`, unique by conversation key).
+            key = (root, path)
+            if key not in inherited_memo:
+                found = None
+                row = conn.execute(
+                    "SELECT source_root_key, last_native_thread_id"
+                    " FROM codex_session_files WHERE path = ?",
+                    (path,)).fetchone() if aliases else None
+                native = "" if row is None else str(row[1] or "")
+                if row is not None and str(row[0] or "") == root and native:
+                    threads = rmq.codex_alias_threads(cut, root, native)
+                    if threads:
+                        best = max(threads, key=lambda t: (
+                            _alias_winner_sort_key(t[0], t[1])))
+                        found = decode_codex_project_metadata(
+                            best[2], best[3])
+                inherited_memo[key] = found
+            return inherited_memo[key]
+
+        def selected(root, conversation, path) -> bool:
+            if codex_row_withheld(root_scope, root, path):
+                return False
+            root_text = str(root or "")
+            conversation_text = str(conversation or "")
+            path_text = str(path or "")
+            if root_text and conversation_text:
+                own = direct(root_text, conversation_text)
+                if (own is not None
+                        and not codex_metadata_is_malformed(own, None)
+                        and matches_project_key(projects.project_key(
+                            root_text, own.cwd, own.git_json))):
+                    return True
+            if root_text and path_text:
+                from_path = inherited(root_text, path_text)
+                if (from_path is not None
+                        and not codex_metadata_is_malformed(None, from_path)
+                        and matches_project_key(projects.project_key(
+                            root_text, from_path.cwd, from_path.git_json))):
+                    return True
+            return False
+
+        for identity in sorted(
+                rmq.codex_refused_identities(
+                    cut, rmq.Window.half_open_text(start_utc, end_utc),
+                    root_scope=root_scope),
+                key=repr):
+            if selected(*identity):
+                return None
+        ids: "set[int]" = set()
+        kept_paths: "set[tuple[str, str]]" = set()
+        for identity in rmq.codex_window_identities(cut, lo_us, hi_us):
+            if not selected(*identity):
+                continue
+            ids.update(rmq.codex_identity_entry_ids(
+                cut, identity, lo_us, hi_us))
+            kept_paths.add((str(identity[0] or ""), str(identity[2])))
+        rows: "dict[int, sqlite3.Row]" = {}
+        ordered = sorted(ids)
+        for i in range(0, len(ordered), 500):
+            chunk = ordered[i:i + 500]
+            for row in conn.execute(
+                    _ID_SCOPED_CODEX_ENTRIES_SQL.replace(
+                        "__IDS__", ", ".join("?" for _ in chunk)),
+                    (*chunk, start_iso, end_iso)):
+                rows[int(row["cache_entry_id"])] = row
+        inherited_metadata = {}
+        for path_key in sorted(kept_paths):
+            value = inherited(*path_key)
+            if value is not None:
+                inherited_metadata[path_key] = value
+        return rows, inherited_metadata
+
+    try:
+        with rmq.route_cut(("codex",), conn=conn):
+            found = rmq.read_through("codex", read)
+    except rmq.CutMoved:
+        return None
+    if found is rmq.MISS:
+        return None
+    return found
+
+
 def load_codex_project_scoped_entries(
     start: dt.datetime,
     end: dt.datetime,
@@ -1752,25 +2021,42 @@ def load_codex_project_scoped_entries(
             conn.execute("BEGIN")
             started_transaction = True
         conn.row_factory = sqlite3.Row
-        conversations, paths, inherited_metadata = resolve_codex_project_scope(
-            conn, matches_project_key, group=group)
-        if not conversations and not paths:
-            return ()
         start_iso = start.astimezone(UTC).isoformat()
         end_iso = end.astimezone(UTC).isoformat()
-        selected: "dict[int, sqlite3.Row]" = {}
-        for root_key, conversation_key in conversations:
-            for row in conn.execute(
-                _CONVERSATION_SCOPED_CODEX_ENTRIES_SQL,
-                (conversation_key, root_key, start_iso, end_iso),
-            ):
-                selected[int(row["cache_entry_id"])] = row
-        for root_key, path in paths:
-            for row in conn.execute(
-                _ROOT_PATH_SCOPED_CODEX_ENTRIES_SQL,
-                (root_key, path, start_iso, end_iso),
-            ):
-                selected[int(row["cache_entry_id"])] = row
+        # #862 T12 (§5.8): over the route's own matching Codex cut, the
+        # identities active in the window are enumerated from the
+        # projections and resolved live, so neither the whole thread and
+        # alias inventory nor any row outside the window is read. None: no
+        # matching cut, or a refused row the cold read would select; the
+        # cold two-stage read below then answers, as before.
+        projects = _CodexProjectResolution(group)
+        projected = _projected_codex_project_rows(
+            conn, start, end, matches_project_key=matches_project_key,
+            projects=projects, root_scope=root_scope)
+        if projected is not None:
+            selected, inherited_metadata = projected
+            if not selected:
+                return ()
+        else:
+            projects = None
+            conversations, paths, inherited_metadata = (
+                resolve_codex_project_scope(
+                    conn, matches_project_key, group=group))
+            if not conversations and not paths:
+                return ()
+            selected = {}
+            for root_key, conversation_key in conversations:
+                for row in conn.execute(
+                    _CONVERSATION_SCOPED_CODEX_ENTRIES_SQL,
+                    (conversation_key, root_key, start_iso, end_iso),
+                ):
+                    selected[int(row["cache_entry_id"])] = row
+            for root_key, path in paths:
+                for row in conn.execute(
+                    _ROOT_PATH_SCOPED_CODEX_ENTRIES_SQL,
+                    (root_key, path, start_iso, end_iso),
+                ):
+                    selected[int(row["cache_entry_id"])] = row
         # The union is re-ordered the way the unscoped statement orders it, so
         # every downstream "first row wins" or "last row wins" rule sees the
         # same sequence it would have seen.
@@ -1798,7 +2084,8 @@ def load_codex_project_scoped_entries(
             if not codex_row_withheld(
                 root_scope, row["source_root_key"], row["source_path"])]
     qualified = _qualify_codex_rows(
-        rows, inherited_metadata, speed=speed, group=group)
+        rows, inherited_metadata, speed=speed, group=group,
+        projects=projects)
     # THE FINAL GATE. Over-collection above is deliberate, so the scoped read
     # can never admit a row the unscoped read would have assigned elsewhere.
     return tuple(
@@ -3661,7 +3948,11 @@ def cmd_source_report(args: object) -> int:
                 sync_stats, cache = (
                     cache_mod._run_cache_operation_with_recovery(
                         cache,
-                        lambda active_conn: c.sync_codex_cache(active_conn),
+                        lambda active_conn: cache_mod.discovery_sync(
+                            active_conn, "codex", "accounting",
+                            role="one_shot",
+                            sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                                conn, **kw)).stats,
                         origin="source.report.codex_sync",
                     )
                 )

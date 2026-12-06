@@ -759,3 +759,125 @@ print(json.dumps({'envelope': envelope, 'roots': roots, 'fixtureAccessible': Tru
     assert observed["syntheticRejected"]
     assert ledger.read_text().strip()
     print("CLOCK_BOOTSTRAP_PROOF " + json.dumps(observed, sort_keys=True))
+
+
+# ── #1157 spec §3.6: the bulk budgets on the actual writer ──────────────────
+
+FILE = 1
+
+
+def _pragmas(conn) -> dict:
+    run = lambda sql: sqlite3.Connection.execute(conn, sql).fetchone()[0]  # noqa: E731
+    attached = {row[1] for row in sqlite3.Connection.execute(
+        conn, "PRAGMA database_list")}
+    return {
+        "temp_store": run("PRAGMA temp_store"),
+        "cache_size": run("PRAGMA main.cache_size"),
+        "spill": run("PRAGMA cache_spill"),
+        "attached_cache_size": (run("PRAGMA cache_db.cache_size")
+                                if "cache_db" in attached else None),
+        "guards": [row[0] for row in sqlite3.Connection.execute(
+            conn, "SELECT name FROM sqlite_temp_master WHERE type='trigger' "
+            "AND name LIKE 'cctally_fts_guard_%'")],
+        "views": [row[0] for row in sqlite3.Connection.execute(
+            conn, "SELECT name FROM sqlite_temp_master WHERE type='view'")],
+    }
+
+
+@pytest.mark.parametrize("operation", ["codex-accounting",
+                                       "codex-conversations"])
+def test_a_bulk_operation_writes_under_its_budget_and_the_file_temp_store(
+        ns, monkeypatch, operation):
+    """Detects a bulk child whose writer keeps the in-process MEMORY temp
+    store or the 64 MiB conversation cache (the child's peak would then not
+    be bounded), raises the read-only ``cache_db`` attachment's cache, or
+    loses the TEMP FTS guards and last-good views when the writer policy
+    changes. The operation runs in-process with its child-side policy; the
+    PRAGMAs are read on the writer inside the sync body, after the opener's
+    schema work and migration-policy restoration."""
+    import _cctally_store
+    import _lib_bulk_operations as ops
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(_cctally_store, "WRITER_TEMP_STORE",
+                        _cctally_store.WRITER_TEMP_STORE)
+    seen = []
+    if operation == "codex-accounting":
+        real = cache.sync_codex_cache
+
+        def spy(conn, **kwargs):
+            seen.append(_pragmas(conn))
+            return real(conn, **kwargs)
+        monkeypatch.setattr(cache, "sync_codex_cache", spy)
+        fn = ops._op_codex_accounting
+    else:
+        real = cache._set_conversation_sync_cache
+
+        def spy(conn, budget=None):
+            previous = real(conn, budget)
+            seen.append(_pragmas(conn))
+            return previous
+        monkeypatch.setattr(cache, "_set_conversation_sync_cache", spy)
+        fn = ops._op_conversation("codex")
+    request = types.SimpleNamespace(args={"role": "holder"})
+    fence = types.SimpleNamespace(opened=lambda: None)
+    result = fn(request, fence)
+    assert result.stats is not None
+    [inside] = seen
+    assert inside["temp_store"] == FILE
+    assert inside["spill"] > 0, "spill stays enabled under the bulk budget"
+    if operation == "codex-accounting":
+        assert inside["cache_size"] == -ops.BULK_ACCOUNTING_CACHE_SIZE_KIB
+    else:
+        assert inside["cache_size"] == -cache.BULK_CONVERSATION_CACHE_SIZE_KIB
+        assert inside["attached_cache_size"] == -2000, (
+            "the cache_db attachment keeps its own cache")
+        assert inside["guards"], "the TEMP FTS guards were not reinstalled"
+        assert inside["views"], "the last-good views were not reinstalled"
+
+
+@pytest.mark.parametrize("outcome", ["normal", "deferred", "raises"])
+def test_a_bulk_conversation_budget_restores_a_borrowed_connections_settings(
+        ns, monkeypatch, outcome):
+    """Detects a borrowed connection left at the bulk cache size or with
+    spill re-enabled after the pass returns, defers early, or raises (the
+    next in-process pass on it would then run under the child's budget).
+    The prior cache size and spill setting are nondefault."""
+    cache = importlib.import_module("_cctally_cache")
+    conn = ns["open_conversations_db"]()
+    try:
+        conn.execute("PRAGMA main.cache_size = -5000")
+        conn.execute("PRAGMA cache_spill = OFF")
+        seen = []
+        real = cache._ensure_conversation_fts_merge_policy
+
+        def inside(c):
+            seen.append(_pragmas(c))
+            if outcome == "raises":
+                raise RuntimeError("injected")
+            return real(c)
+        monkeypatch.setattr(cache, "_ensure_conversation_fts_merge_policy",
+                            inside)
+        kwargs = {}
+        if outcome == "deferred":
+            conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
+                         "VALUES ('conversation_rebuild_claude_pending', '1')")
+            conn.commit()
+            kwargs["only_paths"] = set()
+        if outcome == "raises":
+            with pytest.raises(RuntimeError):
+                cache.sync_claude_conversations(
+                    conn, budget="bulk-conversation")
+        else:
+            stats = cache.sync_claude_conversations(
+                conn, budget="bulk-conversation", **kwargs)
+            if outcome == "deferred":
+                assert stats.deferred_reason == "rebuild_pending"
+        during = seen[0]  # the pass may re-assert the merge policy later
+        assert during["cache_size"] == -cache.BULK_CONVERSATION_CACHE_SIZE_KIB
+        assert during["spill"] > 0
+        after = _pragmas(conn)
+        assert (after["cache_size"], after["spill"]) == (-5000, 0)
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        cache.sync_claude_conversations(None, budget="unbounded")

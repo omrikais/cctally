@@ -1,0 +1,2 @@
+{"content": "<USER_REQUEST>Count the letters in gravity.</USER_REQUEST>", "created_at": "2026-11-28T00:00:00Z", "source": "USER_EXPLICIT", "status": "DONE", "step_index": 0, "type": "USER_INPUT"}
+{"cache_read_tokens": 40, "content": "Synthetic answer for the fixture.", "created_at": "2026-11-28T00:00:01Z", "input_tokens": 120, "model": "gemini-3.6-flash", "output_tokens": 30, "source": "MODEL", "status": "DONE", "step_index": 1, "thinking": "Synthetic reasoning.", "tool_calls": [], "type": "PLANNER_RESPONSE"}

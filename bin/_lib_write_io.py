@@ -19,6 +19,7 @@ discovers a running instance. It is endpoint discovery, never a measurement.
 from __future__ import annotations
 
 import array
+import collections
 import dataclasses
 import datetime as dt
 import hashlib
@@ -216,6 +217,10 @@ class IntervalObservation:
     overlap: bool
 
 
+#: #1157 §5: the bulk-child write records kept (a ring).
+CHILD_WRITES_CAPACITY = 64
+
+
 class _State:
     def __init__(self, counter=None, clock_ns=None, wall_s=None):
         self.counter = counter or ProcessWriteCounter()
@@ -256,6 +261,11 @@ class _State:
         self.residual_counts = None
         self.last_pass = None
         self.drain = None
+        # #1157 §5: bytes written by this process's `_bulk-pass` children,
+        # a separate stream. Never part of the timeline above or of its
+        # exclusions: a child's counter positions are another process's.
+        self.children = collections.deque(maxlen=CHILD_WRITES_CAPACITY)
+        self.child_bytes_total = 0
 
 
 _LOCK = threading.Lock()
@@ -302,6 +312,32 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(before=_before_fork,
                         after_in_parent=_after_fork_in_parent,
                         after_in_child=_after_fork_in_child)
+
+
+def record_child_writes(label: str, pid: int, bytes_written: int) -> None:
+    """Record one exited `_bulk-pass` child's own write bytes (its counter
+    at exit minus at start, measured by the child) in the separate child
+    stream."""
+    try:
+        value = max(0, int(bytes_written))
+    except (TypeError, ValueError):
+        return
+    with _LOCK:
+        state = _STATE
+        state.children.append({
+            "label": str(label), "pid": int(pid), "bytes": value,
+            "endedAt": _budget.iso_z(
+                dt.datetime.fromtimestamp(state.wall_s(), UTC)),
+        })
+        state.child_bytes_total += value
+
+
+def child_writes_payload() -> dict:
+    """``writeIo.children``: the bulk-child stream (additive)."""
+    with _LOCK:
+        state = _STATE
+        return {"bytesWritten": state.child_bytes_total,
+                "recent": [dict(row) for row in state.children]}
 
 
 def reset_for_tests(*, counter=None, clock_ns=None, wall_s=None) -> None:
@@ -1186,6 +1222,7 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
                 "counted": last_pass[2], "residualDigest": last_pass[3]}),
         },
         "maintenance": maintenance,
+        "children": child_writes_payload(),
         "reclaimRefusal": reclaim_refusal(),
         "budget": {
             "policyVersion": limits.policy_version,

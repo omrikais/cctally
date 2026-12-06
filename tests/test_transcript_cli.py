@@ -24,10 +24,11 @@ CODEX_CORPUS = REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollo
 
 # ---- namespace builders ----------------------------------------------------
 
-def _ns_export(session_id, *, scope="all", raw=False, output=None, speed=None):
+def _ns_export(session_id, *, scope="all", raw=False, transcript_output=None,
+               speed=None):
     return argparse.Namespace(
         transcript_action="export", session_id=session_id, scope=scope,
-        raw=raw, output=output, speed=speed)
+        raw=raw, transcript_output=transcript_output, speed=speed)
 
 
 def _ns_search(query, **kw):
@@ -126,18 +127,53 @@ def test_export_raw_matches_kernel_bytes(tmp_path, monkeypatch, capsysbinary):
     assert b"/home/u/proj" in out               # raw retains the identity token
 
 
-def test_export_output_file_matches_stdout(tmp_path, monkeypatch, capsysbinary):
+@pytest.mark.parametrize("case", ["default", "raw", "migration-warning"])
+def test_export_output_file_matches_stdout(tmp_path, monkeypatch, capsysbinary,
+                                           case):
+    """Through ``main``, ``-o PATH`` writes exactly the stdout-mode bytes and
+    leaves stdout empty, anonymized and ``--raw``.
+
+    Detects (#1178): the CLI file destination refused by the share validator
+    (``--output requires --format``), the file diverging from the stdout
+    export, or a pending migration-error warning polluting the exported
+    artifact or file-mode stdout instead of going to stderr.
+    """
+    import _cctally_core
+
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sx")
-    ns["cmd_transcript"](_ns_export("sx", scope="all", raw=True))
-    stdout_bytes = capsysbinary.readouterr().out
+    _seed(ns, session_id="sx", text="edited /home/u/proj/secret.py here")
+    banner = None
+    if case == "migration-warning":
+        _cctally_core.MIGRATION_ERROR_LOG_PATH.parent.mkdir(
+            parents=True, exist_ok=True)
+        _cctally_core.MIGRATION_ERROR_LOG_PATH.write_text(
+            "[2026-12-05T00:00:00Z] stats.db:999_unresolved\n"
+            "  RuntimeError: seeded\n\n")
+        banner = ns["_render_migration_error_banner"]()
+        assert banner
+    argv = ["transcript", "export", "sx"] + (["--raw"] if case == "raw" else [])
+
+    assert ns["main"](argv) == 0
+    cap1 = capsysbinary.readouterr()
+    out1, err1 = cap1.out, cap1.err
+    assert out1
+
     outfile = tmp_path / "t.md"
-    rc = ns["cmd_transcript"](_ns_export("sx", scope="all", raw=True,
-                                         output=str(outfile)))
-    assert rc == 0
-    assert capsysbinary.readouterr().out == b""     # nothing on stdout
-    assert outfile.read_bytes() == stdout_bytes
+    assert ns["main"](argv + ["-o", str(outfile)]) == 0
+    cap2 = capsysbinary.readouterr()
+    out2, err2 = cap2.out, cap2.err
+    assert out2 == b""                              # nothing on stdout
+    assert outfile.read_bytes() == out1
+
+    if case == "raw":
+        assert b"/home/u/proj" in out1              # raw retains the token
+    else:
+        assert b"/home/u/proj" not in out1          # anonymized by default
+    if case == "migration-warning":
+        assert banner.encode() not in out1
+        assert banner.encode() in err1
+        assert banner.encode() in err2
 
 
 def test_export_unknown_session_exit_1(tmp_path, monkeypatch, capsys):
@@ -570,7 +606,12 @@ def test_export_speed_on_v1_claude_exits_2(tmp_path, monkeypatch, capsys):
 def test_export_v1_codex_default_runs_and_emits_markdown(tmp_path, monkeypatch,
                                                          capsysbinary):
     """Qualified default (anonymized) export runs and emits byte-exact Markdown
-    (the anonymize/raw byte-parity vs HTTP is proven in the parity test below)."""
+    (the anonymize/raw byte-parity vs HTTP is proven in the parity test below).
+
+    Through ``main``, ``-o PATH`` on the qualified ``v1.`` path writes the
+    stdout-mode bytes with stdout empty. Detects (#1178): the qualified path
+    losing or refusing the file destination.
+    """
     ns = load_script()
     # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
     # "Conversation retention is off in test environments (#965)".
@@ -581,6 +622,14 @@ def test_export_v1_codex_default_runs_and_emits_markdown(tmp_path, monkeypatch,
     out = capsysbinary.readouterr().out
     assert out.startswith(b"#")
     assert out.endswith(b"\n") and not out.endswith(b"\n\n")
+
+    assert ns["main"](["transcript", "export", key]) == 0
+    out1 = capsysbinary.readouterr().out
+    assert out1.startswith(b"#")
+    outfile = tmp_path / "v1.md"
+    assert ns["main"](["transcript", "export", key, "-o", str(outfile)]) == 0
+    assert capsysbinary.readouterr().out == b""
+    assert outfile.read_bytes() == out1
 
 
 def test_export_v1_codex_speed_fast_ok(tmp_path, monkeypatch, capsysbinary):

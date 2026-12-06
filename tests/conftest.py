@@ -46,6 +46,12 @@ for _name, _value in (
     # configures a window. docs/fixtures-gotchas.md, "Conversation retention
     # is off in test environments (#965)".
     ("CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF", "1"),
+    # #789 CR11: with the mechanism available every one-shot (a CLI report,
+    # the hook child) catches up and seeds discovery state in its data dir.
+    # The suite's fixture stores, goldens and subprocess commands stay on
+    # today's path; a test of discovery installs the fake backend
+    # (tests/_fake_fsevents.py) and removes this with monkeypatch.delenv.
+    ("CCTALLY_DISCOVERY_MECHANISM", "unavailable"),
 ):
     os.environ[_name] = _value
 # CI / FORCE_COLOR / NO_COLOR are the color inputs of _supports_color_stdout()
@@ -446,6 +452,22 @@ def pytest_collection_modifyitems(session, config, items):
         pass
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    """Reset the snapshot-cache accelerators before any fixture of the item.
+
+    #1124 F6: pytest instantiates broader-scoped fixtures before any
+    function-scoped autouse fixture of the item, so the module-scoped
+    ``frames`` and ``route_bodies`` builds of
+    tests/test_dashboard_field_matrix.py used to inherit an earlier test's
+    accelerators and money-arithmetic watermark. Running here, before
+    ``SetupState.setup``, means no fixture inherits them; the autouse
+    ``_reset_snapshot_dispatch_state`` still runs the same reset before the
+    test body.
+    """
+    reset_snapshot_cache_test_state()
+
+
 def _aggregate_agentmem_skips() -> int:
     """The run's count, which is the MAXIMUM across workers rather than the sum.
 
@@ -667,6 +689,35 @@ def _w9_process_state():
 
 
 @pytest.fixture(autouse=True)
+def _bulk_pass_process_state():
+    """#1157: forget the high-memory admission point and the bulk
+    coordinator, both process-wide. An in-process dashboard enables the
+    admission point and installs a coordinator; a pytest worker is one
+    process for many tests, so without this reset a later test's launchers
+    would queue behind a slot an earlier test still holds."""
+    _reset_bulk_pass_process_state()
+    yield
+    _reset_bulk_pass_process_state()
+
+
+def _reset_bulk_pass_process_state() -> None:
+    bulk = sys.modules.get("_lib_bulk_pass")
+    if bulk is not None:
+        coordinator = bulk.coordinator()
+        if coordinator is not None:
+            coordinator.shutdown_fence(10)
+        bulk.install_coordinator(None)
+        bulk._CAPTURE = None
+    admission = sys.modules.get("_lib_child_admission")
+    if admission is not None:
+        admission._ADMISSION.close()
+        admission._ADMISSION = admission.ChildAdmission(enabled=False)
+    pacer = sys.modules.get("_lib_cpu_pacer")
+    if pacer is not None:
+        pacer.set_cancel_check(None)
+
+
+@pytest.fixture(autouse=True)
 def _stats_write_sanction(request):
     """#386: a pytest process is itself a sanctioned stats.db writer.
 
@@ -774,60 +825,84 @@ def _no_ignored_signal_outlives_its_test():
                     % ", ".join(signal.Signals(sig).name for sig in leaked), pytrace=False)
 
 
-@pytest.fixture(autouse=True)
-def _reset_snapshot_dispatch_state():
-    """Clear ALL #268 rebuild-cache module state before each test.
+def reset_snapshot_cache_test_state() -> None:
+    """Clear the #268 rebuild-cache state that can carry one test's data into another.
 
     ``_lib_snapshot_cache`` holds several pieces of process-global rebuild state:
     the idle-path ``(signature, snapshot)`` memo, the Group A ``BucketCache`` +
-    per-builder watermarks, the ``SessionCache`` + its watermark, and the doctor
-    payload memo. NONE of those signatures encode the DB path, so two tests with
-    structurally identical (e.g. empty) DBs produce the SAME keys — without this
-    reset a prior test's leftover snapshot or cached past-bucket could be served
-    into a later test's first ``_tui_build_snapshot`` call, returning stale rows
-    from a different tmp DB. Resetting every cache before each test isolates them;
-    a no-op for the vast majority of tests that never build a snapshot. Each reset
-    is guarded so a run that hasn't loaded the module (or an older module missing a
-    helper) is unaffected. (The monotonic generation counter is intentionally NOT
-    reset — it bears no cached data, and the dispatch-state reset already prevents
-    a stale idle-serve.)
+    per-builder watermarks, the ``SessionCache`` + its watermark, the doctor
+    payload memo, the weekref-cost, projects-envelope and cache-report caches,
+    and the money arithmetic they were filled under. NONE of those signatures
+    encode the DB path, so two tests with structurally identical (e.g. empty)
+    DBs produce the SAME keys — without this reset a prior test's leftover
+    snapshot or cached past-bucket could be served into a later test's first
+    ``_tui_build_snapshot`` call, returning stale rows from a different tmp DB.
+    Resetting every cache before each test isolates them; a no-op for the vast
+    majority of tests that never build a snapshot. (The monotonic generation
+    counter is intentionally NOT reset — it bears no cached data, and the
+    dispatch-state reset already prevents a stale idle-serve.)
+
+    A run that cannot import the module skips the reset. Once it is imported
+    every helper below is required (#1124): a missing helper or one that
+    raises fails the test's setup before the watermark is touched, so the
+    money-arithmetic guard keeps protecting whatever the failed clear left.
+    Called by the ``pytest_runtest_setup`` hook before any fixture of an item
+    and again by the ``_reset_snapshot_dispatch_state`` autouse fixture.
     """
     try:
         import _lib_snapshot_cache as _sc  # bin/ is on sys.path (see top)
     except Exception:
-        _sc = None
-    if _sc is not None:
-        for _name in (
-            "reset_dispatch_state",
-            "reset_group_a_state",
-            "reset_session_cache_state",
-            "reset_codex_accounting_cache_state",
-            "reset_doctor_memo",
-            # #271 M4: the projects-envelope current-week accumulator slot —
-            # driven directly by the accumulator unit tests, so isolate it.
-            "reset_projects_env_current_state",
-            # #1059: the project-identity registry, sweep deadline and
-            # regroup markers. Without this a deadline armed by an earlier
-            # test can fall due inside a later one and flip spellings whose
-            # scratch directories are gone, so an unrelated build leaves idle.
-            "reset_project_identity_state",
-            # #279 S5 F6.3: the owner-thread tripwire. Any test that runs the
-            # real locked rebuild body arms it, and an arming that happened on
-            # a server request thread that has since exited makes every LATER
-            # test raise "mutation from non-owner thread" the moment it touches
-            # the snapshot cache. Resetting it here makes that discipline
-            # structural rather than a per-test `finally` somebody has to
-            # remember. The tests that assert the tripwire stays armed
-            # (tests/test_snapshot_cache_owner_thread.py) arm it INSIDE the
-            # test, and this fixture runs between tests, so they are unaffected.
-            "reset_owner_thread",
-        ):
-            _fn = getattr(_sc, _name, None)
-            if _fn is not None:
-                try:
-                    _fn()
-                except Exception:
-                    pass
+        return
+    for _name in (
+        # #279 S5 F6.3, #1124 F5: the owner-thread tripwire, FIRST. Any test
+        # that runs the real locked rebuild body arms it, and an arming that
+        # happened on a server request thread that has since exited makes
+        # every owner-asserted reset below raise "mutation from non-owner
+        # thread". While it was last, those raises were swallowed and the
+        # next test started with the previous test's accelerators (#1059 met
+        # this and made reset_project_identity_state not owner-asserted). The
+        # tests that assert the tripwire stays armed
+        # (tests/test_snapshot_cache_owner_thread.py) arm it INSIDE the test,
+        # and this reset runs between tests, so they are unaffected.
+        "reset_owner_thread",
+        "reset_dispatch_state",
+        "reset_group_a_state",
+        "reset_session_cache_state",
+        # Before the identity reset: it can collapse pending Codex forced
+        # paths into codex_requalify_all, which the identity reset clears.
+        "reset_codex_accounting_cache_state",
+        "reset_doctor_memo",
+        # #1124: every root of _snapshot_accelerator_roots() is cleared, so
+        # an exact-money test's leftover entries never reach a later test.
+        "reset_weekref_cost_state",
+        # #271 M4: the projects-envelope week cache, totals and last-seen,
+        # plus the current-week accumulator slot (it calls
+        # reset_projects_env_current_state).
+        "reset_projects_env_state",
+        "reset_cache_report_state",
+        # #1059: the project-identity registry, sweep deadline and
+        # regroup markers. Without this a deadline armed by an earlier
+        # test can fall due inside a later one and flip spellings whose
+        # scratch directories are gone, so an unrelated build leaves idle.
+        "reset_project_identity_state",
+    ):
+        getattr(_sc, _name)()
+    # #1124: only after every clear returned, back to "no accelerator filled
+    # yet". Left at an exact-money test's True, a later non-exact test's
+    # first guard call clears that test's own seeds (broad run #1123); False
+    # would do the same to the next exact-money test.
+    _sc._ACCELERATOR_MONEY["exact"] = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_snapshot_dispatch_state():
+    """Clear process-global rebuild state before each test.
+
+    The ``_lib_snapshot_cache`` part is ``reset_snapshot_cache_test_state``.
+    The dashboard-source caches and the milestone-history memo are reset
+    here, after it, each guarded.
+    """
+    reset_snapshot_cache_test_state()
     try:
         import _cctally_dashboard_sources as _sources
         _sources.reset_codex_account_scope_cache()

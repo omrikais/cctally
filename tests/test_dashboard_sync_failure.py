@@ -16,6 +16,43 @@ def ns(monkeypatch, tmp_path):
     return loaded
 
 
+def test_projects_retry_pending_only_when_a_scheduled_retry_covers_projects(
+    ns, monkeypatch,
+):
+    """#1156 §5.7. The Projects panel trades its "restart the dashboard" copy
+    for the loading state on this flag. Emitting it with no periodic publisher
+    (`--no-sync`) or for a record that does not name the Projects leg would
+    promise a recovery that never comes; emitting it on a record-free frame
+    would change every existing envelope's bytes."""
+    import sys
+
+    import _cctally_tui
+
+    envelope_mod = sys.modules[ns["snapshot_to_envelope"].__module__]
+    monkeypatch.setattr(envelope_mod, "_PANEL_RETRY_SCHEDULED", False,
+                        raising=False)
+    now = dt.datetime(2026, 12, 5, 8, 0, tzinfo=dt.timezone.utc)
+    base = dataclasses.replace(ns["_empty_dashboard_snapshot"](),
+                               generated_at=now)
+
+    def with_legs(*legs):
+        return dataclasses.replace(base, panel_retry=_cctally_tui._TuiPanelRetry(
+            legs=legs, not_before=float("inf")))
+
+    def emitted(snap, **kwargs):
+        return ns["snapshot_to_envelope"](snap, now_utc=now, **kwargs)
+
+    projects = with_legs("sessions", "projects-envelope")
+    assert "projects_retry_pending" not in emitted(projects)
+
+    envelope_mod.set_panel_retry_scheduled(True)
+    assert emitted(projects)["projects_retry_pending"] is True
+    # The browser's SSE frames come from the publication template.
+    assert emitted(projects, delivery_slots=True)["projects_retry_pending"] is True
+    assert "projects_retry_pending" not in emitted(with_legs("sessions"))
+    assert "projects_retry_pending" not in emitted(base)
+
+
 @pytest.mark.parametrize(
     ("raw_error", "kind", "label", "action"),
     [

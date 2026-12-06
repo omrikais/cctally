@@ -345,7 +345,10 @@ def test_opener_that_applies_a_conversations_migration_retracts(
     else:
         conn = ns["open_conversations_db"](attach_cache=False)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        # The registry head, not a pinned number: every later migration
+        # still applies through the same opener.
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == max(
+            m.seq for m in ns["_CONVERSATIONS_MIGRATIONS"])
         assert _build_rows(conn) == {}
         assert _invalidated(conn).startswith(KEY_B + " ")
     finally:

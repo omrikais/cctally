@@ -62,6 +62,7 @@ from _cctally_cache import (
     _codex_provider_roots,
 )
 import _cctally_core
+import _lib_cpu_pacer
 from _lib_dashboard_json import (
     encode_dashboard_json,
     encode_dashboard_json_bytes_capped,
@@ -139,6 +140,14 @@ _OUTLINE_TRANSFERS_FALLBACKS = 0
 _OUTLINE_TRANSFERS_WAITERS = 0
 _OUTLINE_TRANSFERS_PRODUCERS = 0
 _OUTLINE_TRANSFERS_LOCK = threading.Lock()
+# #862 I8q: the retained-size walk of every transfer cost 2.15 ms of each
+# `/api/debug/backend` GET at full size (15.7 GETs/s) although the cache had
+# not changed. Every writer of `_OUTLINE_TRANSFERS` or of a record in it
+# bumps this counter under the lock (`_outline_transfers_changed_locked`),
+# and the estimate is reused while the counter (and the byte cap it was
+# walked against) it was measured at is current.
+_OUTLINE_TRANSFERS_CHANGES = 0
+_OUTLINE_TRANSFERS_ESTIMATE: "tuple[tuple[int, int], int] | None" = None
 
 
 @dataclasses.dataclass
@@ -156,9 +165,48 @@ class _OutlineTransferRecord:
     ready: threading.Event = dataclasses.field(default_factory=threading.Event)
 
 
+def _outline_transfers_changed_locked() -> None:
+    """Record a write to the transfer cache: invalidates the reused estimate.
+
+    Called, under ``_OUTLINE_TRANSFERS_LOCK``, after every change to the
+    OrderedDict (insert, drop, reorder) and to any record it holds (state,
+    waiters, deadline, payload, failure, the two events)."""
+    global _OUTLINE_TRANSFERS_CHANGES
+    _OUTLINE_TRANSFERS_CHANGES += 1
+
+
 def _outline_transfer_estimated_bytes_locked() -> int:
-    return retained_size_bytes(
+    """The retained size of every transfer, walked only after a write.
+
+    The walk is a function of the objects the cache reaches and every one of
+    them is written only under the lock by a writer that bumps the change
+    counter, so an estimate measured at the current counter equals a walk
+    now. The admission and eviction loops bump before they re-ask, so they
+    always see a walk of the state they are deciding on.
+
+    One referent changes outside the lock: a reader blocked in
+    ``record.ready.wait()`` sits in that event's waiter deque, whose shell
+    ``sys.getsizeof`` charges by 64-slot block. A walk taken while readers
+    wait is racy against them either way (a cold walk an instant later can
+    differ by that block too), and the next write re-walks."""
+    global _OUTLINE_TRANSFERS_ESTIMATE
+    key = (_OUTLINE_TRANSFERS_CHANGES, _OUTLINE_TRANSFER_TOTAL_CAP)
+    memo = _OUTLINE_TRANSFERS_ESTIMATE
+    if memo is not None and memo[0] == key:
+        return memo[1]
+    estimate = retained_size_bytes(
         _OUTLINE_TRANSFERS, stop_after=_OUTLINE_TRANSFER_TOTAL_CAP)
+    _OUTLINE_TRANSFERS_ESTIMATE = (key, estimate)
+    return estimate
+
+
+def _clear_outline_transfers() -> None:
+    """Drop every transfer and its byte count. For tests and measurement."""
+    global _OUTLINE_TRANSFERS_BYTES
+    with _OUTLINE_TRANSFERS_LOCK:
+        _OUTLINE_TRANSFERS.clear()
+        _OUTLINE_TRANSFERS_BYTES = 0
+        _outline_transfers_changed_locked()
 
 
 def outline_transfer_cache_stats():
@@ -176,6 +224,116 @@ def outline_transfer_cache_stats():
         }
 
 
+# #862 I8g — browse-rail reuse. The browser re-requests page 1 of each rail on
+# every change signal, and at full size the Claude rail's store reads cover
+# every retained session. A browse result read from stores that have not
+# changed since is reused: the Codex envelope whole (a pure function of the
+# conversations and cache stores), and for Claude only its store-derived base
+# (`claude_browse_base`), because its project attribution resolves git roots
+# on the filesystem, which no store identity certifies. Admission still runs
+# on every request (the session is opened either way), so a store refused for
+# maintenance or contention answers exactly as before.
+_BROWSE_REUSE_MAX_BYTES = 16 * 1024 * 1024
+_BROWSE_REUSE_ITEM_CAP = 8 * 1024 * 1024
+_BROWSE_REUSE_MAX_ENTRIES = 8
+#: A store file modified this recently is not certified: a filesystem with a
+#: coarse timestamp clock could give a later same-size WAL rewrite the same
+#: mtime (the "racy clean" case), so nothing read now is kept or reused.
+_BROWSE_REUSE_SETTLE_NS = 2_000_000_000
+_BROWSE_REUSE = collections.OrderedDict()
+_BROWSE_REUSE_BYTES = 0
+_BROWSE_REUSE_EVICTIONS = 0
+_BROWSE_REUSE_FALLBACKS = 0
+_BROWSE_REUSE_LOCK = threading.Lock()
+
+
+def _browse_store_identity():
+    """What a browse result read now is a function of, or None.
+
+    The stat identity (device, inode, size, mtime and ctime in nanoseconds)
+    of the conversations and cache stores' main files, WALs and rollback
+    journals: a commit writes a WAL (or a main file and its journal), a
+    checkpoint writes the main file, and a replacement or rebuild changes an
+    inode. It is taken BEFORE the session opens, so a commit racing the read
+    can only leave a newer result under an older identity, which no later
+    request presents. None (measure directly) on any stat error, or when a
+    leg changed within `_BROWSE_REUSE_SETTLE_NS` of now."""
+    try:
+        access = _store_access()
+        settled_before = time.time_ns() - _BROWSE_REUSE_SETTLE_NS
+        legs = []
+        for store in ("conversations", "cache"):
+            path = pathlib.Path(access._store_db_path(store))
+            for leg in (path, pathlib.Path(f"{path}-wal"),
+                        pathlib.Path(f"{path}-journal")):
+                try:
+                    st = os.stat(leg)
+                except FileNotFoundError:
+                    legs.append(None)
+                    continue
+                if max(st.st_mtime_ns, st.st_ctime_ns) >= settled_before:
+                    return None
+                legs.append((st.st_dev, st.st_ino, st.st_size,
+                             st.st_mtime_ns, st.st_ctime_ns))
+        return tuple(legs)
+    except Exception:  # noqa: BLE001 -- reuse is an optimization only
+        return None
+
+
+def _browse_reuse_get(key):
+    if key is None:
+        return None
+    with _BROWSE_REUSE_LOCK:
+        entry = _BROWSE_REUSE.get(key)
+        if entry is None:
+            return None
+        _BROWSE_REUSE.move_to_end(key)
+        return entry[0]
+
+
+def _browse_reuse_put(key, value) -> None:
+    """Admit ``value`` charged by its retained size; an oversized one is
+    counted and not kept. Entries of an older store identity are dropped."""
+    global _BROWSE_REUSE_BYTES, _BROWSE_REUSE_EVICTIONS, _BROWSE_REUSE_FALLBACKS
+    if key is None:
+        return
+    size = retained_size_bytes(value, stop_after=_BROWSE_REUSE_ITEM_CAP)
+    with _BROWSE_REUSE_LOCK:
+        if size > _BROWSE_REUSE_ITEM_CAP:
+            _BROWSE_REUSE_FALLBACKS += 1
+            return
+        for stale in [k for k in _BROWSE_REUSE if k[0] != key[0] or k == key]:
+            _BROWSE_REUSE_BYTES -= _BROWSE_REUSE.pop(stale)[1]
+            if stale != key:
+                _BROWSE_REUSE_EVICTIONS += 1
+        while _BROWSE_REUSE and (
+                len(_BROWSE_REUSE) >= _BROWSE_REUSE_MAX_ENTRIES
+                or _BROWSE_REUSE_BYTES + size > _BROWSE_REUSE_MAX_BYTES):
+            _BROWSE_REUSE_BYTES -= _BROWSE_REUSE.popitem(last=False)[1][1]
+            _BROWSE_REUSE_EVICTIONS += 1
+        _BROWSE_REUSE[key] = (value, size)
+        _BROWSE_REUSE_BYTES += size
+
+
+def _browse_reuse_clear() -> None:
+    global _BROWSE_REUSE_BYTES
+    with _BROWSE_REUSE_LOCK:
+        _BROWSE_REUSE.clear()
+        _BROWSE_REUSE_BYTES = 0
+
+
+def browse_reuse_cache_stats():
+    with _BROWSE_REUSE_LOCK:
+        return {
+            "estimatedBytes": int(_BROWSE_REUSE_BYTES),
+            "maxBytes": _BROWSE_REUSE_MAX_BYTES,
+            "entryCount": len(_BROWSE_REUSE),
+            "maxEntries": _BROWSE_REUSE_MAX_ENTRIES,
+            "evictionCount": int(_BROWSE_REUSE_EVICTIONS),
+            "fallbackCount": int(_BROWSE_REUSE_FALLBACKS),
+        }
+
+
 def _drop_outline_transfer_locked(token):
     """Remove one transfer and keep the materialized-byte count exact."""
     global _OUTLINE_TRANSFERS_BYTES
@@ -185,6 +343,7 @@ def _drop_outline_transfer_locked(token):
             _OUTLINE_TRANSFERS_BYTES -= len(record.payload)
         record.cancelled.set()
         record.ready.set()
+        _outline_transfers_changed_locked()
     return record
 
 
@@ -206,6 +365,7 @@ def _store_outline_transfer(builder):
         # production collision, cancels the prior generation before replacement.
         _drop_outline_transfer_locked(token)
         _OUTLINE_TRANSFERS[token] = _OutlineTransferRecord(now, builder)
+        _outline_transfers_changed_locked()
         while _OUTLINE_TRANSFERS and (
             len(_OUTLINE_TRANSFERS) > _OUTLINE_TRANSFER_COUNT_CAP
             or _outline_transfer_estimated_bytes_locked()
@@ -226,6 +386,7 @@ def _claim_outline_transfer(token, *, admit=False):
         if record is None:
             return None
         _OUTLINE_TRANSFERS.move_to_end(token)
+        _outline_transfers_changed_locked()
         if record.payload is not None:
             return "ready", record, None
         if admit:
@@ -237,6 +398,7 @@ def _claim_outline_transfer(token, *, admit=False):
                 return "busy", record, None
             record.waiters += 1
             _OUTLINE_TRANSFERS_WAITERS += 1
+            _outline_transfers_changed_locked()
         if record.state == "pending":
             record.state = "building"
             if admit:
@@ -245,6 +407,7 @@ def _claim_outline_transfer(token, *, admit=False):
                     record.created + _OUTLINE_TRANSFER_TTL,
                 )
                 _OUTLINE_TRANSFERS_PRODUCERS += 1
+            _outline_transfers_changed_locked()
             return "build", record, record.builder
         return "wait", record, None
 
@@ -255,6 +418,7 @@ def _release_outline_transfer_waiter(token, record):
     with _OUTLINE_TRANSFERS_LOCK:
         record.waiters -= 1
         _OUTLINE_TRANSFERS_WAITERS -= 1
+        _outline_transfers_changed_locked()
         if (record.waiters == 0 and record.state == "building"
                 and _OUTLINE_TRANSFERS.get(token) is record):
             _drop_outline_transfer_locked(token)
@@ -323,6 +487,7 @@ def _materialize_outline_transfer(token, payload, *, claim=None):
         record.builder = None
         record.state = "ready"
         _OUTLINE_TRANSFERS_BYTES += len(payload)
+        _outline_transfers_changed_locked()
         while (_OUTLINE_TRANSFERS
                and _outline_transfer_estimated_bytes_locked()
                > _OUTLINE_TRANSFER_TOTAL_CAP):
@@ -341,6 +506,7 @@ def _materialize_outline_transfer(token, payload, *, claim=None):
             _drop_outline_transfer_locked(victim)
             _OUTLINE_TRANSFERS_EVICTIONS += 1
         record.ready.set()
+        _outline_transfers_changed_locked()
     return "ready"
 
 
@@ -379,6 +545,7 @@ def _read_outline_transfer(token, offset):
             return None
         payload, digest = record.payload, record.digest
         _OUTLINE_TRANSFERS.move_to_end(token)
+        _outline_transfers_changed_locked()
     if payload is None:
         return None
     if offset < 0 or offset > len(payload):
@@ -999,12 +1166,13 @@ def _respond_qualified_json(handler, env):
         handler._respond_json(404, env)
 
 
-def _serve_qualified_entity(handler, dispatch_call, log_label):
+def _serve_qualified_entity(handler, dispatch_call, log_label, admit=None):
     """Run a neutral entity dispatch through the shared 500-envelope scaffold and
     map its status to the §2.3 JSON transport. For the JSON entity legs (detail,
     outline, prompts, find, payload); export/anon-map/media serve non-JSON or a
     bespoke existence probe, so they do not route through here."""
-    ok, env = handler._run_conversation_query(dispatch_call, log_label)
+    ok, env = handler._run_conversation_query(dispatch_call, log_label,
+                                              admit=admit)
     if not ok:
         return
     _respond_qualified_json(handler, env)
@@ -1028,13 +1196,43 @@ def _handle_qualified_browse(handler, qs_raw, source):
     selected = (parsed.get("selected", [None])[0] or None)
     speed = _resolve_effective_speed()
     disp = _conversation_dispatch()
+    # #862 I8g: the identity is taken before the session opens (see
+    # `_browse_store_identity`). The account is the one the session scopes,
+    # read the way `_run_conversation_query_impl` reads it; an invalid one is
+    # answered there before the kernel runs.
+    identity = _browse_store_identity()
+    account = (parsed.get("account") or [None])[0]
+    pricing = id(sys.modules["cctally"]._load_sibling(
+        "_lib_pricing").current_pricing_snapshot())
+
+    def _browse(conn):
+        if source == "claude":
+            base_key = (None if identity is None
+                        else (identity, account, "claude-base"))
+            base = _browse_reuse_get(base_key)
+            if base is None:
+                base = disp.claude_browse_base(conn)
+                _browse_reuse_put(base_key, base)
+            return disp.neutral_browse(
+                conn, source=source, effective_speed=speed,
+                project_key=project_key, model=model, limit=limit,
+                cursor=cursor, selected=selected, base=base)
+        key = (None if identity is None else (
+            identity, account, source, speed, pricing, project_key, model,
+            limit, cursor, selected))
+        body = _browse_reuse_get(key)
+        if body is None:
+            body = disp.neutral_browse(
+                conn, source=source, effective_speed=speed,
+                project_key=project_key, model=model, limit=limit,
+                cursor=cursor, selected=selected)
+            _browse_reuse_put(key, body)
+        return body
+
     ok, body = handler._run_conversation_query(
-        lambda conn: disp.neutral_browse(
-            conn, source=source, effective_speed=speed,
-            project_key=project_key, model=model, limit=limit, cursor=cursor,
-            selected=selected),
-        "/api/conversations",
-        cache_free=_browse_reads_no_cache if source == "claude" else None)
+        _browse, "/api/conversations",
+        cache_free=_browse_reads_no_cache if source == "claude" else None,
+        admit=("list", source))
     if not ok:
         return
     handler._respond_json(200, body)
@@ -1314,7 +1512,7 @@ _ACCOUNT_FROM_PATH = object()
 
 def _run_conversation_query_impl(
     handler, kernel_call, log_label, *, cancelled=None,
-    account=_ACCOUNT_FROM_PATH, cache_free=None,
+    account=_ACCOUNT_FROM_PATH, cache_free=None, admit=None,
 ):
     """Run ``kernel_call(conn)`` inside one conversations query session.
 
@@ -1331,6 +1529,13 @@ def _run_conversation_query_impl(
     logged as ``<log_label> failed: %r`` and returned as a ``{type}: {msg}``
     500. ``cache_free`` is `_open_cache_free_session`'s predicate for a route
     `main` answered from conversations.db alone (round 7).
+
+    ``admit`` is ``(operation, mode)`` for a route the CPU arbiter admits
+    (#862 Task B, Codex Q2: browse, detail, direct outline and the
+    progressive outline's producer): the admission comes after the account
+    is validated and before the session opens, so it never waits inside a
+    store session, and the session itself is a store scope. The response is
+    unchanged; only when the work runs is.
     """
     if account is _ACCOUNT_FROM_PATH:
         import urllib.parse as _u
@@ -1342,6 +1547,18 @@ def _run_conversation_query_impl(
             handler._respond_json(400, {"error": "invalid account"})
             return False, None
         account = account_vals[0] if account_vals else None
+    with (_lib_cpu_pacer.admit(*admit) if admit is not None
+          else contextlib.nullcontext()):
+        with _lib_cpu_pacer.store_scope():
+            return _run_admitted_conversation_query(
+                handler, kernel_call, log_label, cancelled=cancelled,
+                account=account, cache_free=cache_free)
+
+
+def _run_admitted_conversation_query(
+    handler, kernel_call, log_label, *, cancelled, account, cache_free,
+):
+    """`_run_conversation_query_impl`'s session and kernel, once admitted."""
     try:
         try:
             session, stack = _open_conversation_session(account)
@@ -1500,7 +1717,8 @@ def _handle_get_conversations_impl(handler) -> None:
         lambda conn: handler._conversation_query().list_conversations(
             conn, sort=sort, limit=limit, offset=offset, selected=selected,
             **filters),
-        "/api/conversations", cache_free=_browse_reads_no_cache)
+        "/api/conversations", cache_free=_browse_reads_no_cache,
+        admit=("list", "bare"))
     if not ok:
         return
     handler._respond_json(200, body)
@@ -1577,13 +1795,13 @@ def _handle_get_conversation_detail_impl(handler, path: str) -> None:
             lambda conn: disp.neutral_detail(
                 conn, session_id, effective_speed=speed,
                 after=after, before=before, tail=tail, limit=limit),
-            "/api/conversation")
+            "/api/conversation", admit=("detail", "qualified"))
         return
     ok, body = handler._run_conversation_query(
         lambda conn: handler._conversation_query().get_conversation(
             conn, session_id, after=after, before=before, tail=tail,
             limit=limit),
-        "/api/conversation")
+        "/api/conversation", admit=("detail", "bare"))
     if not ok:
         return
     if body is None:
@@ -1604,7 +1822,7 @@ def _send_sse_headers(handler) -> None:
 
 def _run_conversation_events_stream(
     handler, reader, *, passive, tail_data, resolve, ingest, cached_sigs,
-    discovery_step=None, stat_fn=None, committed_sig=None,
+    discovery_step=None, stat_fn=None, committed_sig=None, admission=None,
 ) -> None:
     """Shared per-conversation live-tail SSE loop (spec §5.2), driving both the
     bare (``sessionId``) and qualified (``conversationKey``) streams from ONE
@@ -1633,6 +1851,18 @@ def _run_conversation_events_stream(
     compare one container-aware signature shape; ``None`` keeps the kernel's
     literal-path size probe and the committed-cursor lookup through
     ``cached_sigs`` (Claude, unchanged).
+
+    #862 Task B (Codex Q2): ``admission`` (the provider) admits each
+    changed-file operation through the CPU arbiter, once across its targeted
+    accounting and transcript phases: the connect-time growth and each
+    cycle's growth (`_live_tail_admission`; newly discovered children are
+    admitted inside the discovery step). The read unit is closed before the
+    wait and the growth is probed again after it, so what the wait let grow
+    is ingested in the same operation; the ingest, its ordering, the
+    committed-cursor advance and the retry on a refusal are the watch
+    kernel's, unchanged. Polls, the debounce, keep-alives and every socket
+    write stay outside the admission. ``None`` (the passive stream) admits
+    nothing.
     """
     import time as _time
     watch = sys.modules["cctally"]._load_sibling("_lib_conversation_watch")
@@ -1667,7 +1897,12 @@ def _run_conversation_events_stream(
         if files:
             pending = watch.changed_paths(files, cached_sigs(files), probe)
             if pending:
-                ingest(pending)
+                release()   # no read unit spans the admission's wait
+                with _live_tail_admission(admission, "connect"):
+                    pending = watch.changed_paths(
+                        files, cached_sigs(files), probe)
+                    if pending:
+                        ingest(pending)
     except sqlite3.DatabaseError:
         pass
     seen = cached_sigs(files)
@@ -1676,12 +1911,13 @@ def _run_conversation_events_stream(
     # #630 S2: `ready` above means "this connection is live-tailing"; it fires
     # BEFORE resolve() and ingest(), so it does not mean a baseline exists,
     # which is why six tests used to sleep a second here. This frame means the
-    # baseline IS established, so any subsequent growth will be caught. The
-    # client listens only for `ready`, `tail` and `error`
-    # (dashboard/web/src/hooks/useConversationLiveTail.ts), and EventSource
-    # dispatches only event types something listens for, so this is inert for
-    # the browser by construction. It exists for tests; do not delete it as
-    # unread. Contract: docs/dashboard-gotchas.md.
+    # baseline IS established, so any subsequent growth will be caught. #1154:
+    # the browser now listens for it as every connection's catch-up boundary
+    # (dashboard/web/src/hooks/useConversationLiveTail.ts bumps its growth
+    # nonce on it): a message the connect ingest above committed emits no
+    # `tail`, so the client's read after this frame is what delivers it, on a
+    # first connect and on every native reconnect. Neither this frame nor
+    # `ready` may move or be deleted. Contract: docs/dashboard-gotchas.md.
     handler.wfile.write(b"event: baselined\ndata: {}\n\n")
     handler.wfile.flush()
 
@@ -1689,6 +1925,10 @@ def _run_conversation_events_stream(
     cycles = 0
     while True:
         release()   # no read unit spans the sleep (spec 5.9, AD21)
+        # #862 I8d: the long-lived stream's CPU, per cycle (debug counter).
+        checkpoint = getattr(handler, "_request_cpu_checkpoint", None)
+        if callable(checkpoint):
+            checkpoint()
         if _request_peer_gone(handler, timeout=_LIVE_TAIL_POLL_INTERVAL):
             return
         cycles += 1
@@ -1703,9 +1943,12 @@ def _run_conversation_events_stream(
                     observation = ingest(changed)
                     return observation
 
-                new_seen, emitted = watch.watch_step(
-                    files, seen, stat_fn=probe, ingest_fn=poll_ingest,
-                    committed_sig_fn=committed)
+                release()   # no read unit spans the admission's wait
+                # The watch step probes the growth again once admitted.
+                with _live_tail_admission(admission, "cycle"):
+                    new_seen, emitted = watch.watch_step(
+                        files, seen, stat_fn=probe, ingest_fn=poll_ingest,
+                        committed_sig_fn=committed)
                 if isinstance(observation, _CodexWatchIngest):
                     # A held container was observed, not successfully
                     # ingested. Keep that distinction out of the generic watch
@@ -1757,6 +2000,15 @@ def _run_conversation_events_stream(
             # A read unit was refused (maintenance began, a writer holds the
             # store): skip this cycle. The session told the owner.
             continue
+
+
+def _live_tail_admission(provider, phase):
+    """One live-tail operation's CPU admission (#862 Task B, Codex Q2), or
+    nothing for a stream that ingests nothing. Sized by the thread CPU this
+    provider's operations of the same phase last used."""
+    if provider is None:
+        return contextlib.nullcontext()
+    return _lib_cpu_pacer.admit("live-tail", f"{provider}:{phase}")
 
 
 class _LiveTailReader:
@@ -1956,7 +2208,8 @@ def _bare_conversation_events(
             handler, reader, passive=passive,
             tail_data={"sessionId": session_id},
             resolve=_resolve, ingest=_live_tail_phase(reader, _ingest),
-            cached_sigs=lambda paths: _cached_file_sigs(reader, paths))
+            cached_sigs=lambda paths: _cached_file_sigs(reader, paths),
+            admission="claude")
     except (BrokenPipeError, ConnectionResetError,
             ConnectionAbortedError, socket.timeout):
         # #279 S1 F3: a stalled send past the handler timeout raises
@@ -2006,14 +2259,17 @@ def _make_codex_discovery_step(handler, reader, conversation_key, cq_codex):
             # the independent core cursor first so transcript normalization can
             # link the child through the read-only attached cache, then commit
             # the transcript cursor. Neither lock is held across the other.
-            core_stats = _advance_live_tail_accounting(
-                handler, to_ingest, sync_codex_cache_request, "codex")
-            if not getattr(core_stats, "targeted_clean", False):
-                return files, False
-            transcript_stats = _live_tail_request(
-                "conversations", sync_codex_conversations_request, to_ingest)
-            if not transcript_stats.targeted_clean:
-                return files, False
+            # #862 Task B: both phases are one admitted operation.
+            with _live_tail_admission("codex", "discovery"):
+                core_stats = _advance_live_tail_accounting(
+                    handler, to_ingest, sync_codex_cache_request, "codex")
+                if not getattr(core_stats, "targeted_clean", False):
+                    return files, False
+                transcript_stats = _live_tail_request(
+                    "conversations", sync_codex_conversations_request,
+                    to_ingest)
+                if not transcript_stats.targeted_clean:
+                    return files, False
         except sqlite3.DatabaseError:
             return files, False
         # Reap the now-classified candidates (child → already widened; non-child
@@ -2174,7 +2430,7 @@ def _qualified_conversation_events(
             tail_data={"conversationKey": key},
             resolve=_resolve, ingest=_ingest, cached_sigs=cached,
             discovery_step=discovery, stat_fn=stat_fn,
-            committed_sig=committed_sig)
+            committed_sig=committed_sig, admission=source)
     except (BrokenPipeError, ConnectionResetError,
             ConnectionAbortedError, socket.timeout):
         pass
@@ -2358,7 +2614,8 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
             ok, body = handler._run_conversation_query(
                 lambda conn: disp.neutral_outline(
                     conn, session_id, effective_speed=speed),
-                "/api/conversation/outline")
+                "/api/conversation/outline",
+                admit=("outline", "qualified"))
             if not ok:
                 return
             _respond_qualified_json(handler, body)
@@ -2385,6 +2642,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
                 "/api/conversation/outline-transfer",
                 cancelled=cancelled,
                 account=account_key,
+                admit=("outline-producer", "qualified"),
             )
 
         handler._respond_json(200, {
@@ -2414,6 +2672,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
                 "/api/conversation/outline-transfer",
                 cancelled=cancelled,
                 account=account_values[0] if account_values else None,
+                admit=("outline-producer", "bare"),
             )
 
         handler._respond_json(200, {
@@ -2423,7 +2682,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
         return
     ok, body = handler._run_conversation_query(
         lambda conn: handler._conversation_query().get_conversation_outline(conn, session_id),
-        "/api/conversation/outline")
+        "/api/conversation/outline", admit=("outline", "bare"))
     if not ok:
         return
     if body is None:

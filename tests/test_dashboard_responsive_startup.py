@@ -16,9 +16,11 @@ bind, accept, hydrating frame, then a non-hydrating frame only after release —
 over a private ``small`` corpus, which is built rather than skipped.
 """
 import dataclasses
+import errno
 import datetime as dt
 import ipaddress
 import json
+import os
 import pathlib
 import shutil
 import socket
@@ -570,8 +572,21 @@ def test_bind_precedes_the_full_build_and_hydration_clears(
     entered = threading.Event()
     release = threading.Event()
     real_build = ns["_tui_build_snapshot"]
+    # #862 §1 F3.10 (Q12): the dashboard's first full build is its cache-only
+    # startup publication, made before the first refresh ingests anything.
+    ingested = []
+    real_sync = ns["sync_cache"]
+
+    def sync_spy(*args, **kwargs):
+        ingested.append(True)
+        return real_sync(*args, **kwargs)
+
+    monkeypatch.setitem(ns, "sync_cache", sync_spy)
+    first_build_after_ingest = []
 
     def barrier_build(*args, **kwargs):
+        if not entered.is_set():
+            first_build_after_ingest.append(bool(ingested))
         entered.set()
         if not release.wait(timeout=_remaining(deadline)):
             raise AssertionError("the barrier was never released")
@@ -659,6 +674,9 @@ def test_bind_precedes_the_full_build_and_hydration_clears(
         assert filled is not None, (
             "no authoritative frame (hydrating false AND non-empty sessions) "
             "arrived after the builder was released")
+        assert first_build_after_ingest == [False], (
+            "the first full build waited for the refresh's ingest "
+            "(#862 F3.10 Q12: the startup publication was not wired)")
     finally:
         release.set()
         stop.set()
@@ -1347,6 +1365,687 @@ def test_heap_freeze_runs_once_after_the_first_complete_publication(
         worker.join(timeout=PRESENCE_BACKSTOP_SECONDS)
 
 
+_FIX5_CHILD = """\
+import json, os, pathlib, sys, time
+out = pathlib.Path(os.environ["FIX5_CHILD_DIR"])
+command = sys.argv[1]
+record = {"pid": os.getpid(), "ppid": os.getppid()}
+tmp = out / f".{command}.{os.getpid()}"
+tmp.write_text(json.dumps(record))
+tmp.rename(out / f"{command}.{os.getpid()}.json")
+"""
+
+
+def _fix5_children(monkeypatch, tmp_path):
+    """Spawn real detached children that record their pid and parent."""
+    children = tmp_path / "children"
+    children.mkdir()
+    script = tmp_path / "child.py"
+    script.write_text(_FIX5_CHILD)
+    monkeypatch.setenv("FIX5_CHILD_DIR", str(children))
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    return children
+
+
+def _fix5_records(children, command):
+    return [json.loads(path.read_text())
+            for path in sorted(children.glob(f"{command}.*.json"))]
+
+
+def _fix5_wait_record(children, command):
+    deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+    while not _fix5_records(children, command):
+        assert time.monotonic() < deadline, f"{command} never started"
+        time.sleep(0.02)
+    return _fix5_records(children, command)[0]
+
+
+def _fix5_state(pid):
+    """``ps``'s state letters for ``pid``, ``""`` once it is gone."""
+    import subprocess
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                          capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def _fix5_wait_zombie(pid):
+    deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+    while not _fix5_state(pid).startswith("Z"):
+        assert _fix5_state(pid), "precondition: the child is not yet reaped"
+        assert time.monotonic() < deadline, "the child never exited"
+        time.sleep(0.02)
+
+
+def _fix5_reap_leftovers(pids):
+    for pid in pids:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+
+
+def _maintenance_world(monkeypatch, tmp_path):
+    """A dashboard process before its first build: the modules and a spawn
+    recorder (every spawn succeeds; nothing is forked)."""
+    ns = _load_with_empty_roots(monkeypatch, tmp_path)
+    import _cctally_cache as cache
+    import _cctally_quota as quota
+    import _cctally_update as update
+    spawned: list = []
+    monkeypatch.setattr(update, "_spawn_detached",
+                        lambda command: spawned.append(command) or True)
+    return types.SimpleNamespace(
+        ns=ns, cache=cache, quota=quota, dash=_dash_mod(), spawned=spawned,
+        app_dir=pathlib.Path(sys.modules["_cctally_core"].APP_DIR))
+
+
+#: Every Codex maintenance requester a dashboard can reach (#862 §1 F2.4(d)).
+_MAINTENANCE_REQUESTERS = {
+    "prune": lambda w: w.cache._request_codex_drain_worker(
+        w.cache.CODEX_PRUNE_DRAIN_COMMAND),
+    "replay": lambda w: w.cache._defer_codex_replay_drain(short=True),
+    "inventory": lambda w: w.cache.request_codex_inventory_bootstrap(),
+    "verify": lambda w: w.quota._defer_codex_quota_verification(),
+}
+
+
+def _app_files(app_dir):
+    return {str(p.relative_to(app_dir)) for p in app_dir.rglob("*")
+            if p.is_file()}
+
+
+@pytest.mark.parametrize("requester", sorted(_MAINTENANCE_REQUESTERS))
+def test_a_request_during_the_first_build_spawns_stamps_and_keeps_nothing(
+        monkeypatch, tmp_path, requester):
+    """#862 §1 F2.4(d), revision 5. Failure it detects: a Codex maintenance
+    requester that, while the dashboard's first full build attempt is still
+    running 600 s in, spawns a child (at full size the children took the
+    tree to 2.24 GB beside the first build's 1.25-1.32 GB peak), stamps its
+    attempt or throttle marker, or keeps the request anywhere (a queue, a
+    durable record): revision 4's kept requests and records raced their
+    release and acknowledgement three ways. A deferred requester drops the
+    request; its durable debt asks again after the release."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    clock = [1000.0]
+    release = w.dash._StartupMaintenanceRelease(monotonic=lambda: clock[0])
+    seen: list = []
+
+    def first_build(**_kwargs):
+        clock[0] += 600
+        before = _app_files(w.app_dir)
+        seen.append(_MAINTENANCE_REQUESTERS[requester](w))
+        assert w.spawned == [], (
+            f"a {requester} request spawned during the first build")
+        assert _app_files(w.app_dir) == before, (
+            f"a deferred {requester} request left durable state behind",
+            sorted(_app_files(w.app_dir) - before))
+        return {"warnings": []}
+
+    try:
+        w.dash._startup_maintenance_iteration(first_build, release)()
+    finally:
+        release.close()
+    assert seen and seen[0] in ("deferred", False), seen
+
+
+@pytest.mark.parametrize("ending", ["degraded", "raised"])
+def test_the_first_build_attempt_releases_at_its_exit(
+        monkeypatch, tmp_path, ending):
+    """#862 §1 F2.4(d), revision 5 (recheck P2 on revision 4). Failure it
+    detects: a first full build attempt that ends degraded (its frames stay
+    hydrating, as a stats deferral's terminal frame does) or raises keeping
+    the deferral on, so the drains it may be waiting for wait for a later
+    complete frame or a timer. The release is the attempt's own exit, on
+    the production iteration wiring; the first request after it spawns."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    drain = w.cache.CODEX_PRUNE_DRAIN_COMMAND
+    release = w.dash._StartupMaintenanceRelease()
+
+    def first_build(**_kwargs):
+        assert w.cache._request_codex_drain_worker(drain) == "deferred", (
+            "non-vacuity: the first build's request was deferred")
+        if ending == "raised":
+            raise RuntimeError("the first build failed")
+        return {"warnings": [{"code": "stats_deferred"}]}
+
+    run = w.dash._startup_maintenance_iteration(first_build, release)
+    try:
+        if ending == "raised":
+            with pytest.raises(RuntimeError):
+                run()
+        else:
+            run()
+        assert w.cache._request_codex_drain_worker(drain) == "spawned", (
+            f"a first build attempt that {ending} did not release at its "
+            "exit")
+        assert w.spawned == [drain]
+    finally:
+        release.close()
+
+
+def test_a_request_past_the_safety_cap_spawns_while_the_first_build_blocks(
+        monkeypatch, tmp_path):
+    """#862 §1 F2.4(d), revision 5 (recheck P2 on revision 4). Failure it
+    detects: the 3,600 s safety cap evaluated only when a build iteration
+    ends, so a first build that stays blocked never reaches it and starves
+    the drains it may be waiting for. The cap is evaluated when the request
+    is made."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    drain = w.cache.CODEX_PRUNE_DRAIN_COMMAND
+    clock = [1000.0]
+    release = w.dash._StartupMaintenanceRelease(monotonic=lambda: clock[0])
+    seen: list = []
+
+    def blocked_first_build(**_kwargs):
+        clock[0] += 3599
+        seen.append(w.cache._request_codex_drain_worker(drain))
+        clock[0] += 2
+        seen.append(w.cache._request_codex_drain_worker(drain))
+        assert w.spawned == [drain], (
+            "a request past the 3,600 s safety cap was deferred while the "
+            "first build was still blocked", seen)
+        return {"warnings": []}
+
+    try:
+        w.dash._startup_maintenance_iteration(blocked_first_build, release)()
+    finally:
+        release.close()
+    assert seen == ["deferred", "spawned"], seen
+
+
+def test_a_failed_bind_keeps_admission_closed_while_the_first_build_runs(
+        monkeypatch, tmp_path):
+    """#862 §1 F2.4(d), final recheck P2 on revision 4. Failure it
+    detects: `cmd_dashboard`'s exit cleanup ending the startup deferral
+    while its first full build attempt is still running. The sync thread
+    starts before the HTTP bind, so a bind that fails runs the cleanup with
+    the first build in flight, and a request made then spawns a maintenance
+    child beside the first build's peak. Admission stays closed until that
+    owner exits; its exit then opens it."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    dash = w.dash
+    drain = w.cache.CODEX_PRUNE_DRAIN_COMMAND
+    entered = threading.Event()
+    go = threading.Event()
+    owner_done = threading.Event()
+
+    def blocked_first_build(**_kwargs):
+        entered.set()
+        go.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
+        return {"warnings": []}
+
+    def one_iteration_loop(*, run_iteration, **_kwargs):
+        try:
+            run_iteration()
+        finally:
+            owner_done.set()
+
+    class _Inert:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def start(self):
+            pass
+
+    def refuse_bind(*_a, **_k):
+        raise OSError(errno.EADDRINUSE, "address already in use")
+
+    monkeypatch.setattr(dash, "_make_dashboard_run_iteration",
+                        lambda **_kw: blocked_first_build)
+    monkeypatch.setattr(dash, "_dashboard_sync_loop", one_iteration_loop)
+    monkeypatch.setattr(dash, "_QuietThreadingHTTPServer", refuse_bind)
+    monkeypatch.setattr(dash, "_make_conversation_sync_thread",
+                        lambda **_kw: None)
+    monkeypatch.setattr(dash, "_DashboardUpdateCheckThread", _Inert)
+    monkeypatch.setattr(dash, "_start_install_watch", lambda *_a: None)
+    monkeypatch.setattr(dash._lib_write_io, "hold_admission", lambda: None)
+    monkeypatch.setattr(dash._lib_cpu_pacer, "install", lambda *_a, **_k: None)
+    heaps: list = []
+    real_heap = dash._StartupHeapFreeze
+
+    class _RecordedHeap(real_heap):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            heaps.append(self)
+
+    monkeypatch.setattr(dash, "_StartupHeapFreeze", _RecordedHeap)
+    args = w.ns["build_parser"]().parse_args(
+        ["dashboard", "--port", "0", "--no-browser", "--host", "127.0.0.1",
+         "--sync-interval", "1"])
+    try:
+        with pytest.raises(OSError):
+            _as_cli_main(dash.cmd_dashboard, args)
+        assert entered.wait(timeout=PRESENCE_BACKSTOP_SECONDS), (
+            "precondition: the first build is running")
+        before = _app_files(w.app_dir)
+        outcome = w.cache._request_codex_drain_worker(drain)
+        assert w.spawned == [], (
+            "the bind failure's cleanup opened launch admission while the "
+            "first build was still running", outcome)
+        assert outcome == "deferred", outcome
+        assert _app_files(w.app_dir) == before, (
+            "a request during the first build stamped durable state",
+            sorted(_app_files(w.app_dir) - before))
+        go.set()
+        assert owner_done.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
+        deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+        while (w.cache._codex_maintenance_spawn_deferred()
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+        assert w.cache._request_codex_drain_worker(drain) == "spawned", (
+            "the first build owner's exit did not open admission")
+    finally:
+        go.set()
+        for heap in heaps:
+            heap.stop()
+        w.cache.release_codex_maintenance_spawns()
+
+
+#: The durable debt each requester is re-derived from: the cache-side ones
+#: by the next Codex walk, the conversation one by the conversation pass
+#: whose frontier holds its debt-only store (FIX14 item 2).
+_REDERIVED_DEBT = ("prune", "replay", "inventory", "conversation")
+
+
+def _seed_maintenance_debt(cache, conn, requester):
+    """Commit the durable state the next Codex walk reads as ``requester``'s
+    debt: a prune-debt row, a history heal record in its units phase, a
+    retained-identity inventory not yet bootstrapped."""
+    db = cache._cctally_db_sib
+    if requester == "conversation":
+        conv = cache.open_conversations_db()
+        try:
+            cache._record_codex_conversation_prune_debt(
+                conv, [("/fixture/gone/rollout-fix14.jsonl", "")])
+            conv.commit()
+        finally:
+            conv.close()
+        command = (cache.CODEX_PRUNE_DRAIN_COMMAND
+                   if cache.codex_identity_inventory_ready(conn)
+                   else cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND)
+    elif requester == "prune":
+        cache._record_codex_prune_debt(
+            conn, [("/fixture/gone/rollout-fix8.jsonl", "")])
+        command = cache.CODEX_PRUNE_DRAIN_COMMAND
+    elif requester == "replay":
+        cache._set_cache_meta(conn, cache.CODEX_HEAL_WALK_KEY, json.dumps({
+            "v": cache._CODEX_HEAL_RECORD_VERSION, "gen": "fix8",
+            "mode": "history", "phase": "units", "reclear": False}))
+        command = cache.CODEX_REPLAY_DRAIN_COMMAND
+    else:
+        family = db.CODEX_IDENTITY_INVENTORY_FAMILIES[0][0]
+        cache._set_cache_meta(conn, db.CODEX_IDENTITY_INVENTORY_KEY,
+                              f"bootstrap:{family}:0")
+        command = cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND
+    conn.commit()
+    return command
+
+
+@pytest.mark.parametrize("requester", _REDERIVED_DEBT)
+def test_a_dropped_request_is_rederived_from_its_debt_after_the_release(
+        monkeypatch, tmp_path, requester):
+    """#862 §1 F2.4(d), revision 5: the proof that dropping a deferred
+    request loses nothing. Failure it detects: a requester whose deferred
+    request is not re-derived from durable state, so the maintenance it
+    asked for never runs (or runs only on an unrelated trigger), or a
+    release that makes requests itself (revision 4's kept queue). The first
+    build's walk meets the debt and is deferred; the release spawns
+    nothing; the next tick's walk re-derives the request from the same debt
+    and spawns it exactly once. ``conversation`` (review P2 R-CONVHOLD): no
+    hook writes conversations.db, so after the first build's full
+    conversation walk the conversation frontier holds the debt-only store
+    (``caught_up``, ``debt_hold``) for up to 120 s and skips the sync that
+    asked for the drain; the first held pass re-derives the request from the
+    pending conversation prune debt (the bootstrap instead while the
+    identity inventory is pending)."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    conn = w.cache.open_cache_db()
+    release = w.dash._StartupMaintenanceRelease()
+    plans: list = []
+    try:
+        command = _seed_maintenance_debt(w.cache, conn, requester)
+
+        if requester == "conversation":
+            frontier_mod = w.ns["_load_sibling"]("_lib_ingest_frontier")
+            real_plan = frontier_mod.ConversationSyncFrontier.plan_provider
+
+            def recording_plan(self, provider, *args, **kwargs):
+                plan = real_plan(self, provider, *args, **kwargs)
+                if provider == "codex":
+                    plans.append((plan.mode, plan.reason))
+                return plan
+
+            monkeypatch.setattr(frontier_mod.ConversationSyncFrontier,
+                                "plan_provider", recording_plan)
+
+            def tick(**_kwargs):
+                w.dash._conversation_sync_pass()
+                return {"warnings": []}
+        else:
+            def tick(**_kwargs):
+                w.cache.sync_codex_cache(conn)
+                return {"warnings": []}
+
+        run = w.dash._startup_maintenance_iteration(tick, release)
+        run()
+        assert w.spawned == [], (
+            "a maintenance child spawned during the first build, or the "
+            "release made a request itself", w.spawned)
+        run()
+        if requester == "conversation":
+            assert plans[1] == ("caught_up", "debt_hold"), (
+                "non-vacuity: the second pass is the conversation hold", plans)
+        assert w.spawned.count(command) == 1, (
+            f"the {requester} request dropped during the first build was not "
+            "re-derived from its debt by the next tick", w.spawned, plans)
+        run()
+        assert w.spawned.count(command) == 1, (
+            f"the {requester} request was made more than once", w.spawned)
+    finally:
+        release.close()
+        conn.close()
+
+
+_EXEC_CHILD = """\
+import json, os, pathlib, sys, time
+out = pathlib.Path(os.environ["FIX8_CHILD_DIR"])
+command = sys.argv[1]
+record = {"pid": os.getpid(), "ppid": os.getppid()}
+tmp = out / f".{command}.{os.getpid()}"
+tmp.write_text(json.dumps(record))
+tmp.rename(out / f"{command}.{os.getpid()}.json")
+sys.path.insert(0, os.environ["FIX8_TESTS_DIR"])
+from _script_loader import load_script_module
+mod = load_script_module()
+if command == "_codex-quota-verify" and os.environ.get("FIX12_HOLD_VERIFY"):
+    # Held alive until the test lets it go, so the test observes it after
+    # the drain that asked for it finished its own work.
+    deadline = time.time() + 60
+    while not (out / "verify.go").exists() and time.time() < deadline:
+        time.sleep(0.02)
+if command == "_codex-replay-drain":
+    cache = mod._load_sibling("_cctally_cache")
+    quota = mod._load_sibling("_cctally_quota")
+    real_history = cache.run_codex_history_provenance_drain
+
+    def history(*args, **kwargs):
+        # The verify request inside the replay drain, as its finalization
+        # unit makes it when that unit clears the model flag.
+        quota._defer_codex_quota_verification()
+        deadline = time.time() + 60
+        while not (out / "drain.go").exists() and time.time() < deadline:
+            time.sleep(0.02)
+        return real_history(*args, **kwargs)
+
+    cache.run_codex_history_provenance_drain = history
+elif command == "_codex-prune-drain":
+    cache = mod._load_sibling("_cctally_cache")
+    quota = mod._load_sibling("_cctally_quota")
+    real_phase = cache._run_codex_prune_drain_phase
+
+    def phase(*args, **kwargs):
+        # The settlement hands the ledger's work to the verify, inside the
+        # drain's worker lock, as `_settle_codex_quota_after_prune` does.
+        quota._defer_codex_quota_verification()
+        deadline = time.time() + 60
+        while not (out / "drain.go").exists() and time.time() < deadline:
+            time.sleep(0.02)
+        return real_phase(*args, **kwargs)
+
+    cache._run_codex_prune_drain_phase = phase
+elif command in ("_fix8-hook-drain", "_fix8-hook-verify"):
+    core = sys.modules["_cctally_core"]
+    with core.establish_authority("process"):
+        if command == "_fix8-hook-drain":
+            cache = mod._load_sibling("_cctally_cache")
+            cache._request_codex_drain_worker(cache.CODEX_PRUNE_DRAIN_COMMAND)
+            deadline = time.time() + 60
+            while (not list(out.glob("_codex-quota-verify.*.json"))
+                   and time.time() < deadline):
+                time.sleep(0.02)
+        else:
+            mod._load_sibling("_cctally_quota")._defer_codex_quota_verification()
+    raise SystemExit(0)
+raise SystemExit(mod.main([command]))
+"""
+
+
+def _exec_children(monkeypatch, tmp_path):
+    children = tmp_path / "children"
+    children.mkdir()
+    script = tmp_path / "fix8_child.py"
+    script.write_text(_EXEC_CHILD)
+    monkeypatch.setenv("FIX8_CHILD_DIR", str(children))
+    monkeypatch.setenv("FIX8_TESTS_DIR", str(REPO / "tests"))
+    monkeypatch.setenv("CCTALLY_DATA_DIR",
+                       str(sys.modules["_cctally_core"].APP_DIR))
+    monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    return children, script
+
+
+def _exec_records(children, command):
+    return [json.loads(p.read_text())
+            for p in sorted(children.glob(f"{command}.*.json"))]
+
+
+def _exec_wait(predicate, what, *, seconds=120.0):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def _verify_lines(app_dir):
+    log = app_dir / "logs" / "hook-tick.log"
+    try:
+        text = log.read_text()
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if "op=quota-verify " in line]
+
+
+@pytest.mark.parametrize("parent", ["dashboard", "hook", "competing_hook"])
+def test_a_drain_that_hands_off_execs_into_the_verify(
+        monkeypatch, tmp_path, parent):
+    """#862 §1 F2.4(e), revision 5, real processes. Failure it detects: a
+    prune drain whose settlement hands its work to the verify spawning a
+    second process (revision 4's dashboard-launched verify raced a hook for
+    the request and could run outside the measured tree, and a verify the
+    drain spawned outlived it beside its 400 MB). The drain finishes, ends
+    its attempt record, releases its locks and replaces its image with the
+    verify: the same PID and the same parent, and the verify completes.
+    With a competing hook that requested the verify while the drain ran,
+    the drain's verify is throttled and the drain just exits: one verify
+    process in every case."""
+    _load_with_empty_roots(monkeypatch, tmp_path)
+    import subprocess
+    import _cctally_cache as cache
+    import _cctally_quota as quota
+    import _cctally_update as update
+    app_dir = pathlib.Path(sys.modules["_cctally_core"].APP_DIR)
+    cache.open_cache_db().close()
+    children, script = _exec_children(monkeypatch, tmp_path)
+    drain_command = cache.CODEX_PRUNE_DRAIN_COMMAND
+    verify_command = quota.CODEX_QUOTA_VERIFY_COMMAND
+    hook = None
+    try:
+        if parent == "hook":
+            hook = subprocess.Popen([sys.executable, str(script),
+                                     "_fix8-hook-drain"])
+        else:
+            assert cache._request_codex_drain_worker(
+                drain_command) == "spawned"
+        _exec_wait(lambda: _exec_records(children, drain_command),
+                   "the drain to start")
+        [drain] = _exec_records(children, drain_command)
+        if parent == "competing_hook":
+            done = subprocess.run([sys.executable, str(script),
+                                   "_fix8-hook-verify"], timeout=120)
+            assert done.returncode == 0
+            _exec_wait(lambda: _exec_records(children, verify_command),
+                       "the hook's verify to start")
+        (children / "drain.go").touch()
+        _exec_wait(lambda: _verify_lines(app_dir), "a verify to complete")
+        _exec_wait(lambda: (not _fix5_state(drain["pid"])
+                            or _fix5_state(drain["pid"]).startswith("Z")),
+                   "the drain's process to end")
+        time.sleep(0.5)
+        verifies = _exec_records(children, verify_command)
+        assert len(verifies) == 1, (
+            "a second verify process appeared", verifies)
+        [verify] = verifies
+        lines = _verify_lines(app_dir)
+        assert len(lines) == 1 and "result=success" in lines[0], lines
+        if parent == "competing_hook":
+            assert verify["pid"] != drain["pid"], (
+                "the drain ran a verify its throttle said was not due")
+        else:
+            assert verify["pid"] == drain["pid"], (
+                "the drain spawned a second process for its verify",
+                drain, verify)
+            assert verify["ppid"] == drain["ppid"], (
+                "the verify does not keep the drain's parent", drain, verify)
+            expected = os.getpid() if parent == "dashboard" else hook.pid
+            assert drain["ppid"] == expected, (drain, expected)
+    finally:
+        (children / "drain.go").touch()
+        if hook is not None:
+            hook.wait(timeout=120)
+        update.reap_detached_children()
+        _fix5_reap_leftovers([r["pid"] for name in (drain_command,
+                                                     verify_command)
+                              for r in _exec_records(children, name)])
+
+
+def _replay_lines(app_dir):
+    log = app_dir / "logs" / "hook-tick.log"
+    try:
+        text = log.read_text()
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if "op=replay-drain " in line]
+
+
+def test_a_replay_drain_that_hands_off_execs_into_the_verify(
+        monkeypatch, tmp_path):
+    """#862 §1 F2.4(e), any drain that hands off (final recheck P1 on
+    revision 4), real processes. Failure it detects: a `_codex-replay-drain`
+    whose finalization asks for the verify spawning it as a second process,
+    which can outlive the replay and run outside the dashboard's measured
+    tree. The verify is held alive across the replay's completion: it must
+    be the replay's own process (same PID, same parent), and no second
+    verify process may appear."""
+    _load_with_empty_roots(monkeypatch, tmp_path)
+    import _cctally_cache as cache
+    import _cctally_quota as quota
+    import _cctally_update as update
+    app_dir = pathlib.Path(sys.modules["_cctally_core"].APP_DIR)
+    cache.open_cache_db().close()
+    children, _script = _exec_children(monkeypatch, tmp_path)
+    monkeypatch.setenv("FIX12_HOLD_VERIFY", "1")
+    replay_command = cache.CODEX_REPLAY_DRAIN_COMMAND
+    verify_command = quota.CODEX_QUOTA_VERIFY_COMMAND
+    try:
+        assert cache._request_codex_drain_worker(replay_command) == "spawned"
+        _exec_wait(lambda: _exec_records(children, replay_command),
+                   "the replay drain to start")
+        [replay] = _exec_records(children, replay_command)
+        (children / "drain.go").touch()
+        _exec_wait(lambda: _replay_lines(app_dir),
+                   "the replay drain to complete its own work")
+        _exec_wait(lambda: _exec_records(children, verify_command),
+                   "the verify to start")
+        time.sleep(0.5)
+        verifies = _exec_records(children, verify_command)
+        assert len(verifies) == 1, (
+            "a second verify process appeared", verifies)
+        [verify] = verifies
+        assert verify["pid"] == replay["pid"], (
+            "the replay drain spawned a second process for its verify",
+            replay, verify)
+        assert verify["ppid"] == replay["ppid"] == os.getpid(), (
+            "the verify does not keep the replay drain's parent",
+            replay, verify)
+        (children / "verify.go").touch()
+        _exec_wait(lambda: _verify_lines(app_dir), "the verify to complete")
+        lines = _verify_lines(app_dir)
+        assert len(lines) == 1 and "result=success" in lines[0], lines
+    finally:
+        (children / "drain.go").touch()
+        (children / "verify.go").touch()
+        update.reap_detached_children()
+        _fix5_reap_leftovers([r["pid"] for name in (replay_command,
+                                                     verify_command)
+                              for r in _exec_records(children, name)])
+
+
+def test_an_exited_dashboard_child_is_reaped_within_one_tick(
+        monkeypatch, tmp_path):
+    """#862 §1 F2.4(e). Failure it detects: an exited detached child
+    staying the dashboard's zombie (D-R6 listed an exited prune drain until
+    749 s), which also keeps a pid-liveness probe reading it as alive. Every
+    sync iteration reaps the children this process spawned, the first
+    build's included."""
+    ns = _load_with_empty_roots(monkeypatch, tmp_path)
+    import _cctally_update as update
+    dash = _dash_mod()
+    children = _fix5_children(monkeypatch, tmp_path)
+    release = dash._StartupMaintenanceRelease()
+    pids = []
+
+    def tick(**_kwargs):
+        return {"warnings": []}
+
+    run = dash._startup_maintenance_iteration(tick, release)
+    try:
+        assert update._spawn_detached("_fix5-exit")
+        child = _fix5_wait_record(children, "_fix5-exit")
+        pids.append(child["pid"])
+        _fix5_wait_zombie(child["pid"])
+        run()
+        assert _fix5_state(child["pid"]) == "", (
+            "an exited child was not reaped within one tick")
+    finally:
+        release.close()
+        _fix5_reap_leftovers(pids)
+
+
+def test_an_exited_detached_child_is_reaped_at_the_next_spawn_without_a_dashboard(
+        monkeypatch, tmp_path):
+    """#862 FIX5 item 2 regression (review P3). Failure it detects: the
+    registry keeps every detached child's ``Popen`` handle until
+    `reap_detached_children` runs, and only the dashboard runs it, so in the
+    TUI (or any other long-lived process that spawns Codex workers, update
+    checks or telemetry) an exited child stays a zombie until that process
+    exits and the registry grows; before FIX5 an unreferenced handle was
+    reaped by ``subprocess``'s own cleanup at the next spawn. A spawn reaps
+    and drops every child of this process that has already exited."""
+    _load_with_empty_roots(monkeypatch, tmp_path)
+    import _cctally_update as update
+    children = _fix5_children(monkeypatch, tmp_path)
+    pids = []
+    try:
+        assert update._spawn_detached("_fix5-first")
+        first = _fix5_wait_record(children, "_fix5-first")["pid"]
+        pids.append(first)
+        _fix5_wait_zombie(first)
+        assert update._spawn_detached("_fix5-second")
+        second = _fix5_wait_record(children, "_fix5-second")["pid"]
+        pids.append(second)
+        assert _fix5_state(first) == "", (
+            "an exited detached child stayed a zombie after the next spawn "
+            "in a process that never runs the dashboard's reap")
+        with pytest.raises(ChildProcessError):
+            os.waitpid(first, os.WNOHANG)
+        with update._DETACHED_CHILDREN_LOCK:
+            kept = [proc.pid for proc, _command in update._DETACHED_CHILDREN]
+        assert first not in kept, ("the registry kept an exited child", kept)
+    finally:
+        _fix5_reap_leftovers(pids)
+        update.reap_detached_children()
+
+
 def test_heap_freeze_stop_before_a_complete_publication_freezes_nothing(
         monkeypatch, tmp_path):
     """L1, shutdown. Failure it detects: a dashboard that never published a
@@ -1492,3 +2191,64 @@ def test_a2_progressive_fill_applies_to_the_first_build_only(
             "a hydrating copy was published over a coherent frame")
         assert builds == [True], "a partial build ran over a coherent frame"
     assert hub.published[-1].hydrating is False
+
+
+def test_the_dashboard_owner_syncs_in_its_live_discovery_role(
+        monkeypatch, tmp_path):
+    """#789 spec 5.8 (D12). Failure it detects: a dashboard that lost the
+    discovery lease to another dashboard still planning its accounting ticks
+    as the holder, trusting coverage it does not publish. Both sync closures
+    (the periodic owner's and a requested tick's) take the lease state at
+    each tick, not a fixed role."""
+    w = _maintenance_world(monkeypatch, tmp_path)
+    dash = w.dash
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    def capture_locked(**kwargs):
+        seen["locked"] = kwargs.get("discovery_role", "holder")
+        return lambda *_a, **_k: None
+
+    def capture_public(**kwargs):
+        seen["public"] = kwargs.get("discovery_role", "holder")
+        raise _Stop
+
+    monkeypatch.setattr(dash, "_make_run_sync_now_locked", capture_locked)
+    monkeypatch.setattr(dash, "_make_run_sync_now", capture_public)
+    monkeypatch.setattr(dash, "_start_install_watch", lambda *_a: None)
+    heaps: list = []
+    real_heap = dash._StartupHeapFreeze
+
+    class _RecordedHeap(real_heap):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            heaps.append(self)
+
+    monkeypatch.setattr(dash, "_StartupHeapFreeze", _RecordedHeap)
+    args = w.ns["build_parser"]().parse_args(
+        ["dashboard", "--port", "0", "--no-browser", "--host", "127.0.0.1",
+         "--sync-interval", "1"])
+    try:
+        with pytest.raises(_Stop):
+            _as_cli_main(dash.cmd_dashboard, args)
+    finally:
+        for heap in heaps:
+            heap.stop()
+        w.cache.release_codex_maintenance_spawns()
+
+    class _Producer:
+        def __init__(self, holding):
+            self._holding = holding
+
+        def holding(self):
+            return self._holding
+
+    for key in ("locked", "public"):
+        role = seen[key]
+        assert callable(role), (key, role)
+        for holding, expected in ((True, "holder"), (False, "observer")):
+            monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER",
+                                _Producer(holding))
+            assert role() == expected, (key, holding)

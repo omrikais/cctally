@@ -860,8 +860,8 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 30.840000000000003,
-        "delta_cost_pct": 1.141666666666667,
+        "cost_usd": 30.84,
+        "delta_cost_pct": 1.1416666666666664,
         "input_tokens": 5210000,
         "is_current": true,
         "label": "2026-04",
@@ -869,7 +869,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 30.840000000000003,
+            "cost_usd": 30.84,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -2614,8 +2614,8 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 30.840000000000003,
-                "delta_cost_pct": 1.141666666666667,
+                "cost_usd": 30.84,
+                "delta_cost_pct": 1.1416666666666664,
                 "input_tokens": 5210000,
                 "is_current": true,
                 "label": "2026-04",
@@ -2623,7 +2623,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 30.840000000000003,
+                    "cost_usd": 30.84,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -2794,7 +2794,7 @@
                 "source": "claude"
               },
               {
-                "cost_usd": 15.405,
+                "cost_usd": 15.405000000000001,
                 "drillable": true,
                 "key": "project:JbmRGBYNgFAbbqQFwQvKNWlLWBM2XQXobK3bVz7VDww",
                 "label": "alpha",

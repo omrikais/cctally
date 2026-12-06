@@ -772,6 +772,67 @@ def test_browse_source_absent_is_legacy(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
+@pytest.mark.parametrize("source", ["codex", "claude"])
+def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
+        tmp_path, monkeypatch, source):
+    """#862 I8g: the browser re-requests page 1 of each rail on every change
+    signal, and each request re-read every retained conversation (808 ms of
+    CPU per Codex request at full size). A request against stores unchanged
+    since an earlier one must reuse that read; a request after any commit, or
+    against a store modified too recently to certify, must read again and
+    answer exactly what an unreused read answers (accuracy: a stale rail)."""
+    ns = load_script()
+    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch,
+                                  claude_sids=("s1", "s2"))
+    dc = ns["_load_sibling"]("_cctally_dashboard_conversation")
+    dmod = ns["_load_sibling"]("_lib_conversation_dispatch")
+    reads = []
+    if source == "codex":
+        real = dmod.q.list_codex_conversations
+        monkeypatch.setattr(dmod.q, "list_codex_conversations",
+                            lambda *a, **k: reads.append(1) or real(*a, **k))
+    else:
+        real = dmod._all_claude_conversations
+        monkeypatch.setattr(dmod, "_all_claude_conversations",
+                            lambda *a, **k: reads.append(1) or real(*a, **k))
+    getattr(dc, "_browse_reuse_clear", lambda: None)()
+    path = f"/api/conversations?source={source}&limit=50"
+    try:
+        port = srv.server_address[1]
+        # The stores were written just now: not certifiable, never reused.
+        first = _get(port, path)
+        assert _get(port, path) == first
+        assert len(reads) == 2
+        monkeypatch.setattr(dc, "_BROWSE_REUSE_SETTLE_NS", 0, raising=False)
+        reads.clear()
+        settled = _get(port, path)
+        assert _get(port, path) == settled == first
+        assert len(reads) == 1, "an unchanged store was read again"
+        # Any commit is a different store: read again, equal to a fresh read.
+        proj = tmp_path / ".claude" / "projects" / "-proj-s3"
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "s3.jsonl").write_text(_claude_lines("s3"))
+        conn = ns["open_cache_db"]()
+        try:
+            ns["sync_cache"](conn)
+        finally:
+            conn.close()
+        conversations = ns["open_conversations_db"]()
+        try:
+            ns["sync_claude_conversations"](conversations)
+        finally:
+            conversations.close()
+        reads.clear()
+        changed = _get(port, path)
+        assert len(reads) == 1, "a changed store was answered from reuse"
+        dc._browse_reuse_clear()
+        assert _get(port, path) == changed
+        if source == "claude":
+            assert changed != first
+    finally:
+        stop(srv, srv._test_thread)
+
+
 def test_facets_rejects_every_other_recognized_param(tmp_path, monkeypatch):
     ns = load_script()
     srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)

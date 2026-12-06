@@ -1,0 +1,3292 @@
+{
+  "alerts": [],
+  "alerts_settings": {
+    "budget_enabled": true,
+    "budget_thresholds": [
+      90,
+      100
+    ],
+    "codex_budget_alerts_enabled": false,
+    "codex_budget_configured": true,
+    "codex_projected_enabled": false,
+    "command_configured": false,
+    "enabled": false,
+    "five_hour_thresholds": [
+      90,
+      95
+    ],
+    "notifier": "auto",
+    "project_alerts_enabled": false,
+    "projected_budget_enabled": false,
+    "projected_weekly_enabled": false,
+    "rate_change_enabled": false,
+    "weekly_thresholds": [
+      90,
+      95
+    ],
+    "weekly_usd": 60.0
+  },
+  "blocks": {
+    "rows": [],
+    "total_cost_usd": 0.0,
+    "total_tokens": 0
+  },
+  "cache_report": {
+    "anomaly_threshold_pp": 15,
+    "anomaly_window_days": 14,
+    "by_model": [
+      {
+        "cache_hit_percent": 0.0,
+        "key": "claude-sonnet-4-6",
+        "net_usd": 0.0
+      }
+    ],
+    "by_project": [
+      {
+        "cache_hit_percent": 0.0,
+        "key": "/fake/repos/codex-partial-claude",
+        "net_usd": 0.0
+      }
+    ],
+    "days": [
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "net_negative",
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 0,
+        "cache_hit_percent": 0.0,
+        "cache_read_tokens": 0,
+        "date": "2026-04-16",
+        "input_tokens": 90000,
+        "net_usd": 0.0,
+        "observed": true,
+        "output_tokens": 14000,
+        "saved_usd": 0.0,
+        "wasted_usd": 0.0
+      }
+    ],
+    "fourteen_day_counterfactual_usd": 0.0,
+    "fourteen_day_efficiency_ratio": 0.0,
+    "is_empty": false,
+    "seven_day_anomaly_count": 0,
+    "seven_day_net_usd": 0.0,
+    "today": {
+      "anomaly_reasons": [],
+      "anomaly_triggered": false,
+      "anomaly_unevaluated": [
+        "net_negative",
+        "cache_drop"
+      ],
+      "baseline_daily_row_count": 0,
+      "baseline_median_percent": null,
+      "cache_hit_percent": 0.0,
+      "date": "2026-04-16",
+      "delta_pp": null,
+      "net_usd": 0.0,
+      "observed": true,
+      "saved_usd": 0.0,
+      "wasted_usd": 0.0
+    },
+    "window_days": 14
+  },
+  "current_week": null,
+  "daily": {
+    "peak": {
+      "cost_usd": 0.48,
+      "date": "2026-04-16"
+    },
+    "quantile_thresholds": [
+      0.48,
+      0.48,
+      0.48,
+      0.48,
+      0.48
+    ],
+    "rows": [
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.48,
+        "date": "2026-04-16",
+        "input_tokens": 90000,
+        "intensity_bucket": 1,
+        "is_today": true,
+        "label": "04-16",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.48,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 14000,
+        "total_tokens": 104000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-15",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-15",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-14",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-14",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-13",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-13",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-12",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-12",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-11",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-11",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-10",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-10",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-09",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-09",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-08",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-08",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-07",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-07",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-06",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-06",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-05",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-05",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-04",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-04",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-03",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-03",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-02",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-02",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-04-01",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "04-01",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-31",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-31",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-30",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-30",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-29",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-29",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-28",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-28",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-27",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-27",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-26",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-26",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-25",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-25",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-24",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-24",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-23",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-23",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-22",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-22",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-21",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-21",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-20",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-20",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-19",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-19",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-03-18",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "03-18",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      }
+    ],
+    "total_cost_usd": 0.48,
+    "total_tokens": 104000
+  },
+  "dashboard_prefs": {
+    "cache_failure_markers": true,
+    "lan_auth": true,
+    "live_tail": true
+  },
+  "data_version": "__VER__",
+  "default_source": "claude",
+  "display": {
+    "offset_label": "UTC",
+    "offset_seconds": 0,
+    "resolved_tz": "Etc/UTC",
+    "tz": "local"
+  },
+  "doctor": "__DOCTOR_BLOCK__",
+  "envelope_version": 2,
+  "forecast": null,
+  "generated_at": "__NOW__",
+  "header": {
+    "dollar_per_pct": null,
+    "five_hour_pct": null,
+    "forecast_pct": null,
+    "forecast_verdict": null,
+    "used_pct": null,
+    "vs_last_week_delta": null,
+    "week_label": null
+  },
+  "hydrating": false,
+  "last_sync_at": null,
+  "last_sync_error": null,
+  "meter_rate_changes": [],
+  "monthly": {
+    "rows": [
+      {
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.48,
+        "delta_cost_pct": null,
+        "input_tokens": 90000,
+        "is_current": true,
+        "label": "2026-04",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.48,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 14000,
+        "total_tokens": 104000
+      }
+    ],
+    "total_cost_usd": 0.48,
+    "total_tokens": 104000
+  },
+  "projects": {
+    "current_week": {
+      "rows": [
+        {
+          "attributed_pct": null,
+          "bucket_path": "/fake/repos/codex-partial-claude",
+          "cost_usd": 0.48,
+          "key": "codex-partial-claude",
+          "sessions_count": 1
+        }
+      ],
+      "total_cost_usd": 0.48,
+      "week_label": "Apr 13",
+      "week_start_at": "2026-04-13T00:00:00Z",
+      "week_start_date": "2026-04-13"
+    },
+    "trend": {
+      "projects": [
+        {
+          "bucket_path": "/fake/repos/codex-partial-claude",
+          "first_seen_per_week": [
+            "2026-04-16T09:00:00Z"
+          ],
+          "key": "codex-partial-claude",
+          "last_seen_per_week": [
+            "2026-04-16T09:00:00Z"
+          ],
+          "session_counts_by_window": {
+            "1": 1,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            1
+          ],
+          "weekly_cost": [
+            0.48
+          ],
+          "weekly_pct": [
+            null
+          ]
+        }
+      ],
+      "weeks": [
+        {
+          "total_cost_usd": 0.48,
+          "total_pct": null,
+          "week_label": "Apr 13",
+          "week_start_at": "2026-04-13T00:00:00Z",
+          "week_start_date": "2026-04-13"
+        }
+      ],
+      "window_weeks": 1
+    }
+  },
+  "sessions": {
+    "rows": [
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.48,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "codex-partial-claude",
+        "project_key": "codex-partial-claude",
+        "session_id": "codexpartial-claude-0000-0000-0000-0000",
+        "started_utc": "2026-04-16T09:00:00Z"
+      }
+    ],
+    "sort_key": "started_desc",
+    "total": 1
+  },
+  "source_order": [
+    "claude",
+    "codex",
+    "all"
+  ],
+  "source_schema_version": 13,
+  "sources": {
+    "all": {
+      "availability": "partial",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native-union",
+          "status": "derived"
+        },
+        "budget": {
+          "semantics": "provider-native",
+          "status": "not_applicable"
+        },
+        "hero": {
+          "semantics": "compatible-provider-totals",
+          "status": "derived"
+        },
+        "quota": {
+          "semantics": "provider-native",
+          "status": "not_applicable"
+        }
+      },
+      "data": {
+        "aggregates": {
+          "daily": {
+            "state": "available"
+          },
+          "projects": {
+            "qualifications": [
+              {
+                "code": "codex_project_metadata_partial",
+                "provider": "codex"
+              }
+            ],
+            "state": "available"
+          },
+          "range": {
+            "end_at": "2026-04-16T14:00:00Z",
+            "kind": "absolute_range",
+            "label": "Shared range",
+            "start_at": "2026-03-18T00:00:00Z"
+          }
+        },
+        "alerts": {
+          "rows": []
+        },
+        "combined": null,
+        "combined_unavailable": {
+          "causes": [
+            {
+              "code": "claude_cycle_unresolved",
+              "provider": "claude"
+            }
+          ],
+          "code": "claude_cycle_unresolved",
+          "message": "Claude's current subscription week could not be resolved."
+        },
+        "providers": {
+          "claude": null,
+          "codex": null
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "stale",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-04-16T14:00:00Z",
+      "metadata_health": null,
+      "warnings": [
+        {
+          "code": "codex_metadata_incomplete",
+          "domain": "projects",
+          "message": "2 Codex accounting row(s) lack project metadata; run `cctally cache-sync --source codex --rebuild`."
+        }
+      ]
+    },
+    "claude": {
+      "availability": "ok",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native",
+          "status": "supported"
+        },
+        "budget": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "forensics": {
+          "semantics": "legacy-projection",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "legacy-projection",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "sessions": {
+          "semantics": "legacy-session-rollup",
+          "status": "supported"
+        },
+        "weekly": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        }
+      },
+      "data": {
+        "alerts": {
+          "rows": []
+        },
+        "budget": {
+          "forecast": null,
+          "settings": {
+            "budget_enabled": true,
+            "budget_thresholds": [
+              90,
+              100
+            ],
+            "command_configured": false,
+            "enabled": false,
+            "five_hour_thresholds": [
+              90,
+              95
+            ],
+            "notifier": "auto",
+            "project_alerts_enabled": false,
+            "projected_budget_enabled": false,
+            "projected_weekly_enabled": false,
+            "rate_change_enabled": false,
+            "weekly_thresholds": [
+              90,
+              95
+            ],
+            "weekly_usd": 60.0
+          },
+          "status_unavailable": {
+            "budget_usd": 60.0,
+            "code": "period_unresolved",
+            "message": "Claude's budget period could not be resolved, so no budget status is published.",
+            "period": "subscription-week",
+            "provider": "claude"
+          }
+        },
+        "hero": {
+          "cost_usd": null,
+          "current_week": {},
+          "forecast": null,
+          "header": {
+            "dollar_per_pct": null,
+            "five_hour_pct": null,
+            "forecast_pct": null,
+            "forecast_verdict": null,
+            "used_pct": null,
+            "vs_last_week_delta": null,
+            "week_label": null
+          },
+          "total_tokens": null,
+          "trend": null
+        },
+        "periods": {
+          "daily": {
+            "peak": {
+              "cost_usd": 0.48,
+              "date": "2026-04-16"
+            },
+            "quantile_thresholds": [
+              0.48,
+              0.48,
+              0.48,
+              0.48,
+              0.48
+            ],
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.48,
+                "date": "2026-04-16",
+                "input_tokens": 90000,
+                "intensity_bucket": 1,
+                "is_today": true,
+                "label": "04-16",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.48,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 104000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-15",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-15",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-14",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-14",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-13",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-13",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-12",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-12",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-11",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-11",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-10",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-10",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-09",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-09",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-08",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-08",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-07",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-07",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-06",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-06",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-05",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-05",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-04",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-04",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-03",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-03",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-02",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-02",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-01",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-01",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-31",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-31",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-30",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-30",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-29",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-29",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-28",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-28",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-27",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-27",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-26",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-26",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-25",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-25",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-24",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-24",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-23",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-23",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-22",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-22",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-21",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-21",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-20",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-20",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-19",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-19",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-18",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-18",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              }
+            ],
+            "total_cost_usd": 0.48,
+            "total_tokens": 104000
+          },
+          "daily_aggregate": {
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.48,
+                "date": "2026-04-16",
+                "input_tokens": 90000,
+                "intensity_bucket": 1,
+                "is_today": true,
+                "label": "04-16",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.48,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 104000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-15",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-15",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-14",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-14",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-13",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-13",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-12",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-12",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-11",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-11",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-10",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-10",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-09",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-09",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-08",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-08",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-07",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-07",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-06",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-06",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-05",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-05",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-04",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-04",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-03",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-03",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-02",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-02",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-04-01",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "04-01",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-31",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-31",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-30",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-30",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-29",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-29",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-28",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-28",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-27",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-27",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-26",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-26",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-25",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-25",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-24",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-24",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-23",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-23",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-22",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-22",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-21",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-21",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-20",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-20",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-19",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-19",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-03-18",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "03-18",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              }
+            ]
+          },
+          "monthly": {
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.48,
+                "delta_cost_pct": null,
+                "input_tokens": 90000,
+                "is_current": true,
+                "label": "2026-04",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.48,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 104000
+              }
+            ],
+            "total_cost_usd": 0.48,
+            "total_tokens": 104000
+          },
+          "weekly": {
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.48,
+                "delta_cost_pct": null,
+                "dollar_per_pct": null,
+                "input_tokens": 90000,
+                "is_current": true,
+                "label": "04-13",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.48,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 104000,
+                "used_pct": null,
+                "week_end_at": "2026-04-20T00:00:00+00:00",
+                "week_start_at": "2026-04-13T00:00:00+00:00"
+              }
+            ],
+            "total_cost_usd": 0.48,
+            "total_tokens": 104000
+          }
+        },
+        "projects": {
+          "aggregate": {
+            "rows": [
+              {
+                "cost_usd": 0.48,
+                "drillable": true,
+                "key": "project:A2AIZH1YLzIpbEs38ctGgM-MNC1OHDQsKPfUL0t8kDg",
+                "label": "codex-partial-claude",
+                "sessions_count": 1,
+                "source": "claude"
+              }
+            ]
+          },
+          "current_week": {
+            "rows": [
+              {
+                "attributed_pct": null,
+                "cost_usd": 0.48,
+                "key": "project:A2AIZH1YLzIpbEs38ctGgM-MNC1OHDQsKPfUL0t8kDg",
+                "sessions_count": 1,
+                "source": "claude"
+              }
+            ],
+            "total_cost_usd": 0.48,
+            "week_label": "Apr 13",
+            "week_start_at": "2026-04-13T00:00:00Z",
+            "week_start_date": "2026-04-13"
+          },
+          "rows": [
+            {
+              "attributed_pct": null,
+              "cost_usd": 0.48,
+              "key": "project:A2AIZH1YLzIpbEs38ctGgM-MNC1OHDQsKPfUL0t8kDg",
+              "sessions_count": 1,
+              "source": "claude"
+            }
+          ],
+          "trend": {
+            "projects": [
+              {
+                "first_seen_per_week": [
+                  "2026-04-16T09:00:00Z"
+                ],
+                "key": "project:A2AIZH1YLzIpbEs38ctGgM-MNC1OHDQsKPfUL0t8kDg",
+                "last_seen_per_week": [
+                  "2026-04-16T09:00:00Z"
+                ],
+                "session_counts_by_window": {
+                  "1": 1,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  1
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.48
+                ],
+                "weekly_pct": [
+                  null
+                ]
+              }
+            ],
+            "weeks": [
+              {
+                "total_cost_usd": 0.48,
+                "total_pct": null,
+                "week_label": "Apr 13",
+                "week_start_at": "2026-04-13T00:00:00Z",
+                "week_start_date": "2026-04-13"
+              }
+            ],
+            "window_weeks": 1
+          }
+        },
+        "quota": {
+          "blocks": [],
+          "current_week": {},
+          "five_hour_milestones": [],
+          "milestones": []
+        },
+        "sessions": {
+          "rows": [
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.48,
+              "duration_min": 0,
+              "key": "session:gTN5oIhwpmxrKAASlL64RmmMVo-G5jsLHvX50dfRcAs",
+              "model": "claude-sonnet-4-6",
+              "project": "codex-partial-claude",
+              "source": "claude",
+              "started_utc": "2026-04-16T09:00:00Z"
+            }
+          ],
+          "sort_key": "started_desc",
+          "total": 1
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "stale",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-04-16T14:00:00Z",
+      "metadata_health": null,
+      "warnings": []
+    },
+    "codex": {
+      "availability": "partial",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native",
+          "status": "supported"
+        },
+        "budget": {
+          "semantics": "calendar-period",
+          "status": "supported"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "forensics": {
+          "semantics": "inclusive-input-token-reuse",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "native-reset-cycle",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "conversation-metadata-partial",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "native-windows",
+          "status": "derived"
+        },
+        "sessions": {
+          "semantics": "inclusive-input-tokens",
+          "status": "supported"
+        },
+        "weekly": {
+          "semantics": "native-reset-cycles",
+          "status": "derived"
+        }
+      },
+      "data": {
+        "account_scopes": {
+          "dddddddddddddddddddddddddddddddd": {
+            "alerts": {
+              "actual_thresholds": [
+                90,
+                95
+              ],
+              "projected_thresholds": [],
+              "rows": []
+            },
+            "budget": {
+              "milestones": [],
+              "projected": [],
+              "status": {
+                "alert_thresholds": [
+                  90,
+                  100
+                ],
+                "budget_usd": 55.0,
+                "consumption_pct": 0.6136363636363636,
+                "low_confidence": false,
+                "pace": {
+                  "daily_usd": 0.09418604651162792,
+                  "projected_high_usd": 1.490625,
+                  "projected_low_usd": 0.6593023255813955,
+                  "week_avg_projection_usd": 0.6593023255813955
+                },
+                "period": "calendar-week",
+                "recent_24h_usd": 0.3375,
+                "remaining_usd": 54.6625,
+                "spent_usd": 0.3375,
+                "verdict": "ok",
+                "window_end_at": "2026-04-20T00:00:00+00:00",
+                "window_start_at": "2026-04-13T00:00:00+00:00"
+              }
+            },
+            "cache_report": {
+              "anomaly_predicates": [
+                "cache_drop"
+              ],
+              "anomaly_threshold_pp": 15,
+              "anomaly_window_days": 14,
+              "by_model": [
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "gpt-5",
+                  "net_usd": 0.0675
+                }
+              ],
+              "by_project": [
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "codex-partial",
+                  "net_usd": 0.045000000000000005
+                },
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "(unknown)",
+                  "net_usd": 0.022500000000000003
+                }
+              ],
+              "days": [
+                {
+                  "anomaly_reasons": [],
+                  "anomaly_triggered": false,
+                  "anomaly_unevaluated": [
+                    "cache_drop"
+                  ],
+                  "cache_creation_tokens": 0,
+                  "cache_read_tokens": 60000,
+                  "cached_input_percent": 33.33333333333333,
+                  "date": "2026-04-16",
+                  "input_tokens": 120000,
+                  "net_usd": 0.0675,
+                  "observed": true,
+                  "output_tokens": 18000,
+                  "saved_usd": 0.0675,
+                  "wasted_usd": null
+                }
+              ],
+              "fourteen_day_counterfactual_usd": 0.0675,
+              "fourteen_day_efficiency_ratio": null,
+              "is_empty": false,
+              "not_applicable": {
+                "fourteen_day_efficiency_ratio": "Efficiency compares saved against wasted, and Codex has no wasted-cache figure.",
+                "wasted_usd": "OpenAI charges no cache-write premium, so Codex has no wasted-cache figure."
+              },
+              "seven_day_anomaly_count": 0,
+              "seven_day_net_usd": 0.0675,
+              "today": {
+                "anomaly_reasons": [],
+                "anomaly_triggered": false,
+                "anomaly_unevaluated": [
+                  "cache_drop"
+                ],
+                "baseline_daily_row_count": 0,
+                "baseline_median_percent": null,
+                "cached_input_percent": 33.33333333333333,
+                "date": "2026-04-16",
+                "delta_pp": null,
+                "net_usd": 0.0675,
+                "observed": true,
+                "saved_usd": 0.0675,
+                "wasted_usd": null
+              },
+              "window_days": 14
+            },
+            "is_empty": false,
+            "periods": {
+              "daily": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "input_tokens": 180000,
+                    "label": "2026-04-16",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "total_tokens": 198000
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              },
+              "monthly": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "input_tokens": 180000,
+                    "label": "2026-04",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "total_tokens": 198000
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              },
+              "weekly": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "dollar_per_pct": 0.008231707317073171,
+                    "end_at": "2026-04-19T14:00:00+00:00",
+                    "input_tokens": 180000,
+                    "label": "04-12 14:00",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "start_at": "2026-04-12T14:00:00+00:00",
+                    "total_tokens": 198000,
+                    "used_pct": 41.0
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              }
+            },
+            "projects": {
+              "rows": [
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "first_seen": "2026-04-16T10:00:00+00:00",
+                  "input_tokens": 120000,
+                  "key": "project:_Gi_7bHgoZGm3OrwvNvoPBwcYnK2CEWLRgrb215c1cs",
+                  "label": "codex-partial",
+                  "last_seen": "2026-04-16T10:00:00+00:00",
+                  "models": [
+                    {
+                      "cached_input_tokens": 40000,
+                      "cost_usd": 0.22500000000000003,
+                      "input_tokens": 120000,
+                      "model": "gpt-5",
+                      "output_tokens": 12000,
+                      "reasoning_output_tokens": 2400,
+                      "total_tokens": 132000
+                    }
+                  ],
+                  "output_tokens": 12000,
+                  "reasoning_output_tokens": 2400,
+                  "session_count": 1,
+                  "sessions": [
+                    {
+                      "cached_input_tokens": 40000,
+                      "cost_usd": 0.22500000000000003,
+                      "input_tokens": 120000,
+                      "label": "Session",
+                      "last_activity": "2026-04-16T10:00:00+00:00",
+                      "output_tokens": 12000,
+                      "reasoning_output_tokens": 2400,
+                      "total_tokens": 132000
+                    }
+                  ],
+                  "source": "codex",
+                  "total_tokens": 132000
+                }
+              ],
+              "total_cost_usd": 0.22500000000000003,
+              "total_tokens": 132000
+            },
+            "quota": {
+              "blocks": [],
+              "cycle_index": [
+                {
+                  "block_count": 0,
+                  "detail_stamp": "44c125dccf4ac244",
+                  "end_at_utc": "2026-04-19T14:00:00Z",
+                  "is_current": true,
+                  "key": "milestone_cycle:yaw1xmeyvJ-oL2yynxjibzXT2Kwe5T-sLfm1PCHQ00U",
+                  "label": "Apr 12\u2013Apr 19",
+                  "milestone_count": 0,
+                  "resets_at_utc": "2026-04-19T14:00:00Z",
+                  "start_at_utc": "2026-04-12T14:00:00Z"
+                }
+              ],
+              "histories": [
+                {
+                  "account_key": "dddddddddddddddddddddddddddddddd",
+                  "captured_at": "2026-04-16T13:45:00+00:00",
+                  "current_percent": 41.0,
+                  "forecast": {
+                    "confidence": null,
+                    "current_percent": 41.0,
+                    "projected_percent": null,
+                    "rate_percent_per_hour": null,
+                    "remaining_seconds": 259200,
+                    "resets_at": "2026-04-19T14:00:00+00:00",
+                    "sample_count": 0,
+                    "sample_span_seconds": 0,
+                    "status": "insufficient-history"
+                  },
+                  "freshness": "fresh",
+                  "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                  "label": "Fixture weekly quota",
+                  "observed_slot": "primary",
+                  "source": "codex",
+                  "stale_after_seconds": 3600,
+                  "window_minutes": 10080
+                }
+              ],
+              "milestones": [],
+              "summary": {
+                "active": [
+                  {
+                    "account_key": "dddddddddddddddddddddddddddddddd",
+                    "captured_at": "2026-04-16T13:45:00+00:00",
+                    "current_percent": 41.0,
+                    "freshness": "fresh",
+                    "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                    "resets_at": "2026-04-19T14:00:00+00:00",
+                    "stale_after_seconds": 3600
+                  }
+                ],
+                "active_window_count": 1,
+                "freshness": "fresh",
+                "latest_percent": 41.0,
+                "window_count": 1
+              }
+            },
+            "sessions": {
+              "rows": [
+                {
+                  "cached_input_tokens": 20000,
+                  "cost_usd": 0.11250000000000002,
+                  "duration_min": null,
+                  "input_tokens": 60000,
+                  "key": "session:wQKrfGKI6BMthE4gQR3k_q098AKl4nA1ISm77_rB684",
+                  "last_activity": "2026-04-16T12:00:00+00:00",
+                  "model_breakdowns": [
+                    {
+                      "cachedInputTokens": 20000,
+                      "cost": 0.11250000000000002,
+                      "inputTokens": 60000,
+                      "isFallback": false,
+                      "modelName": "gpt-5",
+                      "outputTokens": 6000,
+                      "reasoningOutputTokens": 1200,
+                      "totalTokens": 66000
+                    }
+                  ],
+                  "models": [
+                    "gpt-5"
+                  ],
+                  "output_tokens": 6000,
+                  "project": null,
+                  "project_key": null,
+                  "reasoning_output_tokens": 1200,
+                  "source": "codex",
+                  "started_at": null,
+                  "total_tokens": 66000
+                },
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "duration_min": 0,
+                  "input_tokens": 120000,
+                  "key": "session:bRghzz5mrFldhnZ_m8j3C71S8QCGgyJ3H4_SQPzxlv8",
+                  "last_activity": "2026-04-16T10:00:00+00:00",
+                  "model_breakdowns": [
+                    {
+                      "cachedInputTokens": 40000,
+                      "cost": 0.22500000000000003,
+                      "inputTokens": 120000,
+                      "isFallback": false,
+                      "modelName": "gpt-5",
+                      "outputTokens": 12000,
+                      "reasoningOutputTokens": 2400,
+                      "totalTokens": 132000
+                    }
+                  ],
+                  "models": [
+                    "gpt-5"
+                  ],
+                  "output_tokens": 12000,
+                  "project": "codex-partial",
+                  "project_key": "project:a22188da8f667d5aec4703f5",
+                  "reasoning_output_tokens": 2400,
+                  "source": "codex",
+                  "started_at": "2026-04-16T10:00:00+00:00",
+                  "total_tokens": 132000
+                }
+              ],
+              "total_cost_usd": 0.3375,
+              "total_sessions": 2,
+              "total_tokens": 198000
+            }
+          },
+          "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+            "alerts": {
+              "actual_thresholds": [
+                90,
+                95
+              ],
+              "projected_thresholds": [],
+              "rows": []
+            },
+            "budget": {
+              "milestones": [],
+              "not_configured": {
+                "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "configured_accounts": {
+                  "dddddddddddddddddddddddddddddddd": 55.0
+                },
+                "disposition": "account_budget_unset"
+              },
+              "projected": [],
+              "status": null
+            },
+            "cache_report": {
+              "anomaly_predicates": [
+                "cache_drop"
+              ],
+              "anomaly_threshold_pp": 15,
+              "anomaly_window_days": 14,
+              "by_model": [
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "gpt-5",
+                  "net_usd": 0.0675
+                }
+              ],
+              "by_project": [
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "codex-partial",
+                  "net_usd": 0.045000000000000005
+                },
+                {
+                  "cached_input_percent": 33.33333333333333,
+                  "key": "(unknown)",
+                  "net_usd": 0.022500000000000003
+                }
+              ],
+              "days": [
+                {
+                  "anomaly_reasons": [],
+                  "anomaly_triggered": false,
+                  "anomaly_unevaluated": [
+                    "cache_drop"
+                  ],
+                  "cache_creation_tokens": 0,
+                  "cache_read_tokens": 60000,
+                  "cached_input_percent": 33.33333333333333,
+                  "date": "2026-04-16",
+                  "input_tokens": 120000,
+                  "net_usd": 0.0675,
+                  "observed": true,
+                  "output_tokens": 18000,
+                  "saved_usd": 0.0675,
+                  "wasted_usd": null
+                }
+              ],
+              "fourteen_day_counterfactual_usd": 0.0675,
+              "fourteen_day_efficiency_ratio": null,
+              "is_empty": false,
+              "not_applicable": {
+                "fourteen_day_efficiency_ratio": "Efficiency compares saved against wasted, and Codex has no wasted-cache figure.",
+                "wasted_usd": "OpenAI charges no cache-write premium, so Codex has no wasted-cache figure."
+              },
+              "seven_day_anomaly_count": 0,
+              "seven_day_net_usd": 0.0675,
+              "today": {
+                "anomaly_reasons": [],
+                "anomaly_triggered": false,
+                "anomaly_unevaluated": [
+                  "cache_drop"
+                ],
+                "baseline_daily_row_count": 0,
+                "baseline_median_percent": null,
+                "cached_input_percent": 33.33333333333333,
+                "date": "2026-04-16",
+                "delta_pp": null,
+                "net_usd": 0.0675,
+                "observed": true,
+                "saved_usd": 0.0675,
+                "wasted_usd": null
+              },
+              "window_days": 14
+            },
+            "is_empty": false,
+            "periods": {
+              "daily": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "input_tokens": 180000,
+                    "label": "2026-04-16",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "total_tokens": 198000
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              },
+              "monthly": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "input_tokens": 180000,
+                    "label": "2026-04",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "total_tokens": 198000
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              },
+              "weekly": {
+                "display_tz": "Etc/UTC",
+                "rows": [
+                  {
+                    "cached_input_tokens": 60000,
+                    "cost_usd": 0.3375,
+                    "dollar_per_pct": 0.018750000000000003,
+                    "end_at": "2026-04-19T14:00:00+00:00",
+                    "input_tokens": 180000,
+                    "label": "04-12 14:00",
+                    "model_breakdowns": [
+                      {
+                        "cachedInputTokens": 60000,
+                        "cost": 0.3375,
+                        "inputTokens": 180000,
+                        "isFallback": false,
+                        "modelName": "gpt-5",
+                        "outputTokens": 18000,
+                        "reasoningOutputTokens": 3600,
+                        "totalTokens": 198000
+                      }
+                    ],
+                    "models": [
+                      "gpt-5"
+                    ],
+                    "output_tokens": 18000,
+                    "reasoning_output_tokens": 3600,
+                    "start_at": "2026-04-12T14:00:00+00:00",
+                    "total_tokens": 198000,
+                    "used_pct": 18.0
+                  }
+                ],
+                "total_cost_usd": 0.3375,
+                "total_tokens": 198000
+              }
+            },
+            "projects": {
+              "rows": [
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "first_seen": "2026-04-16T10:00:00+00:00",
+                  "input_tokens": 120000,
+                  "key": "project:_Gi_7bHgoZGm3OrwvNvoPBwcYnK2CEWLRgrb215c1cs",
+                  "label": "codex-partial",
+                  "last_seen": "2026-04-16T10:00:00+00:00",
+                  "models": [
+                    {
+                      "cached_input_tokens": 40000,
+                      "cost_usd": 0.22500000000000003,
+                      "input_tokens": 120000,
+                      "model": "gpt-5",
+                      "output_tokens": 12000,
+                      "reasoning_output_tokens": 2400,
+                      "total_tokens": 132000
+                    }
+                  ],
+                  "output_tokens": 12000,
+                  "reasoning_output_tokens": 2400,
+                  "session_count": 1,
+                  "sessions": [
+                    {
+                      "cached_input_tokens": 40000,
+                      "cost_usd": 0.22500000000000003,
+                      "input_tokens": 120000,
+                      "label": "Session",
+                      "last_activity": "2026-04-16T10:00:00+00:00",
+                      "output_tokens": 12000,
+                      "reasoning_output_tokens": 2400,
+                      "total_tokens": 132000
+                    }
+                  ],
+                  "source": "codex",
+                  "total_tokens": 132000
+                }
+              ],
+              "total_cost_usd": 0.22500000000000003,
+              "total_tokens": 132000
+            },
+            "quota": {
+              "blocks": [],
+              "cycle_index": [
+                {
+                  "block_count": 0,
+                  "detail_stamp": "0f3f1eb34d67e94e",
+                  "end_at_utc": "2026-04-19T14:00:00Z",
+                  "is_current": true,
+                  "key": "milestone_cycle:yaw1xmeyvJ-oL2yynxjibzXT2Kwe5T-sLfm1PCHQ00U",
+                  "label": "Apr 12\u2013Apr 19",
+                  "milestone_count": 0,
+                  "resets_at_utc": "2026-04-19T14:00:00Z",
+                  "start_at_utc": "2026-04-12T14:00:00Z"
+                }
+              ],
+              "histories": [
+                {
+                  "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                  "captured_at": "2026-04-16T13:45:00+00:00",
+                  "current_percent": 18.0,
+                  "forecast": {
+                    "confidence": null,
+                    "current_percent": 18.0,
+                    "projected_percent": null,
+                    "rate_percent_per_hour": null,
+                    "remaining_seconds": 259200,
+                    "resets_at": "2026-04-19T14:00:00+00:00",
+                    "sample_count": 0,
+                    "sample_span_seconds": 0,
+                    "status": "insufficient-history"
+                  },
+                  "freshness": "fresh",
+                  "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                  "label": "Fixture weekly quota",
+                  "observed_slot": "primary",
+                  "source": "codex",
+                  "stale_after_seconds": 3600,
+                  "window_minutes": 10080
+                }
+              ],
+              "milestones": [],
+              "summary": {
+                "active": [
+                  {
+                    "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "captured_at": "2026-04-16T13:45:00+00:00",
+                    "current_percent": 18.0,
+                    "freshness": "fresh",
+                    "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                    "resets_at": "2026-04-19T14:00:00+00:00",
+                    "stale_after_seconds": 3600
+                  }
+                ],
+                "active_window_count": 1,
+                "freshness": "fresh",
+                "latest_percent": 18.0,
+                "window_count": 1
+              }
+            },
+            "sessions": {
+              "rows": [
+                {
+                  "cached_input_tokens": 20000,
+                  "cost_usd": 0.11250000000000002,
+                  "duration_min": null,
+                  "input_tokens": 60000,
+                  "key": "session:_5YSMvuQ20ABpc62HiQF5g5D1NdsLmxs_-ut2Xv9DKc",
+                  "last_activity": "2026-04-16T12:00:00+00:00",
+                  "model_breakdowns": [
+                    {
+                      "cachedInputTokens": 20000,
+                      "cost": 0.11250000000000002,
+                      "inputTokens": 60000,
+                      "isFallback": false,
+                      "modelName": "gpt-5",
+                      "outputTokens": 6000,
+                      "reasoningOutputTokens": 1200,
+                      "totalTokens": 66000
+                    }
+                  ],
+                  "models": [
+                    "gpt-5"
+                  ],
+                  "output_tokens": 6000,
+                  "project": null,
+                  "project_key": null,
+                  "reasoning_output_tokens": 1200,
+                  "source": "codex",
+                  "started_at": null,
+                  "total_tokens": 66000
+                },
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "duration_min": 0,
+                  "input_tokens": 120000,
+                  "key": "session:OaLoFcD2uRELHu0uK3KAYB16WunSxMAW_6Gbr3GOBfY",
+                  "last_activity": "2026-04-16T10:00:00+00:00",
+                  "model_breakdowns": [
+                    {
+                      "cachedInputTokens": 40000,
+                      "cost": 0.22500000000000003,
+                      "inputTokens": 120000,
+                      "isFallback": false,
+                      "modelName": "gpt-5",
+                      "outputTokens": 12000,
+                      "reasoningOutputTokens": 2400,
+                      "totalTokens": 132000
+                    }
+                  ],
+                  "models": [
+                    "gpt-5"
+                  ],
+                  "output_tokens": 12000,
+                  "project": "codex-partial",
+                  "project_key": "project:a22188da8f667d5aec4703f5",
+                  "reasoning_output_tokens": 2400,
+                  "source": "codex",
+                  "started_at": "2026-04-16T10:00:00+00:00",
+                  "total_tokens": 132000
+                }
+              ],
+              "total_cost_usd": 0.3375,
+              "total_sessions": 2,
+              "total_tokens": 198000
+            }
+          }
+        },
+        "accounts": [
+          {
+            "accountKey": "dddddddddddddddddddddddddddddddd",
+            "active": false,
+            "cachedInputTokens": 60000,
+            "fiveHourPercent": null,
+            "inputTokens": 180000,
+            "label": "codex-work",
+            "outputTokens": 18000,
+            "plan": "pro",
+            "reasoningOutputTokens": 3600,
+            "resetsAt": "2026-04-19T14:00:00+00:00",
+            "spendUsd": 0.3375,
+            "totalTokens": 198000,
+            "weeklyPercent": 41.0
+          },
+          {
+            "accountKey": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "active": false,
+            "cachedInputTokens": 60000,
+            "fiveHourPercent": null,
+            "inputTokens": 180000,
+            "label": "codex-home",
+            "outputTokens": 18000,
+            "plan": "plus",
+            "reasoningOutputTokens": 3600,
+            "resetsAt": "2026-04-19T14:00:00+00:00",
+            "spendUsd": 0.3375,
+            "totalTokens": 198000,
+            "weeklyPercent": 18.0
+          }
+        ],
+        "alerts": {
+          "actual_thresholds": [
+            90,
+            95
+          ],
+          "projected_thresholds": [],
+          "rows": []
+        },
+        "budget": {
+          "milestones": [],
+          "not_configured": {
+            "disposition": "account_budgets_only"
+          },
+          "projected": [],
+          "status": null
+        },
+        "cache_report": {
+          "anomaly_predicates": [
+            "cache_drop"
+          ],
+          "anomaly_threshold_pp": 15,
+          "anomaly_window_days": 14,
+          "by_model": [
+            {
+              "cached_input_percent": 33.33333333333333,
+              "key": "gpt-5",
+              "net_usd": 0.135
+            }
+          ],
+          "by_project": [
+            {
+              "cached_input_percent": 33.33333333333333,
+              "key": "codex-partial",
+              "net_usd": 0.09000000000000001
+            },
+            {
+              "cached_input_percent": 33.33333333333333,
+              "key": "(unknown)",
+              "net_usd": 0.045000000000000005
+            }
+          ],
+          "days": [
+            {
+              "anomaly_reasons": [],
+              "anomaly_triggered": false,
+              "anomaly_unevaluated": [
+                "cache_drop"
+              ],
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 120000,
+              "cached_input_percent": 33.33333333333333,
+              "date": "2026-04-16",
+              "input_tokens": 240000,
+              "net_usd": 0.135,
+              "observed": true,
+              "output_tokens": 36000,
+              "saved_usd": 0.135,
+              "wasted_usd": null
+            }
+          ],
+          "fourteen_day_counterfactual_usd": 0.135,
+          "fourteen_day_efficiency_ratio": null,
+          "is_empty": false,
+          "not_applicable": {
+            "fourteen_day_efficiency_ratio": "Efficiency compares saved against wasted, and Codex has no wasted-cache figure.",
+            "wasted_usd": "OpenAI charges no cache-write premium, so Codex has no wasted-cache figure."
+          },
+          "seven_day_anomaly_count": 0,
+          "seven_day_net_usd": 0.135,
+          "today": {
+            "anomaly_reasons": [],
+            "anomaly_triggered": false,
+            "anomaly_unevaluated": [
+              "cache_drop"
+            ],
+            "baseline_daily_row_count": 0,
+            "baseline_median_percent": null,
+            "cached_input_percent": 33.33333333333333,
+            "date": "2026-04-16",
+            "delta_pp": null,
+            "net_usd": 0.135,
+            "observed": true,
+            "saved_usd": 0.135,
+            "wasted_usd": null
+          },
+          "window_days": 14
+        },
+        "hero": {
+          "alerts": {
+            "count": 0
+          },
+          "budget": null,
+          "cached_input_tokens": 120000,
+          "cost_usd": 0.675,
+          "cycle": {
+            "resets_at": "2026-04-19T14:00:00+00:00",
+            "start_at": "2026-04-12T14:00:00+00:00",
+            "window_minutes": 10080
+          },
+          "cycles": [
+            {
+              "accountKey": "dddddddddddddddddddddddddddddddd",
+              "cost_usd": 0.3375,
+              "resets_at": "2026-04-19T14:00:00+00:00",
+              "start_at": "2026-04-12T14:00:00+00:00",
+              "total_tokens": 198000,
+              "used_percent": 41.0,
+              "window_minutes": 10080
+            },
+            {
+              "accountKey": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "cost_usd": 0.3375,
+              "resets_at": "2026-04-19T14:00:00+00:00",
+              "start_at": "2026-04-12T14:00:00+00:00",
+              "total_tokens": 198000,
+              "used_percent": 18.0,
+              "window_minutes": 10080
+            }
+          ],
+          "input_tokens": 360000,
+          "output_tokens": 36000,
+          "quota": {
+            "active": [
+              {
+                "account_key": "dddddddddddddddddddddddddddddddd",
+                "captured_at": "2026-04-16T13:45:00+00:00",
+                "current_percent": 41.0,
+                "freshness": "fresh",
+                "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "stale_after_seconds": 3600
+              },
+              {
+                "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "captured_at": "2026-04-16T13:45:00+00:00",
+                "current_percent": 18.0,
+                "freshness": "fresh",
+                "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "stale_after_seconds": 3600
+              }
+            ],
+            "active_window_count": 2,
+            "freshness": "fresh",
+            "latest_percent": 41.0,
+            "window_count": 2
+          },
+          "reasoning_output_tokens": 7200,
+          "total_tokens": 396000
+        },
+        "periods": {
+          "daily": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "cached_input_tokens": 120000,
+                "cost_usd": 0.675,
+                "input_tokens": 360000,
+                "label": "2026-04-16",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 120000,
+                    "cost": 0.675,
+                    "inputTokens": 360000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 36000,
+                    "reasoningOutputTokens": 7200,
+                    "totalTokens": 396000
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 36000,
+                "reasoning_output_tokens": 7200,
+                "total_tokens": 396000
+              }
+            ],
+            "total_cost_usd": 0.675,
+            "total_tokens": 396000
+          },
+          "monthly": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "cached_input_tokens": 120000,
+                "cost_usd": 0.675,
+                "input_tokens": 360000,
+                "label": "2026-04",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 120000,
+                    "cost": 0.675,
+                    "inputTokens": 360000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 36000,
+                    "reasoningOutputTokens": 7200,
+                    "totalTokens": 396000
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 36000,
+                "reasoning_output_tokens": 7200,
+                "total_tokens": 396000
+              }
+            ],
+            "total_cost_usd": 0.675,
+            "total_tokens": 396000
+          },
+          "weekly": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "account_keys": [
+                  "dddddddddddddddddddddddddddddddd",
+                  "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                ],
+                "cached_input_tokens": 120000,
+                "cost_usd": 0.675,
+                "dollar_per_pct": 0.016463414634146342,
+                "end_at": "2026-04-19T14:00:00+00:00",
+                "input_tokens": 360000,
+                "label": "04-12 14:00",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 120000,
+                    "cost": 0.675,
+                    "inputTokens": 360000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 36000,
+                    "reasoningOutputTokens": 7200,
+                    "totalTokens": 396000
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 36000,
+                "reasoning_output_tokens": 7200,
+                "start_at": "2026-04-12T14:00:00+00:00",
+                "total_tokens": 396000,
+                "used_pct": 41.0
+              }
+            ],
+            "total_cost_usd": 0.675,
+            "total_tokens": 396000
+          }
+        },
+        "projects": {
+          "rows": [
+            {
+              "cached_input_tokens": 80000,
+              "cost_usd": 0.45000000000000007,
+              "first_seen": "2026-04-16T10:00:00+00:00",
+              "input_tokens": 240000,
+              "key": "project:_Gi_7bHgoZGm3OrwvNvoPBwcYnK2CEWLRgrb215c1cs",
+              "label": "codex-partial",
+              "last_seen": "2026-04-16T10:00:00+00:00",
+              "models": [
+                {
+                  "cached_input_tokens": 80000,
+                  "cost_usd": 0.45000000000000007,
+                  "input_tokens": 240000,
+                  "model": "gpt-5",
+                  "output_tokens": 24000,
+                  "reasoning_output_tokens": 4800,
+                  "total_tokens": 264000
+                }
+              ],
+              "output_tokens": 24000,
+              "reasoning_output_tokens": 4800,
+              "session_count": 2,
+              "sessions": [
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "input_tokens": 120000,
+                  "label": "Session",
+                  "last_activity": "2026-04-16T10:00:00+00:00",
+                  "output_tokens": 12000,
+                  "reasoning_output_tokens": 2400,
+                  "total_tokens": 132000
+                },
+                {
+                  "cached_input_tokens": 40000,
+                  "cost_usd": 0.22500000000000003,
+                  "input_tokens": 120000,
+                  "label": "Session",
+                  "last_activity": "2026-04-16T10:00:00+00:00",
+                  "output_tokens": 12000,
+                  "reasoning_output_tokens": 2400,
+                  "total_tokens": 132000
+                }
+              ],
+              "source": "codex",
+              "total_tokens": 264000
+            }
+          ],
+          "total_cost_usd": 0.45000000000000007,
+          "total_tokens": 264000
+        },
+        "quota": {
+          "blocks": [],
+          "cycle_index": [],
+          "histories": [
+            {
+              "account_key": "dddddddddddddddddddddddddddddddd",
+              "captured_at": "2026-04-16T13:45:00+00:00",
+              "current_percent": 41.0,
+              "forecast": {
+                "confidence": null,
+                "current_percent": 41.0,
+                "projected_percent": null,
+                "rate_percent_per_hour": null,
+                "remaining_seconds": 259200,
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "sample_count": 0,
+                "sample_span_seconds": 0,
+                "status": "insufficient-history"
+              },
+              "freshness": "fresh",
+              "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+              "label": "Fixture weekly quota",
+              "observed_slot": "primary",
+              "source": "codex",
+              "stale_after_seconds": 3600,
+              "window_minutes": 10080
+            },
+            {
+              "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "captured_at": "2026-04-16T13:45:00+00:00",
+              "current_percent": 18.0,
+              "forecast": {
+                "confidence": null,
+                "current_percent": 18.0,
+                "projected_percent": null,
+                "rate_percent_per_hour": null,
+                "remaining_seconds": 259200,
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "sample_count": 0,
+                "sample_span_seconds": 0,
+                "status": "insufficient-history"
+              },
+              "freshness": "fresh",
+              "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+              "label": "Fixture weekly quota",
+              "observed_slot": "primary",
+              "source": "codex",
+              "stale_after_seconds": 3600,
+              "window_minutes": 10080
+            }
+          ],
+          "milestones": [],
+          "summary": {
+            "active": [
+              {
+                "account_key": "dddddddddddddddddddddddddddddddd",
+                "captured_at": "2026-04-16T13:45:00+00:00",
+                "current_percent": 41.0,
+                "freshness": "fresh",
+                "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "stale_after_seconds": 3600
+              },
+              {
+                "account_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "captured_at": "2026-04-16T13:45:00+00:00",
+                "current_percent": 18.0,
+                "freshness": "fresh",
+                "key": "quota:kfUYVcn4MZlt-QmUvxwSau2Y8rJbm8c5IJoanR8xBK8",
+                "resets_at": "2026-04-19T14:00:00+00:00",
+                "stale_after_seconds": 3600
+              }
+            ],
+            "active_window_count": 2,
+            "freshness": "fresh",
+            "latest_percent": 41.0,
+            "window_count": 2
+          }
+        },
+        "sessions": {
+          "rows": [
+            {
+              "cached_input_tokens": 20000,
+              "cost_usd": 0.11250000000000002,
+              "duration_min": null,
+              "input_tokens": 60000,
+              "key": "session:wQKrfGKI6BMthE4gQR3k_q098AKl4nA1ISm77_rB684",
+              "last_activity": "2026-04-16T12:00:00+00:00",
+              "model_breakdowns": [
+                {
+                  "cachedInputTokens": 20000,
+                  "cost": 0.11250000000000002,
+                  "inputTokens": 60000,
+                  "isFallback": false,
+                  "modelName": "gpt-5",
+                  "outputTokens": 6000,
+                  "reasoningOutputTokens": 1200,
+                  "totalTokens": 66000
+                }
+              ],
+              "models": [
+                "gpt-5"
+              ],
+              "output_tokens": 6000,
+              "project": null,
+              "project_key": null,
+              "reasoning_output_tokens": 1200,
+              "source": "codex",
+              "started_at": null,
+              "total_tokens": 66000
+            },
+            {
+              "cached_input_tokens": 20000,
+              "cost_usd": 0.11250000000000002,
+              "duration_min": null,
+              "input_tokens": 60000,
+              "key": "session:_5YSMvuQ20ABpc62HiQF5g5D1NdsLmxs_-ut2Xv9DKc",
+              "last_activity": "2026-04-16T12:00:00+00:00",
+              "model_breakdowns": [
+                {
+                  "cachedInputTokens": 20000,
+                  "cost": 0.11250000000000002,
+                  "inputTokens": 60000,
+                  "isFallback": false,
+                  "modelName": "gpt-5",
+                  "outputTokens": 6000,
+                  "reasoningOutputTokens": 1200,
+                  "totalTokens": 66000
+                }
+              ],
+              "models": [
+                "gpt-5"
+              ],
+              "output_tokens": 6000,
+              "project": null,
+              "project_key": null,
+              "reasoning_output_tokens": 1200,
+              "source": "codex",
+              "started_at": null,
+              "total_tokens": 66000
+            },
+            {
+              "cached_input_tokens": 40000,
+              "cost_usd": 0.22500000000000003,
+              "duration_min": 0,
+              "input_tokens": 120000,
+              "key": "session:bRghzz5mrFldhnZ_m8j3C71S8QCGgyJ3H4_SQPzxlv8",
+              "last_activity": "2026-04-16T10:00:00+00:00",
+              "model_breakdowns": [
+                {
+                  "cachedInputTokens": 40000,
+                  "cost": 0.22500000000000003,
+                  "inputTokens": 120000,
+                  "isFallback": false,
+                  "modelName": "gpt-5",
+                  "outputTokens": 12000,
+                  "reasoningOutputTokens": 2400,
+                  "totalTokens": 132000
+                }
+              ],
+              "models": [
+                "gpt-5"
+              ],
+              "output_tokens": 12000,
+              "project": "codex-partial",
+              "project_key": "project:a22188da8f667d5aec4703f5",
+              "reasoning_output_tokens": 2400,
+              "source": "codex",
+              "started_at": "2026-04-16T10:00:00+00:00",
+              "total_tokens": 132000
+            },
+            {
+              "cached_input_tokens": 40000,
+              "cost_usd": 0.22500000000000003,
+              "duration_min": 0,
+              "input_tokens": 120000,
+              "key": "session:OaLoFcD2uRELHu0uK3KAYB16WunSxMAW_6Gbr3GOBfY",
+              "last_activity": "2026-04-16T10:00:00+00:00",
+              "model_breakdowns": [
+                {
+                  "cachedInputTokens": 40000,
+                  "cost": 0.22500000000000003,
+                  "inputTokens": 120000,
+                  "isFallback": false,
+                  "modelName": "gpt-5",
+                  "outputTokens": 12000,
+                  "reasoningOutputTokens": 2400,
+                  "totalTokens": 132000
+                }
+              ],
+              "models": [
+                "gpt-5"
+              ],
+              "output_tokens": 12000,
+              "project": "codex-partial",
+              "project_key": "project:a22188da8f667d5aec4703f5",
+              "reasoning_output_tokens": 2400,
+              "source": "codex",
+              "started_at": "2026-04-16T10:00:00+00:00",
+              "total_tokens": 132000
+            }
+          ],
+          "total_cost_usd": 0.675,
+          "total_sessions": 4,
+          "total_tokens": 396000
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-04-16T14:00:00Z",
+      "metadata_health": {
+        "incomplete_rows": 2,
+        "retryable": false,
+        "state": "malformed_row_partial"
+      },
+      "warnings": [
+        {
+          "code": "codex_metadata_incomplete",
+          "domain": "projects",
+          "message": "2 Codex accounting row(s) lack project metadata; run `cctally cache-sync --source codex --rebuild`."
+        }
+      ]
+    }
+  },
+  "sync_activity": {
+    "rebuilding": false,
+    "requested_id": 0,
+    "server_epoch": "__EPOCH__",
+    "settled_id": 0,
+    "settled_status": null,
+    "settled_warnings": [],
+    "started_id": 0
+  },
+  "sync_age_s": null,
+  "sync_failure": null,
+  "transcriptsEnabled": true,
+  "trend": null,
+  "update": "__UPDATE_BLOCK__",
+  "weekly": {
+    "rows": [
+      {
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.48,
+        "delta_cost_pct": null,
+        "dollar_per_pct": null,
+        "input_tokens": 90000,
+        "is_current": true,
+        "label": "04-13",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.48,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 14000,
+        "total_tokens": 104000,
+        "used_pct": null,
+        "week_end_at": "2026-04-20T00:00:00+00:00",
+        "week_start_at": "2026-04-13T00:00:00+00:00"
+      }
+    ],
+    "total_cost_usd": 0.48,
+    "total_tokens": 104000
+  }
+}

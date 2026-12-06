@@ -260,6 +260,11 @@ ADDED_CACHE_MIGRATIONS = (
     "051_codex_retained_identities",
     "052_codex_delete_trigger_plans",
     "053_codex_reset_anchor_evidence",
+    "054_accounting_read_models",
+    "055_claude_attribution_revisions",
+    "056_codex_quota_recent_read_indexes",
+    "057_codex_quota_anchor_capture_index",
+    "058_discovery_source_evidence",
 )
 
 

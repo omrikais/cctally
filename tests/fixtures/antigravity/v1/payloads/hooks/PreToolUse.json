@@ -1,0 +1,17 @@
+{
+  "artifactDirectoryPath": "/fixtures/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000002",
+  "conversationId": "00000000-0000-4000-8000-000000000002",
+  "lastUserInput": "Read the synthetic file.",
+  "modelName": "gemini-3.6-flash",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "AbsolutePath": "/fixtures/cctally/antigravity/synthetic-project/example.txt"
+    },
+    "name": "view_file"
+  },
+  "transcriptPath": "/fixtures/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000002/.system_generated/logs/transcript.jsonl",
+  "workspacePaths": [
+    "/fixtures/cctally/antigravity/synthetic-project"
+  ]
+}

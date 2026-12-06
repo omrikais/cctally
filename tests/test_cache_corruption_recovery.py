@@ -36,6 +36,10 @@ POST_OPEN_RECOVERY_ORIGINS = (
     "claude.session_entries.sync",
     "codex.entries.sync",
     "codex.quota.sync",
+    # `codex weekly --current-window` syncs the Codex cache under the
+    # recovery wrapper, holding its passive snapshot pin, before it
+    # certifies the pinned read.
+    "codex.weekly.current_window",
     # #787 / #861 Task 3 (0aee74b28): the live-tail Codex ingest left its
     # owner `open_cache_db()` + recovery wrapper for the request-writer
     # entries (5.9), which hold no MAINTENANCE; a corrupt cache is the

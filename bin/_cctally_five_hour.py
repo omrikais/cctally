@@ -318,6 +318,15 @@ def _load_recorded_five_hour_windows(
     unavailable.
     """
     _c = _cctally()
+    # The stored resets are UTC ISO text and the range is compared as text,
+    # so bind the bounds in UTC: a host-local bound (the dashboard's week is
+    # parsed into the host zone) would compare by its wall-clock digits and
+    # select a different set of resets per host offset (#1153).
+    range_lo, range_hi = (
+        (value.replace(tzinfo=dt.timezone.utc) if value.tzinfo is None
+         else value.astimezone(dt.timezone.utc)).isoformat()
+        for value in (range_start, range_end)
+    )
     try:
         with _store_access.statement_reader("stats") as conn:
             rows = conn.execute(
@@ -326,7 +335,7 @@ def _load_recorded_five_hour_windows(
                 "WHERE five_hour_resets_at IS NOT NULL "
                 "  AND five_hour_resets_at >= ? "
                 "  AND five_hour_resets_at <= ?",
-                (range_start.isoformat(), range_end.isoformat()),
+                (range_lo, range_hi),
             ).fetchall()
             # Canonical API-anchored windows from the rollup table.
             # Heavy-weight (1000 per row) so they always dominate over
@@ -346,7 +355,7 @@ def _load_recorded_five_hour_windows(
                     "WHERE five_hour_resets_at IS NOT NULL "
                     "  AND five_hour_resets_at >= ? "
                     "  AND five_hour_resets_at <= ?",
-                    (range_start.isoformat(), range_end.isoformat()),
+                    (range_lo, range_hi),
                 ).fetchall()
             except sqlite3.DatabaseError:
                 canonical_rows = []

@@ -253,7 +253,17 @@ def _write_counter_value():
     return reading.value if reading.status == "ok" else None
 
 
+#: #862 Task B: the CPU pacer's automatic checkpoint (``_lib_cpu_pacer``
+#: installs it in the dashboard). Every phase entry is a unit boundary of the
+#: work it brackets; the hook paces only on an enrolled owner thread inside a
+#: region that holds no write lock, so it is a no-op everywhere else.
+PACE_HOOK = None
+
+
 def phase(name):
+    hook = PACE_HOOK
+    if hook is not None:
+        hook()
     # Per-root capture (#583 S1 §2.2). `_ENABLED` is process-global and HTTP
     # handlers open their own roots on their own threads, so a flip landing
     # mid-request would otherwise create traced phases beneath an untraced root

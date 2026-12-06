@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "id": "tests/test_read_model_feed_protocol.py::test_no_automatic_collection_runs_inside_a_page_installation[competitor-positive_control]",
+    "evidence": "the first LAN runner, 2026-12-04, whole-file runs: main 3cb8bc34d run ee73578ef905decb failed 3 of 5 consecutive iterations (pass, pass, fail, fail, fail); the #1152 branch ea2207a52 run dd568b631de2e3c9 failed 2 of 4. Each failure: 'non-vacuity: installations ran' (assert 0 >= 2). Diagnostics (run bb53feedd8cfd2b2): the competitor case commits only 2-3 pages because unsuppressed threshold collections make most installations overrun the 50 ms budget and roll back (transactions=0, overruns=1, holds 80-1,374 ms); the other three cases commit 7-11. Passes alone. #1174.",
+    "invariant": "Positive control (oracle non-vacuity): with the GC suppression made a no-op and a competing thread allocating cycles, a threshold collection does overlap a page installation's acquired-to-commit interval.",
+    "issue": "#1174",
+    "replacement": "tests/test_read_model_feed_protocol.py::test_no_automatic_collection_runs_inside_a_page_installation[owner-positive_control] tests/test_read_model_feed_protocol.py::test_no_automatic_collection_runs_inside_a_page_installation[owner-suppressed] tests/test_read_model_feed_protocol.py::test_no_automatic_collection_runs_inside_a_page_installation[competitor-suppressed]",
+    "reviewBy": "2026-12-18"
+  }
+]

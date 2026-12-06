@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fixture from '../../__tests__/fixtures/envelope.json';
 import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
 import type { CacheReportEnvelope, DashboardSelection, Envelope } from '../types/envelope';
@@ -11,6 +11,7 @@ import { CurrentWeekModal } from './CurrentWeekModal';
 import { WeeklyModal } from './WeeklyModal';
 import { MonthlyModal } from './MonthlyModal';
 import { makeAllCombined } from '../test-utils/sourceEnvelope';
+import { ShareModalRoot } from '../share/ShareModalRoot';
 
 const envelope = fixture as unknown as Envelope;
 
@@ -381,6 +382,76 @@ it('keeps Current Week sharing bound to the source captured when it opened', () 
     source: 'claude',
   });
 });
+
+// #888 S3 — a share button that announces a different report than the dialog
+// it opens misleads a screen-reader user about what they are about to export,
+// and a tooltip that advertises Shift+S where the shortcut is inert (every
+// modal header) names a gesture that does nothing. The trigger is selected by
+// its structure, never by its wording, so the name comparison is reached.
+describe.each(['claude', 'codex', 'all'] as const)(
+  'the Current Week share trigger — %s',
+  (source) => {
+    beforeEach(() => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ panel: 'current-week', templates: [], categories: [] }),
+      }));
+    });
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    // The accessible name as testing-library computes it for role queries.
+    function accessibleNameOf(el: HTMLElement, role: string): string {
+      let found: string | null = null;
+      screen.getAllByRole(role, {
+        hidden: true,
+        name: (name, node) => {
+          if (node === el) found = name;
+          return node === el;
+        },
+      });
+      return found ?? '';
+    }
+
+    function openCurrentWeekShareTrigger(): { dialog: HTMLElement; trigger: HTMLElement } {
+      act(() => {
+        updateSnapshot(envelope);
+        dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+        dispatch({ type: 'OPEN_MODAL', kind: 'current-week' });
+      });
+      render(
+        <>
+          <CurrentWeekModal />
+          <ShareModalRoot />
+        </>,
+      );
+      const dialog = screen.getByRole('dialog');
+      const triggers = dialog.querySelectorAll<HTMLElement>(
+        'button.share-icon[data-share-panel="current-week"]',
+      );
+      expect(triggers).toHaveLength(1);
+      return { dialog, trigger: triggers[0] };
+    }
+
+    it(`8.1a share trigger and share dialog name the same report (${source})`, async () => {
+      const { dialog, trigger } = openCurrentWeekShareTrigger();
+      const triggerName = accessibleNameOf(trigger, 'button');
+      fireEvent.click(trigger);
+      // Let the share dialog's template fetch settle inside act().
+      await act(async () => {});
+      const shareDialog = screen.getAllByRole('dialog').find((d) => d !== dialog);
+      expect(shareDialog).toBeDefined();
+      const dialogName = accessibleNameOf(shareDialog!, 'dialog');
+      expect(triggerName).toBe(dialogName);
+      expect(triggerName).toBe('Share Current week report');
+    });
+
+    it(`8.1b modal share trigger advertises no shortcut (${source})`, () => {
+      const { trigger } = openCurrentWeekShareTrigger();
+      expect(trigger.getAttribute('title')).toBe('Share');
+    });
+  },
+);
 
 it('renders provider-owned Claude and Codex destinations when Current Week opens under All', () => {
   act(() => {

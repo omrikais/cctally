@@ -270,7 +270,7 @@
     },
     "quantile_thresholds": [
       1.005,
-      2.1000000000000005,
+      2.1,
       14.4,
       14.4,
       14.4
@@ -294,7 +294,7 @@
         "cache_creation_tokens": 0,
         "cache_hit_pct": 0.0,
         "cache_read_tokens": 0,
-        "cost_usd": 2.1000000000000005,
+        "cost_usd": 2.1,
         "date": "2026-04-17",
         "input_tokens": 430000,
         "intensity_bucket": 2,
@@ -304,7 +304,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 2.1000000000000005,
+            "cost_usd": 2.1,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -874,7 +874,7 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 31.905000000000005,
+        "cost_usd": 31.905,
         "delta_cost_pct": 1.2156250000000002,
         "input_tokens": 5430000,
         "is_current": true,
@@ -883,7 +883,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 31.905000000000005,
+            "cost_usd": 31.905,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -912,7 +912,7 @@
         "total_tokens": 2880000
       }
     ],
-    "total_cost_usd": 46.30500000000001,
+    "total_cost_usd": 46.305,
     "total_tokens": 9351000
   },
   "projects": {
@@ -1751,7 +1751,7 @@
             },
             "quantile_thresholds": [
               1.005,
-              2.1000000000000005,
+              2.1,
               14.4,
               14.4,
               14.4
@@ -1775,7 +1775,7 @@
                 "cache_creation_tokens": 0,
                 "cache_hit_pct": 0.0,
                 "cache_read_tokens": 0,
-                "cost_usd": 2.1000000000000005,
+                "cost_usd": 2.1,
                 "date": "2026-04-17",
                 "input_tokens": 430000,
                 "intensity_bucket": 2,
@@ -1785,7 +1785,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 2.1000000000000005,
+                    "cost_usd": 2.1,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -2241,7 +2241,7 @@
                 "cache_creation_tokens": 0,
                 "cache_hit_pct": 0.0,
                 "cache_read_tokens": 0,
-                "cost_usd": 2.1000000000000005,
+                "cost_usd": 2.1,
                 "date": "2026-04-17",
                 "input_tokens": 430000,
                 "intensity_bucket": 2,
@@ -2251,7 +2251,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 2.1000000000000005,
+                    "cost_usd": 2.1,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -2690,7 +2690,7 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 31.905000000000005,
+                "cost_usd": 31.905,
                 "delta_cost_pct": 1.2156250000000002,
                 "input_tokens": 5430000,
                 "is_current": true,
@@ -2699,7 +2699,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 31.905000000000005,
+                    "cost_usd": 31.905,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -2728,7 +2728,7 @@
                 "total_tokens": 2880000
               }
             ],
-            "total_cost_usd": 46.30500000000001,
+            "total_cost_usd": 46.305,
             "total_tokens": 9351000
           },
           "weekly": {

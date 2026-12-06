@@ -234,12 +234,46 @@ def _all_claude_conversations(conn: sqlite3.Connection) -> list[dict]:
     return out
 
 
+@dataclasses.dataclass(frozen=True)
+class ClaudeBrowseBase:
+    """The store-derived half of a Claude browse envelope (#862 I8g).
+
+    Everything ``_claude_browse`` reads from the stores: every browse row of
+    the rollup/live kernel, each session's latest non-null ``cwd``, its minted
+    conversation key, and whether the rollup was authoritative. A pure
+    function of one read snapshot, so a caller that can certify the stores
+    are unchanged may hand the same base to a later request. The project
+    attribution is NOT in it: it resolves each ``cwd``'s git root on the
+    filesystem, which no store revision certifies, so it is resolved again on
+    every request. Treat it as immutable; the envelope copies what it emits.
+    """
+
+    convs: tuple
+    cwds: tuple
+    keys: tuple
+    degraded: bool
+
+
+def claude_browse_base(conn: sqlite3.Connection) -> ClaudeBrowseBase:
+    """Read the store-derived half of the Claude browse (one snapshot)."""
+    convs = tuple(_all_claude_conversations(conn))
+    session_ids = [c["session_id"] for c in convs]
+    cwd_map = lcq._session_latest_cwd_map(conn, session_ids)
+    return ClaudeBrowseBase(
+        convs=convs,
+        cwds=tuple(cwd_map.get(sid) for sid in session_ids),
+        keys=tuple(_mint_claude_conversation_key(sid) for sid in session_ids),
+        # #717. Computed HERE, at the source: see `_claude_browse`.
+        degraded=not lcq._rollup_authoritative(conn),
+    )
+
+
 def _claude_browse_row(
-    conn: sqlite3.Connection, conv: dict, cwd: object, attribution_cache: dict
+    conv: dict, conversation_key: str, attribution: tuple
 ) -> dict:
-    project_key, project_label = _claude_project_attribution(cwd, attribution_cache)
+    project_key, project_label = attribution
     return {
-        "conversation_key": _mint_claude_conversation_key(conv["session_id"]),
+        "conversation_key": conversation_key,
         "title": conv["title"],
         # project_key is the opaque qualified identity; project_label is the
         # display-only basename (may collide across roots — the key does not).
@@ -267,28 +301,32 @@ def _claude_browse(
     limit: int = 50,
     cursor: str | None = None,
     selected: str | None = None,
+    base: "ClaudeBrowseBase | None" = None,
 ) -> dict:
     """Claude browse envelope (§5.6 / §6.1). Claude is always authoritative — the
     status is always ``ok`` (never ``normalization_pending``). Facets are built
     over the full row set (before filtering); rows are ordered by last activity
     and paginated by ``conversation_key`` cursor — the SAME facet/sort/paginate
-    helpers the Codex browse uses (cross-provider envelope parity)."""
+    helpers the Codex browse uses (cross-provider envelope parity).
+
+    ``base`` is a `claude_browse_base` the caller certified current (#862 I8g);
+    without one it is read from ``conn``."""
     del effective_speed  # Claude cost is already materialized on the rollup rows.
-    convs = _all_claude_conversations(conn)
-    session_ids = [c["session_id"] for c in convs]
-    meta = lcq._session_latest_meta_map(conn, session_ids)
+    if base is None:
+        base = claude_browse_base(conn)
     # One shared memo dict for the whole batch: many sessions share a cwd, and
-    # _resolve_project_key's fast-path only helps when the dict persists.
+    # _resolve_project_key's fast-path only helps when the dict persists. The
+    # attribution itself is resolved once per distinct cwd, in first-seen
+    # order, so every row gets what the per-row call returned (#862 I8g).
     attribution_cache: dict = {}
-    rows = [
-        _claude_browse_row(
-            conn,
-            conv,
-            meta.get(conv["session_id"], (None, None))[0],
-            attribution_cache,
-        )
-        for conv in convs
-    ]
+    attributions: dict = {}
+    rows = []
+    for conv, cwd, conversation_key in zip(base.convs, base.cwds, base.keys):
+        attribution = attributions.get(cwd)
+        if attribution is None:
+            attribution = attributions[cwd] = _claude_project_attribution(
+                cwd, attribution_cache)
+        rows.append(_claude_browse_row(conv, conversation_key, attribution))
     facets = q._browse_facets(rows)
     # #717. Computed HERE, at the source. An earlier draft of the spec claimed
     # this function already computed a `filter_degraded` and merely discarded
@@ -312,7 +350,7 @@ def _claude_browse(
     # The flag therefore reports the same fact without the false emptiness, and
     # the client renders the explanatory line only where the list IS empty, so
     # a complete list still renders as itself.
-    degraded = not lcq._rollup_authoritative(conn)
+    degraded = base.degraded
     filtered = [
         row for row in rows
         if (project_key is None or row["project_key"] == project_key)
@@ -657,7 +695,8 @@ def neutral_browse(
     """Browse envelope for one source (§5.6). Codex routes to
     ``list_codex_conversations`` (with the ``normalization_pending`` status while
     migration 025 has not run); Claude routes to the adapter (always ``ok``).
-    ``filters``: ``project_key``, ``model``, ``limit``, ``cursor``."""
+    ``filters``: ``project_key``, ``model``, ``limit``, ``cursor`` (and, for
+    Claude only, a certified ``base``, #862 I8g)."""
     speed = effective_speed or _DEFAULT_SPEED
     selected = filters.pop("selected", None)
     if selected is not None:

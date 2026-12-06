@@ -13,6 +13,7 @@ they are path-loaded via importlib rather than imported by name.
 """
 import argparse
 import contextlib
+import copy
 import importlib.machinery
 import importlib.util
 import datetime as dt
@@ -32,6 +33,8 @@ import time
 import types
 
 import pytest
+
+from _fts5_gate import requires_fts5
 
 BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
 
@@ -327,7 +330,7 @@ def test_dashboard_soak_gate_detects_slope_owner_and_duty_breaches():
             "apiP95Ms": 100,
             "threadCount": 10,
             "diskIoOpsPerSecond": 100,
-            "processCpuPercent": 100,
+            "processCpuPercentP99": 100,
         },
         "samples": [
             {"elapsedSeconds": 0, "rssBytes": 500, "threadCount": 2,
@@ -359,7 +362,8 @@ def test_dashboard_soak_gate_detects_slope_owner_and_duty_breaches():
         "fixtureKind": "isolatedProductionCopy",
         "conversationStoreBytes": 3 * 1024 ** 3,
         "frontierPolicy": {"expirySeconds": 120, "trustEnabled": True},
-        "retention": {"days": 90, "dueAtStart": True, "ran": True},
+        "retention": {"days": 90, "protocol": soak.RETENTION_PROTOCOL,
+                      "dueGroups": 1, "verified": True},
         "priorSchemaUpgrades": [
             {"from": "cache-044", "passed": True, "evidence": "cache upgrade"},
             {"from": "conversations-009", "passed": True,
@@ -627,7 +631,7 @@ def test_dashboard_soak_absolute_limits_are_not_overridden_by_receipt():
     soak = _load_dashboard_soak()
     receipt = {
         "ceilings": {
-            "processCpuPercent": 100, "combinedCpuDuty": 0.75,
+            "processCpuPercentP99": 100, "combinedCpuDuty": 0.75,
             "apiP95Ms": 8000, "publishP95Ms": 60000,
             "rssSlopeBytesPerSecond": 10 ** 12,
         },
@@ -671,7 +675,8 @@ def test_dashboard_soak_gate_rejects_synthetic_or_missing_policy_evidence():
     problems = soak.evaluate_receipt({
         "fixtureKind": "synthetic", "conversationStoreBytes": 10_000,
         "frontierPolicy": {"expirySeconds": None, "trustEnabled": False},
-        "retention": {"days": 0, "dueAtStart": False, "ran": False},
+        "retention": {"days": 0, "protocol": None, "dueGroups": 0,
+                      "verified": False},
         "regimes": {}, "priorSchemaUpgrades": [],
     })
     for fragment in (
@@ -784,6 +789,519 @@ def test_dashboard_soak_rejects_inode_changed_clone_with_stale_cursors(tmp_path)
     assert not soak._prepared_clone_matches(clone, fingerprint)
 
 
+def _cursor_rails(clone, claude_source, codex_source, *, retained=()):
+    """Every rail row a caught-up clone holds for its two sources, plus the
+    retained Claude transcript rows `retained` names."""
+    for db_name, tables in (
+        ("cache.db", ("session_files", "codex_session_files")),
+        ("conversations.db", ("conversation_source_files",
+                              "codex_conversation_source_files")),
+    ):
+        with contextlib.closing(sqlite3.connect(clone / "data" / db_name)) as db:
+            for table, source in zip(tables, (claude_source, codex_source)):
+                db.execute(
+                    f"CREATE TABLE {table} (path TEXT, size_bytes INTEGER, "
+                    "mtime_ns INTEGER, last_byte_offset INTEGER, inode INTEGER, "
+                    "ingest_complete INTEGER)")
+                rows = [source]
+                if table == "conversation_source_files":
+                    rows.extend(retained)
+                for row in rows:
+                    st = row.stat()
+                    db.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, 1)",
+                               (str(row), st.st_size, st.st_mtime_ns,
+                                st.st_size, st.st_ino))
+            if db_name == "cache.db":
+                db.execute("CREATE TABLE cache_meta (key TEXT, value TEXT)")
+                db.executemany("INSERT INTO cache_meta VALUES (?, ?)", [
+                    ("claude_ingest_walk_complete", "2026-09-23T00:00:00+00:00"),
+                    ("dashboard_codex_full_walk_complete", "1"),
+                ])
+            db.commit()
+
+
+def test_dashboard_soak_accepts_a_clone_whose_lineage_retains_several_roots(
+    tmp_path,
+):
+    """#862 I8d H5: a re-rooted copy of a copy keeps the transcript cursors of
+    every root in its lineage, and the harness refused the M2 full-size clone
+    (three prior roots) although each was verifiable. A wrong admission here
+    would measure a store whose cursors describe a corpus nobody verified."""
+    soak = _load_dashboard_soak()
+    fingerprint = "f" * 64
+    template = tmp_path / "m0"
+    claude = template / "claude" / "projects" / "p" / "one.jsonl"
+    claude.parent.mkdir(parents=True)
+    claude.write_bytes(b'{"type":"assistant"}\n')
+    codex = template / "codex-a" / "sessions" / "one.jsonl"
+    codex.parent.mkdir(parents=True)
+    codex.write_bytes(b'{"type":"session_meta"}\n')
+
+    def copy(source, destination, prior):
+        shutil.copytree(source, destination)
+        (destination / "data").mkdir(exist_ok=True)
+        marker = {"schemaVersion": 1, "root": str(destination.resolve()),
+                  "fixtureSourceFingerprint": fingerprint}
+        if prior is not None:
+            marker["retainedPriorSourceRoot"] = str(prior.resolve())
+            marker["retainedPriorSourceSha256"] = soak._source_tree_digest(prior)
+        (destination / ".cctally-soak-normalized.json").write_text(
+            json.dumps(marker))
+        return destination
+
+    middle = copy(template, tmp_path / "m1", template)
+    clone = copy(middle, tmp_path / "m2", middle)
+    relative = claude.relative_to(template)
+    _cursor_rails(clone, clone / relative, clone / codex.relative_to(template),
+                  retained=(middle / relative, template / relative))
+    assert soak._prepared_clone_matches(clone, fingerprint)
+    assert soak._prepared_source_cursor_evidence(clone)[
+        "retainedPriorClaudeConversationSources"] == 2
+
+    middle_marker = middle / ".cctally-soak-normalized.json"
+    original = middle_marker.read_bytes()
+    for corrupt in (
+        {"root": str((tmp_path / "elsewhere").resolve())},
+        {"retainedPriorSourceSha256": "0" * 64},
+        {"retainedPriorSourceRoot": str(clone.resolve())},
+    ):
+        marker = json.loads(original)
+        marker.update(corrupt)
+        middle_marker.write_text(json.dumps(marker))
+        assert not soak._prepared_clone_matches(clone, fingerprint), corrupt
+    middle_marker.write_bytes(original)
+    assert soak._prepared_clone_matches(clone, fingerprint)
+    # A source in the oldest root changed after the copy: its retained row
+    # no longer describes verified bytes.
+    os.utime(template / relative, ns=(1, 1))
+    assert not soak._prepared_clone_matches(clone, fingerprint)
+
+
+def test_dashboard_soak_sustained_template_skips_legacy_rollouts(tmp_path):
+    """#862 I8d H1: the production corpus's first rollouts are the legacy
+    format, and the sustained regime refused to start on it. Its new rollout
+    must be a current `session_meta` one, or it measures nothing."""
+    soak = _load_dashboard_soak()
+    root = tmp_path / "root"
+    (root / "claude" / "projects" / "p").mkdir(parents=True)
+    sessions = root / "codex-a" / "sessions" / "2025"
+    sessions.mkdir(parents=True)
+    (sessions / "rollout-2025-08-18-legacy.jsonl").write_text(json.dumps(
+        {"id": "legacy", "timestamp": "2025-08-18T08:57:30Z",
+         "instructions": "", "git": {}}) + "\n")
+    current = sessions / "rollout-2025-12-25-current.jsonl"
+    current.write_text(json.dumps(
+        {"timestamp": "2025-12-25T11:42:58Z", "type": "session_meta",
+         "payload": {"id": "old", "cwd": "/work"}}) + "\n")
+    targets = soak._SustainedTargets(root, "run")
+    meta = json.loads(targets.codex_path.read_text().splitlines()[0])
+    assert targets.codex_path.parent == current.parent
+    assert meta["type"] == "session_meta"
+    assert meta["payload"] == {"id": targets.codex_session, "cwd": "/work"}
+
+
+def test_dashboard_soak_reuses_a_root_that_ran_the_sustained_regime(tmp_path):
+    """#862 I8g H6: the sustained regime writes its two targets into the
+    prepared root, and every later `--reuse-prepared-root` regime then
+    refused it (the new Claude file exists under no retained prior root,
+    and the stores carry rows for both targets), so M3 measured the rest
+    from a patched copy. Admission sets aside exactly the files the regime
+    recorded writing; an unrecorded file of the same shape still refuses,
+    or a stray source would enter a measurement nobody verified."""
+    soak = _load_dashboard_soak()
+    fingerprint = "f" * 64
+    template = tmp_path / "m0"
+    claude = template / "claude" / "projects" / "p" / "one.jsonl"
+    claude.parent.mkdir(parents=True)
+    claude.write_bytes(b'{"type":"assistant"}\n')
+    codex = template / "codex-a" / "sessions" / "one.jsonl"
+    codex.parent.mkdir(parents=True)
+    codex.write_text(json.dumps({"timestamp": "2025-12-25T11:42:58Z",
+                                 "type": "session_meta",
+                                 "payload": {"id": "old"}}) + "\n")
+    clone = tmp_path / "m1"
+    shutil.copytree(template, clone)
+    (clone / "data").mkdir()
+    (clone / ".cctally-soak-normalized.json").write_text(json.dumps({
+        "schemaVersion": 1, "root": str(clone.resolve()),
+        "fixtureSourceFingerprint": fingerprint,
+        "retainedPriorSourceRoot": str(template.resolve()),
+        "retainedPriorSourceSha256": soak._source_tree_digest(template)}))
+    relative = claude.relative_to(template)
+    _cursor_rails(clone, clone / relative, clone / codex.relative_to(template),
+                  retained=(template / relative,))
+    assert soak._prepared_clone_matches(clone, fingerprint)
+
+    targets = soak._SustainedTargets(clone, "0123456789ab")
+    targets.append("claude", "t1")
+    targets.append("codex", "t1")
+    for db_name, table in (("cache.db", "session_files"),
+                           ("cache.db", "codex_session_files"),
+                           ("conversations.db", "conversation_source_files"),
+                           ("conversations.db",
+                            "codex_conversation_source_files")):
+        target = (targets.claude_path if table in (
+            "session_files", "conversation_source_files") else targets.codex_path)
+        st = target.stat()
+        with contextlib.closing(sqlite3.connect(clone / "data" / db_name)) as db:
+            db.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, 1)",
+                       (str(target), st.st_size, st.st_mtime_ns, st.st_size,
+                        st.st_ino))
+            db.commit()
+    assert soak._prepared_clone_matches(clone, fingerprint)
+    assert soak._prepared_source_cursor_evidence(clone)["session_files"] == 1
+
+    stray = targets.claude_path.with_name("r22-ba9876543210.jsonl")
+    stray.write_bytes(targets.claude_path.read_bytes())
+    assert not soak._prepared_clone_matches(clone, fingerprint)
+    stray.unlink()
+    # A recorded target that is no longer the harness's file (replaced by a
+    # link) is not set aside either.
+    targets.codex_path.unlink()
+    targets.codex_path.symlink_to(codex)
+    assert not soak._prepared_clone_matches(clone, fingerprint)
+
+
+def test_dashboard_soak_rejected_regime_keeps_its_metrics(
+    tmp_path, monkeypatch, capsys,
+):
+    """#862 I8g H7: `--execute-regime` exited 2 with only the validator's
+    message when a non-idle regime was rejected, so a full-size diagnostic
+    run lost every measured number (M3 patched a copy to keep them). The
+    rejection stands (exit 2, the error on stderr) and the measurements are
+    recorded on stdout, which the parent's failed-probe record keeps."""
+    soak = _load_dashboard_soak()
+    measured = {"processCpuPercent": 61.5, "combinedCpuDuty": 0.31,
+                "sampleCount": 12, "readings": [1.0, float("inf")]}
+    monkeypatch.setattr(soak, "_fixture_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(soak, "_load_candidate_namespace", lambda *_a: {})
+    monkeypatch.setattr(soak, "_measure_sustained_regime",
+                        lambda *_a, **_k: dict(measured))
+
+    def reject(_kind, _name, _metrics):
+        raise ValueError("sustained processCpuPercent exceeds the gate")
+
+    monkeypatch.setattr(soak, "_validate_external_metrics", reject)
+    code = soak.main(["--root", str(tmp_path / "root"),
+                      "--checkout", str(BIN.parent),
+                      "--execute-regime", "sustained"])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "exceeds the gate" in json.loads(captured.err)["error"]
+    record = json.loads(captured.out)
+    assert record["rejected"] is True
+    assert record["error"] == "sustained processCpuPercent exceeds the gate"
+    assert record["metrics"]["processCpuPercent"] == 61.5
+    assert record["metrics"]["readings"] == [1.0, "inf"]
+    assert record["metrics"]["measurementRunId"]
+
+
+@pytest.mark.parametrize("diagnostic", [False, True])
+@pytest.mark.parametrize("invoking", [None, "/explicit/browsers"])
+def test_dashboard_soak_sustained_observer_finds_chromium_outside_probe_home(
+    tmp_path, monkeypatch, invoking, diagnostic,
+):
+    """#862 I8d H2: the sustained observer inherited the probe's HOME and
+    looked for Chromium in the probe's empty browser cache, so the full-size
+    sustained regime could not start. #1154: the early-viewer diagnostic
+    alone adds the fifth argv element ``diagnostic`` (the gated, per-viewport
+    browser mode); the gated regime keeps the four-argument form, so a
+    regression that leaked the mode into the gated regime, or dropped it
+    from the diagnostic, is caught here."""
+    soak = _load_dashboard_soak()
+    root = tmp_path / "root"
+    root.mkdir()
+    probe_home = root / "home"
+    monkeypatch.setattr(soak.os, "environ", {"HOME": str(probe_home),
+                                              "PATH": os.environ.get("PATH", "")})
+    monkeypatch.setattr(soak, "_INVOKING_ENV",
+                        {} if invoking is None else
+                        {"PLAYWRIGHT_BROWSERS_PATH": invoking}, raising=False)
+
+    @contextlib.contextmanager
+    def live(*_args, **_kwargs):
+        yield types.SimpleNamespace(proc=types.SimpleNamespace(pid=1), port=1)
+
+    class Launched(Exception):
+        pass
+
+    launched = {}
+
+    def popen(argv, **kwargs):
+        launched.update(kwargs, argv=argv)
+        raise Launched
+
+    monkeypatch.setattr(soak, "_SustainedTargets", lambda *_a: types.SimpleNamespace(
+        claude_session="s", claude_path=root / "c", codex_path=root / "x"))
+    monkeypatch.setattr(soak, "_sustained_unit_costs", lambda *_a: {})
+    monkeypatch.setattr(soak, "_live_regime_dashboard", live)
+    monkeypatch.setattr(soak, "_claude_attribution_lag", lambda *_a, **_k: {"applicable": False})
+    monkeypatch.setattr(soak, "_await_warm_publication", lambda *_a, **_k: None)
+    monkeypatch.setattr(soak, "_live_debug", lambda _port: ({"tick": {}}, 1.0))
+    monkeypatch.setattr(soak, "_ConversationCommitPoller",
+                        lambda *_a, **_k: types.SimpleNamespace())
+    monkeypatch.setattr(soak.subprocess, "Popen", popen)
+    pricing = types.SimpleNamespace(CLAUDE_MODEL_PRICING={}, CODEX_MODEL_PRICING={})
+    mode = ({"early_claude_viewer": True, "diagnostic": True}
+            if diagnostic else {})
+    with pytest.raises(Launched):
+        soak._measure_sustained_regime(
+            root, pathlib.Path("cctally"), {}, {"_load_sibling": lambda _n: pricing}, 1.0,
+            **mode)
+    assert launched["argv"][0] == "node"
+    assert launched["argv"][1].endswith("dashboard-soak-browser.mjs")
+    expected_args = ["http://127.0.0.1:1", "s", soak.SUSTAINED_TOKEN_PATTERN, "100"]
+    if diagnostic:
+        expected_args.append("diagnostic")
+    assert launched["argv"][2:] == expected_args
+    env = launched.get("env") or soak.os.environ
+    chosen = env.get("PLAYWRIGHT_BROWSERS_PATH")
+    assert chosen and not chosen.startswith(str(probe_home))
+    if invoking is not None:
+        assert chosen == invoking
+    else:
+        import pwd
+        assert chosen.startswith(pwd.getpwuid(os.getuid()).pw_dir)
+    assert env["HOME"] == str(probe_home)
+
+
+_EV_CLAUDE_TOKENS = [f"r22x{index:020x}" for index in (1, 2, 3, 4)]
+_EV_CODEX_TOKENS = [f"r22x{index:020x}" for index in (11, 12, 13, 14)]
+
+
+def _ev_claude_pairs(tokens=_EV_CLAUDE_TOKENS):
+    """The reader's (data-uuid, element text) pairs for every Claude message
+    of ``tokens``: the user card shows the token, the assistant card its ack."""
+    pairs = []
+    for token in tokens:
+        pairs.append([f"{token}-u", f"You\n{token}"])
+        pairs.append([f"{token}-a", f"claude-sonnet\nack {token}"])
+    return pairs
+
+
+def _ev_viewer(outcome, final, arrivals=None):
+    return {"outcome": outcome, "finalMessages": final,
+            "walkRepair": {"repaired": False, "beforeRequests": 0,
+                           "deliveredDuringWalk": []},
+            "documentStable": True, "routeChanges": [],
+            "readerArrivals": arrivals or {}, "screenshot": "shots/x.png"}
+
+
+def _ev_baseline_receipt():
+    """The base tree's exact shape: both early Claude viewers keep the absent
+    shell (verified, empty final sets) while every stimulus commits, and the
+    post-commit Codex control traverses a complete reader."""
+    expected_claude = []
+    for token in _EV_CLAUDE_TOKENS:
+        expected_claude += [[f"{token}-u", token], [f"{token}-a", f"ack {token}"]]
+    codex_final = [[f"seg-{index}", f"assistant\n{token}"]
+                   for index, token in enumerate(_EV_CODEX_TOKENS)]
+    return {
+        "observer": {"exitCode": 0, "errors": [], "done": True, "references": [
+            {"viewport": "1440x900", "verified": True, "screenshot": "shots/r1.png"},
+            {"viewport": "390x844", "verified": True, "screenshot": "shots/r2.png"}]},
+        "gate": {"met": True, "viewers": {
+            "claude-1440": {"ok": True, "documentId": "d1", "status": 404},
+            "claude-390": {"ok": True, "documentId": "d2", "status": 404}}},
+        "providers": {"claude": {"appended": 4, "committed": 4},
+                      "codex": {"appended": 4, "committed": 4}},
+        "codexDetailStatus": 200,
+        "expected": {"claude": expected_claude, "codex": list(_EV_CODEX_TOKENS)},
+        "viewers": {
+            "claude-1440": _ev_viewer("absentVerified", []),
+            "claude-390": _ev_viewer("absentVerified", []),
+            "codex": _ev_viewer("traversed", codex_final),
+        },
+    }
+
+
+def _ev_complete(receipt):
+    for name in ("claude-1440", "claude-390"):
+        receipt["viewers"][name] = _ev_viewer("traversed", _ev_claude_pairs())
+
+
+def _ev_set(path, value):
+    def mutate(receipt):
+        target = receipt
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+    return mutate
+
+
+def _ev_then(*mutations):
+    def mutate(receipt):
+        for mutation in mutations:
+            mutation(receipt)
+    return mutate
+
+
+def _ev_drop_viewer(name):
+    return lambda receipt: receipt["viewers"].pop(name)
+
+
+def _ev_no_codex(receipt):
+    receipt["providers"]["codex"] = {"appended": 0, "committed": 0}
+    receipt["expected"]["codex"] = []
+    receipt["viewers"]["codex"]["finalMessages"] = []
+
+
+def _ev_missing_last_with_history(receipt):
+    """The 390 viewer once showed the final assistant message (its arrival
+    history holds it) but its final traversal does not."""
+    _ev_complete(receipt)
+    last = f"{_EV_CLAUDE_TOKENS[-1]}-a"
+    viewer = receipt["viewers"]["claude-390"]
+    viewer["finalMessages"] = [pair for pair in viewer["finalMessages"]
+                               if pair[0] != last]
+    viewer["readerArrivals"] = {last: 21.5}
+
+
+def _ev_empty_card(receipt):
+    """A traversed final set whose last assistant card carries the expected
+    UUID but not its text (an empty card) misses that message."""
+    _ev_complete(receipt)
+    last = f"{_EV_CLAUDE_TOKENS[-1]}-a"
+    viewer = receipt["viewers"]["claude-1440"]
+    viewer["finalMessages"] = [[uuid, "" if uuid == last else text]
+                               for uuid, text in viewer["finalMessages"]]
+
+
+def _ev_user_card_shows_ack(receipt):
+    """A user element carrying its UUID but the assistant's `ack <token>`
+    text (the bare token is a substring of it) does not show the prompt."""
+    _ev_complete(receipt)
+    token = _EV_CLAUDE_TOKENS[-1]
+    viewer = receipt["viewers"]["claude-1440"]
+    viewer["finalMessages"] = [[uuid, f"ack {token}" if uuid == f"{token}-u" else text]
+                               for uuid, text in viewer["finalMessages"]]
+
+
+_EV_REPAIRED = {"repaired": True, "beforeRequests": 0,
+                "deliveredDuringWalk": [f"{_EV_CLAUDE_TOKENS[-1]}-a"]}
+
+
+@pytest.mark.parametrize("mutate, expected", [
+    pytest.param(_ev_set(("observer", "exitCode"), 1), "invalid", id="observer-exit"),
+    pytest.param(_ev_set(("observer", "errors"), ["not json"]), "invalid",
+                 id="observer-garbage"),
+    pytest.param(_ev_set(("observer", "done"), False), "invalid",
+                 id="no-observer-done"),
+    pytest.param(_ev_set(("gate", "met"), False), "invalid", id="unmet-gate"),
+    pytest.param(_ev_set(("viewers", "claude-390", "documentStable"), False),
+                 "invalid", id="changed-document"),
+    pytest.param(_ev_set(("viewers", "claude-1440", "routeChanges"),
+                         [{"t": 1, "type": "hashchange", "hash": "#/"}]),
+                 "invalid", id="route-change"),
+    pytest.param(_ev_then(_ev_complete, _ev_set(
+        ("viewers", "claude-1440", "outcome"), "incomplete")),
+        "invalid", id="incomplete-walk"),
+    pytest.param(_ev_then(_ev_complete, _ev_set(
+        ("viewers", "claude-1440", "walkRepair"), _EV_REPAIRED)),
+        "invalid", id="repaired-walk"),
+    pytest.param(_ev_then(_ev_complete, _ev_set(
+        ("viewers", "claude-390", "walkRepair"),
+        {"repaired": True, "beforeRequests": 1, "deliveredDuringWalk": []})),
+        "invalid", id="before-request"),
+    pytest.param(_ev_set(("viewers", "codex", "outcome"), "absentVerified"),
+                 "invalid", id="codex-not-traversed"),
+    pytest.param(_ev_set(("codexDetailStatus",), 404), "invalid",
+                 id="codex-detail-not-200"),
+    pytest.param(_ev_set(("observer", "references", 1, "verified"), False),
+                 "invalid", id="unverified-reference"),
+    pytest.param(_ev_drop_viewer("claude-390"), "invalid", id="no-viewer-final"),
+    pytest.param(_ev_no_codex, "invalid", id="codex-zero"),
+    pytest.param(_ev_set(("providers", "claude"), {"appended": 2, "committed": 2}),
+                 "invalid", id="too-few-claude-stimuli"),
+    pytest.param(_ev_set(("providers", "claude"), {"appended": 5, "committed": 4}),
+                 "invalid", id="appended-not-committed"),
+    pytest.param(lambda receipt: None, "reproduced", id="baseline-receipt"),
+    pytest.param(_ev_missing_last_with_history, "reproduced",
+                 id="missing-one-with-arrival-history"),
+    pytest.param(_ev_empty_card, "reproduced", id="empty-card-does-not-match"),
+    pytest.param(_ev_user_card_shows_ack, "reproduced",
+                 id="user-card-with-ack-text-does-not-match"),
+    pytest.param(_ev_complete, "passed", id="complete-final-sets"),
+])
+def test_early_viewer_verdict(mutate, expected):
+    """#1154 spec §8.3. Detects: the acceptance instrument certifies a reader
+    that lost messages, or calls an incomplete observation (unmet gate,
+    reloaded or navigated viewer, unsettled or scroll-repaired walk,
+    unverified reference, no Codex control) a valid reproduction."""
+    soak = _load_dashboard_soak()
+    receipt = _ev_baseline_receipt()
+    mutate(receipt)
+    verdict = soak._early_viewer_verdict(copy.deepcopy(receipt))
+    if expected == "invalid":
+        assert verdict["valid"] is False
+        assert verdict["reproduced"] is None
+        assert verdict["passed"] is False
+        assert verdict["problems"]
+        return
+    assert verdict["valid"] is True, verdict["problems"]
+    assert verdict["problems"] == []
+    assert verdict["reproduced"] is (expected == "reproduced")
+    assert verdict["passed"] is (expected == "passed")
+    if expected == "passed":
+        assert all(verdict["viewers"][name]["finalMissing"] == []
+                   for name in ("claude-1440", "claude-390", "codex"))
+
+
+def test_early_viewer_verdict_names_the_missing_messages():
+    """The verdict names each viewer's missing committed messages, so the
+    receipt shows which message a reader lost, not only that one was lost."""
+    soak = _load_dashboard_soak()
+    receipt = _ev_baseline_receipt()
+    _ev_missing_last_with_history(receipt)
+    viewers = soak._early_viewer_verdict(receipt)["viewers"]
+    assert viewers["claude-390"]["finalMissing"] == [f"{_EV_CLAUDE_TOKENS[-1]}-a"]
+    assert viewers["claude-1440"]["finalMissing"] == []
+    baseline = soak._early_viewer_verdict(_ev_baseline_receipt())["viewers"]
+    assert len(baseline["claude-1440"]["finalMissing"]) == 8
+    assert baseline["codex"]["finalMissing"] == []
+
+
+def test_dashboard_soak_regime_activity_ticket_is_the_real_hooks_ticket(
+    tmp_path, monkeypatch,
+):
+    """#862 I8d H3: the harness wrote Codex activity tickets without the
+    configuration stamp the real hook writes, so every activity tick planned
+    a full Codex ingest (`configuration_generation_changed`) that no real
+    hook causes, inflating every activity regime's measured CPU."""
+    from conftest import load_script
+
+    soak = _load_dashboard_soak()
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    (root / "codex-a" / "sessions").mkdir(parents=True)
+    for path, payload in soak._isolated_frontier_hook_documents(
+            BIN / "cctally", root).items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload)
+    monkeypatch.setenv("CODEX_HOME", str(root / "codex-a"))
+    monkeypatch.setenv("HOME", str(root / "home"))
+    ns = load_script()
+    source = root / "codex-a" / "sessions" / "one.jsonl"
+    assert soak._record_regime_activity(
+        {"_load_sibling": ns["_load_sibling"]}, root, "codex", source)
+    hook_app = tmp_path / "hook-app"
+    hook_app.mkdir()
+    record = ns["_load_sibling"]("_cctally_record")
+    monkeypatch.setattr(record._cctally_core, "APP_DIR", hook_app)
+    record._record_dashboard_activity("codex", str(source))
+    frontier = ns["_load_sibling"]("_lib_ingest_frontier")
+
+    def ticket(app_dir):
+        lines = frontier.activity_marker_path(app_dir).read_text().splitlines()
+        assert len(lines) == 1
+        body = json.loads(lines[0])
+        return {k: v for k, v in body.items() if k not in ("epoch", "seq")}
+
+    harness, hook = ticket(root / "data"), ticket(hook_app)
+    assert hook.get("cfg")
+    assert harness == hook
+
+
 def test_dashboard_soak_cold_preparation_refuses_source_byte_drift(
     tmp_path, monkeypatch,
 ):
@@ -821,10 +1339,61 @@ def test_dashboard_soak_cold_preparation_refuses_source_byte_drift(
     assert retained["durationSeconds"] >= 0
 
 
+@pytest.mark.parametrize("owner_finished, attribution", [
+    (True, "settled"), (False, "settled"), (True, "lagging"), (True, "stuck"),
+])
 def test_dashboard_soak_cold_preparation_records_separate_ready_cost(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, owner_finished, attribution,
 ):
+    """Also detects (#862 Task B, Codex Q1) cold preparation admitting a
+    clone before its read models applied through the feed head, or with the
+    owner's feed prune or retired-generation collection unfinished, and a
+    preparation record that omits those heads, rows and their cost.
+
+    And (I8l, option 1) a clone admitted while the Claude attribution replay
+    cursor trails the journal high-water: re-rooting's Codex catch-up
+    journals ~375,565 lines after the Claude rebuild set that cursor, and
+    only a Claude change replays them, so the arm's first Claude tick paid
+    that backlog (0.355 s CPU). A lagging clone gets one recorded,
+    preparation-only Claude append the live owner ingests; a cursor that
+    still lags after it refuses the clone."""
     soak = _load_dashboard_soak()
+    ready = {"applicable": True, "ready": True, "problems": [],
+             "feeds": {"claude": {"epoch": "e1", "head": 4, "floor": 0}},
+             "feedRows": {"claude": 4}, "consumers": [], "generations": []}
+    readings = itertools.chain(
+        [{**ready, "ready": False, "problems": ["building"]}],
+        itertools.repeat(ready))
+    lag = {"applicable": True, "cursorValid": True, "lagLines": 375_565,
+           "lagBytes": 356_000_000, "cursor": ["s", 1], "highWater": ["s", 2]}
+    caught = {**lag, "lagLines": 0, "lagBytes": 0, "cursor": ["s", 3],
+              "highWater": ["s", 3]}
+    lags = iter({"settled": [caught, caught], "lagging": [lag, caught, caught],
+                 "stuck": [lag, lag]}[attribution])
+    probes = []
+    monkeypatch.setattr(soak, "_claude_attribution_lag", lambda *a, **_k:
+                        probes.append(a) or next(lags), raising=False)
+    tickets = []
+    monkeypatch.setattr(soak, "_record_preparation_activity",
+                        lambda _checkout, _env, data, source:
+                        tickets.append((data, source)) or True, raising=False)
+    ingested = iter([False, True])
+    monkeypatch.setattr(soak, "_preparation_source_ingested",
+                        lambda _root, _path: next(ingested), raising=False)
+    monkeypatch.setattr(soak, "_read_model_readiness",
+                        lambda _data: next(readings))
+    settled = {"applicable": True, "complete": owner_finished,
+               "pruneDue": {"claude": False}, "collectibleGenerations": [],
+               "prunedRows": {"claude": 4}, "collectedRows": 9,
+               "cpuSeconds": 0.1, "wallSeconds": 0.2}
+    settles = []
+    monkeypatch.setattr(soak, "_settle_read_model_backlog",
+                        lambda *a, **_k: settles.append(a) or settled)
+    # R20 protocol 3's deferral and admission run on real stores elsewhere.
+    monkeypatch.setattr(soak, "_defer_clone_retention", lambda _d: {
+        "config": None, "retentionDays": None, "configSha256": None})
+    monkeypatch.setattr(soak, "_restore_clone_configuration", lambda *_a: True)
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
     fixture = tmp_path / "fixture"
     for relative in ("claude/projects/one.jsonl",
                      "codex-a/sessions/one.jsonl"):
@@ -876,12 +1445,67 @@ def test_dashboard_soak_cold_preparation_records_separate_ready_cost(
         root=original, sync_interval=5.0,
     )
     fingerprint = soak._fixture_source_fingerprint(fixture)
+    if not owner_finished:
+        with pytest.raises(RuntimeError, match="did not settle the read models"):
+            soak._prepare_regime_clone(
+                args, "idle", root, template, BIN.parent, fingerprint)
+        failed = json.loads((args.output.parent / "raw" /
+                             "idle-cold-preparation.json").read_text())
+        assert failed["outcome"] == "failed"
+        assert failed["readModelSettle"]["settle"] == settled
+        return
+    if attribution == "stuck":
+        with pytest.raises(RuntimeError, match="Claude attribution cursor"):
+            soak._prepare_regime_clone(
+                args, "idle", root, template, BIN.parent, fingerprint)
+        failed = json.loads((args.output.parent / "raw" /
+                             "idle-cold-preparation.json").read_text())
+        assert failed["outcome"] == "failed"
+        assert failed["claudeAttributionSettle"]["before"] == lag
+        assert failed["claudeAttributionSettle"]["afterAppend"] == lag
+        # Refused at once: no settle ran on a clone the arm cannot take.
+        assert settles == []
+        return
     result = soak._prepare_regime_clone(
         args, "idle", root, template, BIN.parent, fingerprint)
     assert observed == [False]
+    attributed = json.loads(pathlib.Path(result["path"]).read_text())[
+        "claudeAttributionSettle"]
+    assert attributed["before"] == (lag if attribution == "lagging" else caught)
+    assert attributed["after"] == caught
+    assert attributed["slackBytes"] == soak.CLAUDE_ATTRIBUTION_LAG_SLACK_BYTES
+    assert len(probes) == len({"settled": [1, 1], "lagging": [1, 1, 1]}[
+        attribution])
+    harness = soak._harness_written_sources(root)
+    if attribution == "settled":
+        assert attributed["append"] is None and tickets == [] and not harness
+    else:
+        # One preparation-only Claude source, recorded in the harness
+        # ledger (admission sets it aside), with the hook's activity ticket,
+        # its exact bytes retained; every original source byte is unchanged.
+        append = attributed["append"]
+        source = pathlib.Path(append["path"])
+        assert harness == {str(source)}
+        assert source.parent == (root / "claude" / "projects")
+        assert tickets == [(root / "data", source)]
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == append["sha256"]
+        assert source.stat().st_size == append["bytes"]
+        row = json.loads(source.read_text())
+        assert row["message"]["usage"]["input_tokens"] > 0
+        assert attributed["afterAppend"] == caught
+        assert (soak._source_tree_digest(root, exclude=harness)
+                == soak._source_tree_digest(fixture))
     assert result["durationSeconds"] >= 0
     retained = json.loads(pathlib.Path(result["path"]).read_text())
     assert retained["outcome"] == "ready"
+    # The wait outlasted the not-yet-applied reading; the settle ran once,
+    # after the dashboard, and its heads, rows and cost are retained.
+    assert len(settles) == 1
+    assert retained["readModelCaughtUp"] == ready
+    assert retained["readModelSettle"]["settle"] == settled
+    assert retained["readModelSettle"]["after"] == ready
+    assert retained["readModelSettle"]["seconds"] >= 0
+    assert retained["readModelSettlementProblems"] == []
     assert retained["claudeConversationRebuildSeconds"] >= 0
     marker = json.loads((root / ".cctally-soak-normalized.json").read_text())
     assert marker["root"] == str(root.resolve())
@@ -892,10 +1516,56 @@ def test_dashboard_soak_cold_preparation_records_separate_ready_cost(
         result["sha256"])
 
 
+def test_dashboard_soak_hook_rebind_keeps_codex_hooks_trusted(tmp_path):
+    """#862 M1 D1: rebinding a prepared clone's hooks to another binary must
+    re-record Codex trust. The rebind rewrites ``hooks.json`` (new command)
+    while ``config.toml``'s trust keys are unchanged; leaving the older
+    ``config.toml`` in place makes the hooks ``installed_unverified``, so the
+    dashboard refuses every Codex certificate and walks the whole estate on
+    every idle tick (M1: idle CPU 15.7 % against the 5 % limit)."""
+    import _lib_codex_hooks as hooks
+    soak = _load_dashboard_soak()
+    root = (tmp_path / "root").resolve()
+    (root / "codex-a" / "sessions").mkdir(parents=True)
+    (root / ".cctally-soak-normalized.json").write_text(json.dumps({
+        "schemaVersion": 1, "root": str(root),
+        "fixtureSourceFingerprint": "0" * 64,
+    }))
+    soak._prepare_isolated_frontier_hooks(
+        tmp_path / "base" / "bin" / "cctally", root)
+    codex_home = root / "codex-a"
+    past = time.time_ns() - 3_600 * 10**9
+    for name in ("hooks.json", "config.toml"):
+        os.utime(codex_home / name, ns=(past, past))
+    soak._prepare_isolated_frontier_hooks(
+        tmp_path / "candidate" / "bin" / "cctally", root)
+    assert "candidate" in (codex_home / "hooks.json").read_text()
+    (hook_root,) = hooks.codex_hook_roots([codex_home])
+    assert hooks.observe_codex_hook_root(hook_root).state == "installed_enabled"
+
+
+def _settled_read_models(monkeypatch, soak):
+    """Stand-in read-model readiness and owner settle for preparation tests
+    whose clone has no real cache.db (both are tested on real stores
+    elsewhere)."""
+    monkeypatch.setattr(soak, "_read_model_readiness", lambda _data: {
+        "applicable": False, "ready": True, "problems": []})
+    monkeypatch.setattr(soak, "_settle_read_model_backlog",
+                        lambda *_a, **_k: {"applicable": False})
+    monkeypatch.setattr(soak, "_claude_attribution_lag",
+                        lambda *_a, **_k: {"applicable": False}, raising=False)
+
+
 def test_dashboard_soak_cold_preparation_settles_backlog_after_rails_catch_up(
     tmp_path, monkeypatch,
 ):
     soak = _load_dashboard_soak()
+    _settled_read_models(monkeypatch, soak)
+    # R20 protocol 3's deferral and admission run on real stores elsewhere.
+    monkeypatch.setattr(soak, "_defer_clone_retention", lambda _d: {
+        "config": None, "retentionDays": None, "configSha256": None})
+    monkeypatch.setattr(soak, "_restore_clone_configuration", lambda *_a: True)
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
     fixture = tmp_path / "fixture"
     for relative in ("claude/projects/one.jsonl",
                      "codex-a/sessions/one.jsonl"):
@@ -974,6 +1644,7 @@ def test_dashboard_soak_preparation_rebuilds_copied_claude_conversation_identity
     tmp_path, monkeypatch,
 ):
     soak = _load_dashboard_soak()
+    _settled_read_models(monkeypatch, soak)
     fixture = tmp_path / "fixture"
     claude = fixture / "claude/projects/one.jsonl"
     codex = fixture / "codex-a/sessions/one.jsonl"
@@ -1026,6 +1697,11 @@ def test_dashboard_soak_preparation_rebuilds_copied_claude_conversation_identity
                 ])
             else:
                 db.execute("CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT)")
+                # The template carries the retention-when-due pass's applied
+                # cutoff (R20 protocol 2 ran on its source root).
+                db.execute("INSERT INTO cache_meta VALUES (?, ?)", (
+                    "conversation_retention_applied_cutoff",
+                    "2026-08-01T00:00:00+00:00"))
             db.commit()
     with pytest.raises(ValueError, match="conversation_source_files inode"):
         soak._prepared_source_cursor_evidence(root)
@@ -2614,7 +3290,8 @@ def test_dashboard_soak_external_evidence_cannot_relabel_synthetic_fixture():
     candidate_sha = "a" * 40
     receipt = {
         "fixtureKind": "synthetic",
-        "retention": {"days": 0, "dueAtStart": False, "ran": False},
+        "retention": {"days": 0, "protocol": None, "dueGroups": 0,
+                      "verified": False},
         "frontierPolicy": {"expirySeconds": 120, "trustEnabled": False},
         "externalEvidenceVerified": False,
     }
@@ -2622,7 +3299,8 @@ def test_dashboard_soak_external_evidence_cannot_relabel_synthetic_fixture():
         "candidateSha": candidate_sha,
         "baselineSha": soak.PRE_EPIC_BASELINE,
         "fixtureKind": "isolatedProductionCopy",
-        "retention": {"days": 90, "dueAtStart": True, "ran": True},
+        "retention": {"days": 90, "protocol": soak.RETENTION_PROTOCOL,
+                      "dueGroups": 1, "verified": True},
         "frontierPolicy": {"expirySeconds": 1, "trustEnabled": True},
         "externalEvidenceVerified": True,
         "regimes": {"missingHook": {"passed": True, "evidence": "run.json"}},
@@ -2673,6 +3351,27 @@ def test_dashboard_soak_prior_schema_gate_requires_both_verified_heads():
     assert any("cache-044" in p for p in problems)
 
 
+@requires_fts5
+def test_dashboard_soak_retained_population_counts_tables_sqlite_calls_ordinary(
+        tmp_path):
+    """Review F21: the upgrade probe's retained population skips a virtual
+    table and its shadow tables by SQLite's own classification, so an
+    ordinary table whose name merely shares the virtual table's prefix is
+    still counted. Detects an upgrade that loses rows from such a table
+    while the probe reports zero regressions."""
+    soak = _load_dashboard_soak()
+    path = tmp_path / "store.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE VIRTUAL TABLE messages USING fts5(body)")
+        conn.execute("INSERT INTO messages(body) VALUES ('indexed')")
+        conn.execute("CREATE TABLE messages_notes(note TEXT)")
+        conn.execute("INSERT INTO messages_notes VALUES ('retained')")
+        conn.commit()
+    population = soak._retained_population(path)
+    assert set(population) == {"messages_notes"}
+    assert sum(population["messages_notes"]["rows"].values()) == 1
+
+
 def test_dashboard_soak_prior_schema_artifacts_must_reach_current_heads(tmp_path):
     soak = _load_dashboard_soak()
     heads = soak._current_schema_heads()
@@ -2685,13 +3384,13 @@ def test_dashboard_soak_prior_schema_artifacts_must_reach_current_heads(tmp_path
             soak._validate_external_metrics("upgrade", name, {
                 "schemaBefore": before, "schemaAfter": head - 1,
                 "migrationAppliedCount": head - 1 - before,
-                "integrityCheckOk": True,
+                "integrityCheckOk": True, "retainedRows": 3,
                 "regressionCount": 0, "durationMs": 1.0,
             })
         soak._validate_external_metrics("upgrade", name, {
             "schemaBefore": before, "schemaAfter": head,
             "migrationAppliedCount": head - before, "integrityCheckOk": True,
-            "regressionCount": 0, "durationMs": 1.0,
+            "regressionCount": 0, "retainedRows": 3, "durationMs": 1.0,
         })
     fixture = tmp_path / "fixture"
     fixture.mkdir()
@@ -2712,6 +3411,67 @@ def test_dashboard_soak_prior_schema_artifacts_must_reach_current_heads(tmp_path
             probe["measurements"]["migrationAppliedCount"],
         ) == expected
         assert probe["measurements"]["integrityCheckOk"] is True
+        # #857 review F3: the count is computed from the retained rows.
+        assert probe["measurements"]["regressionCount"] == 0, (
+            name, probe["measurements"]["lostRowsByTable"])
+        assert probe["measurements"]["retainedRows"] > 0
+        assert set(probe["measurements"]["rederivedTables"]) <= set(
+            soak.UPGRADE_REDERIVED_TABLES[name])
+        # Review F20: a declared table that held rows names where they
+        # re-derive, and every pre-upgrade key is there after the upgrade.
+        for table, count in probe["measurements"]["rederivedTables"].items():
+            presence = probe["measurements"]["rederivedPresence"][table]
+            assert count > 0 and len(presence["expected"]) == count, presence
+            assert presence["missing"] == [], presence
+        soak._validate_external_metrics("upgrade", name, probe["measurements"])
+    # The re-derivation's loss control: the honest upgrade's re-derived
+    # sessions removed from conversations.db must fail the declaration.
+    assert heads["cache-044"] and soak.UPGRADE_REDERIVED_TABLES["cache-044"]
+
+    def lose_rederived(target):
+        with contextlib.closing(sqlite3.connect(
+                target.parent / "conversations.db")) as conn:
+            conn.execute("DELETE FROM conversation_sessions WHERE session_id = "
+                         "(SELECT MIN(session_id) FROM conversation_sessions)")
+            conn.commit()
+
+    measurements = soak._run_upgrade_probe(
+        args, "cache-044", after_upgrade=lose_rederived)["measurements"]
+    assert measurements["regressionCount"] == 0
+    assert len(measurements["rederivedPresence"]["conversation_sessions"][
+        "missing"]) == 1
+    with pytest.raises(ValueError, match="rederivedPresence"):
+        soak._validate_external_metrics("upgrade", "cache-044", measurements)
+    # Injected loss after a real upgrade: one retained row deleted, or one
+    # retained value blanked, must be counted and must fail the gate.
+    # cache-044's conversation shell is the one declared re-derived table:
+    # the honest upgrade empties it, and it is listed rather than counted.
+    losses = {"cache-044": "cache_meta",
+              "conversations-009": "codex_conversation_source_files"}
+    for name, table in losses.items():
+        def delete_row(target, table=table):
+            with contextlib.closing(sqlite3.connect(target)) as conn:
+                conn.execute(f"DELETE FROM {table} WHERE rowid = "
+                             f"(SELECT MIN(rowid) FROM {table})")
+                conn.commit()
+
+        def blank_value(target, table=table):
+            with contextlib.closing(sqlite3.connect(target)) as conn:
+                columns = [row[1] for row in conn.execute(
+                    f"PRAGMA table_info({table})") if not row[5]]
+                text = next(c for c in columns if conn.execute(
+                    f"SELECT typeof({c}) FROM {table} LIMIT 1").fetchone()[0]
+                    == "text")
+                conn.execute(f"UPDATE {table} SET {text} = {text} || '-lost'")
+                conn.commit()
+
+        for control in (delete_row, blank_value):
+            probe = soak._run_upgrade_probe(args, name, after_upgrade=control)
+            measurements = probe["measurements"]
+            assert measurements["regressionCount"] >= 1, (name, control)
+            assert table in measurements["lostRowsByTable"]
+            with pytest.raises(ValueError, match="regressionCount"):
+                soak._validate_external_metrics("upgrade", name, measurements)
 
 
 def test_dashboard_soak_missing_and_nonfinite_numeric_samples_fail_closed():
@@ -2789,7 +3549,9 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
     fingerprint = "f" * 64
     common = {
         "sampleCount": 6, "processCpuPercent": 3.0,
+        "processCpuPercentP99": 3.0,
         "combinedCpuDuty": 0.12, "rssBytes": 1_000_000,
+        "treeRssBytes": 1_200_000,
         "retainedOwnerBytes": 900_000, "fullBuildP50Ms": 1000.0,
         "fullBuildP95Ms": 2000.0, "apiP95Ms": 300.0,
         "publishP95Ms": 500.0, "conversationPublishP95Ms": 600.0,
@@ -2799,13 +3561,12 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
     regime_metrics = {
         "idle": {"durationSeconds": 160.0, "sampleCount": 8,
                  "cpuPercent": 2.0, "tickCount": 8,
-                 "conversationPassCount": 8, "quiet": True},
+                 "conversationPassCount": 8, "quiet": True,
+                 "maintenanceRing": [], "retentionRingProblems": []},
         "claudeActive": {**common, "observedClaudeEvents": 3},
         "codexActive": {**common, "observedCodexEvents": 3},
-        "bothActive": {**common, "observedClaudeEvents": 3,
-                       "observedCodexEvents": 3, "appendedClaudeEvents": 1,
-                       "appendedCodexEvents": 1,
-                       "ungatedFields": list(_BOTH_ACTIVE_MOVED_FIELDS)},
+        "bothActive": _valid_both_active_metrics(soak, observed=3),
+        "sustained": _valid_sustained_metrics(soak),
         "missingHook": {"frontierExpirySeconds": 120.0,
                         "invalidHookRejected": True, "fallbackRefreshCount": 2,
                         "trustedFreshFrontierCount": 1,
@@ -2839,12 +3600,12 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
     for index, (name, metrics) in enumerate(regime_metrics.items()):
         metrics["measurementRunId"] = hashlib.sha256(name.encode()).hexdigest()
         metrics["runtimeObservationCount"] = index + 1
-        if name in ("claudeActive", "codexActive", "bothActive"):
+        if name in ("claudeActive", "codexActive"):
             metrics["processCpuPercent"] += index / 10
     upgrades = {
         name: {"schemaBefore": before, "schemaAfter": head,
                "migrationAppliedCount": head - before,
-               "integrityCheckOk": True, "regressionCount": 0,
+               "integrityCheckOk": True, "regressionCount": 0, "retainedRows": 3,
                "durationMs": duration}
         for (name, (before, head)), duration in zip(
             soak._current_schema_heads().items(), (200.0, 250.0))
@@ -2882,21 +3643,8 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
         "fixtureTiers": {"fullSize": fingerprint,
                          "smallFixture": small_fingerprint},
         "pipelineMode": "fullSizeCertification",
-        "retentionWhenDue": write_artifact("retention", "retention-when-due", {
-            "durationSeconds": 120.0, "deletedPayloadBytes": 100,
-            "reclaimedBytes": 100, "pendingBytes": 0,
-            "freelistBytes": 0, "days": 90, "dueAtStart": True,
-            "inheritedPendingBytes": 0, "inheritedFreelistBytes": 0,
-            "drainMechanism": "production", "compaction": {"ran": False},
-            "familyBytesBefore": 1000, "familyBytesAfter": 900,
-            "maintenancePhases": [
-                {"seq": 1, "phase": "delete", "outcome": "ok"},
-                {"seq": 2, "phase": "reclaim", "outcome": "ok"}],
-            "production": {"durationSeconds": 1.0, "familyBytesAfter": 900,
-                           "backlogBytes": 0},
-            "settle": None,
-            "ran": True, "complete": True,
-        }),
+        "retentionWhenDue": write_artifact(
+            "retention", "retention-when-due", _verified_when_due_retention(soak)),
         "regimes": {name: write_artifact("regime", name, metrics)
                     for name, metrics in regime_metrics.items()},
         "priorSchemaUpgrades": {
@@ -2909,7 +3657,8 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
         "fixtureKind": "synthetic", "conversationStoreBytes": 0,
         "measurementHost": "isolated-runner",
         "fixtureSourceFingerprint": fingerprint,
-        "retention": {"days": 0, "dueAtStart": False, "ran": False},
+        "retention": {"days": 0, "protocol": None, "dueGroups": 0,
+                      "verified": False},
         "frontierPolicy": {"expirySeconds": 120.0, "trustEnabled": False},
         "externalEvidenceVerified": False,
     }
@@ -2960,11 +3709,12 @@ def test_dashboard_soak_supplemental_evidence_is_verified_only_with_raw_executio
     retention_path = tmp_path / "retention-when-due.json"
     retention_raw = retention_path.read_bytes()
     retention_artifact = json.loads(retention_raw)
-    retention_artifact["measurements"]["pendingBytes"] = 1
+    retention_artifact["measurements"]["deletion"]["censusKeysRemaining"] = [
+        ["claude", False, "oldest"]]
     retention_path.write_text(json.dumps(retention_artifact))
     bad_retention["retentionWhenDue"]["sha256"] = hashlib.sha256(
         retention_path.read_bytes()).hexdigest()
-    reject(bad_retention, "pendingBytes")
+    reject(bad_retention, "were not deleted")
     retention_path.write_bytes(retention_raw)
     bad_small_provenance = json.loads(json.dumps(bundle))
     small_path = tmp_path / "pricingSkew.json"
@@ -3074,6 +3824,7 @@ def test_dashboard_soak_evidence_producer_executes_and_emits_all_artifacts(
         "quietWindow": {
             "durationSeconds": 180.0, "sampleCount": 10, "cpuPercent": 1.0,
             "tickCount": 10, "conversationPassCount": 10, "quiet": True,
+            "maintenanceRing": [], "retentionRingProblems": [],
         },
         "samples": [
             {"elapsedSeconds": i, "rssBytes": 10_000 + i,
@@ -3115,33 +3866,19 @@ def test_dashboard_soak_evidence_producer_executes_and_emits_all_artifacts(
             "startedAt": "2026-09-21T10:00:00Z",
             "finishedAt": "2026-09-21T10:00:01Z",
             "command": {"argv": ["python3", "bench/dashboard-soak.py",
-                                  "--retention-prepass"], "exitCode": 0},
+                                  "--produce-evidence"], "exitCode": 0},
         },
         "execution": {"durationMs": 1000.0, "stdout": "", "stderr": ""},
-        "measurements": {
-            "durationSeconds": 1.0, "deletedPayloadBytes": 100,
-            "reclaimedBytes": 100, "pendingBytes": 0,
-            "freelistBytes": 0, "dueAtStart": True, "ran": True,
-            "complete": True, "days": 90,
-            "inheritedPendingBytes": 0, "inheritedFreelistBytes": 0,
-            "drainMechanism": "production", "compaction": {"ran": False},
-            "familyBytesBefore": 1000, "familyBytesAfter": 900,
-            "maintenancePhases": [
-                {"seq": 1, "phase": "delete", "outcome": "ok"},
-                {"seq": 2, "phase": "reclaim", "outcome": "ok"}],
-            "production": {"durationSeconds": 1.0, "familyBytesAfter": 900,
-                           "backlogBytes": 0},
-            "settle": None,
-        },
+        "measurements": _verified_when_due_retention(soak),
     }
 
-    def retention_probe(_args, _receipt):
+    def retention_probe(_args, _receipt, **_kwargs):
         sequence.append("retention")
         assert _receipt == {"measurementHost": "runner",
                             "fixtureSourceFingerprint": fingerprint}
         return retention_result
 
-    monkeypatch.setattr(soak, "_run_retention_prepass", retention_probe)
+    monkeypatch.setattr(soak, "_run_retention_when_due", retention_probe)
     monkeypatch.setattr(soak, "_prepare_small_fixture", lambda _args: (
         tmp_path / "small-source", tmp_path / "small-root", "a" * 64))
 
@@ -3160,23 +3897,22 @@ def test_dashboard_soak_evidence_producer_executes_and_emits_all_artifacts(
         active = {
             **common,
             "sampleCount": 8, "combinedCpuDuty": 0.1,
-            "rssBytes": 10_007, "retainedOwnerBytes": 100,
+            "rssBytes": 10_007, "treeRssBytes": 10_007,
+            "retainedOwnerBytes": 100,
             "fullBuildP50Ms": 1000.0, "fullBuildP95Ms": 2000.0,
             "apiP95Ms": 20.0, "publishP95Ms": 1000.0,
             "conversationPublishP95Ms": 1000.0,
             "publishMaxMs": 1000.0, "conversationPublishMaxMs": 1000.0,
             "mutationToRenderMs": 500.0,
             "processCpuPercent": 2.0 + len(calls) / 10,
+            "processCpuPercentP99": 2.0 + len(calls) / 10,
         }
         metrics = {
             "idle": {**direct["quietWindow"], **common},
             "claudeActive": {**active, "observedClaudeEvents": 1},
             "codexActive": {**active, "observedCodexEvents": 1},
-            "bothActive": {**active, "observedClaudeEvents": 1,
-                           "observedCodexEvents": 1,
-                           "appendedClaudeEvents": 1,
-                           "appendedCodexEvents": 1,
-                           "ungatedFields": list(_BOTH_ACTIVE_MOVED_FIELDS)},
+            "bothActive": {**_valid_both_active_metrics(soak), **common},
+            "sustained": {**_valid_sustained_metrics(soak), **common},
             "missingHook": {
                 **common, "frontierExpirySeconds": 120.0,
                 "invalidHookRejected": True, "fallbackRefreshCount": 1,
@@ -3243,7 +3979,7 @@ def test_dashboard_soak_evidence_producer_executes_and_emits_all_artifacts(
             "schemaAfter": soak._current_schema_heads()[name][1],
             "migrationAppliedCount": (soak._current_schema_heads()[name][1]
                                       - soak._current_schema_heads()[name][0]),
-            "integrityCheckOk": True, "regressionCount": 0,
+            "integrityCheckOk": True, "regressionCount": 0, "retainedRows": 3,
             "durationMs": 1000.0,
         },
     })
@@ -3286,7 +4022,8 @@ def test_dashboard_soak_evidence_producer_executes_and_emits_all_artifacts(
 
 def test_dashboard_soak_revised_certification_scope_is_two_tier():
     soak = _load_dashboard_soak()
-    assert soak.FULL_SIZE_REGIMES == ("idle", "bothActive")
+    # #862 §9.1 R22 adds the sustained scenario beside bothActive.
+    assert soak.FULL_SIZE_REGIMES == ("idle", "bothActive", "sustained")
     assert soak.SMALL_FIXTURE_REGIMES == (
         "claudeActive", "codexActive", "missingHook", "ineffectiveHook",
         "mutationRace", "pricingSkew", "degradedConversation",
@@ -3444,15 +4181,6 @@ def _reclaim_backlog_store(data, *, pending_bytes=None, freed_rows=200):
     return db
 
 
-def _delete_one_message(db):
-    """What the product's due deletion does to a store: remove a group."""
-    with contextlib.closing(sqlite3.connect(db)) as conn:
-        conn.execute(
-            "DELETE FROM conversation_messages WHERE rowid = "
-            "(SELECT MIN(rowid) FROM conversation_messages)")
-        conn.commit()
-
-
 def _vacuum_like_product(db):
     def run(command, **kwargs):
         assert command[1:] == ["db", "vacuum", "--db", "conversations"]
@@ -3568,180 +4296,204 @@ def test_dashboard_soak_compaction_skips_a_drained_store_and_fails_closed(
     assert db.exists()
 
 
-def _retention_prepass_harness(tmp_path, monkeypatch, soak, request):
-    events = []
-
-    @contextlib.contextmanager
-    def dashboard(_root, _binary, _env, _interval, **kwargs):
-        assert kwargs["admit_initial_sync"] is False
-        events.append("dashboard")
-        # A real dashboard start takes far longer than the 1 ms stage floor.
-        time.sleep(0.002)
-        yield types.SimpleNamespace(
-            port=events.count("dashboard"),
-            proc=types.SimpleNamespace(poll=lambda: None))
-
-    monkeypatch.setattr(soak, "RETENTION_PREPASS_TIMEOUT_SECONDS", 5)
-    monkeypatch.setattr(soak, "_fixture_source_fingerprint", lambda _p: "f" * 64)
-    monkeypatch.setattr(soak, "_live_regime_dashboard", dashboard)
-    monkeypatch.setattr(soak, "_request", request)
-    args = argparse.Namespace(
-        root=tmp_path / "root", checkout=tmp_path / "checkout",
-        fixture_copy=tmp_path / "fixture", sync_interval=5.0,
-    )
-    receipt = {"measurementHost": "runner", "fixtureSourceFingerprint": "f" * 64}
-    return events, args, receipt
-
-
-def _backend(phases):
-    return 200, json.dumps({"tick": {"maintenance": phases}}).encode(), 1.0
+def _real_retention_store(tmp_path, sessions):
+    """A conversation store the product's own opener created, holding one
+    Claude conversation per (session, timestamp) pair."""
+    data = tmp_path / "data"
+    data.mkdir()
+    env = {**os.environ, "CCTALLY_DATA_DIR": str(data),
+           "HOME": str(tmp_path / "home"),
+           "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+           "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
+           "CCTALLY_DISABLE_TELEMETRY": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("CCTALLY_AS_OF", None)
+    subprocess.run([sys.executable, "-c", _RETENTION_STORE, str(BIN)],
+                   env=env, check=True, capture_output=True)
+    conn = sqlite3.connect(data / "conversations.db")
+    for session, stamp in sessions:
+        for offset in (0, 100):
+            _insert_filled(conn, "conversation_messages", {
+                "session_id": session, "timestamp_utc": stamp,
+                "source_path": f"/c/{session}.jsonl", "byte_offset": offset,
+                "text": f"text-{session}", "blocks_json": "[]"})
+    conn.commit()
+    conn.close()
+    return data, env
 
 
-def test_dashboard_soak_retention_prepass_compacts_what_production_cannot_drain(
+def test_dashboard_soak_retention_census_names_the_smallest_due_population(
     tmp_path, monkeypatch,
 ):
+    """#862 R20 protocol 1: the candidate's own `expired_groups` names the
+    due set for the largest retention setting with a non-empty one, so the
+    pass deletes the smallest population D can bound, with per-group rows
+    equal to the candidate's reservation count; a neighbour that a visit up
+    to an hour later would also expire moves the choice to a D that names
+    both. Detects a harness-invented population (the #857 `dueAtStart`
+    stand-in) and a cutoff a slightly later visit would widen."""
     soak = _load_dashboard_soak()
-    data = tmp_path / "root" / "data"
-    inherited_record = 2 * soak.LEGACY_RECLAIM_ESCALATION_BYTES
-    db = _reclaim_backlog_store(data, pending_bytes=inherited_record)
-    with contextlib.closing(sqlite3.connect(db)) as conn:
-        inherited_freelist = (
-            conn.execute("PRAGMA freelist_count").fetchone()[0]
-            * conn.execute("PRAGMA page_size").fetchone()[0])
+    monkeypatch.setattr(soak, "_TREE_CHILD_FLAGS", ())
+    visit = dt.datetime(2026, 11, 19, 12, 0, tzinfo=dt.timezone.utc)
+    stamp = lambda days, minutes=0: (visit - dt.timedelta(  # noqa: E731
+        days=days, minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    arg = {"visitAt": visit.isoformat(), "maxDays": soak.RETENTION_MAX_DAYS,
+           "marginSeconds": soak.RETENTION_CENSUS_MARGIN_SECONDS,
+           "marginRetries": 8}
+    data, env = _real_retention_store(tmp_path, [
+        ("oldest", stamp(400, 360)), ("middle", stamp(200)), ("recent", stamp(3))])
+    census = soak._retention_census(
+        BIN.parent, env, data / "conversations.db", "census", arg)
+    assert census["days"] == 400
+    assert [group["key"] for group in census["groups"]] == [
+        ["claude", False, "oldest"]]
+    assert census["groups"][0]["rows"] == census["groups"][0]["candidateRows"] == 2
+    assert len(census["allGroups"]) == 3
+    choice = soak._retention_choice(census)
+    assert choice["groupCount"] == 1 and choice["rows"] == 2
+    # The candidate's own deletion reservation paces the stated bound.
+    assert census["groups"][0]["reservationBytes"] > 0
+    assert choice["statedBoundSeconds"] == soak._retention_stated_bound(
+        census["groups"], census["rateBytesPerMinute"])
+    # Review F6: the census records the allowance's pacing state; a store
+    # with no record starts at full credit and owes nothing.
+    assert census["pacing"]["debtBytes"] == 0
+    assert census["pacing"]["availableAtVisitBytes"] == 4 * 1024 * 1024
+    assert census["pacing"]["reclaimEpisodeActive"] is False
+    # Debt already on the allowance at the census delays the first group,
+    # so the stated bound repays it first.
+    with contextlib.closing(sqlite3.connect(data / "conversations.db")) as conn:
+        conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, ?)", (
+            "conversation_retention_reclaim_pending", json.dumps({
+                "policy_version": 1, "balance_bytes": -(12 << 20),
+                "as_of": visit.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "eligible": False, "op_seq": 3})))
+        conn.commit()
+    indebted = soak._retention_census(
+        BIN.parent, env, data / "conversations.db", "census", arg)
+    assert indebted["pacing"]["debtBytes"] == 12 << 20
+    assert soak._retention_choice(indebted)["statedBoundSeconds"] == (
+        choice["statedBoundSeconds"] + 3 * 60)
 
-    def request(port, path):
-        assert path == "/api/debug/backend"
-        if port == 1:
-            # The product ran its due deletion and one budgeted reclaim pass.
-            # The inherited multi-GB backlog is still pending, exactly as on
-            # the 2026-09-24 full-size copy.
-            _delete_one_message(db)
-            return _backend([
-                {"seq": 1, "phase": "delete", "outcome": "ok"},
-                {"seq": 2, "phase": "reclaim", "outcome": "pending"},
-                {"seq": 3, "phase": "checkpoint", "outcome": "ok"},
-            ])
-        # After compaction the product's next reclaim pass finds an empty
-        # freelist and clears its now-stale durable record.
-        with contextlib.closing(sqlite3.connect(db)) as conn:
-            conn.execute("DELETE FROM cache_meta WHERE key=?",
-                         ("conversation_retention_reclaim_pending",))
-            conn.commit()
-        return _backend([{"seq": 1, "phase": "reclaim", "outcome": "ok"}])
-
-    events, args, receipt = _retention_prepass_harness(
-        tmp_path, monkeypatch, soak, request)
-    vacuum = _vacuum_like_product(db)
-
-    def run(command, **kwargs):
-        events.append("compaction")
-        return vacuum(command, **kwargs)
-
-    monkeypatch.setattr(soak.subprocess, "run", run)
-    result = soak._run_retention_prepass(args, receipt)
-    assert events == ["dashboard", "compaction", "dashboard"]
-    measurements = result["measurements"]
-    assert measurements["drainMechanism"] == "production+compaction"
-    assert measurements["inheritedPendingBytes"] == inherited_record
-    assert measurements["inheritedFreelistBytes"] == inherited_freelist > 0
-    production = measurements["production"]
-    assert production["backlogBytes"] == inherited_record
-    assert production["durationSeconds"] > 0
-    assert production["familyBytesAfter"] == (
-        measurements["compaction"]["familyBytesBefore"])
-    assert measurements["compaction"]["ran"] is True
-    assert measurements["compaction"]["retentionMadeDue"] is False
-    assert measurements["compaction"]["reclaimedBytes"] > 0
-    assert measurements["settle"]["deletionRan"] is False
-    assert measurements["settle"]["durationSeconds"] >= 0
-    assert measurements["deletedPayloadBytes"] > 0
-    assert measurements["reclaimedBytes"] == (
-        measurements["familyBytesBefore"] - measurements["familyBytesAfter"])
-    assert measurements["pendingBytes"] == 0
-    assert measurements["freelistBytes"] == 0
-    assert measurements["reclaimedBytes"] > 0
-    assert [row["phase"] for row in measurements["maintenancePhases"]] == [
-        "delete", "reclaim", "checkpoint"]
-    assert [row["phase"] for row in measurements["settle"]["phases"]] == [
-        "reclaim"]
-    soak._validate_external_metrics("retention", "retention-when-due", measurements)
+    tight = tmp_path / "tight"
+    tight.mkdir()
+    data, env = _real_retention_store(tight, [
+        ("oldest", stamp(400, 360)), ("neighbour", stamp(400, -30))])
+    census = soak._retention_census(
+        BIN.parent, env, data / "conversations.db", "census", arg)
+    assert census["days"] == 399
+    assert {group["key"][2] for group in census["groups"]} == {
+        "oldest", "neighbour"}
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    data, env = _real_retention_store(empty, [])
+    with pytest.raises(ValueError, match="non-empty due set"):
+        soak._retention_choice(soak._retention_census(
+            BIN.parent, env, data / "conversations.db", "census", arg))
 
 
-def test_dashboard_soak_retention_prepass_keeps_production_drain_when_it_finishes(
-    tmp_path, monkeypatch,
-):
+def test_dashboard_soak_retention_ring_reader_flags_a_wrapped_window():
+    """The maintenance ring keeps 16 records; a full read whose oldest
+    sequence number is past the last one seen has lost records the harness
+    never saw, so the deletion count cannot be trusted. Detects a deletion
+    proof built on an incomplete operation log."""
     soak = _load_dashboard_soak()
-    data = tmp_path / "root" / "data"
-    db = _reclaim_backlog_store(data)
-
-    def request(port, path):
-        assert port == 1 and path == "/api/debug/backend"
-        # A small store drains inside the deletion's own reclaim pass.
-        _delete_one_message(db)
-        with contextlib.closing(sqlite3.connect(db)) as conn:
-            # executescript steps the PRAGMA to completion on every Python.
-            # execute() steps it once on every Python; the difference is that
-            # Python 3.11's fetchall() stops at the first zero-column row, so
-            # `execute(...).fetchall()` there freed a single page.
-            conn.executescript("PRAGMA incremental_vacuum;")
-            conn.commit()
-        return _backend([
-            {"seq": 1, "phase": "delete", "outcome": "ok"},
-            {"seq": 2, "phase": "reclaim", "outcome": "ok"},
-        ])
-
-    events, args, receipt = _retention_prepass_harness(
-        tmp_path, monkeypatch, soak, request)
-
-    def unexpected(command, **_kwargs):
-        raise AssertionError(f"unexpected compaction: {command}")
-
-    monkeypatch.setattr(soak.subprocess, "run", unexpected)
-    measurements = soak._run_retention_prepass(args, receipt)["measurements"]
-    assert events == ["dashboard"]
-    assert measurements["drainMechanism"] == "production"
-    assert measurements["compaction"] == {"ran": False}
-    assert measurements["settle"] is None
-    assert measurements["production"]["backlogBytes"] == 0
-    assert measurements["pendingBytes"] == 0 and measurements["freelistBytes"] == 0
-    soak._validate_external_metrics("retention", "retention-when-due", measurements)
+    reader = soak._MaintenanceRingReader()
+    ring = lambda low: [{"seq": seq, "phase": "other"}  # noqa: E731
+                        for seq in range(low, low + soak.MAINTENANCE_RING_CAPACITY)]
+    reader.fold(ring(1))
+    reader.fold(ring(10))
+    assert reader.gaps == []
+    reader.fold(ring(40))
+    assert reader.gaps == [[25, 40]]
+    assert [row["seq"] for row in reader.ordered()][:3] == [1, 2, 3]
+    # Review F5: a dashboard's first read that is already past seq 1 lost
+    # its oldest records before the harness read any; and a second
+    # dashboard's ring starts at 1 again, so it needs its own reader.
+    late = soak._MaintenanceRingReader()
+    late.fold(ring(5))
+    assert late.gaps == [[0, 5]]
+    fresh = soak._MaintenanceRingReader()
+    fresh.fold([])
+    fresh.fold(ring(1)[:3])
+    assert fresh.gaps == []
 
 
-def _valid_compacted_retention():
+def _valid_when_due_retention():
+    group = {"key": ["claude", False, "oldest"], "rows": 2, "candidateRows": 2,
+             "payloadBytes": 30, "reservationBytes": 4 * 1024 * 1024}
     return {
-        "durationSeconds": 400.0, "deletedPayloadBytes": 100,
-        "reclaimedBytes": 900, "familyBytesBefore": 1000,
-        "familyBytesAfter": 100, "pendingBytes": 0, "freelistBytes": 0,
-        "dueAtStart": True, "ran": True, "complete": True, "days": 30,
-        "inheritedPendingBytes": 800, "inheritedFreelistBytes": 800,
-        "drainMechanism": "production+compaction",
-        "maintenancePhases": [
-            {"seq": 4, "phase": "delete", "outcome": "ok"},
-            {"seq": 5, "phase": "reclaim", "outcome": "pending"},
-            {"seq": 6, "phase": "checkpoint", "outcome": "ok"},
-        ],
-        "production": {"durationSeconds": 30.0, "familyBytesAfter": 990,
-                       "backlogBytes": 850},
-        "compaction": {"ran": True, "durationSeconds": 368.0,
-                       "familyBytesBefore": 990, "familyBytesAfter": 100,
-                       "reclaimedBytes": 890, "retentionMadeDue": False},
-        "settle": {"durationSeconds": 2.0, "deletionRan": False,
-                   "phases": [{"seq": 1, "phase": "reclaim", "outcome": "ok"}]},
+        "protocol": "retention-when-due/2", "days": 399, "originalDays": 90,
+        "configurationRestored": True,
+        "census": {"cutoff": "2025-10-16T12:00:00Z", "groups": [group],
+                   "groupCount": 1, "rows": 2, "payloadBytes": 30,
+                   "rateBytesPerMinute": 4 * 1024 * 1024,
+                   "pacing": {"debtBytes": 2 * 1024 * 1024,
+                              "availableAtVisitBytes": -2 * 1024 * 1024}},
+        "statedBoundSeconds": None,
+        "durationGate": None,
+        "deletion": {
+            "durationSeconds": 30.0,
+            "deleteOperations": [{"phase": "delete", "outcome": "ok", "rows": 2,
+                                  "charged_bytes": 4 * 1024 * 1024, "seq": 1}],
+            "stoppedEarly": False, "startedAt": "2026-11-19T12:00:00+00:00",
+            "lastPruneAfter": "2026-11-19T12:00:05+00:00",
+            "appliedCutoffAfter": "2025-10-16T12:00:00Z",
+            "continuationCutoffAfter": None, "expiredAtApplied": 0,
+            "censusKeysRemaining": [], "otherGroupsMissing": [],
+            "unexpectedGroups": [], "deletedPayloadBytes": 30,
+            "ringGaps": [], "okDeleteCount": 1, "deletedRowsRing": 2},
+        "reclaimDecision": {"eligible": False,
+                            "label": "product reclaim not eligible",
+                            "reclaimOperations": []},
+        "settlement": {"ringGaps": [], "operations": [],
+                       "freelistBytes": 0, "recordEligible": None,
+                       "continuationCutoff": None, "stampAgeSeconds": 60.0,
+                       "eligibleBeforeVacuum": False, "visitFlipped": None},
+        "familyBytesBefore": 1000, "familyBytesAfter": 900,
+        "reclaimedBytes": 100, "deletedPayloadBytes": 30,
     }
 
 
-def test_dashboard_soak_retention_evidence_fails_closed_on_its_stages():
+def _verified_when_due_retention(soak, *, reclaim_charged=0):
+    metrics = _valid_when_due_retention()
+    census = metrics["census"]
+    metrics["statedBoundSeconds"] = soak._retention_stated_bound(
+        census["groups"], census["rateBytesPerMinute"],
+        census["pacing"]["debtBytes"])
+    metrics["durationGate"] = {
+        "toleranceSeconds": 60.0, "reclaimChargedBytes": reclaim_charged,
+        "limitSeconds": soak._retention_duration_limit(
+            metrics["statedBoundSeconds"], reclaim_charged,
+            census["rateBytesPerMinute"])}
+    return metrics
+
+
+def test_dashboard_soak_retention_when_due_validator_rejects_unfinished_passes():
+    """#862 R20 protocol 2: the receipt verifies only on durable completion
+    with exactly the census's groups gone, ring deletions matching them, the
+    product's reclaim decision honoured and the original configuration back.
+    The deliberately unfinished control (stopped after its first deletion),
+    an unlabelled partial pass, an over-deletion and an unrestored
+    configuration each fail. Detects a retention proof that names a
+    population it did not delete, or deleted more than it named."""
     soak = _load_dashboard_soak()
-    check = lambda metrics: soak._validate_external_metrics(  # noqa: E731
-        "retention", "retention-when-due", metrics)
-    valid = _valid_compacted_retention()
-    check(valid)
-    production = dict(
-        valid, drainMechanism="production", compaction={"ran": False},
-        settle=None, reclaimedBytes=5, familyBytesAfter=995,
-        production={"durationSeconds": 30.0, "familyBytesAfter": 995,
-                    "backlogBytes": 0})
-    check(production)
+    valid = _verified_when_due_retention(soak)
+    assert soak._retention_when_due_problems(valid) == []
+    soak._validate_external_metrics("retention", "retention-when-due", valid)
+    # The stated bound repays the census's debt before the reservation, and
+    # the measured pass may exceed it only by the stated tolerance (and by
+    # the allowance its own reclaim chunks consumed, which the ring names).
+    # (2 MiB debt + 4 MiB reservation) at 4 MiB/min, plus 15 min.
+    assert valid["statedBoundSeconds"] == 90 + 15 * 60
+    assert soak.RETENTION_DURATION_TOLERANCE_SECONDS == 60.0
+    limit = valid["durationGate"]["limitSeconds"]
+    assert limit == valid["statedBoundSeconds"] + 60.0
+    eligible = _verified_when_due_retention(soak, reclaim_charged=8 << 20)
+    eligible["reclaimDecision"] = {"eligible": True, "reclaimOperations": [
+        {"phase": "reclaim", "outcome": "ok", "pages_reclaimed": 3,
+         "charged_bytes": 8 << 20}]}
+    eligible["deletion"]["durationSeconds"] = limit + 60.0
+    assert soak._retention_when_due_problems(eligible) == []
 
     def broken(**changes):
         metrics = json.loads(json.dumps(valid))
@@ -3754,50 +4506,115 @@ def test_dashboard_soak_retention_evidence_fails_closed_on_its_stages():
         return metrics
 
     for metrics, message in (
-        (broken(drainMechanism=None), "drainMechanism"),
-        (broken(drainMechanism="manual"), "drainMechanism"),
-        (broken(deletedPayloadBytes=0), "deletedPayloadBytes"),
-        (broken(inheritedFreelistBytes=-1), "inheritedFreelistBytes"),
-        (broken(reclaimedBytes=1), "reclaimedBytes"),
-        (broken(maintenancePhases=[]), "due deletion"),
-        (broken(maintenancePhases=[
-            {"seq": 5, "phase": "reclaim", "outcome": "ok"},
-            {"seq": 6, "phase": "delete", "outcome": "ok"}]), "budgeted reclaim"),
-        (broken(production=None), "production"),
-        (broken(production__durationSeconds=0), "durationSeconds"),
-        (broken(production__backlogBytes=0), "backlog"),
-        (broken(compaction={"ran": False}), "compaction"),
-        (broken(compaction__durationSeconds=0), "durationSeconds"),
-        (broken(compaction__familyBytesBefore=991), "familyBytesBefore"),
-        (broken(compaction__reclaimedBytes=1), "reclaimedBytes"),
-        (broken(settle=None), "settle"),
-        (broken(settle__phases=[]), "clearing reclaim"),
-        (broken(settle__deletionRan=True), "deletionRan"),
-        (broken(settle__phases=[
-            {"seq": 1, "phase": "delete", "outcome": "ok"},
-            {"seq": 2, "phase": "reclaim", "outcome": "ok"}]), "deletionRan"),
-        (broken(durationSeconds=100.0), "durationSeconds"),
+        (broken(deletion__stoppedEarly=True, reclaimDecision=None),
+         "stopped before durable completion"),
+        (broken(deletion__censusKeysRemaining=[["claude", False, "oldest"]],
+                deletion__okDeleteCount=0, deletion__deletedRowsRing=0),
+         "were not deleted"),
+        (broken(deletion__continuationCutoffAfter="2025-10-16T12:00:00Z"),
+         "continuation cutoff"),
+        (broken(deletion__otherGroupsMissing=[["claude", False, "middle"]]),
+         "outside the census"),
+        (broken(deletion__ringGaps=[[3, 40]]), "wrapped"),
+        (broken(configurationRestored=False), "not restored"),
+        (broken(reclaimDecision__reclaimOperations=[
+            {"phase": "reclaim", "outcome": "ok", "pages_reclaimed": 1}]),
+         "not eligible"),
+        (broken(reclaimDecision__eligible=True), "no reclaim/ok phase"),
+        (broken(settlement__freelistBytes=4096), "freelist"),
+        (broken(statedBoundSeconds=1.0), "stated paced bound"),
+        (broken(census__rows=3), "census totals"),
+        # Review F8: each ring-count check on its own, with the retained
+        # operations consistent with the totals, so only the comparison
+        # with the census can reject it.
+        (broken(deletion__deleteOperations=[
+            {"phase": "delete", "outcome": "ok", "rows": 2, "seq": 1},
+            {"phase": "delete", "outcome": "ok", "rows": 0, "seq": 2}],
+            deletion__okDeleteCount=2), "successful deletions do not match"),
+        (broken(deletion__deleteOperations=[
+            {"phase": "delete", "outcome": "ok", "rows": 3, "seq": 1}],
+            deletion__deletedRowsRing=3), "deleted rows do not match"),
+        (broken(deletion__okDeleteCount=2), "not its retained operations"),
+        (broken(deletion__deleteOperations=None), "not retained"),
+        # Review F6: the pacing state, the duration gate and the measured
+        # duration itself.
+        (broken(census__pacing=None), "pacing state"),
+        (broken(deletion__durationSeconds=valid["durationGate"]["limitSeconds"] + 1),
+         "over the stated bound plus its tolerance"),
+        (broken(deletion__durationSeconds=None), "unmeasured"),
+        (broken(durationGate__toleranceSeconds=3600.0), "duration gate"),
+        # Review F5: the settle visit's own ring.
+        (broken(settlement__ringGaps=[[0, 5]]), "settle visit's maintenance ring"),
+        (broken(settlement__eligibleBeforeVacuum=True, settlement__visitFlipped=True,
+                settlement__ringReads=0), "ring was never read"),
+        (broken(settlement__operations=[{"phase": "delete", "outcome": "ok",
+                                         "seq": 1}]), "outside the census pass"),
     ):
-        with pytest.raises(ValueError, match=message):
-            check(metrics)
-    # A dormant stale record is cleared by one more due pass; that second
-    # deletion is only admissible as the labelled setup cleanup.
-    dormant = broken(settle__deletionRan=True,
-                     compaction__retentionMadeDue=True,
-                     settle__phases=[
-                         {"seq": 1, "phase": "delete", "outcome": "ok"},
-                         {"seq": 2, "phase": "reclaim", "outcome": "ok"}])
-    check(dormant)
-    for metrics, message in (
-        (dict(production, compaction={"ran": True, "durationSeconds": 1.0}),
-         "compaction"),
-        (dict(production, production=dict(production["production"],
-                                          backlogBytes=5)), "backlog"),
-        (dict(production, settle={"durationSeconds": 1.0, "deletionRan": False,
-                                  "phases": []}), "settle"),
-    ):
-        with pytest.raises(ValueError, match=message):
-            check(metrics)
+        problems = soak._retention_when_due_problems(metrics)
+        assert any(message in problem for problem in problems), (message, problems)
+        with pytest.raises(ValueError):
+            soak._validate_external_metrics(
+                "retention", "retention-when-due", metrics)
+
+
+def test_dashboard_soak_quiet_arm_admission_needs_a_settled_store(tmp_path):
+    """#862 R20 protocol 3: a quiet arm starts only on a store with no
+    continuation, no eligible reclaim, no freelist and a visit stamp the
+    24 h throttle keeps covering for the whole arm. Detects an idle or
+    bothActive measurement that a due retention visit could interrupt."""
+    soak = _load_dashboard_soak()
+    data = tmp_path / "data"
+    db = _reclaim_backlog_store(data, freed_rows=0)
+    now = dt.datetime(2026, 11, 19, 12, 0, tzinfo=dt.timezone.utc)
+    assert any("stamp is absent" in problem for problem in
+               soak._quiet_arm_admission_problems(data, 60, now=now))
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO cache_meta VALUES (?, ?)", (
+            "conversation_retention_last_prune_at",
+            (now - dt.timedelta(hours=1)).isoformat()))
+        conn.commit()
+    # #862 Task B (Codex Q1): a fresh stamp alone is not a completed due
+    # pass (cold preparation writes one when it defers retention); a store
+    # no due pass ever applied a cutoff to is refused.
+    assert any("no completed due retention pass" in problem for problem in
+               soak._quiet_arm_admission_problems(data, 3600, now=now))
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO cache_meta VALUES (?, ?)", (
+            "conversation_retention_applied_cutoff",
+            (now - dt.timedelta(days=30)).isoformat()))
+        conn.commit()
+    assert soak._quiet_arm_admission_problems(data, 3600, now=now) == []
+    # I8i's probe: a paced deletion still in progress (an open continuation)
+    # is refused although the stamp and the applied cutoff look settled.
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO cache_meta VALUES (?, ?)", (
+            "conversation_retention_reclaim_pending", json.dumps({
+                "continuation_cutoff": (now - dt.timedelta(days=30)).isoformat(),
+                "eligible": False})))
+        conn.commit()
+    assert any("continuation is pending" in problem for problem in
+               soak._quiet_arm_admission_problems(data, 3600, now=now))
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                     ("conversation_retention_reclaim_pending",))
+        conn.commit()
+    assert soak._quiet_arm_admission_problems(data, 3600, now=now) == []
+    assert any("throttle" in problem for problem in
+               soak._quiet_arm_admission_problems(data, 23 * 3600, now=now))
+    # A staged clone's rebuild defers retention and gets the configuration
+    # back byte for byte, with the visit stamp left fresh for the arm.
+    config = data / "config.json"
+    original = config.read_bytes()
+    deferred = soak._defer_clone_retention(data)
+    assert json.loads(config.read_text())["conversation"]["retention_days"] == 0
+    assert soak._restore_clone_configuration(data, deferred) is True
+    assert config.read_bytes() == original
+    assert soak._quiet_arm_admission_problems(data, 3600) == []
+    config.unlink()
+    deferred = soak._defer_clone_retention(data)
+    assert config.exists() and deferred["config"] is None
+    assert soak._restore_clone_configuration(data, deferred) is True
+    assert not config.exists()
 
 
 def test_dashboard_soak_template_staging_settles_the_direct_rebuild_backlog(
@@ -3844,6 +4661,271 @@ def test_dashboard_soak_template_staging_settles_the_direct_rebuild_backlog(
     assert (template / "data" / "conversations.db").read_bytes() == b"direct-state"
 
 
+def _read_model_store(data, *, feeds, generations):
+    """A cache.db carrying only the read-model columns the readiness check
+    reads, shaped like the product's (#862 §5)."""
+    data.mkdir(parents=True, exist_ok=True)
+    db = data / "cache.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE accounting_feed_state (provider TEXT"
+                     " PRIMARY KEY, feed_epoch TEXT, head_seq INTEGER,"
+                     " floor_seq INTEGER)")
+        conn.execute("CREATE TABLE read_model_generations (generation"
+                     " INTEGER PRIMARY KEY, provider TEXT, state TEXT,"
+                     " feed_epoch TEXT, target_seq INTEGER,"
+                     " applied_seq INTEGER)")
+        conn.execute("CREATE TABLE accounting_change_feed (seq INTEGER"
+                     " PRIMARY KEY, provider TEXT)")
+        conn.execute("CREATE TABLE accounting_feed_consumers (name TEXT"
+                     " PRIMARY KEY, provider TEXT, state TEXT,"
+                     " acknowledged_seq INTEGER, lease_until TEXT)")
+        conn.executemany("INSERT INTO accounting_feed_state VALUES (?, ?, ?, ?)",
+                         feeds)
+        conn.executemany(
+            "INSERT INTO read_model_generations VALUES (?, ?, ?, ?, ?, ?)",
+            generations)
+        conn.commit()
+    return db
+
+
+_FEEDS = [("claude", "e1", 40, 0), ("codex", "e2", 70, 0)]
+_SETTLED_GENERATIONS = [(1, "claude", "active", "e1", 40, 40),
+                        (2, "codex", "active", "e2", 70, 70)]
+
+
+@pytest.mark.parametrize("generations, feeds, expected", [
+    (_SETTLED_GENERATIONS, _FEEDS, None),
+    ([(1, "claude", "active", "e1", 40, 39), _SETTLED_GENERATIONS[1]], _FEEDS,
+     "no active claude generation applied through feed head 40"),
+    ([_SETTLED_GENERATIONS[0], (2, "codex", "building", "e2", 70, 10),
+      (3, "codex", "active", "e2", 70, 70)], _FEEDS,
+     "a codex read-model generation is still building"),
+    ([(1, "claude", "active", "old", 40, 40), _SETTLED_GENERATIONS[1]], _FEEDS,
+     "no active claude generation applied through feed head 40"),
+    (_SETTLED_GENERATIONS[:1], _FEEDS[:1], "the codex accounting feed is not armed"),
+])
+def test_dashboard_soak_clone_read_models_must_apply_through_the_feed_head(
+        tmp_path, generations, feeds, expected):
+    """#862 Task B (Codex Q1): cold preparation stopped at both conversation
+    rails `caught_up`, so the arm then paid the projectors' and the owner's
+    leftover work (I8i drained 576,415 feed rows and 1,020,962 retired-
+    generation rows by hand afterwards). Detects a clone admitted before
+    both providers' active generation applied through the pre-stimulus feed
+    head of its own feed epoch, or while one is still building."""
+    soak = _load_dashboard_soak()
+    data = tmp_path / "data"
+    _read_model_store(data, feeds=feeds, generations=generations)
+    state = soak._read_model_readiness(data)
+    assert state["applicable"] is True
+    if expected is None:
+        assert state["ready"] is True and state["problems"] == []
+        assert state["feeds"]["claude"]["head"] == 40
+    else:
+        assert state["ready"] is False
+        assert any(expected in problem for problem in state["problems"]), state
+
+
+def test_dashboard_soak_read_model_checks_skip_a_pre_862_tree(tmp_path):
+    """The baseline arm's tree has no read models: the same preparation
+    records them as not applicable instead of refusing the clone."""
+    soak = _load_dashboard_soak()
+    data = tmp_path / "data"
+    data.mkdir()
+    with contextlib.closing(sqlite3.connect(data / "cache.db")) as conn:
+        conn.execute("CREATE TABLE session_entries (id INTEGER)")
+    state = soak._read_model_readiness(data)
+    assert state == {"applicable": False, "ready": True, "problems": []}
+    assert soak._read_model_settlement_problems(
+        {"applicable": False}, state, state) == []
+
+
+@pytest.mark.parametrize("settle, expected", [
+    ({"complete": False}, "did not finish within its setup bound"),
+    ({"pruneDue": {"codex": True, "claude": False}},
+     "the codex change feed still has prunable rows"),
+    ({"collectibleGenerations": [7]},
+     "retired read-model generations remain collectible: [7]"),
+])
+def test_dashboard_soak_read_model_settlement_refuses_unfinished_owner_work(
+        tmp_path, settle, expected):
+    """Detects a clone whose feed prune or retired-generation collection the
+    owner left unfinished: each remaining transaction would land inside the
+    measured arm. A row a live consumer still bounds is not prunable, so it
+    never appears here (the product's own `_prune_due` decides)."""
+    soak = _load_dashboard_soak()
+    data = tmp_path / "data"
+    _read_model_store(data, feeds=_FEEDS, generations=_SETTLED_GENERATIONS)
+    ready = soak._read_model_readiness(data)
+    base = {"applicable": True, "complete": True,
+            "pruneDue": {"claude": False, "codex": False},
+            "collectibleGenerations": []}
+    assert soak._read_model_settlement_problems(base, ready, ready) == []
+    problems = soak._read_model_settlement_problems(
+        {**base, **settle}, ready, ready)
+    assert any(expected in problem for problem in problems), problems
+    moved = json.loads(json.dumps(ready))
+    moved["feeds"]["codex"]["head"] += 1
+    assert any("feed head moved" in problem for problem in
+               soak._read_model_settlement_problems(base, ready, moved))
+
+
+def test_dashboard_soak_read_model_settle_runs_the_products_own_steps(
+        tmp_path, monkeypatch):
+    """The settle child imports the candidate tree's owner and runs its
+    bounded prune and collection on a real product store, and the readiness
+    reader names the product's real columns (a synthetic schema alone would
+    not catch a renamed column)."""
+    soak = _load_dashboard_soak()
+    # The isolation layer forbids `-I` children (as the census tests do).
+    monkeypatch.setattr(soak, "_TREE_CHILD_FLAGS", ())
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    env = soak._fixture_env(root, production_shaped=True)
+    soak._tree_child(BIN.parent, "c = _tree()\nc.open_cache_db().close()\n"
+                     "_emit({})\n", [], env, timeout=120)
+    state = soak._read_model_readiness(root / "data")
+    assert state["applicable"] is True
+    settle = soak._settle_read_model_backlog(BIN.parent, env, 60)
+    assert settle["applicable"] is True and settle["complete"] is True
+    assert set(settle["pruneDue"]) <= {"claude", "codex"}
+    assert settle["collectibleGenerations"] == []
+    assert settle["cpuSeconds"] >= 0 and settle["wallSeconds"] >= 0
+
+
+def test_dashboard_soak_certificate_expiry_is_recorded_not_avoided():
+    """Codex Q1: a frontier certificate expiry inside the arm is ordinary
+    measured work. Detects an arm record that cannot say how old the
+    conversation certificate was at the arm's start or whether it fired."""
+    soak = _load_dashboard_soak()
+    start = 1_000 * 10**9
+    before = [{"started_ns": start - 90 * 10**9, "claude_mode": "full",
+               "codex_mode": "caught_up"},
+              {"started_ns": start - 5 * 10**9, "claude_mode": "caught_up",
+               "codex_mode": "caught_up"}]
+    during = [{"started_ns": start + 31 * 10**9, "claude_mode": "full",
+               "codex_mode": "caught_up"}]
+    record = soak._certificate_expiry_record(before, during, start, 120.0)
+    assert record["maxAgeSeconds"] == 120.0
+    assert record["claude"] == {
+        "ageAtStartSeconds": 90.0, "firedInArm": True, "firedCount": 1,
+        "firstFiredAfterSeconds": 31.0}
+    # No full pass in the retained ring: the age is unknown, bounded below
+    # by the oldest retained pass.
+    assert record["codex"]["ageAtStartSeconds"] is None
+    assert record["codex"]["ageAtLeastSeconds"] == 90.0
+    assert record["codex"]["firedInArm"] is False
+
+
+_ARM_DEBUG = {
+    "tick": {"tick_seq": 1},
+    "dataset": {"session_entries": 10, "codex_session_entries": 5},
+    "sources": {"claude": {"data_version": "claude:10"},
+                "codex": {"data_version": "codex:5"}},
+    "cache_state": {"signature": {"max_entry_id": 10, "max_codex_id": 5}},
+}
+
+
+def test_dashboard_soak_active_arm_refuses_a_lagging_claude_attribution_cursor(
+        tmp_path, monkeypatch):
+    """#862 Task B (I8l, option 1): detects an active arm that stimulates a
+    clone whose Claude attribution replay cursor still trails the journal
+    high-water. Only a Claude change replays that suffix, so the arm's first
+    Claude-changing tick, the measured bothActive tick, paid the clone's
+    backlog (375,565 lines, 356 MB, 0.355 s CPU): preparation work charged
+    to the arm. The arm records the lag it starts with and refuses one
+    beyond a single in-flight batch before it appends anything."""
+    soak = _load_dashboard_soak()
+    lagging = {"applicable": True, "cursorValid": True, "lagLines": 375_565,
+               "lagBytes": 356_000_000, "cursor": ["s", 1],
+               "highWater": ["s", 2]}
+    monkeypatch.setattr(soak, "_claude_attribution_lag",
+                        lambda *_a, **_k: lagging, raising=False)
+
+    @contextlib.contextmanager
+    def dashboard(*_a, **_k):
+        yield types.SimpleNamespace(port=1, proc=types.SimpleNamespace(
+            pid=os.getpid(), poll=lambda: None))
+
+    monkeypatch.setattr(soak, "_live_regime_dashboard", dashboard)
+    monkeypatch.setattr(soak, "_await_warm_publication", lambda *_a, **_k: None)
+    monkeypatch.setattr(soak, "_live_debug", lambda _port: (_ARM_DEBUG, 1.0))
+    monkeypatch.setattr(soak, "_append_provider_event", lambda *_a, **_k: pytest.fail(
+        "the arm stimulated a clone whose Claude attribution cursor lags"))
+    with pytest.raises(RuntimeError, match="Claude attribution cursor"):
+        soak._measure_active_regime("bothActive", {}, tmp_path,
+                                    BIN / "cctally", {}, {}, 5.0)
+
+
+@pytest.mark.parametrize("lag, refused", [
+    ({"applicable": False}, False),
+    ({"applicable": True, "cursorValid": True, "lagLines": 0, "lagBytes": 0},
+     False),
+    # One in-flight record group the owner appended after its last replay.
+    ({"applicable": True, "cursorValid": True, "lagLines": 3,
+      "lagBytes": 64 * 1024}, False),
+    ({"applicable": True, "cursorValid": True, "lagLines": 4,
+      "lagBytes": 64 * 1024 + 1}, True),
+    # An absent cursor replays the whole journal (an authoritative pass);
+    # with no journal at all there is nothing to replay.
+    ({"applicable": True, "cursorValid": False, "lagLines": 0, "lagBytes": 0,
+      "highWater": ["observations-2026-11.jsonl", 0]}, True),
+    ({"applicable": True, "cursorValid": False, "lagLines": 0, "lagBytes": 0,
+      "highWater": None}, False),
+])
+def test_dashboard_soak_claude_attribution_lag_bound(lag, refused):
+    """The bound an arm may start with: a cursor within one in-flight batch
+    of the journal's safe high-water, and a valid one (an absent or invalid
+    cursor makes the next Claude change replay the journal from its start).
+    A tree without write-time attribution is not applicable."""
+    soak = _load_dashboard_soak()
+    problems = soak._claude_attribution_lag_problems(lag)
+    assert bool(problems) is refused, problems
+    if refused:
+        assert all("Claude attribution cursor" in item for item in problems)
+
+
+def test_dashboard_soak_claude_attribution_lag_reads_the_product_journal(
+        tmp_path, monkeypatch):
+    """The lag child reads the candidate tree's own cursor and journal
+    safe high-water on a real product store, so a renamed cursor key or a
+    changed journal reader cannot leave the probe reporting no lag."""
+    soak = _load_dashboard_soak()
+    # The isolation layer forbids `-I` children (as the census tests do).
+    monkeypatch.setattr(soak, "_TREE_CHILD_FLAGS", ())
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    env = soak._fixture_env(root, production_shaped=True)
+    soak._tree_child(BIN.parent, "c = _tree()\nc.open_cache_db().close()\n"
+                     "_emit({})\n", [], env, timeout=120)
+    empty = soak._claude_attribution_lag(BIN.parent, env)
+    assert empty["applicable"] is True
+    assert (empty["lagLines"], empty["lagBytes"]) == (0, 0)
+    assert soak._claude_attribution_lag_problems(empty) == []
+    # Journal lines no Claude replay consumed yet (here with no cursor at
+    # all): every one of them is lag, counted to the byte.
+    written = soak._tree_child(BIN.parent, r'''
+c = _tree()
+core = importlib.import_module("_cctally_core")
+lj = importlib.import_module("_lib_journal")
+import datetime
+now = datetime.datetime.now(datetime.timezone.utc)
+core.JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+path = core.JOURNAL_DIR / lj.segment_name(now)
+lines = [lj.encode_line(lj.prepare_record(lj.make_op(
+    now.isoformat(), "bench", {"kind": "bench-probe", "n": n})))
+    for n in range(3)]
+with open(path, "ab") as handle:
+    for line in lines:
+        handle.write(line if line.endswith(b"\n") else line + b"\n")
+_emit({"bytes": path.stat().st_size})
+''', [], env, timeout=120)
+    lagging = soak._claude_attribution_lag(BIN.parent, env)
+    assert lagging["lagLines"] == 3
+    assert lagging["lagBytes"] == written["bytes"]
+    assert lagging["cursorValid"] is False
+    assert soak._claude_attribution_lag_problems(lagging)
+
+
 def test_dashboard_soak_failed_idle_keeps_exact_replay_template(
     tmp_path, monkeypatch,
 ):
@@ -3869,6 +4951,9 @@ def test_dashboard_soak_failed_idle_keeps_exact_replay_template(
     monkeypatch.setattr(soak, "_prepared_clone_matches", lambda *_args: True)
     monkeypatch.setattr(soak, "_require_no_reclaim_backlog", lambda *_args: {})
     monkeypatch.setattr(soak, "_prepare_regime_clone", lambda *_args: {})
+    # The clone is a stand-in; R20 protocol 3's arm admission is tested apart.
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
+    monkeypatch.setattr(soak, "_retention_durable_state", lambda *_a: {})
 
     probe_roots = []
 
@@ -3970,6 +5055,9 @@ def test_dashboard_soak_replay_template_drift_refuses_restore(
     monkeypatch.setattr(soak, "_prepared_clone_matches", lambda *_args: True)
     monkeypatch.setattr(soak, "_require_no_reclaim_backlog", lambda *_args: {})
     monkeypatch.setattr(soak, "_prepare_regime_clone", lambda *_args: {})
+    # The clone is a stand-in; R20 protocol 3's arm admission is tested apart.
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
+    monkeypatch.setattr(soak, "_retention_durable_state", lambda *_a: {})
     args = argparse.Namespace(
         root=str(root), output=tmp_path / "evidence" / "manifest.json",
         checkout=str(BIN.parent), fixture_copy=tmp_path / "source",
@@ -4003,6 +5091,9 @@ def test_dashboard_soak_replay_template_mtime_drift_refuses_restore(
     monkeypatch.setattr(soak, "_prepared_clone_matches", lambda *_args: True)
     monkeypatch.setattr(soak, "_require_no_reclaim_backlog", lambda *_args: {})
     monkeypatch.setattr(soak, "_prepare_regime_clone", lambda *_args: {})
+    # The clone is a stand-in; R20 protocol 3's arm admission is tested apart.
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
+    monkeypatch.setattr(soak, "_retention_durable_state", lambda *_a: {})
     args = argparse.Namespace(
         root=str(root), output=tmp_path / "evidence" / "manifest.json",
         checkout=str(BIN.parent), fixture_copy=tmp_path / "source",
@@ -4043,6 +5134,16 @@ def test_dashboard_soak_native_snapshot_scopes_lock_holders_to_clone(
     assert str(tmp_path / "conversations.db") in commands[1]
     assert str(tmp_path / "cache.db.lock") in commands[1]
     assert str(tmp_path / "unrelated.jsonl") not in commands[1]
+    # #862 I8g H8: macOS `sample` writes its report to /tmp by default, the
+    # runner's internal disk; the report goes under the isolated root.
+    monkeypatch.setattr(soak.sys, "platform", "darwin")
+    commands.clear()
+    snapshot = soak._initial_sync_native_snapshot(
+        1234, tmp_path / "data", "startup+20m", 1200)
+    report = pathlib.Path(commands[0][commands[0].index("-file") + 1])
+    assert commands[0][:4] == ["sample", "1234", "1", "10"]
+    assert report.parent.parent == tmp_path, "the report left the root"
+    assert snapshot["nativeReport"] == str(report)
 
 
 def test_dashboard_soak_retains_replay_template_and_refuses_output_reuse(
@@ -4134,6 +5235,7 @@ def test_dashboard_soak_rejects_reused_active_regime_measurements():
             metrics.update({
                 "sampleCount": 4,
                 "processCpuPercent": 2.0,
+                "processCpuPercentP99": 2.0,
                 "combinedCpuDuty": 0.1,
                 "rssBytes": 1000,
                 "retainedOwnerBytes": 100,
@@ -4169,6 +5271,7 @@ def test_dashboard_soak_regime_worker_receives_a_new_clone_path(
         "measurementRunId": "a" * 64, "runtimeObservationCount": 6,
         "durationSeconds": 160.0, "sampleCount": 6, "cpuPercent": 1.0,
         "tickCount": 4, "conversationPassCount": 4, "quiet": True,
+        "maintenanceRing": [], "retentionRingProblems": [],
     }
 
     def execute(command, *, cwd, env=None):
@@ -4187,6 +5290,9 @@ def test_dashboard_soak_regime_worker_receives_a_new_clone_path(
 
     monkeypatch.setattr(soak, "_evidence_execution", execute)
     monkeypatch.setattr(soak, "_prepare_regime_clone", lambda *_args: {})
+    # The clone is a stand-in; R20 protocol 3's arm admission is tested apart.
+    monkeypatch.setattr(soak, "_quiet_arm_admission_problems", lambda *_a, **_k: [])
+    monkeypatch.setattr(soak, "_retention_durable_state", lambda *_a: {})
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     stable_root = tmp_path / "stable-clone"
@@ -4209,7 +5315,10 @@ def test_dashboard_soak_regime_worker_receives_a_new_clone_path(
     probe = soak._run_evidence_probe(args, "idle", {
         "measurementHost": "runner", "fixtureSourceFingerprint": "f" * 64,
     })
-    assert probe["measurements"] == {**metrics, "coldPreparation": {}}
+    assert probe["measurements"] == {
+        **metrics, "coldPreparation": {},
+        "armRetention": {"armSeconds": soak.QUIET_ARM_SECONDS["idle"],
+                         "before": {}, "after": {}}}
     assert stable_root.is_dir()
     assert template.is_dir()
     assert (stable_root / ".cctally-soak-normalized.json").is_file()
@@ -4456,6 +5565,117 @@ def test_dashboard_soak_idle_readiness_accepts_dormant_reclaim_backlog(
     assert ready["tick"]["conversation_sync"][-1]["seq"] == 4
 
 
+_CU, _FULL = "caught_up", "full"
+
+
+def _ring_trace(*steps):
+    """Debug bodies whose conversation ring grows like the product's: each
+    step is ``(claude_mode, codex_mode)`` for the next pass seq, ``"poll"``
+    to repeat the previous body, ``"active"`` for a poll during pending
+    maintenance, ``("maint", seq)`` to move the settled maintenance
+    sequence, ``("restart",)`` for a fresh process (seq back to 1) and
+    ``("skip", n)`` to lose n records from the ring unseen."""
+    ring, bodies, seq = [], [], 0
+    maintenance = [{"seq": 1, "phase": "checkpoint", "pending": False}]
+
+    def body(maint=None):
+        return {"tick": {"conversation_sync": list(ring),
+                         "maintenance": maint or list(maintenance)}}
+
+    for step in steps:
+        if step == "poll":
+            bodies.append(bodies[-1])
+        elif step == "active":
+            bodies.append(body([{"seq": maintenance[-1]["seq"] + 1,
+                                 "phase": "reclaim", "pending": True}]))
+        elif step[0] == "maint":
+            maintenance = [{"seq": step[1], "phase": "checkpoint",
+                            "pending": False}]
+        elif step[0] == "restart":
+            ring, seq = [], 0
+        elif step[0] == "skip":
+            seq += step[1]
+            ring = []
+        else:
+            seq += 1
+            ring.append({"seq": seq, "status": "ok",
+                         "claude_mode": step[0], "codex_mode": step[1]})
+            bodies.append(body())
+    return bodies
+
+
+def _cycle(start, end, *fulls):
+    """Caught-up passes from ``start`` to ``end`` with the given full passes
+    (each ``(claude_mode, codex_mode)``) after them."""
+    return [(_CU, _CU)] * (end - start + 1) + list(fulls)
+
+
+@pytest.mark.parametrize("name, steps, ready_seq", [
+    # M5's W5 #2 trace (m5-analysis/certsync.json): the rails' 120 s
+    # certificates expire on consecutive passes, 25/26 and then 49/50, so
+    # no pass is full on both rails; the old wait never completed.
+    ("split", [(_FULL, _FULL)] + _cycle(2, 24, (_FULL, _CU), (_CU, _FULL))
+     + _cycle(27, 48, (_FULL, _CU), (_CU, _FULL)) + _cycle(51, 60), 28),
+    # The rails in step: both re-certify on one pass.
+    ("same-pass", [(_FULL, _FULL)] + _cycle(2, 24, (_FULL, _FULL))
+     + _cycle(26, 40), 27),
+    # Each record is polled several times; it still counts once, so the
+    # two post-revalidation passes are two distinct passes.
+    ("repeated-polls",
+     [(_CU, _CU), "poll", (_FULL, _CU), "poll", (_CU, _FULL), "poll",
+      (_CU, _CU), "poll", "poll", (_CU, _CU), "poll"], 5),
+    # Active maintenance between the two rails' fulls discards the first:
+    # the next cycle must re-certify both.
+    ("maintenance-between-fulls",
+     [(_CU, _CU), (_FULL, _CU), "active", (_CU, _CU), (_CU, _FULL)]
+     + _cycle(5, 10, (_FULL, _CU), (_CU, _FULL)) + _cycle(13, 20), 14),
+    # A settled maintenance step between the fulls makes them stale too.
+    ("maintenance-seq-between-fulls",
+     [(_CU, _CU), (_FULL, _CU), ("maint", 2), (_CU, _FULL)]
+     + _cycle(4, 8, (_FULL, _CU), (_CU, _FULL)) + _cycle(11, 16), 12),
+    # A process restart (the ring starts again at seq 1) discards the old
+    # process's Claude full.
+    ("restart-between-fulls",
+     [(_CU, _CU), (_FULL, _CU), ("restart",), (_FULL, _FULL), (_CU, _CU),
+      (_CU, _FULL)] + _cycle(4, 6, (_FULL, _CU)) + _cycle(8, 12), 9),
+    # Records lost from the ring between polls (a sequence discontinuity)
+    # could hide a non-caught-up pass, so the evidence before them is
+    # discarded.
+    ("discontinuity",
+     [(_CU, _CU), (_FULL, _FULL), (_CU, _CU), ("skip", 2), (_CU, _CU)]
+     + _cycle(7, 9, (_FULL, _FULL)) + _cycle(11, 15), 12),
+])
+def test_dashboard_soak_idle_readiness_revalidates_per_rail(
+    tmp_path, monkeypatch, name, steps, ready_seq,
+):
+    """#862 T15 / Codex Q3: the readiness wait completes after a settled
+    caught-up pass, a later successful ``full`` on EACH rail (one pass or
+    two), then two distinct consecutive ok caught-up passes at one stable
+    maintenance sequence; evidence across active maintenance, a
+    maintenance step, a restart or a lost record does not count. Detects
+    the M5 hang (the harness waited out its 3 h bound on a clone whose
+    rails re-certify on consecutive passes) and a wait that measures idle
+    on a stale revalidation."""
+    soak = _load_dashboard_soak()
+    bodies = iter(_ring_trace(*steps))
+    last = {}
+    clock = itertools.count()
+
+    def request(_port, _path):
+        nonlocal last
+        last = next(bodies, last)
+        return 200, json.dumps(last).encode(), 1.0
+
+    monkeypatch.setattr(soak, "_request", request)
+    monkeypatch.setattr(soak.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(soak.time, "sleep", lambda _seconds: None)
+
+    ready = soak._wait_for_idle_conversation_ready(
+        8789, data_dir=tmp_path, timeout=200)
+
+    assert ready["tick"]["conversation_sync"][-1]["seq"] == ready_seq, name
+
+
 @pytest.mark.parametrize("pending", [
     {
         "unreclaimed_bytes": 256 * 1024 * 1024,
@@ -4615,13 +5835,14 @@ def test_dashboard_soak_active_limits_use_named_live_dashboard_samples(
     # The first reply is the warm publication that admits the probe.
     replies = iter([diagnostic(1)] + [diagnostic(seq) for seq in range(1, 6)])
     monkeypatch.setattr(soak, "_live_regime_dashboard", live)
+    monkeypatch.setattr(soak, "_claude_attribution_lag", lambda *_a, **_k: {"applicable": False})
     monkeypatch.setattr(soak, "_request", lambda *_a, **_kw:
                         (200, json.dumps(next(replies)).encode(), 9.0))
     monkeypatch.setattr(soak, "_append_provider_event", lambda *_a: None)
     monkeypatch.setattr(soak, "_record_regime_activity", lambda *_a: True)
-    monkeypatch.setattr(soak, "_process_sample", lambda _pid: {
-        "rssBytes": 9_000, "cpuPercent": 40.0, "threadCount": 2,
-        "diskReadOps": 0, "diskWriteOps": 0})
+    monkeypatch.setattr(soak, "_process_sample", lambda _pid, *_tracker: {
+        "rssBytes": 9_000, "treeRssBytes": 9_000, "cpuPercent": 40.0,
+        "threadCount": 2, "diskReadOps": 0, "diskWriteOps": 0})
     clock = itertools.count(0, 1.0)
     monkeypatch.setattr(soak.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(soak.time, "perf_counter", lambda: next(clock))
@@ -4767,12 +5988,13 @@ def test_dashboard_soak_active_probe_waits_for_a_warm_publication(
         events.append(("mutate", None))
 
     monkeypatch.setattr(soak, "_live_regime_dashboard", live)
+    monkeypatch.setattr(soak, "_claude_attribution_lag", lambda *_a, **_k: {"applicable": False})
     monkeypatch.setattr(soak, "_request", request)
     monkeypatch.setattr(soak, "_append_provider_event", append)
     monkeypatch.setattr(soak, "_record_regime_activity", lambda *_a: True)
-    monkeypatch.setattr(soak, "_process_sample", lambda _pid: {
-        "rssBytes": 9_000, "cpuPercent": 40.0, "threadCount": 2,
-        "diskReadOps": 0, "diskWriteOps": 0})
+    monkeypatch.setattr(soak, "_process_sample", lambda _pid, *_tracker: {
+        "rssBytes": 9_000, "treeRssBytes": 9_000, "cpuPercent": 40.0,
+        "threadCount": 2, "diskReadOps": 0, "diskWriteOps": 0})
     clock = itertools.count(0, 1.0)
     monkeypatch.setattr(soak.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(soak.time, "perf_counter", lambda: next(clock))
@@ -4845,9 +6067,9 @@ def test_dashboard_soak_publication_proof_requires_every_leg(
         {"claude": 10, "codex": 10}, 2, {"claude": 10, "codex": 10}) is holds
 
 
-# The nine full-size bothActive fields the operator moved to #862 Task C.
+# The nine full-size bothActive fields #857 left ungated and #862 §9.1 gates.
 _BOTH_ACTIVE_MOVED_FIELDS = (
-    "processCpuPercent", "combinedCpuDuty", "fullBuildP50Ms", "fullBuildP95Ms",
+    "processCpuPercentP99", "combinedCpuDuty", "fullBuildP50Ms", "fullBuildP95Ms",
     "publishP95Ms", "publishMaxMs", "conversationPublishP95Ms",
     "conversationPublishMaxMs", "mutationToRenderMs",
 )
@@ -4862,7 +6084,7 @@ _ACTIVE_ENTRY_TABLES = {"claude": "session_entries",
 def _timed_active_dashboard(monkeypatch, soak, root, ticks, *,
                             visible=("claude", "codex"), periods=True,
                             conversation_cpu=True, risen_at=None, step=0.0,
-                            owners=True):
+                            owners=True, catch_up_cpu=None):
     """Fake one live dashboard whose ticks publish on a fake clock.
 
     ``ticks`` are ``(published_at_seconds, dispatch)`` pairs after the warm
@@ -4874,6 +6096,8 @@ def _timed_active_dashboard(monkeypatch, soak, root, ticks, *,
     ``data_version`` stays behind the signature until the next full tick
     publishes. Time advances only through ``time.sleep`` (by at least
     ``step``), so the probe's own polls walk the clock deterministically.
+    ``catch_up_cpu`` maps a record's seq to the catch-up thread CPU its
+    publication closed (#862 F1.4).
     """
     (root / "data").mkdir(parents=True, exist_ok=True)
     state = types.SimpleNamespace(now=0.0, appended=[])
@@ -4900,6 +6124,8 @@ def _timed_active_dashboard(monkeypatch, soak, root, ticks, *,
                 "cold": False, "duration_ns": 7_000_000_000,
                 "period_ns": period_ns, "cpu_ns": 100_000_000,
                 "published_ns": int(at * 1_000_000_000)})
+            if catch_up_cpu and seq in catch_up_cpu:
+                records[-1]["catch_up_cpu_ns"] = catch_up_cpu[seq]
             row = {"started_ns": int(at * 1_000_000_000) + 1,
                    "period_ns": period_ns}
             if conversation_cpu:
@@ -4929,13 +6155,14 @@ def _timed_active_dashboard(monkeypatch, soak, root, ticks, *,
         state.now += max(seconds, step)
 
     monkeypatch.setattr(soak, "_live_regime_dashboard", live)
+    monkeypatch.setattr(soak, "_claude_attribution_lag", lambda *_a, **_k: {"applicable": False})
     monkeypatch.setattr(soak, "_request", lambda *_a, **_kw:
                         (200, json.dumps(diagnostic()).encode(), 9.0))
     monkeypatch.setattr(soak, "_append_provider_event", append)
     monkeypatch.setattr(soak, "_record_regime_activity", lambda *_a: True)
-    monkeypatch.setattr(soak, "_process_sample", lambda _pid: {
-        "rssBytes": 9_000, "cpuPercent": 40.0, "threadCount": 2,
-        "diskReadOps": 0, "diskWriteOps": 0})
+    monkeypatch.setattr(soak, "_process_sample", lambda _pid, *_tracker: {
+        "rssBytes": 9_000, "treeRssBytes": 9_000, "cpuPercent": 40.0,
+        "threadCount": 2, "diskReadOps": 0, "diskWriteOps": 0})
     monkeypatch.setattr(soak.time, "monotonic", lambda: state.now)
     monkeypatch.setattr(soak.time, "perf_counter", lambda: state.now)
     monkeypatch.setattr(soak.time, "sleep", sleep)
@@ -4946,6 +6173,44 @@ def _measure(soak, name, root, sync_interval=5.0):
     return soak._measure_active_regime(
         name, {}, root, pathlib.Path("cctally"), {},
         {"_load_sibling": lambda _name: object()}, sync_interval)
+
+
+@pytest.mark.parametrize("charged_seq, expected", [
+    # The step ran between the warm tick (0 s) and the 5 s publication, so
+    # it is the 5 s record's backward period that spans it: counted.
+    (2, (0.4 + 0.2) / 20 + 0.4 / 20),
+    # The same CPU on the warm record, outside the measured window, is not
+    # this window's CPU: a charge moved to the adjacent record changes duty.
+    (1, 0.4 / 20 + 0.4 / 20),
+], ids=["spanning-record", "adjacent-record"])
+def test_dashboard_soak_combined_duty_counts_catch_up_cpu_in_its_period(
+        tmp_path, monkeypatch, charged_seq, expected):
+    """#862 §1 F1.4: the catch-up step runs between ticks and the product
+    charges its thread CPU to the tick record whose backward period spans
+    it (`catch_up_cpu_ns`). The soak receipt's combinedCpuDuty and the
+    validator's raw-series recomputation both count it, once, in that
+    record's period, and the validator rejects a malformed charge.
+    Detects: catch-up CPU invisible to the 0.25 combined-duty gate (the
+    receipt and the recomputation summed only `cpu_ns`)."""
+    soak = _load_dashboard_soak()
+    root = tmp_path / "clone"
+    _timed_active_dashboard(
+        monkeypatch, soak, root,
+        [(5.0, "full"), (10.0, "full"), (15.0, "full"), (20.0, "full")],
+        risen_at=4.9, step=0.5, catch_up_cpu={charged_seq: 200_000_000})
+
+    metrics = _measure(soak, "bothActive", root)
+
+    assert metrics["combinedCpuDuty"] == pytest.approx(expected)
+    recomputed = soak._recompute_live_series(metrics["liveDiagnostics"])
+    assert recomputed["combinedCpuDuty"] == pytest.approx(expected)
+    if charged_seq != 2:
+        return
+    for bad in (-1, 0.5, "200"):
+        broken = copy.deepcopy(metrics)
+        broken["liveDiagnostics"]["mainRecords"][0]["catch_up_cpu_ns"] = bad
+        assert any("catch-up CPU" in problem
+                   for problem in soak._live_series_problems(broken)), bad
 
 
 _ACTIVE_REGIME_PROVIDERS = [
@@ -5020,8 +6285,9 @@ def test_dashboard_soak_both_active_waits_the_probe_window_for_slow_ticks(
     The diagnosis replay saw each activity tick take about 7 s and the duty
     cap stretch the cadence past 12 s, so the first event rendered after about
     11.9 s and only about three ticks fit in the 45 s window. The probe then
-    abandoned at 12 s or failed its cadence sample count. Visibility inside
-    the unchanged window must pass, with no restimulation.
+    abandoned at 12 s or failed its cadence sample count. The measurement must
+    still complete inside the unchanged window, with no restimulation; since
+    #862 §9.1 the gate then rejects its slow build and missing duty.
     """
     soak = _load_dashboard_soak()
     root = tmp_path / "clone"
@@ -5040,7 +6306,7 @@ def test_dashboard_soak_both_active_waits_the_probe_window_for_slow_ticks(
     assert metrics["appendedCodexEvents"] == 1
     assert metrics["observedClaudeEvents"] == 1
     assert metrics["observedCodexEvents"] == 1
-    assert metrics["ungatedFields"] == list(_BOTH_ACTIVE_MOVED_FIELDS)
+    assert metrics["gatedFields"] == list(_BOTH_ACTIVE_MOVED_FIELDS)
     assert metrics["sampleCount"] >= 4
     assert metrics["rssBytes"] == 9_000
     assert metrics["retainedOwnerBytes"] == 900
@@ -5051,8 +6317,9 @@ def test_dashboard_soak_both_active_waits_the_probe_window_for_slow_ticks(
     assert metrics["publishMaxMs"] == 14_000.0
     assert metrics["conversationPublishMaxMs"] == 14_000.0
     json.dumps(metrics, allow_nan=False)
-    soak._validate_external_metrics(
-        "regime", "bothActive", {**metrics, "measurementRunId": "c" * 64})
+    with pytest.raises(ValueError, match="combinedCpuDuty|fullBuildP50Ms"):
+        soak._validate_external_metrics(
+            "regime", "bothActive", {**metrics, "measurementRunId": "c" * 64})
 
 
 def test_dashboard_soak_both_active_records_its_single_activity_build(
@@ -5062,7 +6329,8 @@ def test_dashboard_soak_both_active_records_its_single_activity_build(
 
     The product commits the ingest seconds before that tick's build
     publishes, and later ticks take the idle reuse path. The one measured
-    build is evidence and must be recorded, not reported as unmeasurable.
+    build is evidence and must be recorded, not reported as unmeasurable;
+    at 7 s it is over the 5 s P50 ceiling #862 §9.1 gates again.
     """
     soak = _load_dashboard_soak()
     root = tmp_path / "clone"
@@ -5079,13 +6347,17 @@ def test_dashboard_soak_both_active_records_its_single_activity_build(
     assert 2_000 < metrics["mutationToRenderMs"] < 12_000
     assert metrics["observedClaudeEvents"] == 1
     assert metrics["observedCodexEvents"] == 1
-    soak._validate_external_metrics(
-        "regime", "bothActive", {**metrics, "measurementRunId": "f" * 64})
+    with pytest.raises(ValueError, match="fullBuildP50Ms|combinedCpuDuty"):
+        soak._validate_external_metrics(
+            "regime", "bothActive", {**metrics, "measurementRunId": "f" * 64})
 
 
-def test_dashboard_soak_both_active_records_unmeasurable_moved_fields_as_null(
+def test_dashboard_soak_both_active_fails_unmeasurable_gated_fields(
     tmp_path, monkeypatch,
 ):
+    """An unmeasurable field is recorded as null, and since #862 §9.1 a null
+    gated field fails the gate rather than passing as evidence-only.
+    Detects a bothActive certification with no cadence measurement."""
     soak = _load_dashboard_soak()
     root = tmp_path / "clone"
     _timed_active_dashboard(
@@ -5101,8 +6373,9 @@ def test_dashboard_soak_both_active_records_unmeasurable_moved_fields_as_null(
     assert metrics["processCpuPercent"] == 40.0
     assert metrics["mutationToRenderMs"] > 12_000
     json.dumps(metrics, allow_nan=False)
-    soak._validate_external_metrics(
-        "regime", "bothActive", {**metrics, "measurementRunId": "d" * 64})
+    with pytest.raises(ValueError, match="missing"):
+        soak._validate_external_metrics(
+            "regime", "bothActive", {**metrics, "measurementRunId": "d" * 64})
 
 
 def test_dashboard_soak_both_active_fails_an_event_invisible_by_the_deadline(
@@ -5165,7 +6438,7 @@ def test_dashboard_soak_single_provider_probe_emits_no_narrowed_fields(
     metrics = _measure(soak, name, root)
 
     assert f"appended{provider.title()}Events" not in metrics
-    assert "ungatedFields" not in metrics
+    assert "gatedFields" not in metrics
     assert all(metrics[field] is not None
                for field in _BOTH_ACTIVE_MOVED_FIELDS)
     assert len(state.appended) >= 1
@@ -5207,101 +6480,760 @@ def test_dashboard_soak_single_provider_probe_keeps_its_sample_requirement(
         _measure(soak, name, root)
 
 
-def _both_active_measurements(**changes):
+def _live_diagnostics(*, polls=12, samples=5, ticks=6, initial=10,
+                      visible_at=4, observed=1):
+    """A complete retained raw series, shaped as `_measure_active_regime`
+    and the sustained regime keep it: polls carry the visibility facts (the
+    mutation is first held at poll ``visible_at``), samples their owner
+    estimates and tree RSS, and the arm's maintenance ring is empty."""
+    poll_rows = []
+    for index in range(polls):
+        held = observed if index >= visible_at else 0
+        poll_rows.append({
+            "seq": index, "latencyMs": 10.0 + index,
+            "elapsedMs": 1_000.0 * (index + 1),
+            "counts": {"claude": 100 + held, "codex": 50 + held},
+            "finalFullSeq": initial + 1 + index,
+            "publishedIds": {"claude": 7 + held, "codex": 3 + held},
+            "signatureIds": {"claude": 7 + held, "codex": 3 + held}})
+    sample_rows = [{"rssBytes": 1_000_000 + index,
+                    "treeRssBytes": 1_500_000 + index,
+                    "cpuPercent": 20.0 + index,
+                    "pollSeq": 2 * index,
+                    "apiLatencyMs": poll_rows[2 * index]["latencyMs"],
+                    "ownerEstimatedBytes": {"rows": 400_000 + index,
+                                            "index": 500_000 - index}}
+                   for index in range(samples)]
+    main = [{"seq": initial + 1 + index, "dispatch": "full",
+             "publication": "final",
+             "duration_ns": 2_000_000_000 + index * 1_000_000,
+             "period_ns": 5_000_000_000, "cpu_ns": 500_000_000}
+            for index in range(ticks)]
+    conversation = [{"seq": 1 + index, "period_ns": 5_000_000_000,
+                     "cpu_ns": 100_000_000} for index in range(ticks)]
+    return {"samples": sample_rows, "polls": poll_rows, "pollCount": polls,
+            "initialTickSeq": initial, "mainRecords": main,
+            "conversationRecords": conversation, "maintenanceRing": [],
+            "visibility": {"providers": ["claude", "codex"],
+                           "before": {"claude": 100, "codex": 50},
+                           "initialIds": {"claude": 7, "codex": 3}}}
+
+
+def _valid_both_active_metrics(soak, observed=1, **changes):
+    diagnostics = _live_diagnostics(observed=observed)
     metrics = {
         "measurementRunId": "b" * 64, "runtimeObservationCount": 9,
-        "sampleCount": 40, "rssBytes": 1_000_000,
-        "retainedOwnerBytes": 900_000, "apiP95Ms": 300.0,
-        # Every moved field sits far over its old ceiling.
-        "processCpuPercent": 400.0, "combinedCpuDuty": 3.0,
-        "fullBuildP50Ms": 60_000.0, "fullBuildP95Ms": 90_000.0,
-        "publishP95Ms": 60_000.0, "publishMaxMs": 90_000.0,
-        "conversationPublishP95Ms": 60_000.0,
-        "conversationPublishMaxMs": 90_000.0,
-        "mutationToRenderMs": 40_000.0,
         "appendedClaudeEvents": 1, "appendedCodexEvents": 1,
-        "observedClaudeEvents": 1, "observedCodexEvents": 1,
-        "ungatedFields": list(_BOTH_ACTIVE_MOVED_FIELDS),
+        "gatedFields": list(soak.BOTH_ACTIVE_GATED_FIELDS),
+        "liveDiagnostics": diagnostics, "retentionRingProblems": [],
+        **soak._recompute_live_series(diagnostics),
     }
     metrics.update(changes)
     return metrics
 
 
-def test_dashboard_soak_both_active_gate_keeps_visibility_and_memory_only():
+#: The operator's moved full-size limits (#862, 2026-09-27), written out
+#: literally so a loosened constant cannot pass by deriving its own ceiling.
+#: Process CPU is gated as the per-arm nearest-rank p99 of the 1 s samples
+#: (#862, operator decision 2026-11-23).
+_OPERATOR_NINE_FIELD_LIMITS = {
+    "processCpuPercentP99": 50.0, "combinedCpuDuty": 0.25,
+    "fullBuildP50Ms": 5_000.0, "fullBuildP95Ms": 10_000.0,
+    "publishP95Ms": 10_000.0, "publishMaxMs": 15_000.0,
+    "conversationPublishP95Ms": 10_000.0, "conversationPublishMaxMs": 15_000.0,
+    "mutationToRenderMs": 10_000.0,
+}
+
+
+def test_dashboard_soak_both_active_gates_the_nine_fields_from_the_raw_series():
+    """#862 §9.1: the nine fields #857 left ungated are gated again at full
+    size against the operator's limits (pinned here literally), a missing
+    one fails, and every gated value is recomputed from the retained raw
+    series (#857 review F4): an edited or dropped poll, a zero denominator,
+    a ring gap, a summary that disagrees with its series (including
+    mutationToRenderMs, the observed events and the retained owners), or a
+    ring delete hidden from the reported list fails even when every summary
+    value is green. Detects a bothActive certification whose numbers are
+    not the ones its own samples give, or whose ceiling was loosened."""
     soak = _load_dashboard_soak()
+    assert soak.BOTH_ACTIVE_GATED_FIELDS == _OPERATOR_NINE_FIELD_LIMITS
+    # The #857 legs at full size: RSS 1.5 GiB, owners 768 MiB, API p95 3 s,
+    # idle 5 %.
+    assert (soak.PROCESS_CEILING_BYTES, soak.OWNER_TOTAL_CEILING_BYTES,
+            soak.API_P95_CEILING_MS, soak.IDLE_CPU_PERCENT_CEILING) == (
+                1536 << 20, 768 << 20, 3_000.0, 5.0)
 
     def check(metrics):
         soak._validate_external_metrics("regime", "bothActive", metrics)
 
-    check(_both_active_measurements())
-    check(_both_active_measurements(
-        **{field: None for field in _BOTH_ACTIVE_NULLABLE_FIELDS}))
-    check(_both_active_measurements(
-        appendedClaudeEvents=2, observedClaudeEvents=3))
-
+    valid = _valid_both_active_metrics(soak)
+    check(valid)
+    assert valid["mutationToRenderMs"] == 5_000.0
+    assert valid["observedClaudeEvents"] == valid["observedCodexEvents"] == 1
+    assert valid["retainedOwnerBytes"] == 400_004 + 500_000
     rejected = [
         ({"rssBytes": soak.PROCESS_CEILING_BYTES + 1}, "rssBytes"),
+        ({"treeRssBytes": (1536 << 20) + 1}, "treeRssBytes"),
         ({"retainedOwnerBytes": soak.OWNER_TOTAL_CEILING_BYTES + 1},
          "retainedOwnerBytes"),
         ({"apiP95Ms": soak.API_P95_CEILING_MS + 1}, "apiP95Ms"),
-        ({"apiP95Ms": None}, "apiP95Ms"),
-        ({"sampleCount": 3}, "sampleCount"),
         ({"observedClaudeEvents": 0}, "observedClaudeEvents"),
-        ({"observedCodexEvents": 0}, "observedCodexEvents"),
-        ({"appendedClaudeEvents": 2}, "observedClaudeEvents"),
         ({"appendedCodexEvents": 2}, "observedCodexEvents"),
-        ({"appendedClaudeEvents": 0}, "appendedClaudeEvents"),
-        ({"appendedCodexEvents": None}, "appendedCodexEvents"),
-        ({"ungatedFields": list(_BOTH_ACTIVE_MOVED_FIELDS[:-1])},
-         "ungatedFields"),
-        ({"ungatedFields": [*_BOTH_ACTIVE_MOVED_FIELDS, "rssBytes"]},
-         "ungatedFields"),
-        ({"ungatedFields": list(reversed(_BOTH_ACTIVE_MOVED_FIELDS))},
-         "ungatedFields"),
-        ({"ungatedFields": None}, "ungatedFields"),
-        ({"mutationToRenderMs": None}, "mutationToRenderMs"),
+        ({"gatedFields": list(soak.BOTH_ACTIVE_GATED_FIELDS)[:-1]}, "gatedFields"),
+        ({"gatedFields": None}, "gatedFields"),
+        ({"retentionRingProblems": ["a delete phase ran"]}, "ring"),
+        ({"liveDiagnostics": None}, "liveDiagnostics"),
+        # A green summary that is not its series.
+        ({"publishP95Ms": 4_000.0}, "publishP95Ms"),
+        ({"apiP95Ms": 11.0}, "apiP95Ms"),
+        ({"mutationToRenderMs": 4_000.0}, "mutationToRenderMs"),
+        ({"retainedOwnerBytes": 900_000}, "retainedOwnerBytes"),
+        ({"observedClaudeEvents": 2, "appendedClaudeEvents": 2},
+         "observedClaudeEvents"),
     ]
-    for field in _BOTH_ACTIVE_MOVED_FIELDS:
-        rejected += [({field: bad}, field)
-                     for bad in (-1.0, float("inf"), float("nan"), True, "1")]
+    for field, limit in _OPERATOR_NINE_FIELD_LIMITS.items():
+        rejected += [({field: None}, field), ({field: limit * 1.5 + 1}, field),
+                     ({field: float("nan")}, field)]
     for changes, match in rejected:
         with pytest.raises(ValueError, match=match):
-            check(_both_active_measurements(**changes))
-    for field in ("appendedClaudeEvents", "ungatedFields", "publishMaxMs"):
-        missing = _both_active_measurements()
-        missing.pop(field)
-        with pytest.raises(ValueError, match=field):
-            check(missing)
+            check(_valid_both_active_metrics(soak, **changes))
 
-    # Null moved fields must not trip the reused-evidence check either.
-    probes = {}
-    for index, name in enumerate(soak.REQUIRED_REGIMES):
-        metrics = {"runtimeObservationCount": 1}
-        if name == "bothActive":
-            metrics.update(_both_active_measurements(
-                **{field: None for field in _BOTH_ACTIVE_NULLABLE_FIELDS}))
-        elif name in ("claudeActive", "codexActive"):
-            metrics.update(_single_provider_active_measurements(name))
-            metrics["processCpuPercent"] += index
-        metrics["measurementRunId"] = f"run-{index}"
-        probes[name] = {
-            "provenance": {"command": {
-                "argv": ["python3", "dashboard-soak.py",
-                         "--execute-regime", name], "exitCode": 0}},
-            "execution": {"durationMs": 10.0},
-            "measurements": metrics,
-        }
-    soak._validate_regime_execution_matrix(probes)
+    def corrupted(edit):
+        metrics = _valid_both_active_metrics(soak)
+        edit(metrics["liveDiagnostics"])
+        metrics.update(soak._recompute_live_series(metrics["liveDiagnostics"])
+                       if metrics["liveDiagnostics"]["polls"] else {})
+        return metrics
+
+    # Over a literal limit with a summary that IS its series: only the
+    # ceiling itself can reject these.
+    def hot_cpu(diagnostics):
+        diagnostics["samples"][1]["cpuPercent"] = 50.5
+
+    def slow_visibility(diagnostics):
+        for poll in diagnostics["polls"]:
+            poll["elapsedMs"] += 6_000.0
+
+    def big_tree(diagnostics):
+        diagnostics["samples"][2]["treeRssBytes"] = (1536 << 20) + 1
+
+    for edit, match in ((hot_cpu, "processCpuPercent"),
+                        (slow_visibility, "mutationToRenderMs"),
+                        (big_tree, "treeRssBytes")):
+        with pytest.raises(ValueError, match=match):
+            check(corrupted(edit))
+
+    def edit_poll(diagnostics):
+        diagnostics["polls"][2]["latencyMs"] = 99.0
+
+    def drop_poll(diagnostics):
+        del diagnostics["polls"][5]
+
+    def zero_period(diagnostics):
+        diagnostics["mainRecords"][1]["period_ns"] = 0
+
+    def ring_gap(diagnostics):
+        del diagnostics["mainRecords"][2]
+
+    def late_ring(diagnostics):
+        del diagnostics["mainRecords"][0]
+
+    def conversation_gap(diagnostics):
+        del diagnostics["conversationRecords"][3]
+
+    def backwards_clock(diagnostics):
+        diagnostics["polls"][6]["elapsedMs"] = 1.0
+
+    def hidden_delete(diagnostics):
+        diagnostics["maintenanceRing"] = [{"seq": 1, "phase": "delete",
+                                           "outcome": "ok"}]
+
+    def unretained_ring(diagnostics):
+        del diagnostics["maintenanceRing"]
+
+    def owners_missing(diagnostics):
+        del diagnostics["samples"][0]["ownerEstimatedBytes"]
+
+    def tree_below_root(diagnostics):
+        diagnostics["samples"][0]["treeRssBytes"] = 10
+
+    for edit, match in ((edit_poll, "does not match its poll"),
+                        (drop_poll, "poll count"),
+                        (zero_period, "non-positive period"),
+                        (ring_gap, "sequence gap"),
+                        (late_ring, "does not start right after"),
+                        (conversation_gap, "conversation ring"),
+                        (backwards_clock, "go backwards"),
+                        (hidden_delete, "retained ring"),
+                        (unretained_ring, "not retained"),
+                        (owners_missing, "owner estimates"),
+                        (tree_below_root, "tree RSS")):
+        # Recomputed summaries stay green: only the series check catches it.
+        metrics = corrupted(edit) if edit not in (owners_missing,) else None
+        if metrics is None:
+            metrics = _valid_both_active_metrics(soak)
+            edit(metrics["liveDiagnostics"])
+        with pytest.raises(ValueError, match=match):
+            check(metrics)
+
+
+def test_dashboard_soak_tree_rss_sums_concurrent_descendants(monkeypatch):
+    """§5.11: the gated RSS is the dashboard plus its live descendants in
+    one process-table read, so a child's peak and its parent's peak at
+    different instants never add up, a child alive at a sample always
+    counts, and the lifecycle log records children that came and went; a
+    tracked sample's root RSS is that read's root row, so it can never
+    exceed its own tree (a root re-read a moment later did, and rejected
+    an honest sustained proof). Detects a 1.5 GiB gate that ignores the
+    dashboard's child processes, or a sample whose terms are from two
+    instants."""
+    soak = _load_dashboard_soak()
+    monkeypatch.setattr(soak, "_process_table", lambda: [
+        (10, 1, 100, "dashboard"), (11, 10, 10, "child")])
+    monkeypatch.setattr(soak, "_allocation_high_water", lambda _pid: None)
+
+    def ps(argv, **_kwargs):
+        # The root's own ps runs after the table read, when it has grown.
+        out = "  9999  1.5 0 0\n" if "rss=,%cpu=,inblk=,oublk=" in argv else "x\ny\n"
+        return types.SimpleNamespace(stdout=out, returncode=0)
+
+    monkeypatch.setattr(soak.subprocess, "run", ps)
+    tracked = soak._process_sample(10, soak._ProcessTreeTracker(10))
+    assert (tracked["rssBytes"], tracked["treeRssBytes"]) == (100 * 1024, 110 * 1024)
+    assert soak._process_sample(10)["rssBytes"] == 9999 * 1024
+    monkeypatch.undo()
+    first = [(10, 1, 100, "dashboard"), (11, 10, 10, "child"),
+             (12, 11, 5, "grandchild"), (13, 1, 999, "unrelated")]
+    second = [(10, 1, 10, "dashboard"), (11, 10, 100, "child")]
+    tracker = soak._ProcessTreeTracker(10)
+    sums = []
+    for at, table in ((1.0, first), (2.0, second), (3.0, [(10, 1, 50, "d")])):
+        tree = soak._process_tree_rows(10, table)
+        tracker.observe(tree, at)
+        sums.append(sum(row[2] for row in tree))
+    assert sums == [115, 110, 50]
+    log = {row["pid"]: row for row in tracker.log()}
+    assert log[11]["peakRssBytes"] == 100 * 1024 and log[11]["exitedBy"] == 3.0
+    assert log[12]["exitedBy"] == 2.0 and 13 not in log
+    assert soak._process_tree_rows(99, first) == []
+
+
+def test_dashboard_soak_tree_rss_samples_a_real_child(tmp_path):
+    """A real parent with a 64 MiB child: the sample's tree RSS includes the
+    child's resident pages and names its pid, beside the root's own RSS,
+    which stays `rssBytes` (the direct soak's slope gate and the #901 legs
+    keep that population, review F10); a sample without a tracker carries
+    no tree field. On macOS the lifecycle log also holds the child's own
+    allocation high-water, read without root (review F12). Detects a
+    sampler that reads only the dashboard process, or a root-RSS gate
+    silently switched to the tree."""
+    soak = _load_dashboard_soak()
+    ready = tmp_path / "ready"
+    parent = subprocess.Popen([sys.executable, "-c", (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time, pathlib, sys; b = bytearray(64 << 20); "
+        "b[::4096] = b\"x\" * len(b[::4096]); "
+        "pathlib.Path(sys.argv[1]).write_text(\"1\"); time.sleep(60)', "
+        "sys.argv[1]])\n"
+        "time.sleep(60)\n"), str(ready)])
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        tracker = soak._ProcessTreeTracker(parent.pid)
+        sample = soak._process_sample(parent.pid, tracker)
+        assert sample["rssLabel"] == soak.TREE_RSS_LABEL
+        assert len(sample["treePids"]) >= 2 and parent.pid in sample["treePids"]
+        assert sample["treeRssBytes"] - sample["rssBytes"] >= 60 << 20
+        assert any(row["peakRssBytes"] >= 60 << 20 for row in tracker.log())
+        if sys.platform == "darwin":
+            assert any((row["allocationHighWaterBytes"] or 0) >= 60 << 20
+                       for row in tracker.log())
+        root_only = soak._process_sample(parent.pid)
+        assert "treeRssBytes" not in root_only and "rssLabel" not in root_only
+        assert root_only["rssBytes"] < 60 << 20
+    finally:
+        for proc_pid in soak._process_tree_rows(parent.pid, soak._process_table()):
+            if proc_pid[0] != parent.pid:
+                os.kill(proc_pid[0], signal.SIGKILL)
+        parent.kill()
+        parent.wait()
+
+
+def _sustained_series(count=121, *, units=None, commit_with=None):
+    """A complete sustained raw series: `count` 5 s rounds of one Claude and
+    one Codex stimulus, each displayed 2.0-2.5 s later and committed within
+    about a second. ``commit_with`` maps (provider, index) to the index whose
+    commit carries that stimulus instead (a coalesced durable commit)."""
+    units = units or {"claude": 0.06, "codex": 0.04}
+    commit_with = commit_with or {}
+    start = 1_000_000.0
+    stimuli, events, commits = [], [], {}
+    claude_tokens, codex_tokens = [], []
+    for index in range(1, count + 1):
+        base = start + (index - 1) * 5000
+        for provider, at in (("claude", base), ("codex", base + 10)):
+            token = f"r22x{index:010d}{provider == 'codex':010d}"
+            stimuli.append({"provider": provider, "index": index,
+                            "token": token, "appendedAtMs": at})
+            commits[token] = at + 1000
+        events.append({"t": base + 2000, "kind": "claudeCost",
+                       "value": f"${index * units['claude']:.2f}"})
+        events.append({"t": base + 2010, "kind": "codexCost", "key": "k",
+                       "value": f"${index * units['codex']:.2f}"})
+        claude_tokens.append(stimuli[-2]["token"])
+        codex_tokens.append(stimuli[-1]["token"])
+        events.append({"t": base + 2500, "kind": "claudeTokens",
+                       "tokens": sorted(claude_tokens)})
+        events.append({"t": base + 2510, "kind": "codexTokens",
+                       "tokens": sorted(codex_tokens)})
+    for stimulus in stimuli:
+        later = commit_with.get((stimulus["provider"], stimulus["index"]))
+        if later is not None:
+            commits[stimulus["token"]] = (start + (later - 1) * 5000 + 1000
+                                          + (10 if stimulus["provider"] == "codex"
+                                             else 0))
+    end = start + count * 5000
+    polls, at, seen = [], start - 1000, set()
+    while at <= end + 30_000:
+        new = sorted(token for token, when in commits.items()
+                     if when <= at and token not in seen)
+        seen.update(new)
+        polls.append({"t": at, "tokens": new})
+        at += 250
+    return {"stimuli": stimuli, "browserEvents": events, "commitPolls": polls,
+            "unitCostUsd": units, "windowStartMs": start, "windowEndMs": end}
+
+
+def _valid_sustained_metrics(soak, raw=None, **changes):
+    raw = _sustained_series() if raw is None else raw
+    diagnostics = _live_diagnostics()
+    # The sustained regime's latency is the browser's, not a server-held pair.
+    del diagnostics["visibility"]
+    analysis = soak._sustained_analysis(raw)
+    metrics = {
+        "measurementRunId": "c" * 64, "runtimeObservationCount": 500,
+        "mutationToRenderMs": analysis["maxEventLatencyMs"],
+        "gatedFields": list(soak.BOTH_ACTIVE_GATED_FIELDS),
+        "liveDiagnostics": diagnostics, "retentionRingProblems": [],
+        "raw": raw, **soak._recompute_live_series(diagnostics),
+    }
+    metrics.update(changes)
+    return metrics
+
+
+def test_dashboard_soak_cpu_sample_carries_its_pid_and_ps_bracket(
+        monkeypatch):
+    """#862 Task B (Codex Q3). Detects: a gated process-CPU sample that
+    cannot be placed in time. M6 aligned the harness's samples to thread
+    records by value and paired a 109.4 reading with a 3.6 one; each sample
+    must carry its PID and the monotonic bracket of its own `ps` call, on
+    the clock the dashboard's tick records use, while the reading itself is
+    unchanged."""
+    soak = _load_dashboard_soak()
+    clock = itertools.count(1)
+    monkeypatch.setattr(soak.time, "monotonic_ns", lambda: next(clock))
+    seen = {}
+
+    def run(cmd, **_kwargs):
+        if "rss=,%cpu=,inblk=,oublk=" in cmd:
+            seen["during"] = next(clock)
+            return subprocess.CompletedProcess(cmd, 0, "2048 87.5 3 4\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "USER\nT1\nT2\n", "")
+
+    monkeypatch.setattr(soak.subprocess, "run", run)
+    sample = soak._process_sample(4242)
+    assert sample["cpuPercent"] == 87.5 and sample["pid"] == 4242
+    assert (sample["cpuSampleStartNs"] < seen["during"]
+            < sample["cpuSampleEndNs"])
+
+
+def _cpu_series_metrics(soak, regime, cpu):
+    """A valid ``regime`` receipt whose retained 1 s CPU series is ``cpu``,
+    with every gated summary recomputed from that series."""
+    build = (_valid_both_active_metrics if regime == "bothActive"
+             else _valid_sustained_metrics)
+    metrics = build(soak)
+    diagnostics = _live_diagnostics(polls=2 * len(cpu), samples=len(cpu))
+    if regime == "sustained":
+        del diagnostics["visibility"]
+    for row, value in zip(diagnostics["samples"], cpu):
+        row["cpuPercent"] = value
+    metrics["liveDiagnostics"] = diagnostics
+    metrics.update(soak._recompute_live_series(diagnostics))
+    return metrics
+
+
+def test_dashboard_soak_process_cpu_gate_is_the_per_arm_nearest_rank_p99():
+    """#862 operator decision of 2026-11-23 (option 2). Detects: a process-
+    CPU gate that fails a full-size arm on a few isolated 1 s spikes, or one
+    that admits a sustained excess. The gated value is the nearest-rank p99
+    of the arm's 1 s samples (the ceil(0.99 n)-th smallest, ranked in exact
+    integers), carried as processCpuPercentP99; processCpuPercent keeps its
+    meaning, the series maximum, and is reported but not gated; the 50 %
+    ceiling is unchanged."""
+    soak = _load_dashboard_soak()
+    assert soak.PROCESS_CPU_PERCENT_CEILING == 50.0
+    spikes = [61.5, 88.0, 109.9, 72.0, 95.0, 51.0, 66.0]
+    for regime in ("bothActive", "sustained"):
+        # Three spikes above 50 among 610: rank 604 falls in the quiet part.
+        three = [20.0] * 610
+        for index, value in zip((5, 300, 609), spikes[:3]):
+            three[index] = value
+        metrics = _cpu_series_metrics(soak, regime, three)
+        soak._validate_external_metrics("regime", regime, metrics)
+        assert metrics["processCpuPercent"] == 109.9
+        assert metrics["processCpuPercentP99"] == 20.0
+        # The reported p99 must be its series'.
+        with pytest.raises(ValueError, match="processCpuPercentP99"):
+            soak._validate_external_metrics(
+                "regime", regime, {**metrics, "processCpuPercentP99": 10.0})
+        # Seven among 610: ranks 604..610 are spikes, so the p99 is one.
+        seven = [20.0] * 610
+        for index, value in zip(range(0, 610, 87), spikes):
+            seven[index] = value
+        metrics = _cpu_series_metrics(soak, regime, seven)
+        assert metrics["processCpuPercent"] == 109.9
+        assert metrics["processCpuPercentP99"] == 51.0
+        with pytest.raises(ValueError, match="processCpuPercentP99"):
+            soak._validate_external_metrics("regime", regime, metrics)
+    # The small-fixture active regimes gate the same value.
+    for name in ("claudeActive", "codexActive"):
+        soak._validate_external_metrics(
+            "regime", name, _single_provider_active_measurements(
+                name, processCpuPercent=75.0, processCpuPercentP99=3.0))
+        with pytest.raises(ValueError, match="processCpuPercentP99"):
+            soak._validate_external_metrics(
+                "regime", name, _single_provider_active_measurements(
+                    name, processCpuPercentP99=50.5))
+
+    # The direct soak reads the same gated value; a configured ceiling may
+    # tighten it but never raise it above 50.
+    def cpu_problems(cpu, ceilings=None):
+        receipt = {"ceilings": ceilings or {},
+                   "samples": [{"elapsedSeconds": i, "rssBytes": 500,
+                                "threadCount": 2, "cpuPercent": value}
+                               for i, value in enumerate(cpu)]}
+        return [p for p in soak.evaluate_receipt(receipt)
+                if "whole-process CPU" in p]
+    assert cpu_problems(three) == []
+    assert cpu_problems(seven) != []
+    assert cpu_problems(three, {"processCpuPercentP99": 10.0}) != []
+    assert cpu_problems([60.0] * 8, {"processCpuPercentP99": 100}) != []
+    # The rank rule at its boundaries: n = 1 is the one sample, n = 100 the
+    # 99th, n = 101 the 100th.
+    p99 = soak.nearest_rank_p99
+    assert p99([]) is None
+    assert p99([7.0]) == 7.0
+    assert (p99(range(100, 0, -1)), p99(range(101, 0, -1)),
+            p99(range(610, 0, -1))) == (99, 100, 604)
+    for n in (1, 99, 100, 101, 200, 610, 700, 1000):
+        rank = -(-99 * n // 100)
+        assert p99(range(n, 0, -1)) == rank, n
+
+
+def test_dashboard_soak_cpu_series_brief_is_kept_and_changes_no_verdict():
+    """#862 Task B (Codex Q3). Detects: a passing arm's receipt that keeps
+    no brief of its gated CPU series (how many samples exceed 50, the
+    maximum, the highest samples with their PID, poll and `ps` bracket), and
+    an addition that moves a verdict: a receipt written before these fields
+    existed is accepted exactly as before, and a hot series fails with the
+    same problems with or without them."""
+    soak = _load_dashboard_soak()
+    rows = [{"cpuPercent": value, "pollSeq": index, "pid": 7,
+             "cpuSampleStartNs": 10 * index, "cpuSampleEndNs": 10 * index + 3}
+            for index, value in enumerate([20.0, 61.5, 50.0, 88.0, 12.0])]
+    brief = soak._process_cpu_summary(rows)
+    assert (brief["sampleCount"], brief["aboveCeiling"], brief["max"]) == (
+        5, 2, 88.0)
+    assert [row["index"] for row in brief["top"]] == [3, 1, 2, 0, 4]
+    assert brief["top"][0] == {"index": 3, "cpuPercent": 88.0, "pollSeq": 3,
+                               "pid": 7, "cpuSampleStartNs": 30,
+                               "cpuSampleEndNs": 33}
+    assert soak._process_cpu_summary([{"cpuPercent": 3.0}])["top"] == [
+        {"index": 0, "cpuPercent": 3.0}]
+
+    def with_fields(metrics):
+        current = json.loads(json.dumps(metrics))
+        samples = current["liveDiagnostics"]["samples"]
+        for index, row in enumerate(samples):
+            row.update(pid=99, cpuSampleStartNs=1_000 * index,
+                       cpuSampleEndNs=1_000 * index + 40)
+        current["liveDiagnostics"]["processCpu"] = (
+            soak._process_cpu_summary(samples))
+        return current
+
+    for build, regime in ((_valid_both_active_metrics, "bothActive"),
+                          (_valid_sustained_metrics, "sustained")):
+        legacy = build(soak)
+        assert "processCpu" not in legacy["liveDiagnostics"]
+        soak._validate_external_metrics("regime", regime, legacy)
+        soak._validate_external_metrics("regime", regime, with_fields(legacy))
+    hot = _valid_sustained_metrics(soak)
+    hot["liveDiagnostics"]["samples"][0]["cpuPercent"] = 109.9
+    hot.update(soak._recompute_live_series(hot["liveDiagnostics"]))
+    assert soak._sustained_problems(hot) == soak._sustained_problems(
+        with_fields(hot)) != []
+
+
+def test_dashboard_soak_sustained_validator_accounts_for_every_stimulus():
+    """#862 R22: ten minutes of 1+1 appends every 5 s verify only when every
+    stimulus is applied or coalesced into a named later publication, the
+    worst per-event browser latency is at most 10 s, there are 100 changed
+    intervals, every conversation stimulus has a bracketed commit, the
+    commit gaps and p95 hold, and the nine fields hold over the sustained
+    series. The deliberately unfinished control (observers stopped halfway
+    while appends continue) and a lost final commit are rejected. Detects a
+    sustained certification that a stalled pipeline or a skipped final
+    publication could pass."""
+    soak = _load_dashboard_soak()
+    assert (soak.SUSTAINED_EVENT_LATENCY_CEILING_MS,
+            soak.SUSTAINED_COMMIT_GAP_CEILING_MS,
+            soak.SUSTAINED_COMMIT_P95_CEILING_MS) == (10_000.0, 15_000.0, 10_000.0)
+    valid = _valid_sustained_metrics(soak)
+    assert soak._sustained_problems(valid) == []
+    # A full-size ceiling decides the regime but not the small-fixture proof
+    # of the protocol; an unmeasured field fails both.
+    hot = json.loads(json.dumps(valid))
+    hot["liveDiagnostics"]["samples"][0]["cpuPercent"] = 109.9
+    hot.update(soak._recompute_live_series(hot["liveDiagnostics"]))
+    assert any("processCpuPercentP99 109.900 exceeds" in problem
+               for problem in soak._sustained_problems(hot))
+    assert soak._sustained_problems(hot, gate=False) == []
+    assert soak._sustained_gate_problems(hot) == [
+        "sustained processCpuPercentP99 109.900 exceeds 50.0"]
+    assert any("processCpuPercentP99 is unmeasured" in problem for problem in
+               soak._sustained_problems({**valid, "processCpuPercentP99": None},
+                                        gate=False))
+    soak._validate_external_metrics("regime", "sustained", valid)
+    analysis = soak._sustained_analysis(valid["raw"])
+    assert analysis["maxEventLatencyMs"] == 2500.0
+    assert analysis["changedIntervalCount"] == 120
+    assert analysis["missingCount"] == 0 and analysis["coalescedCount"] == 0
+
+    # One publication missed: that stimulus is coalesced into the next.
+    raw = _sustained_series()
+    raw["browserEvents"] = [event for event in raw["browserEvents"]
+                            if event.get("value") != "$0.30"]
+    coalesced = soak._sustained_analysis(raw)
+    assert coalesced["coalescedCount"] == 1 and coalesced["missingCount"] == 0
+    held = next(event for event in coalesced["events"]
+                if event["provider"] == "claude" and event["index"] == 5
+                and event["surface"] == "accounting")
+    assert held["outcome"] == "coalesced" and held["publication"]["holdsIndex"] == 6
+    assert soak._sustained_problems(_valid_sustained_metrics(soak, raw)) == []
+
+    def control(edit):
+        raw = _sustained_series()
+        edit(raw)
+        return _valid_sustained_metrics(soak, raw)
+
+    half = 1_000_000.0 + 300_000
+
+    def stop_observers(raw):
+        raw["browserEvents"] = [e for e in raw["browserEvents"] if e["t"] < half]
+        raw["commitPolls"] = [p for p in raw["commitPolls"] if p["t"] < half]
+
+    def lose_final_commit(raw):
+        last = raw["stimuli"][-1]["token"]
+        for poll in raw["commitPolls"]:
+            poll["tokens"] = [t for t in poll["tokens"] if t != last]
+
+    def late_final_display(raw):
+        for event in raw["browserEvents"]:
+            if event["t"] >= 1_000_000.0 + 120 * 5000:
+                event["t"] += 12_000
+
+    def drift(raw):
+        raw["stimuli"][40]["appendedAtMs"] += 2_000
+
+    def short(raw):
+        short_raw = _sustained_series(60)
+        raw.clear()
+        raw.update(short_raw)
+
+    # Review F3: each provider's commits are gated on their own. A Codex
+    # stall the Claude commits would hide, and Codex commits every 10 s
+    # (p95 over 10 s, no gap over 15 s), each fail only that provider.
+    def codex_stall(raw):
+        stalled = _sustained_series(
+            commit_with={("codex", index): 54 for index in range(50, 54)})
+        raw.clear()
+        raw.update(stalled)
+
+    def codex_every_ten_seconds(raw):
+        batched = _sustained_series(
+            commit_with={("codex", index): index + 1
+                         for index in range(1, 121, 2)})
+        raw.clear()
+        raw.update(batched)
+
+    def backwards(raw):
+        base = 1_000_000.0 + 19 * 5000
+        raw["browserEvents"].append({"t": base + 2100, "kind": "claudeCost",
+                                     "value": "$1.14"})
+
+    def fractional(raw):
+        raw["browserEvents"].append({"t": 1_000_000.0 + 2200,
+                                     "kind": "claudeCost", "value": "$0.09"})
+
+    def displayed_early(raw):
+        base = 1_000_000.0 + 49 * 5000
+        raw["browserEvents"].append({"t": base - 100, "kind": "claudeCost",
+                                     "value": "$3.00"})
+
+    for edit, match in ((stop_observers, "never applied"),
+                        (lose_final_commit, "no committed publication"),
+                        (late_final_display, "per-event applied latency"),
+                        (drift, "cadence"),
+                        (short, "shorter than"),
+                        (codex_stall, "codex conversation commit gap"),
+                        (codex_every_ten_seconds,
+                         "codex conversation commit interval p95"),
+                        (backwards, "went backwards"),
+                        (fractional, "not a whole number of stimuli"),
+                        (displayed_early, "displayed before it was appended")):
+        metrics = control(edit)
+        metrics["mutationToRenderMs"] = soak._sustained_analysis(
+            metrics["raw"])["maxEventLatencyMs"]
+        problems = soak._sustained_problems(metrics)
+        assert any(match in problem for problem in problems), (match, problems)
+        with pytest.raises(ValueError):
+            soak._validate_external_metrics("regime", "sustained", metrics)
+    for changes, match in (
+        ({"mutationToRenderMs": 2400.0}, "maximum per-event"),
+        ({"publishP95Ms": 4_000.0}, "publishP95Ms"),
+        ({"conversationPublishMaxMs": None}, "conversationPublishMaxMs"),
+    ):
+        problems = soak._sustained_problems(_valid_sustained_metrics(soak, **changes))
+        assert any(match in problem for problem in problems), (match, problems)
+
+
+def test_dashboard_soak_sustained_unit_costs_move_a_displayed_cent():
+    """Each sustained event must change the two-decimal value the browser
+    reads, or applied and coalesced stimuli are indistinguishable. Detects
+    a pricing change that makes the accounting surface blind to events."""
+    soak = _load_dashboard_soak()
+    if str(BIN) not in sys.path:
+        sys.path.insert(0, str(BIN))
+    pricing = importlib.import_module("_lib_pricing")
+    units = soak._sustained_unit_costs(pricing.CLAUDE_MODEL_PRICING,
+                                       pricing.CODEX_MODEL_PRICING)
+    assert min(units.values()) >= soak.SUSTAINED_MIN_UNIT_USD
+    assert soak._parse_cost_text("$1,234.56") == 1234.56
+    assert soak._parse_cost_text("—") is None
+    with pytest.raises(ValueError, match="cannot move a displayed cent"):
+        soak._sustained_unit_costs(
+            {soak._SUSTAINED_CLAUDE_MODEL: {"input_cost_per_token": 1e-9,
+                                            "output_cost_per_token": 1e-9}},
+            pricing.CODEX_MODEL_PRICING)
+
+
+def test_dashboard_soak_vt_screen_renders_a_full_screen_redraw():
+    """The TUI protocol reads cells, not bytes: the emulator must honour the
+    alternate screen, absolute positioning, erase and wide glyphs the way a
+    terminal does, or the compared cell is not what a person sees. Detects
+    a TUI check that greps stale output a later redraw replaced."""
+    soak = _load_dashboard_soak()
+    screen = soak._VtScreen(40, 6)
+    screen.feed("old text\x1b[?1049h\x1b[H\x1b[2J")
+    screen.feed("\x1b[2;3H\x1b[1mSpent\x1b[0m    $12.34\x1b[K")
+    screen.feed("\x1b[3;1H Used 7.0% │ Used   ██░░  37.0%\x1b]0;title\x07\x1b[4;1H⚡x")
+    screen.feed("\x1b[2;13H56")
+    screen.feed("\x1b[5;1Hpart")
+    screen.feed("\x1b[")
+    screen.feed("1;1Hhead")
+    lines = screen.text()
+    assert lines[0] == "head"
+    assert lines[1] == "  Spent    $56.34"
+    assert lines[3] == "⚡x"
+    assert "old" not in "\n".join(lines)
+    assert soak._tui_cells(lines)["spentUsd"] == 56.34
+    assert soak._tui_cells(lines)["usedPercent"] == 37.0
+
+
+def test_dashboard_soak_tui_protocol_validator_rejects_a_stale_capture():
+    """The TUI protocol verifies only when every step's cells equal values
+    the harness computed outside the TUI (a snapshot base plus its own
+    appends at their known cost), the seeded cold start expects a positive
+    Spent, each append moved Spent, the restart happened, every TUI exited
+    0, and the refused store (maintenance lock held) showed the same cells
+    under a named fallback. The unfinished control (a capture taken before
+    the last append) is rejected. Detects a TUI check that would pass on a
+    frozen screen, a $0.00 = $0.00 comparison, or a refused store whose
+    cells nobody compared."""
+    soak = _load_dashboard_soak()
+    assert soak._tui_unit_cost({soak._SUSTAINED_CLAUDE_MODEL: {
+        "input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6}}) == 0.6
+    with pytest.raises(ValueError, match="whole number of cents"):
+        soak._tui_unit_cost({soak._SUSTAINED_CLAUDE_MODEL: {
+            "input_cost_per_token": 3.333e-8, "output_cost_per_token": 0.0}})
+
+    def step(label, spent):
+        cells = {"spentUsd": spent, "usedPercent": 37.0, "reset": "Nov 22 12:00"}
+        return {"step": label, "observed": dict(cells), "expected": cells,
+                "problems": []}
+
+    valid = {"steps": [step("coldStart", 1.1), step("append1", 1.7),
+                       step("append2", 2.3), step("restart", 2.3),
+                       step("refusedStore", 2.3)],
+             "unitCostUsd": 0.6, "baseSpentUsd": 0.5, "appendCount": 3,
+             "tuiExitCode": 0, "restartExitCode": 0,
+             "refusal": {"lockExisted": True, "namesMaintenance": True,
+                         "traceback": False, "exitCode": 0}}
+    assert soak._tui_protocol_problems(valid) == []
+    stale = json.loads(json.dumps(valid))
+    stale["steps"][2]["observed"]["spentUsd"] = 1.7
+    stale["steps"][2]["problems"] = soak._tui_compare(
+        stale["steps"][2]["observed"], stale["steps"][2]["expected"])
+    assert any("append2" in problem for problem in soak._tui_protocol_problems(stale))
+    hidden = json.loads(json.dumps(stale))
+    hidden["steps"][2]["problems"] = []
+    assert any("disagree" in problem
+               for problem in soak._tui_protocol_problems(hidden))
+
+    def wrong_refusal_cells(receipt):
+        refused = receipt["steps"][-1]
+        refused["observed"]["spentUsd"] = 0.0
+        refused["problems"] = soak._tui_compare(refused["observed"],
+                                                refused["expected"])
+
+    def unseeded(receipt):
+        receipt.update(baseSpentUsd=0.0, appendCount=2)
+        for item, spent in zip(receipt["steps"], (0.0, 0.6, 1.2, 1.2, 1.2)):
+            item["observed"]["spentUsd"] = item["expected"]["spentUsd"] = spent
+
+    for change, match in (
+        (lambda r: r["steps"].pop(-2), "restart"),
+        (lambda r: r["steps"].pop(), "refused-store step compared no cells"),
+        (wrong_refusal_cells, "refusedStore: the TUI shows spentUsd"),
+        (lambda r: r["refusal"].update(exitCode=-15), "refused-store TUI exit code"),
+        (lambda r: r["refusal"].update(traceback=True), "named refusal"),
+        (lambda r: r["refusal"].update(lockExisted=False), "did not run"),
+        (lambda r: r.update(restartExitCode=1), "restartExitCode"),
+        (lambda r: r.update(tuiExitCode=None), "tuiExitCode is None"),
+        (lambda r: r["steps"][1]["expected"].update(spentUsd=1.1)
+         or r["steps"][1]["observed"].update(spentUsd=1.1), "did not move"),
+        (unseeded, "cold start's expected Spent is not positive"),
+        (lambda r: r.update(unitCostUsd=0.7), "base plus the appends so far"),
+        (lambda r: r.update(baseSpentUsd=None), "unit cost or base"),
+    ):
+        broken = json.loads(json.dumps(valid))
+        change(broken)
+        assert any(match in problem
+                   for problem in soak._tui_protocol_problems(broken)), match
 
 
 def _single_provider_active_measurements(name, **changes):
     provider = "Claude" if name == "claudeActive" else "Codex"
     metrics = {
         "measurementRunId": "e" * 64, "runtimeObservationCount": 9,
-        "sampleCount": 6, "rssBytes": 1_000_000,
+        "sampleCount": 6, "rssBytes": 1_000_000, "treeRssBytes": 1_200_000,
         "retainedOwnerBytes": 900_000, "apiP95Ms": 300.0,
-        "processCpuPercent": 3.0, "combinedCpuDuty": 0.12,
-        "fullBuildP50Ms": 1000.0, "fullBuildP95Ms": 2000.0,
+        "processCpuPercent": 3.0, "processCpuPercentP99": 3.0,
+        "combinedCpuDuty": 0.12, "fullBuildP50Ms": 1000.0, "fullBuildP95Ms": 2000.0,
         "publishP95Ms": 500.0, "publishMaxMs": 1000.0,
         "conversationPublishP95Ms": 600.0,
         "conversationPublishMaxMs": 1200.0,
@@ -5317,7 +7249,7 @@ def test_dashboard_soak_single_provider_gate_keeps_every_moved_ceiling(name):
     """The narrowing is full-size bothActive only; small fixtures keep all."""
     soak = _load_dashboard_soak()
     ceilings = {
-        "processCpuPercent": soak.PROCESS_CPU_PERCENT_CEILING,
+        "processCpuPercentP99": soak.PROCESS_CPU_PERCENT_CEILING,
         "combinedCpuDuty": soak.COMBINED_CPU_DUTY_CEILING,
         "fullBuildP50Ms": soak.FULL_BUILD_P50_CEILING_MS,
         "fullBuildP95Ms": soak.FULL_BUILD_P95_CEILING_MS,
@@ -5328,6 +7260,9 @@ def test_dashboard_soak_single_provider_gate_keeps_every_moved_ceiling(name):
         "mutationToRenderMs": soak.FRESHNESS_CEILING_MS,
     }
     assert set(ceilings) == set(_BOTH_ACTIVE_MOVED_FIELDS)
+    assert ceilings == _OPERATOR_NINE_FIELD_LIMITS
+    # The concurrent process tree is gated like the root (review F10).
+    ceilings["treeRssBytes"] = 1536 << 20
 
     soak._validate_external_metrics(
         "regime", name, _single_provider_active_measurements(name))
@@ -5591,7 +7526,7 @@ def test_dashboard_soak_overload_uses_live_http_server_metrics(
 
     monkeypatch.setattr(soak, "_live_regime_dashboard", live)
     monkeypatch.setattr(soak, "_request", request)
-    monkeypatch.setattr(soak, "_process_sample", lambda pid: {
+    monkeypatch.setattr(soak, "_process_sample", lambda pid, *_tracker: {
         "rssBytes": 222_000, "cpuPercent": 5.0,
         "diskReadOps": 0, "diskWriteOps": 0, "threadCount": 91,
     })
@@ -6544,7 +8479,7 @@ def test_write_budget_backlog_rewinds_once_ten_minutes_into_its_window(
     monkeypatch.setattr(soak.time, "sleep",
                         lambda s: clock.__setitem__("t", clock["t"] + s))
     monkeypatch.setattr(soak, "_live_debug", lambda port: ({}, 1.0))
-    monkeypatch.setattr(soak, "_process_sample", lambda pid: {"rssBytes": 1})
+    monkeypatch.setattr(soak, "_process_sample", lambda pid, *_tracker: {"rssBytes": 1})
     calls = []
     window = soak._measure_write_window(
         _FakeLive(), 1800, _FakeCounter(),

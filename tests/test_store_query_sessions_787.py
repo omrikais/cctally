@@ -16,6 +16,7 @@ import datetime as dt
 import errno
 import fcntl
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -92,14 +93,16 @@ def _listing(root):
     return out
 
 
-def _assert_only_allowed_effects(env, store, before):
+def _assert_only_allowed_effects(env, store, before, *, attached=()):
     """Spec 5.4: nothing changes except, for cache/conversations, a new
-    ``-shm`` and a new 0-byte ``-wal`` beside the store."""
+    ``-shm`` and a new 0-byte ``-wal`` beside the store (and beside each
+    ``attached`` store)."""
     after = _listing(env["root"])
-    db_rel = str(_path(env, store).relative_to(env["root"]))
     allowed = set()
-    if store != "stats":
-        allowed = {db_rel + "-shm", db_rel + "-wal"}
+    for name in (store, *attached):
+        if name != "stats":
+            db_rel = str(_path(env, name).relative_to(env["root"]))
+            allowed |= {db_rel + "-shm", db_rel + "-wal"}
     for name in set(after) | set(before):
         if name in allowed:
             if name.endswith("-wal") and name in after and name not in before:
@@ -387,7 +390,7 @@ def _real_child_spy(access, launched, *, argv=("/bin/sleep", "30"),
 def _leave_remaining(core, seconds):
     remaining = core.remaining_deadline()
     time.sleep(max(0.0, remaining - seconds))
-    return time.monotonic() + core.remaining_deadline()
+    return core.admission_deadline()
 
 
 @pytest.mark.parametrize("admission", ["nearly_exhausted", "nested_tighter"])
@@ -437,6 +440,41 @@ def test_header_probe_exhausted_deadline_spawns_nothing(env, monkeypatch):
             access, "_HEADER_PROBE_CLEANUP_RESERVE_S", 0.05) / 2)
         assert access._stats_header_kind(_path(env, "stats")) is None
     assert launched == []
+
+
+def test_header_probe_deadline_is_the_admission_deadline(env, monkeypatch):
+    """AD19 (revision 13): the probe's one deadline is min(now + 2 s, the
+    admission's ABSOLUTE deadline). Here every clock read costs 10 ms, as
+    when the thread is descheduled between reads, and the deadline the
+    probe's communication waits to (its timeout plus the cleanup reserve,
+    at the moment it waits) must still be the admission's own. Detects a
+    deadline rebuilt as an earlier `now` plus a remainder read later, which
+    charges a pause between the two reads twice and, on a loaded machine,
+    refuses a probe its admission still had time for (#1111)."""
+    access, core = env["access"], env["core"]
+    clock = _controlled_clock(monkeypatch)
+    reserve = access._HEADER_PROBE_CLEANUP_RESERVE_S
+    waits: list = []
+
+    class _Probe:
+        returncode = 0
+        stdout = None
+
+        def communicate(self, timeout=None):
+            waits.append((timeout, clock.last))  # the time it computed at
+            return b"SQLite format 3\x00\x10\x00\x01\x01", b""
+
+    monkeypatch.setattr(access.subprocess, "Popen",
+                        lambda *a, **k: _Probe())
+    with core.operation_deadline("interactive"):
+        deadline = core.admission_deadline()
+        clock.advance(0.1)                  # 400 ms left
+        clock.step = 0.01
+        assert access._run_header_probe(_path(env, "stats")) is not None
+    assert len(waits) == 1, waits
+    timeout, at = waits[0]
+    assert abs((timeout + reserve + at) - deadline) <= _CLOCK_EXACT_S, (
+        timeout + reserve + at - deadline)
 
 
 def test_header_probe_never_returns_with_a_live_child(env, monkeypatch):
@@ -1637,8 +1675,16 @@ def _assert_build_reads_under_query(log, app_dir):
                for e in doctor_reads), doctor_reads
     refused = [e for e in log if e[0] == "entry" and not e[3]]
     assert not refused, refused
-    first = log.index(sessions[0])
-    owner_inside = [e for i, e in enumerate(log[first:], start=first)
+    # The build's first read: its Doctor precompute (#862 §5.5 amendment 5a)
+    # and its read-model owner phase both run before it, at `process`.
+    first = next(i for i, e in enumerate(log)
+                 if e[0] == "session" and i not in doctor)
+    # A caller may mark where its build returned (``("build", "end")``): the
+    # owner thread's own work after the build (the #862 read-model owner
+    # tick) is at `process` by design and outside the window.
+    end = next((i for i, e in enumerate(log) if e == ("build", "end")),
+               len(log))
+    owner_inside = [e for i, e in enumerate(log[first:end], start=first)
                     if e[0] == "entry" and e[2] == "process"
                     and i not in doctor]
     assert not owner_inside, (
@@ -1736,6 +1782,7 @@ def test_tui_sync_thread_build_reads_under_query(env, monkeypatch):
             outcomes.append(exc)
             raise
         finally:
+            log.append(("build", "end"))
             built.set()
 
     monkeypatch.setattr(cctally, "_tui_build_snapshot", build)
@@ -1763,39 +1810,42 @@ def _touch_stats_key(env):
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
 
 
-def _slow_codex_fold(env, monkeypatch, delay=0.6):
+def _slow_codex_fold(env, monkeypatch, clock, delay=0.6):
     """Make the source build's post-capture Codex fold (pure computation over
-    the captured generation) outlast the 500 ms interactive deadline, and
-    commit-like move the stats stat key inside it. Returns the call list."""
+    the captured generation) outlast the 500 ms interactive budget on CLOCK,
+    and commit-like move the stats stat key inside it. Returns its
+    ``(start, end)`` windows on CLOCK."""
     tui = sys.modules["_cctally_tui"]
     real = tui.build_codex_source_state_from_capture
     calls: list = []
 
     def slow(*args, **kwargs):
-        calls.append(1)
-        time.sleep(delay)
+        started = clock.now
+        clock.advance(delay)
         _touch_stats_key(env)
+        calls.append((started, clock.now))
         return real(*args, **kwargs)
 
     monkeypatch.setattr(tui, "build_codex_source_state_from_capture", slow)
     return calls
 
 
-def _slow_codex_capture(env, monkeypatch, delay=0.6):
+def _slow_codex_capture(env, monkeypatch, clock, delay=0.6):
     """Make the Codex capture group's reads before its projection-coherence
     read (the quota observations, AD21's existing atomic group inside the
-    cache-backed capture) outlast the 500 ms interactive deadline, and
-    commit-like move the stats stat key inside that window. Returns the call
-    list."""
+    cache-backed capture) outlast the 500 ms interactive budget on CLOCK,
+    and commit-like move the stats stat key inside that window. Returns its
+    ``(start, end)`` windows on CLOCK."""
     sources = sys.modules["_cctally_dashboard_sources"]
     real = sources._cached_codex_quota_observations
     calls: list = []
 
     def slow(*args, **kwargs):
         result = real(*args, **kwargs)
-        calls.append(1)
-        time.sleep(delay)
+        started = clock.now
+        clock.advance(delay)
         _touch_stats_key(env)
+        calls.append((started, clock.now))
         return result
 
     monkeypatch.setattr(sources, "_cached_codex_quota_observations", slow)
@@ -1806,6 +1856,116 @@ _SLOW_POINTS = {
     "post_capture_fold": _slow_codex_fold,
     "codex_capture_group": _slow_codex_capture,
 }
+
+#: The slow points whose computation runs inside a read unit that admits
+#: again after it (the Codex capture group's cache session); the post-capture
+#: fold runs between units (AD21).
+_SLOW_INSIDE_A_UNIT = frozenset({"codex_capture_group"})
+
+
+class _AdmissionGrants:
+    """Every outermost admission (`_cctally_core._AdmissionScope`) and every
+    AD19 header probe of a build run on a `_ControlledClock` (#1111).
+
+    Admission costs that clock nothing (real sleeps and lock polls still
+    pass; only the test's injected computation advances it), so AD29 fixes
+    each grant exactly: the admission policy's allowance, capped by its read
+    unit's allowance and by any tighter caller deadline. The unit's
+    allowance is the policy table's, read when the unit is first seen, never
+    the budget's own fields. A grant short of that means the computation was
+    charged (a wall-clock deadline, a debit of the time between admissions,
+    a budget shrunk in place); a longer one means an allowance was not
+    applied.
+
+    The clock is what makes this exact however long load makes the
+    admissions take. On the wall clock a loaded runner legitimately spends a
+    read unit's budget on its own admissions: in #1111 the source bundle's
+    capture unit makes about 34, and under a loaded full run they left its
+    late stats probe as little as 128 ms of 500, so a build's success could
+    not be required there (I5h-2 is the precedent). What stays real time is
+    the probe child's own wait, bounded by its deadline less the cleanup
+    reserve (AD19).
+
+    It also records every header probe: its read unit, when it ran, whether
+    it read a header, and whether it ran inside the Codex projection
+    coherence check's readability read (`codex_projection_coherence` →
+    `assert_projection_readable`), the stats read the capture group must
+    still admit after its long cache reads."""
+
+    def __init__(self, env, monkeypatch, clock):
+        core, access = env["core"], env["access"]
+        sources = sys.modules["_cctally_dashboard_sources"]
+        units: dict = {}            # id(budget) -> (budget, allowance)
+        self.mismatches: list = []
+        self.admissions: list = []  # (unit, at)
+        self.probes: list = []      # (unit, at, header or None, projection)
+        real_enter = core._AdmissionScope.__enter__
+        real_probe = access._run_header_probe
+        real_coherence = sources.codex_projection_coherence
+        real_readable = sources.assert_projection_readable
+        inside = threading.local()  # .coherence, .readable: nesting flags
+
+        def unit_of(budget):
+            if budget is None:
+                return None
+            if id(budget) not in units:     # held, so the id is never reused
+                units[id(budget)] = (
+                    budget, core._policy_admission_s(budget.policy))
+            return id(budget)
+
+        def enter(scope):
+            unit = unit_of(core.admission_budget())
+            at = clock.now
+            caller = core._STORE_DEADLINE.get()
+            deadline = real_enter(scope)
+            if scope._nested:
+                return deadline     # the enclosing admission's deadline
+            expected = core._policy_admission_s(scope._policy)
+            if unit is not None:
+                expected = min(expected, units[unit][1])
+            if caller is not None:
+                expected = min(expected, caller - at)
+            if abs((deadline - at) - expected) > _CLOCK_EXACT_S:
+                self.mismatches.append(
+                    (scope._policy, deadline - at, expected))
+            self.admissions.append((unit, at))
+            return deadline
+
+        def probe(path, *args, **kwargs):
+            header = real_probe(path, *args, **kwargs)
+            projection = bool(getattr(inside, "coherence", 0)
+                              and getattr(inside, "readable", 0))
+            self.probes.append((unit_of(core.admission_budget()), clock.now,
+                                header, projection))
+            return header
+
+        def flagged(name, real):
+            def call(*args, **kwargs):
+                setattr(inside, name, getattr(inside, name, 0) + 1)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    setattr(inside, name, getattr(inside, name) - 1)
+            return call
+
+        monkeypatch.setattr(core._AdmissionScope, "__enter__", enter)
+        monkeypatch.setattr(access, "_run_header_probe", probe)
+        monkeypatch.setattr(sources, "codex_projection_coherence",
+                            flagged("coherence", real_coherence))
+        monkeypatch.setattr(sources, "assert_projection_readable",
+                            flagged("readable", real_readable))
+
+    def late_probe(self, window, *, projection: bool) -> bool:
+        """Whether a header probe read a header after WINDOW (``(start,
+        end)`` on the clock). With PROJECTION, it must also have run inside
+        the Codex projection coherence check's readability read, in a read
+        unit that had admitted before WINDOW: exactly the admission AD29 must
+        not charge the capture's computation to."""
+        before = {u for u, at in self.admissions
+                  if u is not None and at <= window[0]}
+        return any(at >= window[1] and header is not None
+                   and (not projection or (proj and unit in before))
+                   for unit, at, header, proj in self.probes)
 
 
 def _build_dashboard_snapshot(env):
@@ -1830,15 +1990,25 @@ def test_source_build_survives_computation_past_the_capture_deadline(
     deadlines. Base returned the bundle. Detects the capture session held
     across that computation: every later stats read is then nested under a
     spent deadline, its header probe refuses without spawning, and the build
-    raises and keeps the prior bundle with a sync error."""
+    raises and keeps the prior bundle with a sync error. The build runs on a
+    controlled clock only the fold advances, so it must publish however long
+    load makes its admissions take, within the clock's whole-build watchdog
+    (only the probe child's own wait stays real time), and every admission
+    is granted exactly its allowance (#1111, `_AdmissionGrants`)."""
     monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
     monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
-    calls = _slow_codex_fold(env, monkeypatch)
+    clock = _controlled_clock(monkeypatch)
+    grants = _AdmissionGrants(env, monkeypatch, clock)
+    calls = _slow_codex_fold(env, monkeypatch, clock)
     snap = _build_dashboard_snapshot(env)
+    assert not clock.overran, "the build outlasted the controlled clock"
     assert calls, "non-vacuity: the build ran no post-capture Codex fold"
+    assert not grants.mismatches, grants.mismatches[:3]
     assert snap.last_sync_error is None, snap.last_sync_error
     assert snap.source_bundle is not None
     assert set(snap.source_bundle.sources) >= {"claude", "codex"}
+    assert grants.late_probe(calls[0], projection=False), (
+        "non-vacuity: no header probe read a header after the fold")
 
 
 def _codex_result(snap):
@@ -1858,20 +2028,34 @@ def test_codex_capture_group_survives_reads_past_its_deadline(
     base returned it. Detects a wall-clock deadline that computation spends:
     the late nested session then finds it spent, its header probe refuses
     without spawning, and the capture fails, keeping the prior state with a
-    sync error on a real-size install."""
+    sync error on a real-size install. Both builds run on a controlled clock
+    only the capture's computation advances, so the result is required
+    however long load makes their admissions take, within the clock's
+    whole-build watchdog (only the probe child's own wait stays real time).
+    Every admission is granted exactly its
+    allowance, and the projection readability read itself must probe the
+    moved header in the capture unit after the computation (#1111,
+    `_AdmissionGrants`)."""
     monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
     monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
+    clock = _controlled_clock(monkeypatch)
+    grants = _AdmissionGrants(env, monkeypatch, clock)
     reference = _build_dashboard_snapshot(env)
     assert reference.last_sync_error is None, reference.last_sync_error
     # A cold second build, so it captures Codex again instead of reusing the
     # reference's generation.
     sys.modules["_lib_snapshot_cache"].reset_dispatch_state()
-    calls = _slow_codex_capture(env, monkeypatch)
+    calls = _slow_codex_capture(env, monkeypatch, clock)
     snap = _build_dashboard_snapshot(env)
+    assert not clock.overran, "the build outlasted the controlled clock"
     assert calls, "non-vacuity: the build ran no Codex capture group"
+    assert not grants.mismatches, grants.mismatches[:3]
     assert snap.last_sync_error is None, snap.last_sync_error
     assert snap.source_bundle is not None
     assert _codex_result(snap) == _codex_result(reference)
+    assert grants.late_probe(calls[0], projection=True), (
+        "non-vacuity: the projection readability read did not probe the "
+        "moved header in the capture unit after its computation")
 
 
 @pytest.mark.parametrize("slow_point", sorted(_SLOW_POINTS))
@@ -1885,11 +2069,25 @@ def test_no_session_is_refused_because_computation_elapsed(
     500 ms interactive budget at two points (the post-capture computation,
     and inside the Codex capture group before its later per-statement stats
     reads) while a stats commit moves the stat key, and asserts that every
-    session was admitted. Replaces I5's wall-clock rule (no nested session
-    after the outer deadline), which forced atomic groups to hold sessions
-    across their reads. Detects a deadline that computation spends: the
-    late nested stats session's header probe refuses without spawning, or
-    its busy timeout is zero, on a store another process is writing."""
+    session was admitted and every admission granted exactly its allowance.
+    Replaces I5's wall-clock rule (no nested session after the outer
+    deadline), which forced atomic groups to hold sessions across their
+    reads. Detects a deadline that computation spends: the late nested
+    stats session's header probe refuses without spawning, or its busy
+    timeout is zero, on a store another process is writing.
+
+    #1111: on the wall clock this failed in a broad run with that refusal
+    ("stats.db could not be read") and no change that charges computation.
+    The retained evidence cannot say which way the probe failed. Admission
+    exhaustion is one sufficient way: a 15 ms delay in each admission
+    reproduces the refusal, and debiting the time between admissions gives
+    the same refusal with 35 ms of admission spent, so on the wall clock the
+    two are indistinguishable. The build therefore runs on a controlled
+    clock only the injected computation advances (I5h-2's remedy):
+    admission is free, the computation alone outlasts the budget, and any
+    charge for it is a short grant, a refused session and a sync error. The
+    probe child's own wait stays real time (AD19's bound), and the build
+    must finish within the clock's whole-build watchdog."""
     monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
     monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
     access, core = env["access"], env["core"]
@@ -1925,12 +2123,29 @@ def test_no_session_is_refused_because_computation_elapsed(
             depth.n = level
 
     monkeypatch.setattr(access, "_session", observed)
-    calls = _SLOW_POINTS[slow_point](env, monkeypatch)
+    clock = _controlled_clock(monkeypatch)
+    grants = _AdmissionGrants(env, monkeypatch, clock)
+    calls = _SLOW_POINTS[slow_point](env, monkeypatch, clock)
     snap = _build_dashboard_snapshot(env)
+    assert not clock.overran, "the build outlasted the controlled clock"
     assert calls, f"non-vacuity: the build never reached {slow_point}"
     assert nested, "non-vacuity: no read unit nested a session"
+    assert not grants.mismatches, (grants.mismatches[:3], refused[:3])
     assert not refused, refused[:3]
     assert snap.last_sync_error is None, snap.last_sync_error
+    assert grants.late_probe(
+        calls[0], projection=slow_point in _SLOW_INSIDE_A_UNIT), (
+        "non-vacuity: no header probe read the moved header after the "
+        "computation")
+
+
+#: Real seconds a controlled clock may run before it gives up and follows
+#: real time (`_ControlledClock.overran`), so a wait looping on it ends at
+#: its real bound instead of spinning. A whole dashboard build takes about
+#: one to three seconds under a loaded full run, and this stays well under
+#: the suite's 120 s per-test timeout, so such a test fails on `overran`
+#: rather than being killed with its worker.
+_CLOCK_WATCHDOG_S = 60.0
 
 
 class _ControlledClock:
@@ -1939,13 +2154,47 @@ class _ControlledClock:
     controlled time, so an admission's elapsed time is exactly the delay the
     test injected however loaded the machine is, and the AD29 arithmetic is
     asserted exactly instead of within a wall-clock slack (I5h-2: a span of
-    0.548 s under parallel load overran the 0.5 s budget)."""
+    0.548 s under parallel load overran the 0.5 s budget).
 
-    def __init__(self, start: float):
+    One clock serves every caller that looks `time.monotonic` up when it
+    runs, so every deadline on these builds' path, including a caller's
+    `admit_by`, is in one scale. A reference bound at import, before the
+    clock is installed (`_lib_wal_checkpoint.CLOCK`, a ``clock=
+    time.monotonic`` default, `_rank1_clock`), keeps the real clock; none is
+    on that path. A read costs `step` only on the thread that installed the
+    clock, which also alone records `last`, so another thread's read cannot
+    move the test's own arithmetic. Two guards keep it to
+    the test (#1111). When the test ends it is released, and from then on
+    it is the real clock: anything that captured it, such as a default
+    argument bound during the test (``clock=time.monotonic``), agrees with
+    every deadline later taken from `time.monotonic`. And once it has run
+    `_CLOCK_WATCHDOG_S` real seconds it is released early and records
+    `overran`, so a wait looping on it ends at its real bound. While it is
+    frozen, a wait for a contended lock outside admission (Doctor's
+    maintenance-lock poll) is bounded by the watchdog rather than by its own
+    allowance; the isolated store these tests build holds no contended
+    lock."""
+
+    def __init__(self, start: float, real):
         self.now = start
+        self.step = 0.0         # seconds each read costs (a descheduling)
+        self.last = start       # the value the latest read returned
+        self.live = False       # True while installed (`_controlled_clock`)
+        self.overran = False
+        self._real = real
+        self._installed = real()
+        self._thread = threading.get_ident()
 
     def __call__(self) -> float:
-        return self.now
+        if self.live and self._real() - self._installed > _CLOCK_WATCHDOG_S:
+            self.overran, self.live = True, False
+        if not self.live:
+            return self._real()
+        now = self.now
+        if threading.get_ident() == self._thread:
+            self.last = now
+            self.now += self.step
+        return now
 
     def advance(self, seconds: float) -> None:
         self.now += max(0.0, seconds)
@@ -1961,7 +2210,9 @@ def _controlled_clock(monkeypatch) -> _ControlledClock:
     budget, `_cctally_store_access` and `_time_admissions`) for the test.
     Real sleeps still pass (a bounded interactive lock poll still ends);
     they just cost the controlled clock nothing."""
-    clock = _ControlledClock(time.monotonic())
+    real = time.monotonic
+    clock = _ControlledClock(real(), real)
+    monkeypatch.setattr(clock, "live", True)     # undone last: released
     monkeypatch.setattr(time, "monotonic", clock)
     return clock
 
@@ -2321,6 +2572,175 @@ def test_stats_writer_waits_on_a_held_session_control(env):
             held = _stats_write_now(env)
     assert held is not None and "locked" in held
     assert _stats_write_now(env) is None
+
+
+def _count_stats_reader_connects(env, monkeypatch, reader_of):
+    """Per StatementReader instance: its stats read units and the fresh
+    connections they opened. ``reader_of()`` names the instance of interest
+    (the build's), recorded by the caller's own hook."""
+    access = env["access"]
+    units: dict = {}
+    connects: dict = {}
+    current = threading.local()
+    real_session = access.StatementReader._session
+    real_connect = access._connect_ro
+
+    def session(self, stack, *args, **kwargs):
+        current.reader = id(self)
+        try:
+            return real_session(self, stack, *args, **kwargs)
+        finally:
+            current.reader = None
+
+    def connect(store, path, policy, tag, **kwargs):
+        reader = getattr(current, "reader", None)
+        if store == "stats" and reader is not None:
+            connects[reader] = connects.get(reader, 0) + 1
+        return real_connect(store, path, policy, tag, **kwargs)
+
+    real_execute = access.StatementReader.execute
+
+    def execute(self, sql, parameters=()):
+        units[id(self)] = units.get(id(self), 0) + 1
+        return real_execute(self, sql, parameters)
+
+    monkeypatch.setattr(access.StatementReader, "_session", session)
+    monkeypatch.setattr(access.StatementReader, "execute", execute)
+    monkeypatch.setattr(access, "_connect_ro", connect)
+    return units, connects
+
+
+def test_the_build_stats_reader_opens_one_connection_for_its_read_units(
+        env, monkeypatch):
+    """#862 Task B (Codex Q2.3/Q3.2): the snapshot build reads stats.db one
+    statement per read unit (AD21), and each unit opened a fresh connection,
+    so every unit re-parsed the whole stats schema and re-ran the open and
+    the close: about 0.12 s of CPU per full-size publication and 14 opens on
+    every idle tick. Detects a build reader that opens a connection per
+    statement instead of reusing its own between units (each unit is still
+    admitted, prechecked, bound to the file and released; the guards below
+    pin that)."""
+    tui = sys.modules["_cctally_tui"]
+    readers = []
+    real_owner_phase = tui._tui_build_owner_phase
+
+    def owner_phase(*args, **kwargs):
+        narrow, reader = real_owner_phase(*args, **kwargs)
+        readers.append(reader)
+        return narrow, reader
+
+    monkeypatch.setattr(tui, "_tui_build_owner_phase", owner_phase)
+    units, connects = _count_stats_reader_connects(
+        env, monkeypatch, lambda: readers[0])
+    _build_dashboard_snapshot(env)
+    assert readers and readers[0] is not None
+    build = id(readers[0])
+    assert units.get(build, 0) >= 5, (
+        f"non-vacuity: the build read only {units.get(build, 0)} stats units")
+    assert connects.get(build, 0) == 1, (
+        f"the build's stats reader opened {connects.get(build, 0)} "
+        f"connections for {units[build]} read units")
+
+
+def _holds_stats_handle(env) -> bool:
+    pids = env["db"]._db_family_open_pids(_path(env, "stats"))
+    assert pids is not None, "the platform could not list open handles"
+    return os.getpid() in pids
+
+
+def _reusing_stats_reader(env):
+    return env["access"].statement_reader(
+        "stats", startup=False, reuse_connection=True)
+
+
+def test_a_reused_stats_connection_holds_no_lock_between_units(env):
+    """Detects a reused reader connection that keeps its read transaction
+    (rollback-journal SHARED) between units: a status-line write must commit
+    at once between two reads, and the next read sees it."""
+    _arm_stats_writer(env)
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            before = reader.execute(
+                "SELECT COUNT(*) FROM t787_writer").fetchone()[0]
+            assert _stats_write_now(env) is None
+            after = reader.execute(
+                "SELECT COUNT(*) FROM t787_writer").fetchone()[0]
+        finally:
+            reader.close()
+    assert (before, after) == (0, 1)
+
+
+def test_a_reused_stats_connection_never_reads_a_replaced_file(env):
+    """Detects a kept connection read after stats.db was replaced: it still
+    names the old inode, so the next unit must open the file the path now
+    names (the per-unit binding check, against the kept connection's own
+    file)."""
+    _arm_stats_writer(env)
+    path = _path(env, "stats")
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            assert reader.execute(
+                "SELECT COUNT(*) FROM t787_writer").fetchone()[0] == 0
+            replacement = path.with_name(path.name + ".replacement")
+            shutil.copyfile(path, replacement)
+            conn = sqlite3.connect(str(replacement))
+            conn.execute("INSERT INTO t787_writer VALUES (7)")
+            conn.commit()
+            conn.close()
+            os.replace(replacement, path)
+            rows = reader.execute("SELECT x FROM t787_writer").fetchall()
+        finally:
+            reader.close()
+    assert [tuple(r) for r in rows] == [(7,)]
+
+
+def test_a_reused_stats_connection_is_still_refused_under_maintenance(env):
+    """Detects a kept connection that skips admission: with the maintenance
+    lock held EXCLUSIVE between two units, the second is refused exactly as a
+    fresh session is, and the reader holds no stats handle while refused."""
+    _arm_stats_writer(env)
+    access = env["access"]
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            reader.execute("SELECT 1 FROM t787_writer").fetchall()
+            assert _holds_stats_handle(env) is True, (
+                "non-vacuity: the reader kept no connection between units")
+            fh = open(_lock(env, "stats"), "r")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                # A command read unit reports stats maintenance as today's
+                # `StatsDbMaintenanceError` (`_command_unavailable`).
+                with pytest.raises(env["db"].StatsDbMaintenanceError):
+                    reader.execute("SELECT 1 FROM t787_writer").fetchall()
+                assert _holds_stats_handle(env) is False, (
+                    "a refused unit left its kept connection open")
+            finally:
+                fh.close()
+            reader.execute("SELECT 1 FROM t787_writer").fetchall()
+        finally:
+            reader.close()
+    assert _holds_stats_handle(env) is False
+
+
+def test_a_reused_stats_connection_carries_no_connection_setting(env):
+    """Detects connection state leaking between read units. Each unit was
+    its own connection, so a setting one unit's statement made (a PRAGMA
+    setter the authorizer admits; TEMP DDL is rolled back with the unit's
+    transaction anyway) is gone in the next. A unit that ran one is never
+    kept."""
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            default = reader.execute("PRAGMA cache_size").fetchone()[0]
+            reader.execute("SELECT 1").fetchall()
+            reader.execute(f"PRAGMA cache_size={int(default) - 1234}")
+            after = reader.execute("PRAGMA cache_size").fetchone()[0]
+        finally:
+            reader.close()
+    assert after == default
 
 
 def test_stats_session_waits_out_a_live_writer_journal(env):
@@ -4236,3 +4656,664 @@ def test_only_a_version_ahead_cache_or_stats_is_obligation_work(
             readable=True, reason=None, obligations=())
 
     assert dash._obligation_outstanding(readiness_of) is outstanding
+
+
+def test_the_held_cut_snapshot_is_admitted_as_an_interactive_read_unit(env):
+    """#862 §5.5 amendment 5a (*Authority and admission*, revision 3): a
+    build's held cache snapshot is admitted once under the interactive read
+    budget #787 gives dashboard and TUI builds (500 ms cumulative per
+    thread), with its typed refusal, and every session the build opens
+    while it holds it draws on what that admission left. Detects a handle
+    admitted under the 5 s command budget (a build stalls ten times longer
+    behind a held maintenance lock) and nested opens that each start a
+    fresh 500 ms budget (a build of many stats reads then waits far past
+    its read unit's budget under contention)."""
+    access, core = env["access"], env["core"]
+    fh = open(_lock(env, "cache"), "r")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with core.establish_authority("process"):
+            with pytest.raises(core.StoreUnavailable) as info:
+                access.QueryService.held_snapshot(
+                    "cache", purpose="read-model-cut")
+        elapsed = time.monotonic() - started
+    finally:
+        fh.close()
+    assert info.value.reason == "maintenance"
+    assert elapsed < 0.5, elapsed
+    assert access.held_snapshots_open() == ()
+    with core.establish_authority("process"):
+        assert core.admission_budget() is None
+        held = access.QueryService.held_snapshot(
+            "cache", purpose="read-model-cut")
+        try:
+            budget = core.admission_budget()
+            assert budget is not None, (
+                "the holder's thread does not draw on the handle's budget")
+            assert (budget.policy, budget.total_s) == ("interactive", 0.5)
+            with access.QueryService.session("stats") as s:
+                s.conn.execute("SELECT 1").fetchone()
+                assert core.admission_budget() is budget, (
+                    "a nested open started its own budget")
+        finally:
+            held.release()
+        assert core.admission_budget() is None, (
+            "the handle's budget outlived its release")
+
+
+# ── #862 Task B I8r: a conversations session closes without a re-parse ──
+
+
+def test_a_conversations_session_runs_no_statement_after_its_rollback(
+        env, monkeypatch):
+    """Detects a conversations session close that re-parses the attached
+    cache.db schema: rolling back the session's TEMP views resets every
+    schema of the connection, so any statement after the ROLLBACK (a
+    database listing, a DETACH) reloads them all (about 2.6 ms per browse
+    session at full size) before the close frees them again."""
+    statements = []
+    monkeypatch.setattr(env["store"], "_TRACE_HOOK", statements.append)
+    with _conv_session(env) as s:
+        assert s.conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE type = 'view'").fetchone()
+        statements.clear()
+    assert statements and statements[0].strip().upper() == "ROLLBACK", (
+        statements)
+    assert statements[1:] == [], statements
+
+
+# ── #862 Task B I8r: the request writer's one connection ──────────────────
+#
+# A live-tail growth cycle runs one cache.db and one conversations.db request
+# entry (spec 5.9). Each entry admitted its store through a read-only query
+# session and then opened a second, writable connection, so every entry
+# parsed each schema twice (cache.db holds about 300 schema objects: 2.5 ms
+# per parse at full size). The guards below pin that every
+# admission check still runs on the one connection, with the outcome a cold
+# query session gives for the same store.
+
+
+def _writer_attach(store):
+    return ("cache",) if store == "conversations" else ()
+
+
+def _cold_refusal(env, store):
+    """The reason a cold query session over the request writer's family
+    refuses with, or None when it admits."""
+    try:
+        with env["access"].QueryService.session(
+                store, attach=_writer_attach(store)):
+            return None
+    except env["core"].StoreUnavailable as exc:
+        return exc.reason
+
+
+def _writer_refusal(env, store, body=None):
+    """The reason `request_writer(store)` refuses with, or None after
+    running ``body(conn)`` on the admitted connection."""
+    core = env["core"]
+    with core.establish_authority("request_writer"):
+        try:
+            with env["access"].WriterService.request_writer(store) as conn:
+                if body is not None:
+                    body(conn)
+                return None
+        except core.StoreUnavailable as exc:
+            return exc.reason
+
+
+@pytest.mark.parametrize("store", ["cache", "conversations"])
+def test_a_request_writer_entry_opens_one_connection(env, monkeypatch, store):
+    """Detects a request writer that opens a second connection per entry:
+    every live-tail growth cycle then re-parses each store's whole schema
+    for the writer after its admission parsed it (about 5 ms of request CPU
+    per cycle at full size)."""
+    opened = []
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        opened.append(str(args[0]) if args else str(kwargs.get("database")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+    def body(conn):
+        assert conn.execute("SELECT count(*) FROM cache_meta").fetchone()
+        if store == "conversations":
+            assert conn.execute(
+                "SELECT count(*) FROM cache_db.cache_meta").fetchone()
+
+    assert _writer_refusal(env, store, body) is None
+    assert len(opened) == 1, (
+        f"the request writer opened {len(opened)} connections: {opened}")
+
+
+def _ahead_in_wal_only(env, store):
+    """A newer binary's version, committed to the WAL and not yet
+    checkpointed (a reader open in this process keeps the close from
+    checkpointing it). Returns the held reader, the expected reason."""
+    path = _path(env, store)
+    holder = sqlite3.connect(str(path), isolation_level=None)
+    holder.execute("PRAGMA wal_autocheckpoint = 0")
+    holder.execute("SELECT 1 FROM sqlite_master").fetchone()
+    writer = sqlite3.connect(str(path), isolation_level=None)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute(f"PRAGMA user_version = {_head(env, store) + 1}")
+    writer.close()
+    with open(path, "rb") as fh:
+        fh.seek(60)
+        on_disk = int.from_bytes(fh.read(4), "big")
+    assert on_disk == _head(env, store), (
+        "non-vacuity: the version reached the main file")
+    return holder, "schema_ahead"
+
+
+@pytest.mark.parametrize("store", ["cache", "conversations"])
+@pytest.mark.parametrize("state", _STATES + [
+    "fence", "ahead_in_wal", "maintenance", "attached_ahead",
+    "attached_maintenance"])
+def test_a_request_writer_refuses_exactly_as_a_cold_session(
+        env, store, state):
+    """Detects a request writer admitted where a cold query session over the
+    same stores refuses (a schema-ahead version still only in the WAL, a
+    held maintenance lock, a recovery, a fence, an unreadable attached
+    cache), or refused for another reason: every check runs on the writer's
+    own connection before any write."""
+    if state == "fence" and store != "cache":
+        pytest.skip("migration fences are a cache.db state")
+    if state.startswith("attached_") and store != "conversations":
+        pytest.skip("only conversations attaches cache.db")
+    held = []
+    if state == "ahead_in_wal":
+        holder, expected = _ahead_in_wal_only(env, store)
+        held.append(holder)
+    elif state in ("maintenance", "attached_maintenance"):
+        fh = open(_lock(env, "cache" if state.startswith("attached_")
+                        else store), "r")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        held.append(fh)
+        expected = "maintenance"
+    elif state == "attached_ahead":
+        expected = _seed(env, "cache", "ahead")
+    else:
+        expected = _seed(env, store, state)
+    try:
+        assert _cold_refusal(env, store) == expected
+        before = _listing(env["root"])
+        assert _writer_refusal(env, store) == expected
+        if state != "ahead_in_wal":
+            _assert_only_allowed_effects(env, store, before,
+                                         attached=_writer_attach(store))
+    finally:
+        for h in held:
+            h.close()
+
+
+@pytest.mark.parametrize("store", ["cache", "conversations"])
+def test_the_request_writer_connection_is_a_plain_owner_writer(env, store):
+    """Detects admission state leaking into the entry: the yielded
+    connection must be the owner writers' plain connection (no query
+    authorizer, no trace hook, no open snapshot, the interactive busy wait
+    and the store's synchronous / temp-store policy), bound to the store and
+    able to commit to both attached stores."""
+    store_mod = env["store"]
+    seen = []
+    policy = store_mod.STORE_POLICY[store]
+
+    def body(conn):
+        seen.clear()
+        assert type(conn) is sqlite3.Connection
+        assert conn.isolation_level == ""
+        assert not conn.in_transaction
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 250
+        sync = {"OFF": 0, "NORMAL": 1, "FULL": 2, "EXTRA": 3}
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == sync[
+            policy.synchronous.upper()]
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == {
+            "DEFAULT": 0, "FILE": 1, "MEMORY": 2}[store_mod.WRITER_TEMP_STORE]
+        conn.execute("INSERT INTO cache_meta(key, value) "
+                     "VALUES ('i8r-writer', 'main')")
+        if store == "conversations":
+            conn.execute("INSERT INTO cache_db.cache_meta(key, value) "
+                         "VALUES ('i8r-writer', 'attached')")
+        conn.commit()
+        assert seen == [], "the admission's trace hook stayed on the writer"
+
+    store_mod._TRACE_HOOK = seen.append
+    try:
+        assert _writer_refusal(env, store, body) is None
+    finally:
+        store_mod._TRACE_HOOK = None
+    for target, value in [(store, "main")] + (
+            [("cache", "attached")] if store == "conversations" else []):
+        conn = sqlite3.connect(str(_path(env, target)))
+        try:
+            assert conn.execute(
+                "SELECT value FROM cache_meta WHERE key = 'i8r-writer'"
+            ).fetchone() == (value,)
+        finally:
+            conn.close()
+
+
+def _commit_marker(path, key, value="v"):
+    conn = sqlite3.connect(str(path), timeout=5)
+    try:
+        conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
+                     "VALUES (?, ?)", (key, value))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("store", ["cache", "conversations"])
+@pytest.mark.parametrize("change", ["replaced", "schema", "other_process"])
+def test_a_request_writer_sees_the_store_as_a_cold_open(env, store, change):
+    """Detects a writer bound to the store as it was, not as it is: between
+    two entries the file is replaced (new inode, same path), another
+    connection changes the schema (the cookie moves), or another process
+    commits; the next entry must read and write what a fresh open sees."""
+    path = _path(env, store)
+    marker = None
+    _writer_refusal(env, store, lambda conn: conn.execute(
+        "SELECT count(*) FROM cache_meta").fetchone())
+    if change == "replaced":
+        replacement = path.with_name(path.name + ".replacement")
+        shutil.copyfile(path, replacement)
+        _commit_marker(replacement, "i8r-replaced")
+        os.replace(replacement, path)
+        for suffix in ("-wal", "-shm"):
+            pathlib.Path(f"{path}{suffix}").unlink(missing_ok=True)
+        marker = ("SELECT value FROM cache_meta WHERE key = 'i8r-replaced'",
+                  ("v",))
+    elif change == "schema":
+        conn = sqlite3.connect(str(path))
+        conn.execute("CREATE TABLE i8r_cookie (x INTEGER)")
+        conn.execute("INSERT INTO i8r_cookie VALUES (7)")
+        conn.commit()
+        conn.close()
+        marker = ("SELECT x FROM i8r_cookie", (7,))
+    else:
+        code = (
+            "import sqlite3, sys\n"
+            "c = sqlite3.connect(sys.argv[1], timeout=5)\n"
+            "c.execute(\"INSERT INTO cache_meta(key, value) "
+            "VALUES ('i8r-other', 'p')\")\n"
+            "c.commit()\nc.close()\n")
+        subprocess.run([sys.executable, "-c", code, str(path)], check=True)
+        marker = ("SELECT value FROM cache_meta WHERE key = 'i8r-other'",
+                  ("p",))
+    got = []
+
+    def body(conn):
+        got.append(conn.execute(marker[0]).fetchone())
+        conn.execute("INSERT INTO cache_meta(key, value) "
+                     "VALUES ('i8r-after', 'w')")
+        conn.commit()
+
+    assert _writer_refusal(env, store, body) is None
+    assert got == [marker[1]]
+    conn = sqlite3.connect(str(path))
+    try:
+        assert conn.execute(marker[0]).fetchone() == marker[1]
+        assert conn.execute("SELECT value FROM cache_meta WHERE key = "
+                            "'i8r-after'").fetchone() == ("w",)
+    finally:
+        conn.close()
+
+
+def test_a_request_writer_schema_change_during_admission_is_seen(
+        env, monkeypatch):
+    """Detects an entry that runs against the schema its admission parsed:
+    a table another connection creates after the readiness reads (the
+    schema cookie moved) must be visible to the entry on the same
+    connection."""
+    access = env["access"]
+    real = access._read_store
+    path = _path(env, "cache")
+
+    def read(conn, store, schema, **kw):
+        out = real(conn, store, schema, **kw)
+        if store == "cache":
+            other = sqlite3.connect(str(path), timeout=5)
+            other.execute("CREATE TABLE IF NOT EXISTS i8r_late (x INTEGER)")
+            other.execute("INSERT INTO i8r_late VALUES (3)")
+            other.commit()
+            other.close()
+        return out
+
+    monkeypatch.setattr(access, "_read_store", read)
+    got = []
+    assert _writer_refusal(env, "cache", lambda conn: got.append(
+        conn.execute("SELECT x FROM i8r_late").fetchone())) is None
+    assert got == [(3,)]
+
+
+def test_a_request_writer_replaced_during_admission_is_refused_busy(
+        env, monkeypatch):
+    """Detects a writer bound to a file other than the one its admission
+    observed: a replacement between the pre-open stat and the post-read
+    binding on every attempt retries once, then refuses busy, and no
+    connection is left open."""
+    access = env["access"]
+    path = _path(env, "cache")
+    real = access._read_store
+    replaced = []
+
+    def read(conn, store, schema, **kw):
+        out = real(conn, store, schema, **kw)
+        _replace_same_content(path)
+        replaced.append(1)
+        return out
+
+    monkeypatch.setattr(access, "_read_store", read)
+    assert _writer_refusal(env, "cache") == "busy"
+    assert replaced == [1, 1]
+    pids = env["db"]._db_family_open_pids(path)
+    assert pids is not None and os.getpid() not in pids
+
+
+# ── #1156 PANEL-RETRY: refusals of a panel retry (spec §5.6, T8, T10) ─────
+
+
+def _retry_clock(monkeypatch, start=1000.0):
+    clock = {"t": start}
+    monkeypatch.setattr(sys.modules["_cctally_tui"], "_tui_panel_retry_now",
+                        lambda: clock["t"])
+    return clock
+
+
+def _memo():
+    import _lib_snapshot_cache as sc
+    return sc.dispatch_state()
+
+
+def _claude_source_sessions(snap):
+    """The session row keys the Claude source (and the All view composed
+    from it on the client) publishes."""
+    data = snap.source_bundle.sources["claude"].data.get("sessions") or {}
+    return {row.get("key") for row in data.get("rows", ())}
+
+
+def _fail_once(monkeypatch, module, name, exc):
+    real = getattr(module, name)
+    left = {"left": 1}
+
+    def failing(*args, **kwargs):
+        if left["left"]:
+            left["left"] -= 1
+            raise exc
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, failing)
+    return left
+
+
+def _counted(monkeypatch, module, name):
+    real = getattr(module, name)
+    calls = {"n": 0}
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counting)
+    return calls
+
+
+def _due(clock):
+    rec = _memo()[1].panel_retry
+    if rec is not None and rec.not_before not in (math.inf, -math.inf):
+        clock["t"] = rec.not_before
+
+
+@pytest.mark.parametrize("held", ["coherent", "incoherent"])
+def test_a_refused_panel_retry_is_kept_or_recorded_and_charged(
+        env, monkeypatch, held):
+    """#1156 A3 (T8): a due retry that meets an owner-resolved refusal
+    (`recovery_pending`). Over a coherent held frame (Sessions recovered on
+    an earlier retry but the tail failed, so the frame retained its bundle
+    and inherited the Claude legs, with no failed store leg) the publisher
+    keeps that frame, the owner is told, and the attempt is still charged
+    120 s. Over an incoherent held frame (the failed build itself) the
+    refusal is recorded per leg and retried on schedule. Either way the
+    frame recovers once the refusal clears. Detects a refusal that retries
+    every tick, or one that ends the episode over a still-missing panel."""
+    tui = sys.modules["_cctally_tui"]
+    _write_claude_turns(env, "keep-a", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    _assert_coherent(tick(skip_sync=False))
+    clock = _retry_clock(monkeypatch)
+    _write_claude_turns(env, "keep-b", ("2026-05-31T11:00:00.000Z",))
+    left = _fail_once(monkeypatch, tui, "_tui_build_sessions",
+                      RuntimeError("1156 sessions"))
+    failed = tick(skip_sync=False)
+    assert left["left"] == 0 and failed.store_leg_failed
+    b_key = sys.modules["_cctally_dashboard_sources"].dashboard_resource_key(
+        "session", "claude", "keep-b")
+    assert b_key not in _claude_source_sessions(failed)
+    if held == "coherent":
+        tail = _fail_once(monkeypatch, tui, "_tui_build_source_bundle",
+                          RuntimeError("1156 tail"))
+        frame = tick(skip_sync=False)
+        assert tail["left"] == 0, "precondition: the retry's tail failed"
+        assert not frame.store_leg_failed and frame.panel_retry is not None
+        assert tui._tui_dashboard_frame_is_coherent(frame)
+        assert b_key not in _claude_source_sessions(frame)
+        _due(clock)
+    else:
+        frame = failed
+    heard = _hear_owner_attention(env, monkeypatch)
+    with monkeypatch.context() as patched:
+        # The refusal begins inside the Sessions leg, after the dispatch
+        # read (a refusal at the dispatch read makes the tick keyless).
+        real_sessions = tui._tui_build_sessions
+        refusing = {"on": False}
+
+        def sessions_then_refused(*args, **kwargs):
+            if not refusing["on"]:
+                refusing["on"] = True
+                _refuse_cache_as_pending(env, patched)
+            return real_sessions(*args, **kwargs)
+
+        patched.setattr(tui, "_tui_build_sessions", sessions_then_refused)
+        reserves = _counted(patched, tui, "_tui_panel_retry_reserve")
+        clock_before = clock["t"]
+
+        def slow_refusal():
+            clock["t"] = clock_before + 4.0
+
+        patched.setattr(tui, "_tui_capture_sync_failure",
+                        _then(slow_refusal, tui._tui_capture_sync_failure))
+        refused = tick(skip_sync=False)
+    assert refusing["on"], "precondition: the retry reached the Sessions leg"
+    assert reserves["n"] == 1, "the due retry was not admitted"
+    assert ("cache", False, "recovery_pending") in heard, heard
+    memo_key, memo = _memo()
+    assert memo.panel_retry.not_before == clock["t"] + 120.0, (
+        memo.panel_retry, clock)
+    if held == "coherent":
+        assert refused.sessions == frame.sessions, "the kept payload changed"
+        assert memo.panel_retry.legs == frame.panel_retry.legs
+    else:
+        assert any("recovery is pending" in (e or "") or
+                   "could not be read" in (e or "")
+                   for e in (refused.last_sync_error or "").split("; ")), (
+            refused.last_sync_error)
+    with monkeypatch.context() as patched:
+        reserves = _counted(patched, tui, "_tui_panel_retry_reserve")
+        clock["t"] = memo.panel_retry.not_before - 0.001
+        tick(skip_sync=False)
+        assert reserves["n"] == 0, "a tick before the deadline was admitted"
+    clock["t"] = memo.panel_retry.not_before
+    recovered = tick(skip_sync=False)
+    assert b_key in _claude_source_sessions(recovered), "never recovered"
+    assert recovered.panel_retry is None
+
+
+def _then(before, fn):
+    def wrapped(*args, **kwargs):
+        before()
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+@pytest.mark.parametrize("refusal, plan, carry, mixed", [
+    ("marker", "cold", True, False), ("marker", "cold", True, True),
+    ("marker", "cold", False, False), ("marker", "cold", False, True),
+    ("marker", "held", True, False), ("marker", "held", False, False),
+    ("lock", "cold", True, False), ("lock", "cold", False, False),
+    ("lock", "held", True, False),
+], ids=["marker-carry", "marker-carry-mixed", "marker-none",
+        "marker-none-mixed", "held-marker-carry", "held-marker-none",
+        "lock-carry", "lock-none", "held-lock-carry"])
+def test_a_projects_refusal_after_the_dispatch_read_is_retried(
+        env, monkeypatch, refusal, plan, carry, mixed):
+    """#1156 A3 (T10, R35-1): a cache refusal claimed inside the Projects
+    leg, after the dispatch read, on a keyed build (one reading without a
+    cut handle, ``plan="cold"``): a live repair's marker (refused as
+    `maintenance`, and cache.db is not opened under it) or another
+    process's markerless exclusive maintenance lock. The keyed frame is
+    installed, Projects is carried (when the memo frame holds an envelope)
+    or `None`, and the frame's record names `projects-envelope` (beside an
+    ordinary Sessions failure in the mixed marker cases); once the refusal
+    ends the next due retry recovers Projects and the All aggregate, the
+    lock on the same ordinary schedule as the marker. A held build instead
+    loses its generation lease to the marker or the lock and unwinds (#862
+    F1): under the marker its retry is keyless and memoizes nothing, under
+    the lock it waits and reads clean. There is no held mixed case: the
+    lease is revalidated after every leg has run, so a Sessions failure in
+    the held attempt is discarded with it and the unwind is the held-alone
+    one. Detects a Projects panel left carried or empty after the refusal
+    ended."""
+    ns = env["ns"]
+    tui = sys.modules["_cctally_tui"]
+    _write_claude_turns(env, "proj-a", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    clock = _retry_clock(monkeypatch)
+    if carry:
+        first = tick(skip_sync=False)
+        _assert_coherent(first)
+    else:
+        real_env = ns["_build_projects_envelope"]
+        left = {"left": 1}
+
+        def envelope_fails_once(*args, **kwargs):
+            if left["left"]:
+                left["left"] -= 1
+                raise RuntimeError("1156 envelope")
+            return real_env(*args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setitem(ns, "_build_projects_envelope",
+                            envelope_fails_once)
+            first = tick(skip_sync=False)
+        assert left["left"] == 0 and first.projects_envelope is None
+    _write_claude_turns(env, "proj-b", ("2026-05-31T11:00:00.000Z",))
+    pre_key, pre_memo = _memo()
+    db, cache_path = env["db"], _path(env, "cache")
+    holding: dict = {}
+    real_env = ns["_build_projects_envelope"]
+
+    def claim_then_build(*args, **kwargs):
+        # Only the build's own Projects leg, after its dispatch read: the
+        # tick's earlier envelope work (its memo reconcile) runs first.
+        in_leg = sys._getframe(1).f_code.co_name == "_tui_build_snapshot_once"
+        if in_leg and not holding:
+            if refusal == "marker":
+                claim, why = db._claim_repair_marker(cache_path)
+                assert claim is not None, why
+                holding["claim"] = claim
+            else:
+                # Another process's maintenance lock, with no marker: held
+                # from here and released by a timer (an in-thread hold
+                # would deadlock the build's own blocking owner open).
+                fh = open(_lock(env, "cache"), "r")
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                holding["fh"] = fh
+                timer = threading.Timer(2.0, fh.close)
+                timer.daemon = True
+                timer.start()
+                holding["timer"] = timer
+            holding["mark"] = len(opened)
+        return real_env(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patched:
+            opened = _record_cache_connections(env, patched)
+            patched.setitem(ns, "_build_projects_envelope", claim_then_build)
+            if mixed:
+                _fail_once(patched, tui, "_tui_build_sessions",
+                           RuntimeError("1156 sessions"))
+            attempts = _counted(patched, tui, "_tui_build_snapshot_once")
+            unwound = []
+            real_attempt = tui._tui_build_attempt
+
+            def attempt(**kwargs):
+                try:
+                    return real_attempt(**kwargs)
+                except BaseException as exc:
+                    unwound.append(type(exc).__name__)
+                    raise
+
+            patched.setattr(tui, "_tui_build_attempt", attempt)
+            cold = tui._TUI_COLD_PLAN.set(plan == "cold")
+            try:
+                held = tick(skip_sync=False)
+            finally:
+                tui._TUI_COLD_PLAN.reset(cold)
+            under_marker = opened[holding.get("mark", 0):]
+    finally:
+        if "claim" in holding:
+            db._release_repair_marker(cache_path, holding["claim"])
+        if "timer" in holding:
+            holding["timer"].cancel()
+        if "fh" in holding:
+            holding["fh"].close()
+    assert holding, "precondition: the refusal was claimed in the leg"
+    if refusal == "marker":
+        assert under_marker == [], "cache.db was opened under the marker"
+    key, memo = _memo()
+    if carry:
+        assert held.projects_envelope in (None, first.projects_envelope)
+    else:
+        assert held.projects_envelope is None
+    if plan == "held" and refusal == "lock":
+        # #862 F1: the lock loses the lease too; the retry waits for it and
+        # reads every leg clean, so nothing is left to retry.
+        assert unwound == ["GenerationLeaseLost"] and attempts["n"] == 2, (
+            attempts, unwound)
+        assert held.panel_retry is None and held.last_sync_error is None
+        assert held.projects_envelope is not None
+    elif plan == "held":
+        # #862 F1: claiming the marker loses the held build's generation
+        # lease, so the build unwinds and its retry runs wholly under the
+        # marker, keyless. Nothing is memoized: the memo keeps the
+        # pre-repair frame (and any open episode, charged once).
+        assert unwound == ["GenerationLeaseLost"] and attempts["n"] == 2, (
+            attempts, unwound)
+        assert key == pre_key and memo.sessions == pre_memo.sessions
+        if pre_memo.panel_retry is None:
+            assert held.panel_retry is None
+        else:
+            # The keyless frame still names the missing panel (it carries
+            # the memo's Claude legs), though nothing memoizes it.
+            assert held.panel_retry.legs == pre_memo.panel_retry.legs
+            assert memo.panel_retry.legs == pre_memo.panel_retry.legs
+            assert memo.panel_retry.not_before == clock["t"] + 120.0
+    else:
+        assert held.panel_retry is not None and \
+            "projects-envelope" in held.panel_retry.legs, (
+                held.panel_retry, held.last_sync_error,
+                [f.leg for f in held.sync_failures], attempts, unwound)
+        assert key is not None and memo.sessions == held.sessions and \
+            memo.panel_retry.legs == held.panel_retry.legs, (
+                "the keyed frame was not installed")
+        if mixed:
+            assert "sessions" in held.panel_retry.legs
+    _due(clock)
+    recovered = tick(skip_sync=False)
+    assert recovered.projects_envelope is not None, recovered.last_sync_error
+    assert recovered.source_bundle.sources["all"].data["aggregates"][
+        "projects"] == {"state": "available"}
+    assert recovered.panel_retry is None and _memo()[1].panel_retry is None

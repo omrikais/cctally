@@ -13,6 +13,8 @@ import sys
 import textwrap
 import time
 
+import pytest
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CCTALLY = REPO / "bin" / "cctally"
 
@@ -245,22 +247,30 @@ def test_gather_codex_project_metadata_is_all_history_and_identity_safe(tmp_path
     pre_call = textwrap.dedent("""
         analytics = mod._load_sibling("_cctally_source_analytics")
         real_metadata_health = analytics.load_codex_project_metadata_health
+        real_partition = analytics.load_codex_project_metadata_path_partition
         metadata_health_calls = []
         def counted_metadata_health(*args, **kwargs):
-            metadata_health_calls.append(1)
+            metadata_health_calls.append("cold")
             return real_metadata_health(*args, **kwargs)
+        def counted_partition(*args, paths=None, **kwargs):
+            metadata_health_calls.append(
+                "all" if paths is None else sorted(paths))
+            return real_partition(*args, paths=paths, **kwargs)
         analytics.load_codex_project_metadata_health = counted_metadata_health
+        analytics.load_codex_project_metadata_path_partition = (
+            counted_partition)
     """)
-    # Each gather's cumulative loader-call count is MEASURED after it returns:
-    # the first computes, the second is served warm, the third recomputes after
-    # a Codex mutation advances the sequence, and the forced-cold fourth
-    # recomputes although nothing moved.
+    # Each gather's cumulative loader calls are MEASURED after it returns:
+    # the first reads every path, the second is served warm, the third
+    # re-reads only the path the Codex ledger names after a row lands there
+    # (#862 I8k), and the forced-cold fourth runs the one-read loader although
+    # nothing moved.
     post_call = textwrap.dedent("""
         import sqlite3
-        call_counts = [len(metadata_health_calls)]
+        call_counts = [list(metadata_health_calls)]
         second = mod.doctor_gather_state(
             now_utc=dt.datetime.fromisoformat('2026-05-13T14:22:32+00:00'))
-        call_counts.append(len(metadata_health_calls))
+        call_counts.append(list(metadata_health_calls))
         cache = sqlite3.connect(str(mod._cctally_core.CACHE_DB_PATH))
         try:
             cache.execute(
@@ -281,11 +291,11 @@ def test_gather_codex_project_metadata_is_all_history_and_identity_safe(tmp_path
             cache.close()
         third = mod.doctor_gather_state(
             now_utc=dt.datetime.fromisoformat('2026-05-13T14:22:33+00:00'))
-        call_counts.append(len(metadata_health_calls))
+        call_counts.append(list(metadata_health_calls))
         fourth = mod.doctor_gather_state(
             now_utc=dt.datetime.fromisoformat('2026-05-13T14:22:34+00:00'),
             force_cold_inputs=True)
-        call_counts.append(len(metadata_health_calls))
+        call_counts.append(list(metadata_health_calls))
         d['__metadata_memo_probe'] = {
             'call_counts': call_counts,
             'second_total': second.codex_project_metadata_health['total_rows'],
@@ -306,11 +316,304 @@ def test_gather_codex_project_metadata_is_all_history_and_identity_safe(tmp_path
     }
     assert state["codex_project_metadata_error"] is None
     assert state.pop("__metadata_memo_probe") == {
-        "call_counts": [1, 1, 2, 3],
+        "call_counts": [
+            ["all"], ["all"], ["all", [["root-a", "/codex/c.jsonl"]]],
+            ["all", [["root-a", "/codex/c.jsonl"]], "cold"]],
         "second_total": 2,
         "third_total": 3,
         "fourth_total": 3,
     }
+
+
+def test_codex_metadata_health_rereads_only_changed_paths_and_tracks_every_input(
+        tmp_path, monkeypatch):
+    """Detects: (a) a doctor run re-scanning the whole Codex accounting
+    history after an ingest appended rows to one file (#862 I8k: the memo was
+    keyed on ``codex_physical_mutation_seq``, which every Codex ingest
+    advances, so each 30 s refresh under activity paid ~0.43 s at full size),
+    and (b) a reused partition that differs from a fresh one after any input
+    changed: an accounting row inserted, deleted, re-keyed, unkeyed, moved,
+    re-rooted or made unusable; a thread deleted, inserted or re-pointed; a
+    file alias inserted, re-pointed or deleted; a write from another process;
+    a bulk clear's ``full`` marker; a pruned ledger; a ledger trigger missing
+    then restored; or the store replaced; and (c) an unchanged store's
+    gather re-reading the thread and alias inventory for the undecodable
+    reason every 30 s (18 ms at full size), while a thread made undecodable
+    by an ingest is still seen. Work is measured in VM steps
+    through a progress handler on the connection the doctor is given."""
+    import shutil
+    import subprocess
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_db as db  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    monkeypatch.setattr(doctor, "_CODEX_PROJECT_METADATA_MEMO", {})
+    path = tmp_path / "cache.db"
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    db._apply_cache_schema(conn)
+    counter = {"line": 0}
+
+    def entry(source_path, conversation, *, root="root-a",
+              ts="2026-05-12T00:00:00Z", c=None):
+        counter["line"] += 1
+        (c or conn).execute(
+            "INSERT INTO codex_session_entries(source_path, line_offset,"
+            " timestamp_utc, session_id, model, total_tokens,"
+            " source_root_key, conversation_key) VALUES"
+            " (?, ?, ?, 'native', 'gpt-test', 1, ?, ?)",
+            (source_path, counter["line"], ts, root, conversation))
+
+    def thread(conversation, native, source_path):
+        conn.execute(
+            "INSERT INTO codex_conversation_threads(conversation_key,"
+            " source_root_key, native_thread_id, root_thread_id, source_path)"
+            " VALUES (?, 'root-a', ?, ?, ?)",
+            (conversation, native, native, source_path))
+
+    def alias(source_path, native):
+        conn.execute(
+            "INSERT INTO codex_session_files(path, size_bytes, mtime_ns,"
+            " last_byte_offset, last_ingested_at, source_root_key,"
+            " last_native_thread_id) VALUES (?, 1, 1, 1,"
+            " '2026-05-12T00:00:00Z', 'root-a', ?)", (source_path, native))
+
+    def ingest_tick():
+        # What every Codex ingest does beside its rows (the prior memo key).
+        conn.execute(
+            "INSERT INTO cache_meta(key, value) VALUES"
+            " ('codex_physical_mutation_seq', '1') ON CONFLICT(key)"
+            " DO UPDATE SET value = CAST(value AS INTEGER) + 1")
+
+    conn.execute("BEGIN")
+    thread("key-a", "native-a", "/codex/big.jsonl")
+    thread("key-s", "native-s", "/codex/small.jsonl")
+    for _ in range(2000):
+        entry("/codex/big.jsonl", "key-a")
+    for _ in range(3):
+        entry("/codex/small.jsonl", "key-s")
+    alias("/codex/child.jsonl", "native-a")
+    entry("/codex/child.jsonl", "key-child")
+    entry("/codex/small.jsonl", None)
+    entry("/codex/small.jsonl", "key-s", ts="not-a-time")
+    entry("/codex/orphan.jsonl", "key-s", root=None)
+    ingest_tick()
+    conn.execute("COMMIT")
+    steps = [0]
+    conn.set_progress_handler(
+        lambda: steps.__setitem__(0, steps[0] + 1) or 0, 10)
+
+    def gather(cold=False):
+        steps[0] = 0
+        result = doctor._load_codex_project_metadata_health_for_doctor(
+            conn, force_cold=cold)
+        return result, steps[0]
+
+    first, _ = gather()
+    cold, cold_work = gather(cold=True)
+    assert first == cold
+    assert cold.missing_conversation_key_rows == 1
+    assert cold.malformed_accounting_rows == 1
+    assert cold.missing_thread_join_rows == 1  # the rootless row
+    again, idle_work = gather()
+    assert again == cold and idle_work * 20 < cold_work, (idle_work, cold_work)
+    # Unchanged store: the undecodable-metadata reason's thread and alias
+    # inventory is not re-read either (it was, every 30 s, idle or not).
+    import _cctally_source_analytics as analytics  # noqa: PLC0415
+    inventories = []
+    real_inventory = analytics.load_codex_thread_metadata_inventory
+    monkeypatch.setattr(
+        analytics, "load_codex_thread_metadata_inventory",
+        lambda *a, **k: inventories.append(1) or real_inventory(*a, **k))
+    assert gather()[0] == cold and inventories == []
+    ingest_tick()
+    assert gather()[0] == cold and inventories == [1], (
+        "non-vacuity: an ingest's sequence advance re-reads the inventory")
+    entry("/codex/small.jsonl", "key-s")
+    ingest_tick()
+    appended, append_work = gather()
+    assert appended == gather(cold=True)[0]
+    assert appended.total_rows == cold.total_rows + 1
+    assert append_work * 20 < cold_work, (append_work, cold_work)
+
+    def ledger_trigger_restored():
+        db._apply_codex_accounting_change_ledger(conn)
+        entry("/codex/small.jsonl", "key-s")
+
+    def bulk_clear():
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO cache_meta(key, value)"
+                     " VALUES ('codex_accounting_bulk_clear', '1')")
+        conn.execute("DELETE FROM codex_session_entries"
+                     " WHERE source_path = '/codex/orphan.jsonl'")
+        conn.execute("DELETE FROM cache_meta"
+                     " WHERE key = 'codex_accounting_bulk_clear'")
+        conn.execute("UPDATE cache_meta SET value = CAST(value AS INTEGER)"
+                     " + 1 WHERE key = 'codex_accounting_mutation_seq'")
+        conn.execute("INSERT INTO codex_accounting_change_log"
+                     " (mutation_seq, change_kind) SELECT CAST(value AS"
+                     " INTEGER), 'full' FROM cache_meta"
+                     " WHERE key = 'codex_accounting_mutation_seq'")
+        conn.execute("COMMIT")
+
+    def pruned():
+        entry("/codex/small.jsonl", "key-s")
+        entry("/codex/small.jsonl", "key-s")
+        conn.execute("DELETE FROM codex_accounting_change_log WHERE"
+                     " mutation_seq < (SELECT MAX(mutation_seq)"
+                     " FROM codex_accounting_change_log)")
+
+    def other_process():
+        subprocess.run([sys.executable, "-c", (
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]);"
+            " c.execute(\"INSERT INTO codex_session_entries(source_path,"
+            " line_offset, timestamp_utc, session_id, model, total_tokens,"
+            " source_root_key, conversation_key) VALUES ('/codex/small.jsonl',"
+            " 99999, '2026-05-12T00:00:00Z', 'native', 'gpt-test', 1,"
+            " 'root-a', 'key-unknown')\"); c.commit()"), str(path)],
+            check=True)
+
+    small_one = ("SELECT MIN(id) FROM codex_session_entries"
+                 " WHERE source_path = '/codex/small.jsonl'")
+    mutations = (
+        ("row deleted", lambda: conn.execute(
+            f"DELETE FROM codex_session_entries WHERE id = ({small_one})")),
+        ("row unkeyed", lambda: conn.execute(
+            "UPDATE codex_session_entries SET conversation_key = NULL"
+            f" WHERE id = ({small_one})")),
+        ("row re-keyed to no thread", lambda: conn.execute(
+            "UPDATE codex_session_entries SET conversation_key ="
+            f" 'key-unknown' WHERE id = ({small_one})")),
+        ("row made unusable", lambda: conn.execute(
+            "UPDATE codex_session_entries SET timestamp_utc = 'bad'"
+            " WHERE id = (SELECT MAX(id) FROM codex_session_entries"
+            " WHERE source_path = '/codex/small.jsonl')")),
+        # Out of the file whose alias rescued it: its join now fails.
+        ("row moved", lambda: conn.execute(
+            "UPDATE codex_session_entries SET source_path ="
+            " '/codex/moved.jsonl' WHERE source_path = '/codex/child.jsonl'")),
+        ("row moved back", lambda: conn.execute(
+            "UPDATE codex_session_entries SET source_path ="
+            " '/codex/child.jsonl' WHERE source_path = '/codex/moved.jsonl'")),
+        ("row re-rooted", lambda: conn.execute(
+            "UPDATE codex_session_entries SET source_root_key = NULL"
+            " WHERE id = (SELECT MAX(id) FROM codex_session_entries"
+            " WHERE source_path = '/codex/big.jsonl')")),
+        ("thread deleted", lambda: conn.execute(
+            "DELETE FROM codex_conversation_threads"
+            " WHERE conversation_key = 'key-s'")),
+        ("thread inserted", lambda: thread(
+            "key-s", "native-s", "/codex/small.jsonl")),
+        ("thread for the unknown key", lambda: thread(
+            "key-unknown", "native-u", "/codex/small.jsonl")),
+        ("thread re-pointed", lambda: conn.execute(
+            "UPDATE codex_conversation_threads SET native_thread_id ="
+            " 'native-z' WHERE conversation_key = 'key-a'")),
+        ("alias re-pointed", lambda: conn.execute(
+            "UPDATE codex_session_files SET last_native_thread_id ="
+            " 'native-z' WHERE path = '/codex/child.jsonl'")),
+        ("alias deleted", lambda: conn.execute(
+            "DELETE FROM codex_session_files"
+            " WHERE path = '/codex/child.jsonl'")),
+        ("alias inserted", lambda: alias("/codex/child.jsonl", "native-s")),
+        # Moves no ledger row: the thread trigger watches join columns only.
+        ("thread metadata made undecodable", lambda: conn.execute(
+            "UPDATE codex_conversation_threads SET cwd = CAST(X'ff' AS BLOB)"
+            " WHERE conversation_key = 'key-a'")),
+        ("another process", other_process),
+        ("bulk clear", bulk_clear),
+        ("ledger pruned", pruned),
+        ("ledger trigger missing", lambda: (
+            conn.execute("DROP TRIGGER trg_codex_accounting_ins"),
+            entry("/codex/small.jsonl", "key-s"))),
+        ("ledger trigger restored", ledger_trigger_restored),
+    )
+    previous = appended
+    for label, mutate in mutations:
+        mutate()
+        ingest_tick()
+        reused, _work = gather()
+        fresh, _ = gather(cold=True)
+        assert reused == fresh, label
+        assert fresh != previous, label
+        previous = fresh
+    settled, settled_work = gather()
+    assert settled == previous and settled_work * 20 < cold_work
+    conn.close()
+    replacement = tmp_path / "replacement.db"
+    shutil.copy(path, replacement)
+    other = sqlite3.connect(str(replacement), isolation_level=None)
+    entry("/codex/small.jsonl", "key-s", c=other)
+    # The replacement is behind on its ledger sequence on purpose: a memo
+    # keyed on the sequence alone would serve the old file's partition.
+    other.execute("UPDATE cache_meta SET value = '0'"
+                  " WHERE key = 'codex_accounting_mutation_seq'")
+    other.close()
+    os.replace(replacement, path)
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    swapped = doctor._load_codex_project_metadata_health_for_doctor(conn)
+    assert swapped == doctor._load_codex_project_metadata_health_for_doctor(
+        conn, force_cold=True)
+    assert swapped.total_rows == previous.total_rows + 1
+    conn.close()
+
+
+@pytest.mark.parametrize("reader", ["doctor", "page-cost"])
+def test_path_log_readers_refuse_a_prune_that_split_the_memo_sequence(
+        tmp_path, monkeypatch, reader):
+    """Detects (#862 F4): a batched prune of the Codex path log (``max_rows``
+    stops mid-sequence) that removed some rows of the oldest retained
+    mutation sequence, read as complete because that sequence still equals
+    the reader's memo + 1: the removed path is never re-read, so the doctor's
+    reused metadata partition or a retained browse page cost goes stale. A
+    memo inside the retained tail, which no prune reaches, still reads
+    exactly. The ledger is sparse (sequences without rows), so the
+    page-cost reader's row cap cannot stand in for the check."""
+    import inspect
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache  # noqa: PLC0415
+    import _cctally_db as db  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    import _lib_codex_conversation_query as query  # noqa: PLC0415
+    conn = sqlite3.connect(str(tmp_path / "cache.db"), isolation_level=None)
+    db._apply_cache_schema(conn)
+    retain = inspect.signature(
+        cache._prune_codex_accounting_change_log).parameters[
+            "retain_sequences"].default
+    memo = 7
+    head = memo + 1 + retain
+    conn.executemany(
+        "INSERT INTO codex_accounting_change_log(mutation_seq, change_kind,"
+        " source_root_key, source_path) VALUES (?, 'path', 'root-a', ?)",
+        [(memo + 1, "/codex/a.jsonl"), (memo + 1, "/codex/b.jsonl"),
+         (head, "/codex/c.jsonl")])
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES"
+        " ('codex_accounting_mutation_seq', ?) ON CONFLICT(key)"
+        " DO UPDATE SET value = excluded.value", (str(head),))
+    assert cache._prune_codex_accounting_change_log(conn, max_rows=1) == 1
+    assert conn.execute(
+        "SELECT mutation_seq, source_path FROM codex_accounting_change_log"
+        " ORDER BY seq LIMIT 1").fetchone() == (memo + 1, "/codex/b.jsonl"), (
+        "non-vacuity: the prune split the memo's next sequence")
+
+    def dirty(since):
+        if reader == "doctor":
+            return doctor._codex_metadata_dirty_paths(conn, since, head)
+        return query._page_cost_dirty_paths(conn, "main", since, head)
+
+    try:
+        assert dirty(memo) is None
+        assert dirty(head - 1) == {("root-a", "/codex/c.jsonl")}
+        if reader == "page-cost":
+            # Its span is what keeps it inside the tail no prune reaches.
+            assert query._PAGE_COST_MAX_SEQUENCE_SPAN <= retain
+    finally:
+        conn.close()
 
 
 def test_doctor_metadata_memo_keys_the_connections_own_file(tmp_path):
@@ -873,6 +1176,16 @@ def _seed_claude_cost_cache(home: pathlib.Path):
     (cdir / "cache.db.maintenance.lock").touch()
     conn = sqlite3.connect(str(cdir / "cache.db"))
     try:
+        _seed_claude_cost_rows(conn)
+    finally:
+        conn.close()
+
+
+def _seed_claude_cost_rows(conn):
+    """`_seed_claude_cost_cache`'s schema and rows, on ``conn``."""
+    sys.path.insert(0, str(REPO / "bin"))
+    import _cctally_db as db  # noqa: PLC0415
+    if True:
         db._apply_cache_schema(conn)
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations "
                      "(name TEXT PRIMARY KEY, applied_at_utc TEXT)")
@@ -934,8 +1247,6 @@ def _seed_claude_cost_cache(home: pathlib.Path):
         conn.execute("DELETE FROM schema_migrations WHERE name="
                      "'050_preserve_claude_cost_attribution'")
         conn.commit()
-    finally:
-        conn.close()
 
 
 def test_gather_counts_the_linked_claude_cost_population(tmp_path):
@@ -1025,8 +1336,11 @@ def test_preserved_decisions_cost_the_population_query_no_link_probe(
     now = dt.datetime(2026, 5, 13, 14, 22, 31, tzinfo=dt.timezone.utc)
 
     def gather_steps():
+        # The cold queries: a revision memo (#862 I8k) would otherwise serve
+        # the second and third gathers by re-reading only the changed day,
+        # with the same query shape.
         steps[0] = 0
-        doctor._gather_claude_cost_attribution(now)
+        doctor._gather_claude_cost_attribution(now, force_cold=True)
         return steps[0]
 
     def add(prefix, basis, count):
@@ -1062,3 +1376,385 @@ def test_preserved_decisions_cost_the_population_query_no_link_probe(
     evidence_cost = with_evidence - with_preserved
     assert preserved_cost < 0.6 * evidence_cost, (preserved_cost,
                                                   evidence_cost)
+
+
+def test_cost_attribution_reuses_an_unchanged_population_and_tracks_every_input(
+        tmp_path, monkeypatch):
+    """Detects: (a) a doctor run re-scanning the trailing week's cost
+    decisions after a cache.db write that changes no decision and no link
+    (#862 I8k: every 120 s certificate cycle writes cache.db, so a memo keyed
+    on the store's write identity refilled ~0.5 s on 4 of 6 idle runs at full
+    size), and (b) a reused result that differs from a fresh gather after any
+    certifying input changed: a decision inserted, re-based, re-dated,
+    deleted or preserved; a row linked by insert, relinked, re-linked by the
+    ingest upsert, unlinked or deleted; a write from another process; a
+    revision trigger missing; the export's progress document or migration
+    marker; the conflict, aligned or deferral document; an unlinked row; the
+    store replaced; or the clock moving the window past a decision, or onto
+    one decided after the memo was filled."""
+    import types
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    import datetime as dt  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_core as core  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    import _cctally_store_access as access  # noqa: PLC0415
+    import _cctally_claude_attribution as G  # noqa: PLC0415
+    import _cctally_db as dbm  # noqa: PLC0415
+    core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(core.APP_DIR, 0o700)
+    pathlib.Path(core.CACHE_LOCK_MAINTENANCE_PATH).touch()
+    monkeypatch.setattr(doctor, "_CLAUDE_COST_ATTRIBUTION_MEMO", {},
+                        raising=False)
+    db_path = pathlib.Path(core.CACHE_DB_PATH)
+    conn = sqlite3.connect(str(db_path))
+    _seed_claude_cost_rows(conn)
+    # Decided after the first gather's window ends: a later window holds it.
+    conn.execute(
+        "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
+        " req_id, account_key, basis, reason, rule, decided_at_utc,"
+        " journal_segment, journal_offset) VALUES ('k-f', 'k1', 'mf', 'rf',"
+        " NULL, 'fallback', 'late', 1, '2026-05-13T14:30:00Z', 'o.jsonl', 0)")
+    conn.execute(
+        "INSERT INTO session_entries (source_path, line_offset,"
+        " timestamp_utc, model, msg_id, req_id, input_tokens, output_tokens,"
+        " cache_create_tokens, cache_read_tokens, account_key,"
+        " attribution_decision_key) VALUES ('s.jsonl', 9000,"
+        " '2026-05-12T00:00:00Z', 'claude-opus-4-8', 'mf', 'rf', 1, 1, 0, 0,"
+        " NULL, 'k-f')")
+    conn.commit()
+    statements = []
+
+    def connect(*args, **kwargs):
+        handle = sqlite3.connect(*args, **kwargs)
+        handle.set_trace_callback(statements.append)
+        return handle
+    proxy = types.SimpleNamespace(**{
+        name: getattr(sqlite3, name) for name in dir(sqlite3)
+        if not name.startswith("__")})
+    proxy.connect = connect
+    monkeypatch.setattr(access, "sqlite3", proxy)
+    now = [dt.datetime(2026, 5, 13, 14, 22, 31, tzinfo=dt.timezone.utc)]
+
+    def gather(**kw):
+        statements.clear()
+        return doctor._gather_claude_cost_attribution(now[0], **kw)
+
+    def decision_scans():
+        return [sql for sql in statements
+                if "FROM claude_cost_decisions" in sql]
+
+    first = gather()
+    assert decision_scans()
+    again = gather()
+    assert again == first and not decision_scans(), decision_scans()
+
+    def meta(key, value):
+        conn.execute("INSERT OR REPLACE INTO cache_meta (key, value)"
+                     " VALUES (?, ?)", (key, json.dumps(value)))
+
+    def other_process():
+        subprocess.run([sys.executable, "-c", textwrap.dedent("""
+            import sqlite3, sys
+            c = sqlite3.connect(sys.argv[1])
+            c.execute(
+                "INSERT INTO claude_cost_decisions (decision_key, form,"
+                " msg_id, req_id, account_key, basis, reason, rule,"
+                " decided_at_utc, journal_segment, journal_offset) VALUES"
+                " ('k-x', 'k1', 'mx', 'rx', NULL, 'fallback', 'xproc', 1,"
+                " '2026-05-13T02:00:00Z', 'o.jsonl', 0)")
+            c.execute(
+                "INSERT INTO session_entries (source_path, line_offset,"
+                " timestamp_utc, model, msg_id, req_id, input_tokens,"
+                " output_tokens, cache_create_tokens, cache_read_tokens,"
+                " attribution_decision_key) VALUES ('x.jsonl', 0,"
+                " '2026-05-13T00:00:00Z', 'claude-opus-4-8', 'mx', 'rx',"
+                " 1, 1, 0, 0, 'k-x')")
+            c.commit()
+            """), str(db_path)], check=True)
+
+    def drop_trigger_then_relink():
+        # A write no trigger saw: the apply helper is not run, so the
+        # generation stays; only the missing object can tell the reader.
+        conn.execute("DROP TRIGGER trg_claude_attr_rev_entry_upd")
+        conn.execute("UPDATE session_entries SET attribution_decision_key ="
+                     " 'k-x2' WHERE msg_id = 'mx'")
+
+    def restore_triggers():
+        # The shared helper finds an object missing and mints a new
+        # generation, so revisions kept across the gap certify nothing.
+        conn.commit()
+        dbm._apply_claude_attribution_revisions(conn)
+        conn.execute("UPDATE session_entries SET attribution_decision_key ="
+                     " 'k-x' WHERE msg_id = 'mx'")
+
+    def replace_store():
+        nonlocal conn
+        replacement = tmp_path / "replacement.db"
+        conn.execute("VACUUM INTO ?", (str(replacement),))
+        conn.close()  # the last connection: its WAL is checkpointed away
+        other = sqlite3.connect(str(replacement))
+        other.execute("DELETE FROM claude_cost_decisions"
+                      " WHERE decision_key = 'k-n'")
+        other.commit()
+        other.close()
+        os.replace(replacement, db_path)
+        conn = sqlite3.connect(str(db_path))
+
+    a = "a" * 32
+    upsert = (
+        "INSERT INTO session_entries (source_path, line_offset,"
+        " timestamp_utc, model, msg_id, req_id, input_tokens, output_tokens,"
+        " cache_create_tokens, cache_read_tokens, attribution_decision_key)"
+        " VALUES ('u.jsonl', ?, '2026-05-12T00:00:00Z', 'claude-opus-4-8',"
+        " ?, ?, 1, 1, 0, 0, ?) ON CONFLICT(msg_id, req_id)"
+        " WHERE msg_id IS NOT NULL AND req_id IS NOT NULL DO UPDATE SET"
+        " attribution_decision_key = excluded.attribution_decision_key")
+    # (label, mutation, whether it may scan decisions). Every write that
+    # changes no decision and no link must reuse the population.
+    mutations = [
+        ("decision inserted", lambda: (conn.execute(
+            "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
+            " req_id, account_key, basis, rule, decided_at_utc,"
+            " journal_segment, journal_offset) VALUES ('k-n', 'k1', 'm9',"
+            " 'r9', ?, 'timeline_agreement', 1, '2026-05-12T16:00:00Z',"
+            " 'o.jsonl', 0)", (a,)), conn.execute(
+            "UPDATE session_entries SET attribution_decision_key = 'k-n'"
+            " WHERE msg_id = 'm9'")), True),
+        ("decision re-based", lambda: conn.execute(
+            "UPDATE claude_cost_decisions SET basis = 'timeline_agreement'"
+            " WHERE decision_key = 'k-2'"), True),
+        ("decision re-dated", lambda: conn.execute(
+            "UPDATE claude_cost_decisions SET decided_at_utc ="
+            " '2026-01-01T00:00:00Z' WHERE decision_key = 'k-3'"), True),
+        ("decision deleted", lambda: conn.execute(
+            "DELETE FROM claude_cost_decisions WHERE decision_key = 'k-10'"),
+         True),
+        ("decision preserved", lambda: conn.execute(
+            "UPDATE claude_cost_decisions SET basis = 'preserved_history'"
+            " WHERE decision_key = 'k-1'"), True),
+        ("row relinked", lambda: conn.execute(
+            "UPDATE session_entries SET attribution_decision_key = 'k-o'"
+            " WHERE msg_id = 'm2'"), True),
+        ("row unlinked", lambda: conn.execute(
+            "UPDATE session_entries SET attribution_decision_key = NULL"
+            " WHERE msg_id = 'm3'"), True),
+        ("row linked by insert", lambda: conn.execute(
+            upsert, (0, None, None, "p-b")), True),
+        ("row re-linked by the upsert", lambda: conn.execute(
+            upsert, (1, "m4", "r4", "k-4")), True),
+        ("linked row deleted", lambda: conn.execute(
+            "DELETE FROM session_entries"
+            " WHERE attribution_decision_key = 'p-a'"), True),
+        ("another process", other_process, True),
+        ("unlinked row inserted", lambda: conn.execute(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model, msg_id, req_id, input_tokens,"
+            " output_tokens, cache_create_tokens, cache_read_tokens)"
+            " VALUES ('n.jsonl', 0, '2026-05-12T00:00:00Z',"
+            " 'claude-opus-4-8', 'mz', 'rz', 1, 1, 0, 0)"), False),
+        ("export progress", lambda: meta(G.PRESERVATION_KEY, {
+            "afterId": 3, "saved": 3, "total": 5, "lastError": None,
+            "lastErrorAt": None, "lastChunkAt": "2026-05-13T11:00:00Z"}),
+         False),
+        ("export marker", lambda: conn.execute(
+            "INSERT INTO schema_migrations (name, applied_at_utc) VALUES"
+            " ('050_preserve_claude_cost_attribution', 'x')"), False),
+        ("conflicts", lambda: meta(G.CONFLICTS_KEY, {"count": 2}), False),
+        ("aligned", lambda: meta(G.ALIGNED_KEY, {"count": 7}), False),
+        ("deferral", lambda: meta(G.DEFERRAL_KEY, {"reason": "torn"}),
+         False),
+        ("a revision trigger missing", drop_trigger_then_relink, True),
+        ("triggers restored", restore_triggers, True),
+        ("store replaced", replace_store, True),
+    ]
+    previous = first
+    for label, mutate, may_scan in mutations:
+        mutate()
+        conn.commit()
+        reused = gather()
+        scanned = decision_scans()
+        cold = gather(force_cold=True)
+        assert reused == cold, label
+        assert cold != previous, f"vacuous mutation: {label}"
+        assert may_scan or not scanned, (label, scanned)
+        served = gather()
+        assert served == cold, label
+        # With a trigger missing nothing certifies reuse: cold every time.
+        assert (label == "a revision trigger missing") == bool(
+            decision_scans()), label
+        previous = cold
+    # A write that changes nothing the leg reads (the certificate cycle's
+    # generation stamps, walk records and checkpoints): nothing re-read.
+    meta("dashboard_codex_full_walk_complete", {"at": "x"})
+    conn.execute("UPDATE session_entries SET model = 'claude-opus-4-9'"
+                 " WHERE msg_id = 'm1'")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert gather() == previous and not decision_scans(), decision_scans()
+    # The clock alone: 14:22:31 + 8 min holds k-f (decided 14:30); + 7 days
+    # moves the window past every seeded decision.
+    for minutes in (8, 7 * 24 * 60):
+        now[0] = dt.datetime(2026, 5, 13, 14, 22, 31,
+                             tzinfo=dt.timezone.utc) + dt.timedelta(
+                                 minutes=minutes)
+        reused = gather()
+        assert not decision_scans()
+        cold = gather(force_cold=True)
+        assert reused == cold, minutes
+        assert cold != previous, f"vacuous window move: {minutes}"
+        previous = cold
+    conn.close()
+
+
+@pytest.mark.parametrize("old_hour", [
+    "2026-05-09T{h:02d}:00:00Z",
+    # The write's own day, earlier hours: on the upgrade day the whole #944
+    # export lands on the day every new decision lands on.
+    "2026-05-13T{h:02d}:30:00Z"])
+def test_cost_attribution_rereads_only_the_hour_a_write_changed(
+        tmp_path, monkeypatch, old_hour):
+    """Detects a doctor gather under active ingest re-reading the whole
+    trailing week, or the whole UTC day, whenever one decision is appended
+    (#862 I8k: on profiled full ticks the attribution population was the
+    largest doctor leg; at full size the week holds the #944 export's
+    550,054 decisions, decided over 37 hours on the M1 store, so a day
+    bucket re-read them on every 30 s run for the rest of the upgrade day):
+    the work after a write to one hour must not grow with another hour's
+    decisions. The result still equals a fresh gather, also after the clock
+    crosses an hour boundary at either end of the window."""
+    import types
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    import datetime as dt  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_core as core  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    import _cctally_store_access as access  # noqa: PLC0415
+    core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(core.APP_DIR, 0o700)
+    pathlib.Path(core.CACHE_LOCK_MAINTENANCE_PATH).touch()
+    monkeypatch.setattr(doctor, "_CLAUDE_COST_ATTRIBUTION_MEMO", {},
+                        raising=False)
+    steps = [0]
+
+    def connect(*args, **kwargs):
+        handle = sqlite3.connect(*args, **kwargs)
+
+        def tick():
+            steps[0] += 1
+            return 0
+        handle.set_progress_handler(tick, 100)
+        return handle
+    proxy = types.SimpleNamespace(**{
+        name: getattr(sqlite3, name) for name in dir(sqlite3)
+        if not name.startswith("__")})
+    proxy.connect = connect
+    monkeypatch.setattr(access, "sqlite3", proxy)
+    now = dt.datetime(2026, 5, 13, 14, 22, 31, tzinfo=dt.timezone.utc)
+    work = {}
+    for old_rows in (10, 2_000):
+        doctor._CLAUDE_COST_ATTRIBUTION_MEMO.clear()
+        if core.CACHE_DB_PATH.exists():
+            for leg in ("", "-wal", "-shm"):
+                pathlib.Path(f"{core.CACHE_DB_PATH}{leg}").unlink(
+                    missing_ok=True)
+        conn = sqlite3.connect(str(core.CACHE_DB_PATH))
+        _seed_claude_cost_rows(conn)
+        conn.executemany(
+            "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
+            " req_id, account_key, basis, rule, decided_at_utc,"
+            " journal_segment, journal_offset) VALUES (?, 'k1', ?, ?, NULL,"
+            " ?, 1, ?, 'o.jsonl', 0)",
+            [(f"old-{i}", f"om{i}", f"or{i}",
+              "preserved_history" if i % 2 else "timeline_agreement",
+              old_hour.format(h=i % 14)) for i in range(old_rows)])
+        conn.executemany(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model, msg_id, req_id, input_tokens,"
+            " output_tokens, cache_create_tokens, cache_read_tokens,"
+            " attribution_decision_key) VALUES ('o.jsonl', ?,"
+            " '2026-05-09T00:00:00Z', 'claude-opus-4-8', ?, ?, 1, 1, 0, 0, ?)",
+            [(i, f"om{i}", f"or{i}", f"old-{i}") for i in range(old_rows)])
+        conn.commit()
+        doctor._gather_claude_cost_attribution(now)
+        conn.execute(
+            "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
+            " req_id, account_key, basis, reason, rule, decided_at_utc,"
+            " journal_segment, journal_offset) VALUES ('k-new', 'k1', 'mn',"
+            " 'rn', NULL, 'fallback', 'open_tail', 1, '2026-05-13T14:00:00Z',"
+            " 'o.jsonl', 0)")
+        conn.execute(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model, msg_id, req_id, input_tokens,"
+            " output_tokens, cache_create_tokens, cache_read_tokens,"
+            " attribution_decision_key) VALUES ('n.jsonl', 0,"
+            " '2026-05-13T00:00:00Z', 'claude-opus-4-8', 'mn', 'rn', 1, 1,"
+            " 0, 0, 'k-new')")
+        conn.commit()
+        steps[0] = 0
+        reused = doctor._gather_claude_cost_attribution(now)
+        work[old_rows] = steps[0]
+        assert reused == doctor._gather_claude_cost_attribution(
+            now, force_cold=True), old_rows
+        assert reused["fallbackRows"] == 4 and reused["totalRows"] >= 6
+        # Across an hour boundary at the window's end (14:22 -> 15:12) and,
+        # a week on, its start (the old hours leave the window one by one).
+        for later in (dt.timedelta(minutes=50),
+                      dt.timedelta(days=3, hours=23, minutes=50),
+                      dt.timedelta(days=7, hours=8)):
+            moved = doctor._gather_claude_cost_attribution(now + later)
+            assert moved == doctor._gather_claude_cost_attribution(
+                now + later, force_cold=True), (old_rows, later)
+        conn.close()
+    # 1,990 more decisions in unchanged hours: a whole-week or whole-day
+    # re-read costs thousands of progress callbacks (each one per 100 VM
+    # steps) more.
+    assert work[2_000] - work[10] < 100, work
+
+
+def test_distinct_message_sessions_seek_per_session_with_the_exact_count(tmp_path):
+    """Detects doctor's rollup check scanning every conversation message to
+    count sessions (#862 I8h: 65 ms of every 30 s dashboard doctor run on a
+    full-size conversations.db for 3,235 sessions), and, the accuracy half,
+    a count that differs from COUNT(DISTINCT session_id): NULLs, many
+    messages per session, adjacent ids and a store without the session
+    index (which keeps the plain count)."""
+    sys.path.insert(0, str(REPO / "bin"))
+    import _cctally_db as db  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    conn = sqlite3.connect(str(tmp_path / "conversations.db"))
+    db._apply_conversations_schema(conn)
+    ids = ["a", "a0", "b", "sess-1", "sess-10", "sess-2"]
+    rows = [(sid, f"u-{sid}-{n}", f"{sid}.jsonl", n)
+            for sid in ids for n in range(400)]
+    rows += [(None, f"u-null-{n}", "null.jsonl", n) for n in range(50)]
+    conn.executemany(
+        "INSERT INTO conversation_messages(session_id, uuid, source_path, "
+        "byte_offset, timestamp_utc, entry_type, text, blocks_json, "
+        "is_sidechain) VALUES (?,?,?,?,'2026-06-01T00:00:00Z','human','hi',"
+        "'[]',0)", rows)
+    conn.commit()
+    plain = conn.execute(
+        "SELECT COUNT(DISTINCT session_id) FROM conversation_messages "
+        "WHERE session_id IS NOT NULL").fetchone()[0]
+    steps = [0]
+
+    def tick():
+        steps[0] += 1
+        return 0
+
+    conn.set_progress_handler(tick, 10)
+    assert doctor._conversation_distinct_message_sessions(conn) == plain == 6
+    conn.set_progress_handler(None, 0)
+    assert steps[0] * 10 < len(rows), steps[0]
+    for name in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='conversation_messages' AND sql IS NOT NULL"
+            ).fetchall():
+        conn.execute(f'DROP INDEX "{name[0]}"')
+    assert doctor._conversation_distinct_message_sessions(conn) == 6
+    conn.close()

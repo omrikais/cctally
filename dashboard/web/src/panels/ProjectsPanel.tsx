@@ -23,7 +23,9 @@
 //     (`sync_failure.kind` is `maintenance_active`) → the same loading
 //     skeleton, no text: the repair forbids reading cache.db, the one store
 //     the leg reads, and it finishes by itself (#787 / #861 revision 35,
-//     round 10).
+//     round 10). The same holds while the server will retry a failed read
+//     by itself (`projects_retry_pending`), on the Claude tab and on an All
+//     ranking the Claude read withheld; never on the Codex tab (#1156 §5.7).
 //   - projects envelope null   → "Projects data unavailable" panel-empty.
 //   - a withheld aggregate     → its own copy, naming what is missing (§3.7).
 //   - rows array empty         → "No project activity ..." panel-empty.
@@ -119,9 +121,21 @@ export function ProjectsPanel() {
   // ("...does not publish the combined ranking. Reload...") named the wrong
   // cause and an action that cannot help until the repair ends. Empty rows
   // keep their own copy, and outside a repair a withheld aggregate keeps its.
-  const awaitingRepair = (isUnavailable || withheld != null)
-    && env?.sync_failure?.kind === 'maintenance_active';
-  const showLoadingSub = (hydrating && rows.length === 0) || awaitingRepair;
+  // #1156 §5.7: a failed Projects read that the server's periodic publisher
+  // will retry by itself (`projects_retry_pending`) waits the same way, where
+  // the miss is the Claude read's: the Claude tab, and an All ranking withheld
+  // for the Claude fold or missing its Claude rows. The Codex tab reads no
+  // Claude input, and `--no-sync` never sends the flag, so both keep their copy.
+  const retryCoversView = activeSource === 'claude'
+    || (activeSource === 'all' && (
+      withheld?.code === 'claude_fold_failed'
+      || presentationProviders(env, activeSource).claude?.projects.aggregate?.rows == null
+    ));
+  const awaitingRecovery = (isUnavailable || withheld != null) && (
+    env?.sync_failure?.kind === 'maintenance_active'
+    || (env?.projects_retry_pending === true && retryCoversView)
+  );
+  const showLoadingSub = (hydrating && rows.length === 0) || awaitingRecovery;
 
   // ShareIcon + PanelGrip render in BOTH the populated and the
   // unavailable-envelope branches per spec §2.6 ("ShareIcon still
@@ -131,11 +145,14 @@ export function ProjectsPanel() {
   const header = (
     <div className="panel-header" style={{ justifyContent: 'space-between' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-        {/* `panel-title-main` keeps the icon and the heading on one line. It
+        {/* `panel-title-main` keeps the icon on the heading's first line. It
             is `display: contents` except in the desktop Projects header, where
-            it is a nowrap row, so when the title row wraps only the degraded
-            chip moves to the next line, never the heading away from its icon
-            (#1111). */}
+            it is a nowrap title row, so when the title group wraps only the
+            degraded chip moves to the next line, never the heading away from
+            its icon (#1111). That row is one inline formatting context, so a
+            wrapped count sub starts flush under the icon, and the header
+            actions move to their own row only when the title cannot fit
+            beside them (#1113). */}
         <span className="panel-title-main">
           <svg className="icon" aria-hidden="true">
             <use href="/static/icons.svg#folder" />
@@ -176,7 +193,7 @@ export function ProjectsPanel() {
       <div className="panel-header-actions">
         <ShareIcon
           panel="projects"
-          panelLabel="Projects"
+          placement="panel"
           triggerId="projects-panel"
           onClick={() =>
             dispatch(openShareModal('projects', 'projects-panel'))
@@ -214,7 +231,7 @@ export function ProjectsPanel() {
               that does not exist and prescribing an action. #278 §1.4 added
               this branch precisely so a first paint shows a skeleton rather
               than copy implying a broken instance. */}
-          {hydrating || awaitingRepair ? (
+          {hydrating || awaitingRecovery ? (
             <PanelSkeleton />
           ) : withheld ? (
             <div className="panel-empty panel-withheld" data-withheld-code={withheld.code}>

@@ -221,6 +221,13 @@ CONVERSATION_FTS = (
     'drop-consensus decision reads any of it.'
 )
 
+READ_MODEL_FEED = (
+    'Accounting read-model feed arming (#862): cache.db `schema_migrations` '
+    'and `cache_meta` rows, read to decide whether the cache writer prunes '
+    'the 054 change feed; never stats.db, and no automatic credit, moved-end '
+    'transition or drop-consensus decision reads it.'
+)
+
 REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_account:account_label',
@@ -2952,10 +2959,555 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # argv at 20) and `~ _stats_header_kind` (the fresh mode). They spawn a
     # child that reads header bytes and classify them; no statement against
     # stats.db changed, so the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B, base 528685e63), for
+    # _rebuild_stats_index_locked #1, reached through `sync_cache`. Added: the
+    # change-feed prune `_cctally_cache._prune_accounting_feed` with its bound
+    # `_ACCOUNTING_PRUNE_SECONDS`, and through it the read-model owner's
+    # `prune_feed` and its helpers `TxBudget`, `_begin`, `_rollback`, `_now`,
+    # `_iso`, `_cutoff_seq`, `_feed_state`, `_prune_bound`, `_prune_due`,
+    # `_leaked_writer_rows` and `_clear_leaked_writer_rows`, the bindings
+    # `FEED_CUTOFF_EVENTS` and `FEED_CUTOFF_SECONDS`, and from `_cctally_db`
+    # the arming probe `accounting_feed_armed` with `_RM_ARMED`,
+    # `ACCOUNTING_READ_MODELS_MIGRATION`, `ACCOUNTING_FEED_ARMED_KEY`,
+    # `ACCOUNTING_FEED_SUPPRESS_KEY` and `ACCOUNTING_WRITER_MARKER_KEY`.
+    # Changed: `sync_cache` (it brackets its wipe, verdict and residual writes
+    # with the transaction-local writer marker, runs the Claude rebuild
+    # transition and readiness completion through the `_cctally_db` feed
+    # primitives, and prunes the Claude feed when it is not a request
+    # ingest), `_withdraw_cache_meta_marker` (the withdrawal carries the
+    # writer marker and runs an optional same-transaction callback) and
+    # `assigned _LAST_WARNED_ORPHAN_SET`, whose assigning body is sync_cache.
+    # Nothing was removed. All of it reads or writes cache.db `cache_meta`,
+    # `schema_migrations` and the 054 feed tables (`accounting_change_feed`,
+    # `accounting_feed_state`, `accounting_provider_state`), never stats.db.
+    # `_cctally_journal` is unchanged on the branch, so this site's `SELECT
+    # COUNT(*) FROM {tbl}`, its table selection (the unchanged
+    # `_REBUILD_COUNT_TABLES`, absent from the delta), its predicate (none),
+    # ordering (none), selected column (`COUNT(*)`), parameters (none),
+    # execution condition and read-only effect are unchanged, so the contract
+    # and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 amendment 5a, base 314ee059a), for
+    # _rebuild_stats_index_locked #1, reached through the closure's
+    # `_cctally_store_access.QueryService`. Added: `computed-by`
+    # `HeldQuerySnapshot` and the bindings `HELD_SNAPSHOT_CACHE_KIB`,
+    # `HELD_SNAPSHOT_PURPOSES`, `_HELD_SNAPSHOTS` and `_HELD_SNAPSHOTS_LOCK`;
+    # changed (`~ computed-by`): `QueryService`, which gains the
+    # `held_snapshot` method a dashboard or TUI build opens its one cut
+    # handle with (a read-only `query` session over cache.db on a 2 MiB page
+    # cache, opened under its own `query` authority scope). Nothing was
+    # removed, and no existing QueryService method
+    # changed. The rebuild never opens a held snapshot: it is process-side
+    # Python state over cache.db, never stats.db SQL. `_cctally_journal` is
+    # unchanged, so this site's `SELECT COUNT(*) FROM {tbl}`, its table
+    # selection (the unchanged `_REBUILD_COUNT_TABLES`), predicate (none),
+    # ordering (none), selected column (`COUNT(*)`), parameters (none),
+    # execution condition and read-only effect are unchanged, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 amendment 5a revisions 3 and 4, base ad4e6fa0d),
+    # for the same site through the same `QueryService` closure. Added:
+    # `computed-by` `_cctally_core.admission_budget`; changed
+    # (`~ computed-by`): `HeldQuerySnapshot`, which is now admitted under the
+    # interactive read budget, takes an optional `admit_by` caller deadline
+    # and binds its read unit's admission budget for the holder thread, and
+    # `QueryService`, whose `held_snapshot` defaults to `policy="interactive"`
+    # and forwards `admit_by`. The rebuild still never opens a held snapshot,
+    # and `_cctally_journal` is unchanged, so this site's SQL, table
+    # selection, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect are unchanged and the contract and its
+    # MAINT inert rule stand.
+    # Reviewed re-pin (#1111, base 434467dd9), for the same site through the
+    # closure's `_cctally_store_access` stats precheck. Changed
+    # (`~ computed-by`): `_header_probe_deadline` only, which now takes the
+    # admission's absolute deadline (`admission_deadline()`) instead of
+    # rebuilding it as `now` plus a remainder read later; nothing was added
+    # or removed. It computes the AD19 header probe's deadline, Python state
+    # that never reaches SQL. `_cctally_journal` is unchanged, so this site's
+    # `SELECT COUNT(*) FROM {tbl}`, its table selection (the unchanged
+    # `_REBUILD_COUNT_TABLES`), predicate (none), ordering (none), selected
+    # column (`COUNT(*)`), parameters (none), execution condition and
+    # read-only effect are unchanged, so the contract and its MAINT inert
+    # rule stand.
+    # Reviewed re-pin (#862 Task B I8e, base cec5fc0a6; recomputed by I8f on the
+    # tree merged with #1111), for the same site through its `sync_cache`
+    # closure. Added: the CPU pacer
+    # (`_lib_cpu_pacer`: `CpuPacer`, `_UnitRecord`, the live-thread reading,
+    # `pace`, `auto_pace`, `bounded`, `safe_region`, `outside_transaction`,
+    # `progress_handler`, `PACER`, `_SAFE_PREDICATE` and its tuning constants)
+    # and, in `_cctally_cache`, `_paced_discovery`, `_scan_jsonl_tree` and
+    # `_DISCOVERY_PACE_DIRECTORIES`. Changed (`~`): `_iter_claude_jsonl_files`,
+    # which lists the same `**/*.jsonl` regular files from one `os.scandir`
+    # walk instead of `Path.glob`; `sync_cache`, whose discovery runs inside
+    # `_paced_discovery`; `_run_cache_plan_with_recovery`, which may pause
+    # between two legs only outside a transaction; `_connect_ro`, which sets
+    # an SQLite progress handler (a pacing checkpoint that always returns 0,
+    # never an abort) on a query-session connection when the dashboard armed
+    # the pacer; and `_LAST_WARNED_ORPHAN_SET`, whose assignments sit in the
+    # changed `sync_cache` body and are themselves unchanged. A pacer pause
+    # is a sleep: it issues no SQL and never runs inside a writer transaction
+    # or (beyond its 0.5 s bound) under a writer flock. `_cctally_journal` is
+    # unchanged, so this site's SQL, table selection, predicate, ordering,
+    # selected column, parameters, execution condition and read-only effect
+    # are unchanged and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8h, base 7159a62f1), for the same site.
+    # Added: `_cctally_core._HEADER_PROBE_MEMO`, `_immutable_header_probe_read`
+    # (the old probe body, moved unchanged) and `_main_file_identity` (one
+    # `os.stat` tuple). Changed (`~`): `_immutable_header_probe`, which now
+    # reuses an `ok` verdict while the main file's (device, inode, size,
+    # mtime, ctime), stat'ed before and after the read, is unchanged, and
+    # otherwise reads exactly as before; `_cctally_cache._harden_cache_sidecars`,
+    # which applies a sidecar's mode only when `_path_mode_state` shows it
+    # differs (the same final modes, without rewriting ctime); and
+    # `_lib_cpu_pacer._darwin_live_thread_rate`, which loads libproc through
+    # `ctypes.PyDLL` instead of `CDLL` (the GIL is held across the call; the
+    # reading itself is unchanged). The verdict is read through an
+    # `immutable=1` connection that never reaches stats.db, the modes are
+    # file-system state, and the pacer reading is a thread-CPU figure: none
+    # is SQL on this site. `_cctally_journal` is unchanged, so this site's
+    # `SELECT COUNT(*) FROM {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`,
+    # its table selection, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8i, base bbd926da8), for the same site.
+    # Added: `computed-by _cctally_cache._session_file_rows`, which reads
+    # cache.db `session_files` either whole (a full walk, exactly the two
+    # SELECTs `sync_cache` ran before) or, for a targeted pass, by
+    # primary-key `path IN (...)` chunks of the pass's own paths. Changed
+    # (`~`): `sync_cache`, whose `prior_sizes` and `existing` maps now come
+    # from that helper, and `_LAST_WARNED_ORPHAN_SET`, whose assignments sit
+    # in the changed `sync_cache` body and are themselves unchanged. Both
+    # reads are cache.db accounting cursors, never stats.db. `_cctally_journal`
+    # is unchanged, so this site's `SELECT COUNT(*) FROM {tbl}` over the
+    # unchanged `_REBUILD_COUNT_TABLES`, its table selection, predicate,
+    # ordering, selected column, parameters, execution condition and
+    # read-only effect are unchanged, and the contract and its MAINT inert
+    # rule stand.
+    # Reviewed re-pin (#862 Task B I8i, base 9b13e7721), for the same site.
+    # Added: `binding _lib_cpu_pacer._MAX_EXPONENT`, the cap on the
+    # exponent `CpuPacer.reserve` hands `math.exp`; changed (`~`):
+    # `computed-by _lib_cpu_pacer.CpuPacer`, whose `reserve` reads it. The
+    # pacer issues no SQL and `_cctally_journal` is unchanged, so this
+    # site's query, table selection, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged,
+    # and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8l, base facb01664), for the same site.
+    # Added: `computed-by _cctally_store_access._busy_timeout_seconds`, the
+    # query busy timeout moved out of `_connect_ro` unchanged (the same
+    # min(policy cap, remaining admission deadline) value); changed (`~`):
+    # `_connect_ro` (it calls that helper), and `QueryService`, `_session`
+    # and `_build_session`, which gain a `keep` parameter, default None,
+    # through which a `StatementReader(reuse_connection=True)` lends its
+    # kept stats.db connection to its next read unit. Only the snapshot
+    # build's reader passes it; this site's reads take the default, so they
+    # open, admit, bind and tear down exactly as before. `_cctally_journal`
+    # is unchanged, so this site's query, table selection, predicate,
+    # ordering, selected column, parameters, execution condition and
+    # read-only effect are unchanged, and the contract and its MAINT inert
+    # rule stand.
+    # Reviewed re-pin (#862 Task B I8r, base 9334a0d80), for the same site.
+    # Changed (`~`): `computed-by _cctally_store_access._teardown`, which
+    # now closes right after the ROLLBACK instead of listing and detaching
+    # the attachments first (after a session that built TEMP views the
+    # rollback resets every schema, so that listing re-parsed them all; the
+    # close detaches them). This site's reads open, admit, bind and tear
+    # down as before, and `_cctally_journal` is unchanged, so this site's
+    # query, table selection, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged,
+    # and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8r, base 9334a0d80), for the same site.
+    # Added: `computed-by _cctally_store_access._build_admitted` (the
+    # admission scope and its one binding retry, moved out of `_session`
+    # unchanged), `_connect_writer` and `_rw_uri` (the request writer's
+    # `mode=rw` owner connection, which now carries its own admission);
+    # changed (`~`): `_build_session` (a `writer` flag, default False,
+    # selecting that connection and read-write attachments) and `_session`
+    # (calls `_build_admitted`). This site's reads take the default
+    # (`writer=False`) and open, admit, bind and tear down as before, and
+    # `_cctally_journal` is unchanged, so this site's query, table
+    # selection, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect are unchanged, and the contract and its
+    # MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8u, base 6a7f852cb), for the same site.
+    # Added: `binding _lib_cpu_pacer._EXTENSION_LOG` (how many extension
+    # outcomes the pacer's diagnostics keep) and `computed-by
+    # _lib_cpu_pacer._open_phase_path` (names the open `_lib_perf` phases
+    # for that record); changed (`~`): `computed-by _lib_cpu_pacer.CpuPacer`
+    # (the certificate walk's one-time pause extension, `extend`, and the
+    # wait bookkeeping `_wait_limit`/`_charge` it shares between `_pause`
+    # and `reserve`) and `_UnitRecord` (the extension's fields). The pacer
+    # runs no SQL and opens no store: it decides only how long an enrolled
+    # owner thread sleeps at a checkpoint outside writer regions (the
+    # extension only lengthens that sleep in a granted refresh unit). The
+    # Codex discovery change of the same branch does not reach this site.
+    # `_cctally_journal` is unchanged, so this site's query, table
+    # selection, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect are unchanged, and the contract and its
+    # MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8x, base fd0bfd5dc), for the same site.
+    # Added: the CPU admission arbiter's bindings
+    # (`_lib_cpu_pacer.ADMISSION_DEADLINE_SECONDS`, `COLD_BURST_CPU_SECONDS`,
+    # `OWNER`, `REQUEST`, `_COST_WEIGHT`, `_SCOPE_PREDICATE`) and its records
+    # (`computed-by _lib_cpu_pacer._Booking`, `_Waiter`,
+    # `_admission_counters`); removed: `binding
+    # _lib_cpu_pacer.MAX_RESERVE_SECONDS`, which `CpuPacer.reserve` no longer
+    # reads (a reservation now waits at most the admission deadline);
+    # changed (`~`): `computed-by _lib_cpu_pacer.CpuPacer` (the arbiter:
+    # bookings, the per-class queues, `admit`, `store_scope`, and `pace` /
+    # `reserve` deciding on the estimate plus the booked credit) and
+    # `_UnitRecord` (its `booking` field). The pacer runs no SQL and opens no
+    # store: it decides only when a thread sleeps before or between its own
+    # work. `_cctally_journal` is unchanged, so this site's query, table
+    # selection, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect are unchanged, and the contract and its
+    # MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8y, base 77c3b5405), for the same site.
+    # Added: `computed-by _lib_cpu_pacer._darwin_thread_cpu` (a read of one
+    # thread's CPU time by native id through libproc, so a booking owes what
+    # its thread has not used yet); changed (`~`): `binding
+    # _lib_cpu_pacer.PACER` (built with that reader), `computed-by
+    # _lib_cpu_pacer.CpuPacer` (`admit_owner`, the in-scope consumption
+    # report `_report`, the per-thread pricing `_shown`, and the wait-cause
+    # diagnostics), `_Booking` (its thread id, CPU and admission fields) and
+    # `_admission_counters` (the new diagnostic counters). The pacer runs no
+    # SQL and opens no store: it decides only when a thread sleeps before or
+    # between its own work. `_cctally_journal` is unchanged, so this site's
+    # query, table selection, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged,
+    # and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8z, base 6cbe309ad), for the same site,
+    # reached through `sync_cache`. Removed: `computed-by
+    # _cctally_cache._session_files_identity_missing` (one `session_files`
+    # SELECT per walked file); changed (`~`): `sync_cache`, whose existing
+    # full `session_files` read now also selects whether each row carries
+    # both identity columns, so the walk decides each file's identity
+    # backfill from that set, and `assigned _LAST_WARNED_ORPHAN_SET`, whose
+    # assigning body is sync_cache. All of it reads cache.db `session_files`,
+    # never stats.db, and the walk writes what it wrote before. This site's
+    # `SELECT COUNT(*) FROM {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`,
+    # its execution condition and its read-only effect are unchanged, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 Task B I8ac, base b53ecd9c5), for the same site.
+    # Removed: `binding _lib_cpu_pacer._SCOPE_PREDICATE`, a store-scope
+    # predicate nothing ever installed (F5), so `in_store_scope` counts only
+    # the marked scopes, as it always did; changed (`~`): `computed-by
+    # _lib_cpu_pacer.CpuPacer`, whose `stats` now copies its counters under
+    # `_lock` and reads the admission figures under the arbiter after
+    # releasing it (F1: the reverse nesting deadlocked against a head
+    # waiter), whose `_shown` prices a booking by wall time when its
+    # thread's CPU read fails instead of as fully shown (F6), and whose
+    # `in_store_scope` drops the dead predicate branch (F5). The pacer runs
+    # no SQL and opens no store: it decides only when a thread sleeps before
+    # or between its own work. `_cctally_journal` is unchanged, so this
+    # site's query, table selection, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged,
+    # and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#862 F2.2, 88971ac3f; FIX5 item 7; base 92398e0dc,
+    # delta run 363382d2dcccb5d9): + computed-by `_cctally_read_model_owner.
+    # _arm_wal_checkpoints`, `_commit`, `_wal_after_commit`; ~ `_begin`,
+    # `prune_feed`. The read-model owner's commits now go through `_commit`
+    # (`conn.commit()` then the WAL policy's frame report) and its connection
+    # is armed for writer-owned PASSIVE checkpoints. That is connection
+    # housekeeping after each commit: no statement against the stats tables,
+    # its keys, predicates, ordering, selected columns, parameters, execution
+    # conditions or write effects changed, and a PASSIVE checkpoint moves no
+    # row. The contract and MAINT stay valid. This was the one failure at
+    # ce66eab7a (run f6a6f868181b08e8), introduced by this branch.
+    # Reviewed re-pin (#862 FIX15, base 2dd110f9c; delta run
+    # 7f1770b9f489c663): + binding `_cctally_store_access._PIN_STAMP`,
+    # + computed-by `_lib_wal_checkpoint._keeper_attempt_locked`;
+    # ~ computed-by `_cctally_store_access.HeldQuerySnapshot`, `QueryService`,
+    # `_build_session`, `_lib_wal_checkpoint._timer_round`. The closure
+    # reaches the store-access classes through `_cctally_cache`'s facade
+    # session reads and the WAL timer through `_timer_main`. FIX12-B item 1
+    # (efdf1f95e) adds the `_PIN_STAMP` context variable, which a held
+    # snapshot sets around its session build and `_build_session` stamps with
+    # `clock()` right after `BEGIN`; `HeldQuerySnapshot` and
+    # `QueryService.held_snapshot` take an optional `clock` and expose
+    # `pinned_at`. That is a monotonic timestamp read, no statement. FIX12-B
+    # item 4 (0d74d8c81) moves the keeper's PASSIVE attempt out of
+    # `_timer_round` into `_keeper_attempt_locked`, called with
+    # `fenced=False`, so the timer's attempt is the same identity check and
+    # `policy.attempt` as before (its fence check stays in `_timer_round`'s
+    # earlier loop); a PASSIVE checkpoint moves no row. The producer, its
+    # `sql` line and every helper line are byte-identical to the base, so this
+    # site's `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`, its table
+    # selection, keys, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#789 / #863 Task B T2, for T1's ae589dab3; base
+    # a1849e374, delta run 4a53c55d2f54ad1f): + binding/computed-by/helper
+    # `_lib_source_predicate` (`RootSpec`, `WalkReport`, `_OsStat`,
+    # `_stat_backend`, the role constants and suffixes, `_name_rule`,
+    # `_relative_parts`, `_walk`, `iter_sources`, `source_qualifies`),
+    # `_lib_codex_rollout_container.archive_name_date` with its suffix and
+    # archive-name bindings, `_lib_work_counters` (`bump` and its counter
+    # bindings), `_cctally_cache._count_source_stats`, `_counted_cursor_rows`,
+    # `_source_is_file`, `discovery_sync`, `DiscoverySyncResult` and the
+    # `DISCOVERY_SYNC_ROLES` / `_DISCOVERY_SYNC_ENTRIES` / `_DISCOVERY_UNSET`
+    # bindings; `_lib_cpu_pacer.auto_pace` moves from helper to computed-by;
+    # ~ `_iter_claude_jsonl_files`, `_scan_jsonl_tree`, `_session_file_rows`,
+    # `get_claude_session_entries`, `sync_cache`, `_LAST_WARNED_ORPHAN_SET`.
+    # T1 factored the Claude walk onto the shared source predicate and walk
+    # (the pacer is now passed in as the walk's `pace` callable rather than
+    # called), counted directory enumerations, source stats and cursor rows in
+    # the in-memory work counters, and added the discovery sync adapter. That
+    # is file-system enumeration, a pure name and containment rule and
+    # in-process counting: no statement against the stats tables, and none of
+    # their keys, predicates, ordering, selected columns, parameters,
+    # execution conditions or write effects. `_cctally_journal` is unchanged,
+    # so this site's `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES` and its
+    # read-only effect are unchanged, and the contract and its MAINT inert
+    # rule stand. T2's own changes move no digest (the `now` digest is T1's).
+    # Reviewed re-pin (#789 / #863 Task B T3, base b62ebb9f4, delta run
+    # a36d337f2bf6f058, unchanged on rerun): the closure reaches the
+    # discovery adapter through `sync_cache` and `discovery_sync`. Added:
+    # `discovery_plan`, `discovery_complete`, `_discovery_sync_engaged`,
+    # `_discovery_engaged`, `_discovery_mechanism_available`,
+    # `_discovery_owner`, `_discovery_roots`, `_discovery_spellings`,
+    # `_discovery_certifiable`, `_publish_walk_report`,
+    # `collect_walk_report`, `_active_walk_report` with the
+    # `_WALK_REPORT_SINK` and `_DISCOVERY_OWNER_CLASS` bindings, and through
+    # `discovery_root_specs` the root resolvers it already used elsewhere
+    # (`_claude_projects_candidates`, `_codex_provider_roots`,
+    # `_codex_walk_role`, `CodexProviderRoot`, `_canonical_codex_path`,
+    # `_codex_locations`, `cctally._codex_home_roots`,
+    # `_cctally_core._resolve_claude_projects_dirs`,
+    # `_lib_codex_rollout_container` `CodexLocations` / `home_locations` /
+    # `release_walked_archives` and their directory-name bindings,
+    # `_lib_source_identity` `source_root_key` / `identity_path` /
+    # `_required_string` / `_IDENTITY_PATH_ALIAS`); and the D7 incarnation
+    # helpers `_claude_source_evidence`, `_claude_evidence_matches`,
+    # `_claude_prefix_hash`, `_claude_prefix_digest`,
+    # `_resolve_claude_incarnation`. Changed: `discovery_sync` (the one-shot
+    # and explicit roles), `DiscoverySyncResult`, `IngestStats` (two
+    # frozenset fields), `_scan_jsonl_tree` (its report sink), `sync_cache`
+    # (the evidence read, the resolver, the evidence columns in its cursor
+    # upsert, the outstanding set), `open_cache_db` (the column-add heal
+    # rotates the population token) and `_LAST_WARNED_ORPHAN_SET`. All of it
+    # writes `cache.db` cursors, `cache_meta` keys, the discovery registry
+    # files and in-process state; none of it issues a statement against the
+    # stats tables. `_cctally_journal` is unchanged, so this site's
+    # `SELECT COUNT(*) FROM {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`,
+    # its table selection, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#789/#863 T4, base 4044c66a4), for
+    # _rebuild_stats_index_locked #1. The closure reaches `discovery_plan`
+    # and `_discovery_sync_engaged` (`~ computed-by`) through the adapter
+    # T1-T3 already put in it. Added: `_discovery_pricing_plan` (one
+    # `cache_meta` pricing-fingerprint read that may re-plan a covered
+    # Claude transcript plan full), `_record_discovery_consumer` with the
+    # `_DISCOVERY_CONSUMERS` / `_DISCOVERY_CONSUMERS_LOCK` bindings (the
+    # diagnostics block's latest plan per store and provider, in process
+    # memory, reading the store's own discovery acknowledgement), and
+    # `_discovery_hook_active_target`, which qualifies a Codex hook's
+    # active transcript through the existing `_qualify_codex_targets` and
+    # so brings in its unchanged file-system resolvers
+    # (`CodexDiscoveredFile`, `_canonical_codex_container`,
+    # `_codex_archive_dir`, `_codex_container_is_contained`,
+    # `_codex_identity_path`, `_select_codex_container` and the
+    # `_lib_codex_rollout_container` container helpers and kind
+    # bindings). All of it is `cache.db` reads, file-system stats and
+    # in-process state; none of it issues a statement against the stats
+    # tables. `_cctally_journal` is unchanged, so this site's `SELECT
+    # COUNT(*) FROM {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`, its
+    # table selection, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#789/#863 fix round 2, CR11, base 5adbfd8a2), for
+    # _rebuild_stats_index_locked #1. Changed (`~ computed-by`): only
+    # `_cctally_cache._discovery_engaged`, which now answers whether the
+    # discovery mechanism is available instead of also reading the store's
+    # durable acknowledgement and the discovery file's coverage (a one-shot
+    # on an unseeded store now plans full once and seeds its baseline, spec
+    # D11/M28). It reads no store at all; none of it issues a statement
+    # against the stats tables. `_cctally_journal` is unchanged, so this
+    # site's `SELECT COUNT(*) FROM {tbl}` over the unchanged
+    # `_REBUILD_COUNT_TABLES`, its table selection, predicate, ordering,
+    # selected column, parameters, execution condition and read-only effect
+    # are unchanged, and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#789/#863 fix round 4, R-ALIAS, base ab1068078), for
+    # _rebuild_stats_index_locked #1. Added (`+ computed-by`):
+    # `_cctally_cache._walk_report_aliases` (a dict copy of a walk report's
+    # alias map) and `_lib_source_predicate.alias_target_stat` (one counted
+    # `os.stat` of a symlinked source's target). Changed (`~ computed-by`):
+    # `_lib_source_predicate.WalkReport` (a non-compared `aliases` map) and
+    # `iter_sources` (records each admitted alias's target stat instead of
+    # stat-ing its mode inline); `_cctally_cache.discovery_complete` and
+    # `_publish_walk_report` (a full walk's aliases become the ack's polled
+    # set, and only a set past the cap, `too_many_aliases`, lists the
+    # provider incomplete, instead of any alias); and
+    # `_record_discovery_consumer` (adds the polled count to its in-memory
+    # diagnostics entry). All of it is file-system stats, `cache.db` /
+    # `conversations.db` acknowledgement writes through the unchanged
+    # frontier writer, the discovery file and in-process state; none of it
+    # issues a statement against the stats tables. `_cctally_journal` is
+    # unchanged, so this site's `SELECT COUNT(*) FROM {tbl}` over the
+    # unchanged `_REBUILD_COUNT_TABLES`, its table selection, predicate,
+    # ordering, selected column, parameters, execution condition and
+    # read-only effect are unchanged, and the contract and its MAINT inert
+    # rule stand.
+    # Reviewed re-pin (#789/#863 fix round 8, R-BARRIER, base b77544765), for
+    # _rebuild_stats_index_locked #1. Added (`+ computed-by`):
+    # `_cctally_cache._discovery_residual` (a transcripts result's per-file
+    # residual paths, read from the stats object through
+    # `_lib_ingest_frontier.conversation_residual_paths`). Changed
+    # (`~ computed-by`): `_cctally_cache._discovery_certifiable` (a
+    # transcripts result is certified for its ack by
+    # `conversation_ack_certifiable`: a complete census with no pass-level
+    # deferral; accounting is unchanged) and `discovery_complete` (passes
+    # those residual paths to the unchanged frontier writer, which records
+    # them as outstanding). All of it is in-process stats reads and
+    # `conversations.db` acknowledgement writes; none of it issues a
+    # statement against the stats tables. `_cctally_journal` is unchanged,
+    # so this site's `SELECT COUNT(*) FROM {tbl}` over the unchanged
+    # `_REBUILD_COUNT_TABLES`, its table selection, predicate, ordering,
+    # selected column, parameters, execution condition and read-only effect
+    # are unchanged, and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#789/#863 fix round 9, R-BARRIER (k) and R-REPLACED,
+    # base c048c1199), for _rebuild_stats_index_locked #1. Added
+    # (`+ binding`): `_cctally_cache._DISCOVERY_REFUSALS` (a process-local
+    # dict of the closed reason of a refused transcripts pass, per store and
+    # provider, read only by the diagnostics); (`+ computed-by`):
+    # `_note_discovery_refusal` (sets or clears that dict entry under the
+    # consumers lock from the result's pass-level deferral, through
+    # `_lib_ingest_frontier.conversation_pass_refusal`). Changed
+    # (`~ computed-by`): `discovery_complete` (calls that helper, and passes
+    # the unchanged frontier writer `replaced` for a `source_replaced`
+    # deferral, which arms an in-process escalation). All of it is
+    # in-process state and `conversations.db` / `cache.db` acknowledgement
+    # writes; none of it issues a statement against the stats tables.
+    # `_cctally_journal` is unchanged, so this site's `SELECT COUNT(*) FROM
+    # {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`, its table
+    # selection, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect are unchanged, and the contract and its
+    # MAINT inert rule stand.
+    # Reviewed re-pin (#789/#863 fix round 12, Codex on the fallback
+    # planner, base bf43a2d4b; it replaces fix rounds 10 and 11, whose sweep
+    # machinery is removed), for _rebuild_stats_index_locked #1. Removed
+    # (`- computed-by` / `- binding`): `_cctally_cache.
+    # _discovery_hook_active_target` (the covered Codex hook leg) and the
+    # Codex container closure only it reached here (`_qualify_codex_targets`,
+    # `_select_codex_container`, `_canonical_codex_container`,
+    # `_codex_archive_dir`, `_codex_container_is_contained`,
+    # `_codex_identity_path`, `CodexDiscoveredFile` and the
+    # `_lib_codex_rollout_container` selection helpers and kind constants).
+    # Changed (`~ computed-by`): `_discovery_engaged` (False for Codex,
+    # `_lib_ingest_frontier.discovery_covers`), `_discovery_sync_engaged`
+    # (no longer adds a hook's active transcript to a covered plan) and
+    # `discovery_complete` (returns at once for Codex); and
+    # `_lib_source_predicate._walk` / `iter_sources` (fix round 11's kept
+    # change: a listing that fails with any `OSError`, at the start or
+    # partway, marks the walk unreadable, as `PermissionError` did). All of
+    # it is in-process routing, file-system listing and `cache.db` /
+    # `conversations.db` acknowledgement writes through the unchanged
+    # frontier writer; none of it issues a statement against the stats
+    # tables. `_cctally_journal` is unchanged, so this site's `SELECT
+    # COUNT(*) FROM {tbl}` over the unchanged `_REBUILD_COUNT_TABLES`, its
+    # table selection, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1152, base 3cb8bc34d; merged over main 025daacd0): the closure reaches the
+    # read-model owner's `prune_feed` through `sync_cache` and
+    # `_cctally_cache._prune_accounting_feed` (both unchanged), and #1152
+    # rewrote that prune as elapsed-bounded slices of guarded autocommit
+    # statements. Added: computed-by `PruneWrite`, `PruneResult`,
+    # `_CarriedCut`, `_PrunePlan`, `_PruneSlice`, `_prune`, `_prune_write`,
+    # `_prune_clock`, `_prune_params`, `_prune_cost`, `_set_busy_timeout`
+    # (the lock-wait cap, a `PRAGMA busy_timeout`), `_plan_read`,
+    # `_pending_cut`, `_count_cut`, `_age_cut`, `_store_identity` (the store
+    # key of the carried state) and `_is_lock_error`; the bindings
+    # `FEED_CUTOFF_RECHECK_SEQ`, `FEED_CUTOFF_RECHECK_SECONDS`, `PRUNE_SLICES`,
+    # `PRUNE_REPLANS`, `PRUNE_START_ROWS`, `PAGE_TARGET_FRACTION` (the width
+    # target), the SQL constants `_PRUNE_CAP`, `_PRUNE_LIMIT`, `_PRUNE_GUARD`,
+    # `_PRUNE_PLAN_SQL`, `_PRUNE_LEAKED_SQL`, `_PRUNE_DRAIN_SQL`,
+    # `_PRUNE_MARK_SQL`, `_PRUNE_CUT_RELEASE_SQL`, `_PRUNE_PACED_RELEASE_SQL`
+    # and `_PRUNE_TERMS`, and the process state `_PRUNE_WIDTH`, `_PRUNE_EST`,
+    # `_PRUNE_PLAN` and `_PRUNE_OWED`; and through `_prune_write`'s error
+    # path the diagnostic logger `_diagnostic` with `_DIAG_LAST` and
+    # `DIAGNOSTIC_INTERVAL_SECONDS`, which lazily imports `_cctally_record`'s
+    # `_hook_tick_log_line`, `_hook_tick_log_rotate_if_needed`,
+    # `_hook_log_safe_free_text`, `_hook_log_error_detail` and `_cctally`,
+    # with their bindings `_HOOK_LOG_FIELD_SEPARATOR_SUBSTITUTE`,
+    # `_HOOK_LOG_PATHISH`, `_HOOK_LOG_UUIDISH`, `cctally.
+    # HOOK_TICK_LOG_ROTATE_BYTES` and the assigned `_cctally_core.
+    # HOOK_TICK_LOG_PATH` / `HOOK_TICK_LOG_ROTATED_PATH` (it appends one
+    # rate-limited line to `hook-tick.log`). Removed: `_begin`, `_commit`,
+    # `_rollback` (no prune transaction remains), `_prune_bound` (unused),
+    # `_cutoff_seq` and `_prune_due` (no longer called by the prune; the
+    # first now composes `_count_cut` and `_age_cut`), `_feed_state`,
+    # `_leaked_writer_rows` and `_clear_leaked_writer_rows` (the plan read
+    # and the guarded `_PRUNE_LEAKED_SQL` replace them). Changed:
+    # `prune_feed` (the slice loop). Every statement reads or writes
+    # cache.db `cache_meta`, `schema_migrations`, `accounting_change_feed`,
+    # `accounting_feed_state` and `accounting_feed_consumers`, never stats.db,
+    # and the logger touches only a log file. `_cctally_journal` is unchanged,
+    # so this site's `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`, its table
+    # selection, keys, predicate, ordering, selected column, parameters,
+    # execution condition and read-only effect are unchanged, and the
+    # contract and its MAINT inert rule stand. #1152 fix round 1 changes only
+    # the body of computed-by `_PruneSlice.learn_delete` (a DELETE finished
+    # under the width target grows the learned width by at least one row);
+    # it adds, removes and changes no dependency or statement, so the
+    # contract and its MAINT inert rule stand. #1152 fix round 2 adds the
+    # binding `_PRUNE_MARKED` (process state: the plan identity and cut of a
+    # mark phase completed by an earlier slice) and changes the body of
+    # computed-by `_PruneSlice.run`, which reads it at entry and sets or
+    # drops it beside its existing `marked_cut` updates, so a slice that
+    # lacked the time for the cutoff release does not repeat the marks. No
+    # statement, parameter or table changes, and nothing touches stats.db,
+    # so the contract and its MAINT inert rule stand. #1152 fix round 3
+    # renames computed-by `PruneResult` to `PruneSliceResult` (the same
+    # three-field NamedTuple, so the cache module's own `PruneResult` is
+    # not shadowed), and changes the bodies of computed-by
+    # `_PruneSlice.refuse` (a refused unit's estimate terms are scaled so
+    # its one-row cost is at most half the post-plan allowance, instead of
+    # halved), `_prune` (a lock error before any work was found no longer
+    # owes the pair; a clock comment) and `prune_feed` (its docstring). It
+    # adds and removes no dependency and changes no statement, parameter or
+    # table, and nothing touches stats.db, so the contract and its MAINT
+    # inert rule stand. Merged over main 025daacd0, whose
+    # #789 / #863 re-pin precedes this note: the pin below is recomputed over
+    # the merged closure, which carries both changes, and neither side's
+    # statements, tables or effects change.
+    # Reviewed re-pin (#1157, base 2d062b4c8, the pre-implementation tree),
+    # for _rebuild_stats_index_locked #1. Nothing removed. Added: the
+    # streamed Claude fold (`_iter_claude_session_entries`,
+    # `_fold_entry_stream`, `_reduce_entry_list`, the `_consume_aware`
+    # marker), the bulk child's recovery refusal (`_cctally_core.
+    # RECOVERY_DISABLED`, `refuse_recovery`, `RecoveryPendingRefusal`) and the
+    # pacer's cancellation (`_lib_cpu_pacer._CANCEL_CHECK`, `PaceCancelled`).
+    # Changed: `get_claude_session_entries`, `_read_claude_session_entries`
+    # and `_facade_session_read` (the ``consume`` fold), `_cache_open_guarded`
+    # and `_recover_corrupt_cache` (refuse recovery inside the child),
+    # `IngestStats` (`rebuild_reason`), and `CpuPacer` / `_UnitRecord` /
+    # `pace` (external pause and cancellation). All of it is in-process
+    # folding, pacing and `cache.db` open policy; none of it issues a
+    # statement against the stats tables, and `_cctally_journal` is
+    # unchanged, so this site's SQL, predicate, ordering, parameters and
+    # read-only effect stand. (The marker is a decorator because the call
+    # graph reads a module-level `f.attr = ...` as a rebinding of `f`, which
+    # had cut 654 dependencies from this closure.)
+    # Merged over main 785af0e4a, whose #1152 re-pin precedes this note:
+    # the pin below is recomputed over the merged closure, which carries
+    # both changes, and neither side's statements, tables or effects
+    # change.
+    # Reviewed re-pin (#1157 fix round F2, base 9201690fc). Nothing removed.
+    # Added: computed-by `_lib_cpu_pacer._cancel_point` (raises
+    # `PaceCancelled` when a bulk child's cancel flag is set, outside a
+    # writer region) and `_lib_cpu_pacer._may_pause_here` (reads the pacer's
+    # thread-local unit / held / safe state and the safe predicate).
+    # Changed: computed-by `_lib_cpu_pacer.auto_pace` (calls both before its
+    # existing pacing) and the assigner of `_CANCEL_CHECK`
+    # (`set_cancel_check`, docstring only). All of it is in-process pacing
+    # and cancellation with no statement; `_cctally_journal` is unchanged,
+    # so this site's `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`, its
+    # table selection, keys, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule hold.
     AccessContract(
         function='_cctally_journal:_rebuild_stats_index_locked',
         sql_fingerprint='dynamic:_cctally_journal:_rebuild_stats_index_locked#1',
-        sql_shape='sha256:e12bd43113b57132',
+        sql_shape='sha256:a67da03782246465',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4197,10 +4749,16 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=CODEX,
     ),
+    # Reviewed re-pin (#862 I8t, base 6a7f852cb): `_CODEX_QUOTA_READ_OBJECTS`
+    # names one more object, cache migration 057's
+    # `idx_qws_codex_anchor_capture`. The probe is the same read-only
+    # `sqlite_master` lookup with one more bound name; it decides only which
+    # read path the Codex quota loader takes, so the contract and its inert
+    # rule stand.
     AccessContract(
         function='_cctally_quota:_codex_quota_read_objects',
         sql_fingerprint='dynamic:_cctally_quota:_codex_quota_read_objects#1',
-        sql_shape='sha256:6124cce1a9689748',
+        sql_shape='sha256:f51eb17b36950071',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4272,10 +4830,14 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('singleton',),
         inert_rule=CODEX,
     ),
+    # #862 Task B item 3: the bounded recent read's three ordered branches
+    # (active, closed in window, unreadable reset in window), each built by
+    # load_codex_quota_observations from the same filters over the same
+    # Codex rows and run here with what is left of max_rows. Read-only.
     AccessContract(
-        function='_cctally_quota:_iter_shard_rows',
-        sql_fingerprint='dynamic:_cctally_quota:_iter_shard_rows#1',
-        sql_shape='sha256:165fc1ccc9cadbab',
+        function='_cctally_quota:_iter_recent_branch_rows',
+        sql_fingerprint='dynamic:_cctally_quota:_iter_recent_branch_rows#1',
+        sql_shape='sha256:38ea9b6cb523821a',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4285,10 +4847,43 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=CODEX,
     ),
+    # Reviewed re-pin (#862 F2.4(b), d53569a9f; FIX5 item 7; base 92398e0dc,
+    # delta run 363382d2dcccb5d9): + binding `_CODEX_QUOTA_STREAM_PAGE_ROWS`,
+    # ~ producer. Inside an open read unit the same shard statement, with the
+    # same parameters, is now read through `StatementReader.stream` a page at
+    # a time from the unit's own snapshot instead of `execute`'s materialized
+    # result. The page size is a fetch size, not SQL: the shards' tables,
+    # keys, predicates, ordering, selected columns, execution conditions and
+    # read effect are unchanged, so the contract and CODEX stay valid.
+    AccessContract(
+        function='_cctally_quota:_iter_shard_rows',
+        sql_fingerprint='dynamic:_cctally_quota:_iter_shard_rows#1',
+        sql_shape='sha256:14b53883c05248a6',
+        table='dynamic',
+        keys=(),
+        predicate='dynamic SQL',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=CODEX,
+    ),
+    # Reviewed re-pin (#862 F2.4(a), d53569a9f; FIX5 item 7; base 92398e0dc,
+    # delta run 363382d2dcccb5d9): + binding `_CODEX_LEDGER_SCAN_PAGE_ROWS`,
+    # ~ producer, ~ sql. The producer became a generator streamed a page at
+    # a time (`StatementReader.stream`, or the raw cursor). The SQL TEXT is
+    # identical: `"op"` moved into the joined column names, which renders
+    # the same `SELECT op, old_..., new_... FROM quota_window_change_log
+    # WHERE seq > ? AND seq <= ?`, with the same two parameters. Rows become
+    # the same dicts through `zip(names, row)` instead of `sqlite3.Row`. Its
+    # one caller (`_ledger_units_within`) maps a read error to the empty
+    # unit set the old `[]` gave. Table, keys, predicate, ordering, selected
+    # columns, execution conditions and read effect are unchanged, so the
+    # contract and CODEX stay valid.
     AccessContract(
         function='_cctally_quota:_ledger_rows_after',
         sql_fingerprint='dynamic:_cctally_quota:_ledger_rows_after#1',
-        sql_shape='sha256:0bc7183f2e3057ba',
+        sql_shape='sha256:c838add037a3666b',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4468,10 +5063,18 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # no SQL and returns equal values in the same order; the SQL text, its
     # execution condition and its read-only effect are unchanged, so the
     # contract and its inert rule stand.
+    # Reviewed re-pin (#862 I8t, base 6a7f852cb): with `canonical_resets_between`,
+    # a root set and migration 057's index present, the producer bounds its
+    # load-order walk on `captured_at_utc` by two uncorrelated scalar
+    # subqueries over the same table with the same root and reset
+    # predicates (`_CODEX_QUOTA_ANCHOR_INDEX` names the index they seek).
+    # Every admitted row's capture lies in that span, so the rows, their
+    # order and the read-only effect are unchanged; the contract and its
+    # inert rule stand.
     AccessContract(
         function='_cctally_quota:load_codex_quota_observations',
         sql_fingerprint='dynamic:_cctally_quota:load_codex_quota_observations#1',
-        sql_shape='sha256:1f20459441a53e78',
+        sql_shape='sha256:6a38bf7643388181',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6182,6 +6785,31 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         effects='read',
         classes=('period-keyed',),
         inert_rule=BLOCKS,
+    ),
+    # #862: the read-model arming probe, reached from `sync_cache` through
+    # `_cctally_cache._prune_accounting_feed` and the owner's `prune_feed`.
+    # `SELECT {_RM_ARMED}` is the module constant `EXISTS (SELECT 1 FROM
+    # schema_migrations WHERE name = '054_accounting_read_models') AND EXISTS
+    # (SELECT 1 FROM cache_meta WHERE key = 'accounting_feed_armed')`, run on
+    # the cache.db connection the writer holds; it is dynamic only because
+    # the statement is built from that constant. It reads two singleton
+    # existence facts and never stats.db.
+    AccessContract(
+        function='_cctally_db:accounting_feed_armed',
+        sql_fingerprint='dynamic:_cctally_db:accounting_feed_armed#1',
+        sql_shape='sha256:ee1ea5f76476f3f0',
+        table='dynamic',
+        keys=(),
+        predicate=('dynamic SQL: `SELECT EXISTS (SELECT 1 FROM '
+                   "schema_migrations WHERE name = '054_accounting_read_models')"
+                   ' AND EXISTS (SELECT 1 FROM cache_meta WHERE key = '
+                   "'accounting_feed_armed')` on a cache.db connection; never "
+                   'stats.db'),
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=READ_MODEL_FEED,
     ),
 )
 

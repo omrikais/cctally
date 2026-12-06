@@ -13,9 +13,15 @@ that the scoped sweep still reaches every child class the whole-root sweep did.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import importlib
+import os
 import sqlite3
+import sys
+import threading
+import time
+import types
 
 import pytest
 
@@ -39,6 +45,7 @@ from helpers.quota_projection_dump import (
     store_as_of,
 )
 from conftest import as_process_owner  # noqa: E402
+from tests._support_http import PRESENCE_BACKSTOP_SECONDS  # noqa: E402
 
 
 CLOSED_WINDOWS = 12
@@ -519,6 +526,12 @@ def test_the_worker_runs_the_full_pass_and_stamps_the_deadline(primed):
     ns, quota, now = primed
     _overdue(ns, quota, now)
     stale = _ledger_state(ns)["last_full_pass_at"]
+    # #862 FIX14 (M-FULL6 finding B): a drain whose settlement handed its
+    # over-limit range to this verify left the settlement owed; the verify's
+    # success is what settles it, so it must clear the record.
+    import importlib
+    cache = importlib.import_module("_cctally_cache")
+    cache._write_codex_quota_settlement_owed("pending verify")
 
     with count_expanded_groups(quota) as counter:
         assert quota.cmd_codex_quota_verify_internal(None) == 0
@@ -528,6 +541,8 @@ def test_the_worker_runs_the_full_pass_and_stamps_the_deadline(primed):
         f"whole-history pass")
     stamped = _ledger_state(ns)["last_full_pass_at"]
     assert stamped and stamped != stale
+    assert not cache.codex_quota_settlement_owed(), (
+        "a successful verify left the drain's settlement owed")
 
 
 def test_a_failed_hand_off_is_logged_and_a_throttled_one_is_not(primed, monkeypatch):
@@ -615,6 +630,746 @@ def test_the_worker_line_is_defused_by_its_renderer_not_by_its_caller(primed):
         "raw free text impersonated a fixed field, which the last-wins `k=v` "
         "reader resolves in the FREE TEXT's favour")
     assert line.count("\n") == 0 and "dur_ms=9" in line
+
+
+# ── #862 §1 F2.4: the bounded maintenance children ─────────────────────────
+
+BURST_ROOT_KEY = "root-burst"
+LEDGER_SCAN_SQL = "WHERE seq > ? AND seq <= ?"
+HISTORY_SHARD_SQL = "ORDER BY source_root_key, captured_at_utc, resets_at_utc"
+
+
+class _RowsHeld:
+    def __init__(self) -> None:
+        self.max = 0
+        self.rows = 0
+        self.reads = 0
+
+    def note(self, count: int) -> None:
+        self.max = max(self.max, count)
+        self.rows += count
+        self.reads += 1
+
+
+@contextlib.contextmanager
+def _rows_held(monkeypatch, fragment: str):
+    """The most rows a cache reader held at once for a statement containing
+    ``fragment``: a materialized `execute` holds its whole result, a streamed
+    read (`StatementReader.stream`) one page at a time."""
+    import _cctally_store_access as store_access
+
+    held = _RowsHeld()
+    real_execute = store_access.StatementReader.execute
+
+    def execute(self, sql, parameters=()):
+        cursor = real_execute(self, sql, parameters)
+        if fragment in sql:
+            held.note(len(getattr(cursor, "_rows", ())))
+        return cursor
+
+    def observe(sql, count):
+        if fragment in sql:
+            held.note(count)
+
+    monkeypatch.setattr(store_access.StatementReader, "execute", execute)
+    monkeypatch.setattr(store_access, "_ROWS_HELD_OBSERVER", observe,
+                        raising=False)
+    yield held
+
+
+def _ledger_rows_after_watermark(ns) -> int:
+    watermark = _ledger_state(ns)["watermark_seq"]
+    conn = ns["open_cache_db"]()
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM quota_window_change_log WHERE seq > ?",
+            (watermark,)).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_an_over_limit_ledger_is_handed_off_without_materializing_it(
+        primed, spawns, monkeypatch):
+    """Detects the settlement's scope check holding the whole change ledger
+    (#862 §1 F2.4(a)): at full size the prune drain's settlement read about
+    1.13 million ledger rows as Rows and dict copies at once (822 MB) only to
+    find more than the 128-unit limit and hand the pass to the verify. The
+    hand-off has to be decided while holding at most one page of rows, and
+    stop reading once the limit is passed."""
+    ns, quota, now = primed
+    monkeypatch.setattr(quota, "_CODEX_LEDGER_SCAN_PAGE_ROWS", 16,
+                        raising=False)
+    build_codex_quota_store(
+        ns, closed_windows=quota._MAX_INCREMENTAL_UNITS + 40,
+        observations_per_window=6, root_key=BURST_ROOT_KEY)
+    total = _ledger_rows_after_watermark(ns)
+
+    with _rows_held(monkeypatch, LEDGER_SCAN_SQL) as held:
+        result = quota.reconcile_codex_quota_projection(
+            now=now, full_pass="defer")
+
+    assert result.status == quota.PROJECTION_DEFERRED_VERIFY, result
+    assert spawns == [quota.CODEX_QUOTA_VERIFY_COMMAND]
+    assert held.reads, "non-vacuity: the scope check read the ledger"
+    assert held.max <= 16, (
+        f"the scope check held {held.max} of {total} ledger rows at once")
+    assert held.rows < total, (
+        f"the scope check read all {total} ledger rows to decide a hand-off "
+        f"the limit had already decided")
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["at-limit", "over-limit"])
+def test_the_scope_decision_at_the_limit_is_unchanged(
+        primed, spawns, monkeypatch, extra):
+    """Preservation control (#862 §1 F2.4(a)): the bounded scope check takes
+    exactly the decision the whole-ledger one took — a scoped pass over every
+    dirty unit at the limit, the hand-off one unit past it — and the scoped
+    pass publishes what a whole-history pass publishes."""
+    ns, quota, now = primed
+    dirty = quota._MAX_INCREMENTAL_UNITS + extra
+    build_codex_quota_store(
+        ns, closed_windows=dirty - 1, observations_per_window=2,
+        root_key=BURST_ROOT_KEY)
+
+    with scope_recorder(quota) as calls:
+        result = quota.reconcile_codex_quota_projection(
+            now=now, full_pass="defer")
+
+    [(_kwargs, scope)] = calls
+    if extra:
+        assert scope is None
+        assert result.status == quota.PROJECTION_DEFERRED_VERIFY, result
+        return
+    assert scope is not None, "an at-limit burst lost its bounded pass"
+    assert scope["seed_unit_count"] == dirty
+    assert len(scope["units"]) == scope["final_unit_count"]
+    assert spawns == []
+    scoped = _dump(ns)
+    quota.reconcile_codex_quota_projection(now=now, force_full=True)
+    assert scoped == _dump(ns), (
+        "the at-limit scoped pass published a different projection")
+
+
+def _store_snapshot(ns, directory):
+    """Copy stats.db and cache.db aside (SQLite's online backup)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, opener in (("stats", ns["open_db"]),
+                         ("cache", ns["open_cache_db"])):
+        source = opener()
+        target = sqlite3.connect(directory / f"{name}.sqlite")
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+
+
+def _store_restore(ns, directory):
+    """Put both stores back exactly as `_store_snapshot` found them."""
+    for name, opener in (("stats", ns["open_db"]),
+                         ("cache", ns["open_cache_db"])):
+        source = sqlite3.connect(directory / f"{name}.sqlite")
+        target = opener()
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+
+
+def _reference_ledger_units_within(cache_conn, low, high, seeds, limit):
+    """TEST-ONLY REFERENCE of the scope check before #862 §1 F2.4(a): the
+    whole change-ledger range read at once, expanded at once, and only then
+    counted with the attribution seeds against the limit."""
+    import _lib_quota_ledger as ledger
+    if high <= low:
+        return set()
+    names = ("op", *(f"{side}{name}" for side in ("old_", "new_")
+                     for name in ledger.LEDGER_GROUP_SUFFIXES))
+    try:
+        rows = [dict(zip(names, row)) for row in cache_conn.execute(
+            f"SELECT {', '.join(names)} FROM quota_window_change_log "
+            " WHERE seq > ? AND seq <= ?", (int(low), int(high))).fetchall()]
+    except sqlite3.Error:
+        return set()
+    units = {ledger.loading_unit_from_raw(group)
+             for group in ledger.expand_dirty_groups(rows)}
+    keys = set(seeds) | {ledger.physical_group_key_text(unit)
+                         for unit in units}
+    return None if len(keys) > limit else units
+
+
+def _il_windows(ns, windows, *, nested):
+    """``windows`` interleave-identity windows, each over its own capture
+    span, plus one more that sits inside the last one's span (``nested``,
+    so only the interleave closure reaches it) or after it."""
+    import _fixture_builders
+    conn = ns["open_cache_db"]()
+    try:
+        seed_interleave_root(conn)
+        offset = 0
+        for window in range(windows):
+            for step, minute in enumerate((10 * window, 10 * window + 5)):
+                seed_interleave_row(conn, window=window, minute=minute,
+                                    percent=float(window % 40 + 1 + step),
+                                    offset=offset)
+                offset += 1
+        extra = 10 * (windows - 1) + 2 if nested else 10 * windows
+        seed_interleave_row(conn, window=windows, minute=extra, percent=1.0,
+                            offset=offset)
+        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return offset + 1
+
+
+def _il_dirty(ns, windows, offset, *, churn=0):
+    """One new observation in each of the first ``windows`` windows, and
+    ``churn`` insert/delete pairs on window 0 (duplicate ledger rows that
+    name one unit)."""
+    import _fixture_builders
+    conn = ns["open_cache_db"]()
+    try:
+        for window in range(windows):
+            seed_interleave_row(conn, window=window, minute=10 * window + 3,
+                                percent=float(window % 40 + 1) + 0.5,
+                                offset=offset)
+            offset += 1
+        for _ in range(churn):
+            seed_interleave_row(conn, window=0, minute=4, percent=1.7,
+                                offset=offset)
+            conn.execute(
+                "DELETE FROM quota_window_snapshots WHERE source_path=? "
+                "AND line_offset=?", (IL_PATH, offset))
+            offset += 1
+        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("shape", ["duplicates", "at-limit", "closure-129"])
+def test_the_bounded_scope_check_matches_the_whole_ledger_reference(
+        tmp_path, monkeypatch, shape):
+    """#862 §1 F2.4(a) oracle (FIX5 item 6). The 128-unit limit counts
+    canonical units after attribution and interleave expansion; the bounded
+    check must take the decision the whole-ledger reference took, on the
+    same snapshot: the same hand-off decision, scope and watermark, and the
+    same published rows. Shapes: many duplicate ledger rows naming one unit;
+    exactly 128 units; and 128 ledger units whose 129th is introduced only
+    by the interleave closure. Detects a bounded scan that miscounts
+    duplicates, stops one unit early or late, or decides before the closure
+    is counted (equality alone, without the reference, would pass with the
+    original allocation defect present)."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    monkeypatch.setattr(quota, "_CODEX_LEDGER_SCAN_PAGE_ROWS", 16,
+                        raising=False)
+    limit = quota._MAX_INCREMENTAL_UNITS
+    windows = {"duplicates": 4, "at-limit": limit,
+               "closure-129": limit}[shape]
+    offset = _il_windows(ns, windows, nested=shape == "closure-129")
+    quota.reconcile_codex_quota_projection(now=IL_NOW)  # prime
+    _il_dirty(ns, 1 if shape == "duplicates" else windows, offset,
+              churn=150 if shape == "duplicates" else 0)
+    if shape == "duplicates":
+        assert _ledger_rows_after_watermark(ns) > 300, (
+            "non-vacuity: many duplicate ledger rows")
+
+    decisions: list = []
+    real_resolve = quota._resolve_pass_scope
+
+    def both(*args, **kwargs):
+        with monkeypatch.context() as patcher:
+            patcher.setattr(quota, "_ledger_units_within",
+                            _reference_ledger_units_within)
+            reference = real_resolve(*args, **kwargs)
+        bounded = real_resolve(*args, **kwargs)
+        decisions.append((reference, bounded))
+        return bounded
+
+    def publish(resolver):
+        with monkeypatch.context() as patcher:
+            patcher.setattr(quota, "_resolve_pass_scope", resolver)
+            quota.reconcile_codex_quota_projection(now=IL_NOW)
+        return _dump(ns), _ledger_state(ns)["watermark_seq"]
+
+    def reference_only(*args, **kwargs):
+        with monkeypatch.context() as patcher:
+            patcher.setattr(quota, "_ledger_units_within",
+                            _reference_ledger_units_within)
+            return real_resolve(*args, **kwargs)
+
+    _store_snapshot(ns, tmp_path / "snapshot")
+    bounded_published = publish(both)
+    [(reference, bounded)] = decisions
+    assert bounded == reference, (
+        "the bounded scope check decided differently from the reference",
+        shape)
+    scope, _target = bounded
+    if shape == "closure-129":
+        assert scope is None, "a closure past the limit kept a bounded pass"
+    else:
+        assert scope is not None, "non-vacuity: the pass stayed bounded"
+        assert scope["final_unit_count"] == (1 if shape == "duplicates"
+                                             else limit), scope
+    _store_restore(ns, tmp_path / "snapshot")
+    assert publish(reference_only) == bounded_published, (
+        "the bounded path published other rows or another watermark")
+
+
+def test_a_verify_reads_its_pinned_snapshot_while_the_source_changes(
+        primed, tmp_path, monkeypatch):
+    """#862 §1 F2.4(b) oracle (FIX5 item 6). The whole-history pass may not
+    read its shard query with `fetchall` (a seam makes that raise), and a
+    source that changes between its batches must not reach the result: the
+    ordered projection equals the one over the original pinned snapshot.
+    Detects a whole-history read materialized again, and a paged read that
+    re-queries per page (and so sees the later commit) instead of reading
+    one snapshot."""
+    ns, quota, now = primed
+    import _cctally_store_access as store_access
+    monkeypatch.setattr(quota, "_CODEX_QUOTA_STREAM_PAGE_ROWS", 16,
+                        raising=False)
+    _store_snapshot(ns, tmp_path / "snapshot")
+    quota.reconcile_codex_quota_projection(now=now, force_full=True)
+    pinned = _dump(ns)
+    _store_restore(ns, tmp_path / "snapshot")
+
+    real_execute = store_access.StatementReader.execute
+
+    def no_fetchall(self, sql, parameters=()):
+        if HISTORY_SHARD_SQL in sql:
+            raise AssertionError("a whole-history read was materialized")
+        return real_execute(self, sql, parameters)
+
+    pages: list = []
+
+    def observe(sql, count):
+        if HISTORY_SHARD_SQL in sql:
+            pages.append(count)
+            if len(pages) == 1:
+                # Another writer commits between the first and second batch
+                # (its own thread: this one holds the pass's query session).
+                writer = threading.Thread(target=as_process_owner(
+                    lambda: appended.append(
+                        append_one_observation_to_live_window(ns))))
+                writer.start()
+                writer.join(PRESENCE_BACKSTOP_SECONDS)
+
+    appended: list = []
+
+    monkeypatch.setattr(store_access.StatementReader, "execute", no_fetchall)
+    monkeypatch.setattr(store_access, "_ROWS_HELD_OBSERVER", observe,
+                        raising=False)
+    quota.reconcile_codex_quota_projection(now=now, force_full=True)
+    assert len(pages) > 1, "non-vacuity: the history was read in batches"
+    assert appended, "non-vacuity: the source changed between batches"
+    assert _dump(ns) == pinned, (
+        "the pass saw a commit made between its batches")
+
+
+def test_the_verify_streams_its_history_read(primed, monkeypatch):
+    """Detects the verify's whole history held at once (#862 §1 F2.4(b)):
+    `_iter_shard_rows` is written as a stream, but the store-access session
+    materialized the shard query's every row (429 of 481 MB traced in a
+    full-size verify) before the loader read the first one."""
+    ns, quota, _now = primed
+    monkeypatch.setattr(quota, "_CODEX_QUOTA_STREAM_PAGE_ROWS", 16,
+                        raising=False)
+    total = (CLOSED_WINDOWS + 1) * PER_WINDOW
+
+    with _rows_held(monkeypatch, HISTORY_SHARD_SQL) as held:
+        assert quota.cmd_codex_quota_verify_internal(None) == 0
+
+    assert held.reads, "non-vacuity: the verify read the history"
+    assert held.max <= 16, (
+        f"the verify held {held.max} of {total} history rows at once")
+
+
+def test_a_streamed_history_read_publishes_the_same_projection(
+        primed, monkeypatch):
+    """Preservation control (#862 §1 F2.4(b)): the page size of the verify's
+    history read changes nothing it publishes, certificate included."""
+    ns, quota, now = primed
+
+    def verify(page_rows):
+        monkeypatch.setattr(quota, "_CODEX_QUOTA_STREAM_PAGE_ROWS", page_rows,
+                            raising=False)
+        quota.reconcile_codex_quota_projection(now=now, force_full=True)
+        cache = ns["open_cache_db"]()
+        try:
+            certificate = quota.load_codex_quota_projection_certificate(cache)
+        finally:
+            cache.close()
+        return _dump(ns), certificate
+
+    assert verify(1) == verify(10 ** 6)
+
+
+def _drain_attempt(ns):
+    """A started `_codex-prune-drain` attempt: its record and the lifetime
+    lock the worker holds until it exits."""
+    import _lib_codex_worker_lifecycle as lifecycle
+    import time as _time
+    app_dir = ns["APP_DIR"]
+    attempt = lifecycle.begin_attempt(app_dir, "_codex-prune-drain",
+                                      _time.time())
+    lock = lifecycle.mark_started(app_dir, "_codex-prune-drain", attempt,
+                                  pid=os.getpid(), now=_time.time())
+    return lambda: lifecycle.end_attempt(
+        app_dir, "_codex-prune-drain", attempt, lock)
+
+
+def _drain_worker_lock(ns):
+    cache = importlib.import_module("_cctally_cache")
+    fd = cache._worker_lock(cache.CODEX_PRUNE_DRAIN_LOCK_NAME)
+    assert fd is not None
+    return lambda: cache._release_worker_lock(fd)
+
+
+@pytest.mark.parametrize("drain", [_drain_worker_lock, _drain_attempt],
+                         ids=["worker-lock", "lifetime-attempt"])
+def test_a_verify_waits_for_a_live_prune_drain(primed, monkeypatch, drain):
+    """Detects the verify loading beside a live prune drain (#862 §1
+    F2.4(c)): the drain's settlement spawns the verify and then keeps about
+    400 MB until it exits, so at full size the two overlapped at 2.24 GB.
+    A spawned verify begins nothing until every drain has exited."""
+    ns, quota, _now = primed
+    monkeypatch.setattr(quota, "_CODEX_VERIFY_DRAIN_POLL_SECONDS", 0.01,
+                        raising=False)
+    began = threading.Event()
+    real = quota.reconcile_codex_quota_projection
+
+    def recording(**kwargs):
+        began.set()
+        return real(**kwargs)
+
+    monkeypatch.setattr(quota, "reconcile_codex_quota_projection", recording)
+    release = drain(ns)
+    exits: list = []
+    worker = threading.Thread(target=as_process_owner(
+        lambda: exits.append(quota.cmd_codex_quota_verify_internal(None))))
+    try:
+        worker.start()
+        assert not began.wait(0.5), (
+            "the verify began its pass while a prune drain was alive")
+    finally:
+        release()
+    worker.join(30)
+    assert began.is_set() and exits == [0], (
+        "the verify never ran once the drain had exited")
+
+
+class _Overlap:
+    """Who is inside its work right now, and whether the two ever met."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = {"verify": 0, "drain": 0}
+        self.met: list = []
+        self.entered = {"verify": threading.Event(),
+                        "drain": threading.Event()}
+
+    def wrap(self, side, real, *, hold=0.3):
+        other = "drain" if side == "verify" else "verify"
+
+        def inside(*args, **kwargs):
+            with self.lock:
+                if self.active[other]:
+                    self.met.append(side)
+                self.active[side] += 1
+            self.entered[side].set()
+            try:
+                time.sleep(hold)  # widen the window an overlap needs
+                return real(*args, **kwargs)
+            finally:
+                with self.lock:
+                    self.active[side] -= 1
+        return inside
+
+
+def test_a_prune_drain_waits_for_a_running_verify_pass(primed, monkeypatch):
+    """Detects a prune drain starting its work beside a running verify pass
+    (#862 FIX5 item 1, the verify-first arrival order): FIX4 made only the
+    verify wait, so a drain that arrived after the verify had checked ran
+    its prune beside the whole-history pass, which is the 2.24 GB overlap
+    F2.4(c) exists to prevent."""
+    ns, quota, _now = primed
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(quota, "_CODEX_VERIFY_DRAIN_POLL_SECONDS", 0.01,
+                        raising=False)
+    overlap = _Overlap()
+    in_pass, end_pass = threading.Event(), threading.Event()
+    real = quota.reconcile_codex_quota_projection
+
+    def holding(**kwargs):
+        in_pass.set()
+        assert end_pass.wait(PRESENCE_BACKSTOP_SECONDS)
+        return real(**kwargs)
+
+    monkeypatch.setattr(quota, "reconcile_codex_quota_projection",
+                        overlap.wrap("verify", holding, hold=0))
+    monkeypatch.setattr(cache, "_run_codex_prune_drain_phase", overlap.wrap(
+        "drain", cache._run_codex_prune_drain_phase, hold=0))
+    drained: list = []
+    verify = threading.Thread(target=as_process_owner(
+        lambda: quota.cmd_codex_quota_verify_internal(None)))
+    drain = threading.Thread(target=as_process_owner(
+        lambda: drained.append(cache.run_codex_prune_drain(
+            wait_for_requests=False))))
+    verify.start()
+    try:
+        assert in_pass.wait(PRESENCE_BACKSTOP_SECONDS)
+        drain.start()
+        assert not overlap.entered["drain"].wait(0.5), (
+            "the prune drain began its work while a verify pass was running")
+    finally:
+        end_pass.set()
+    verify.join(PRESENCE_BACKSTOP_SECONDS)
+    drain.join(PRESENCE_BACKSTOP_SECONDS)
+    assert overlap.entered["drain"].is_set() and drained and (
+        drained[0].outcome != "busy"), (
+        "the drain never ran once the verify pass had ended", drained)
+
+
+def test_a_drain_announced_after_the_verify_checked_never_overlaps_it(
+        primed, monkeypatch):
+    """Detects the two arrival orders racing (#862 FIX5 item 1): a seam
+    starts a drain right after the verify found none alive and lets it
+    reach its work before the verify goes on. Whichever side then arrives
+    second must wait, so the two never run together, and the one verify
+    invocation still completes its pass, exactly once, with no other
+    request."""
+    ns, quota, _now = primed
+    import _cctally_core
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(quota, "_CODEX_VERIFY_DRAIN_POLL_SECONDS", 0.01,
+                        raising=False)
+    overlap = _Overlap()
+    passes: list = []
+    real = quota.reconcile_codex_quota_projection
+
+    def counting(**kwargs):
+        passes.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(quota, "reconcile_codex_quota_projection",
+                        overlap.wrap("verify", counting))
+    monkeypatch.setattr(cache, "_run_codex_prune_drain_phase", overlap.wrap(
+        "drain", cache._run_codex_prune_drain_phase))
+    drain = threading.Thread(target=as_process_owner(
+        lambda: cache.run_codex_prune_drain(wait_for_requests=False)))
+    real_alive = quota._codex_prune_drain_alive
+    fired: list = []
+
+    def alive_then_a_drain():
+        answer = real_alive()
+        if not fired:
+            fired.append(answer)
+            drain.start()
+            assert overlap.entered["drain"].wait(PRESENCE_BACKSTOP_SECONDS)
+        return answer
+
+    monkeypatch.setattr(quota, "_codex_prune_drain_alive", alive_then_a_drain)
+    exits: list = []
+    verify = threading.Thread(target=as_process_owner(
+        lambda: exits.append(quota.cmd_codex_quota_verify_internal(None))))
+    verify.start()
+    verify.join(PRESENCE_BACKSTOP_SECONDS)
+    drain.join(PRESENCE_BACKSTOP_SECONDS)
+    assert fired == [False], "non-vacuity: the drain arrived after a check"
+    assert overlap.met == [], (
+        "the verify pass and the prune drain ran together", overlap.met)
+    assert exits == [0] and len(passes) == 1, (
+        "the verify did not complete exactly one pass", exits, len(passes))
+    assert ("op=quota-verify result=success" in
+            _cctally_core.HOOK_TICK_LOG_PATH.read_text())
+
+
+def test_a_verify_that_stops_waiting_leaves_its_request_owed(
+        primed, monkeypatch):
+    """Detects a lost verification (#862 §1 F2.4(c)): a verify whose wait
+    for a live drain ends runs nothing and stamps nothing, so the deadline
+    stays due and the next hook requests it again under the same throttle."""
+    ns, quota, now = primed
+    import _cctally_core
+    monkeypatch.setattr(quota, "_CODEX_VERIFY_DRAIN_POLL_SECONDS", 0.01,
+                        raising=False)
+    monkeypatch.setattr(quota, "CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS", 0.05,
+                        raising=False)
+    _overdue(ns, quota, now)
+    stale = _ledger_state(ns)["last_full_pass_at"]
+    release = _drain_worker_lock(ns)
+    try:
+        with count_expanded_groups(quota) as counter:
+            assert quota.cmd_codex_quota_verify_internal(None) == 0
+    finally:
+        release()
+
+    assert counter.calls == 0, "the verify ran its pass beside a live drain"
+    assert _ledger_state(ns)["last_full_pass_at"] == stale
+    assert ("op=quota-verify result=deferred" in
+            _cctally_core.HOOK_TICK_LOG_PATH.read_text())
+
+
+def test_a_drain_hands_the_verify_off_without_waiting(primed, spawns):
+    """No-deadlock control (#862 §1 F2.4(c)): the drain requests the verify
+    while it holds its own lock, so the request must return at once; only
+    the spawned verify waits, and it holds nothing while it does."""
+    ns, quota, _now = primed
+    import time as _time
+    release = _drain_worker_lock(ns)
+    try:
+        started = _time.monotonic()
+        assert quota._defer_codex_quota_verification() == "spawned"
+        assert _time.monotonic() - started < 5
+    finally:
+        release()
+    assert spawns == [quota.CODEX_QUOTA_VERIFY_COMMAND]
+
+
+# ── #862 §1 F2.4(d)-(e), revision 5: drop and re-derive; the exec hand-off ──
+
+def _over_limit_ledger(ns, quota):
+    """Ledger work past the incremental limit: the reconcile hands it to
+    the verify (its durable debt)."""
+    build_codex_quota_store(
+        ns, closed_windows=quota._MAX_INCREMENTAL_UNITS + 40,
+        observations_per_window=2, root_key=BURST_ROOT_KEY)
+
+
+def _verify_marker():
+    import _cctally_core
+    import _cctally_quota
+    return _cctally_core.APP_DIR / _cctally_quota.CODEX_QUOTA_VERIFY_MARKER_NAME
+
+
+def _age(path):
+    old = time.time() - 7200
+    os.utime(path, (old, old))
+
+
+# The verify's re-derivation after the startup deferral is proved through
+# real frontier-planned dashboard ticks in tests/test_codex_prune_drain.py
+# (`test_a_declined_settlement_is_rederived_by_real_dashboard_ticks`, FIX14
+# item 1): a dashboard tick's own reconcile runs inline and never hands work
+# to the verify, so a hook-free dashboard asks for it only through a drain's
+# settlement. The earlier proof here called a ``full_pass="defer"``
+# reconcile as "the tick", which no real tick does (complete-diff review
+# P2).
+
+
+def _drain_requesting_the_verify(monkeypatch, cache, quota, outcomes):
+    """The drain's settlement hands the ledger's work to the verify, inside
+    its worker lock, as `_settle_codex_quota_after_prune` does."""
+    real_phase = cache._run_codex_prune_drain_phase
+
+    def phase(*args, **kwargs):
+        outcomes.append(quota._defer_codex_quota_verification())
+        return real_phase(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "_run_codex_prune_drain_phase", phase)
+
+
+@pytest.mark.parametrize("verify_due", [True, False],
+                         ids=["due", "throttled"])
+def test_a_drain_that_hands_off_replaces_itself_with_the_verify(
+        primed, spawns, monkeypatch, verify_due):
+    """#862 §1 F2.4(e), revision 5. Failure it detects (``due``): a prune
+    drain whose settlement asks for the verify spawning a second process
+    instead of ending as the verify, or exec'ing while its attempt record
+    or its locks would still make its own verify wait for it as a live
+    drain. ``throttled``: a verify its throttle says is not due is not run;
+    the drain exits, the ledger's debt stays, and a later request makes
+    the verify."""
+    ns, quota, now = primed
+    import _lib_codex_worker_lifecycle as lifecycle
+    import _cctally_core
+    cache = importlib.import_module("_cctally_cache")
+    _over_limit_ledger(ns, quota)
+    debt = _ledger_rows_after_watermark(ns)
+    marker = _verify_marker()
+    if not verify_due:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    outcomes: list = []
+    _drain_requesting_the_verify(monkeypatch, cache, quota, outcomes)
+    execs: list = []
+
+    def fake_exec(path, argv):
+        execs.append((path, list(argv), quota._codex_prune_drain_alive()))
+
+    monkeypatch.setattr(quota, "_EXEC_VERIFY", fake_exec, raising=False)
+    attempt = lifecycle.begin_attempt(
+        _cctally_core.APP_DIR, cache.CODEX_PRUNE_DRAIN_COMMAND, time.time())
+    monkeypatch.setenv(lifecycle.ATTEMPT_ENV, attempt)
+    assert as_process_owner(
+        lambda: cache.cmd_codex_prune_drain_internal(None))() == 0
+    assert outcomes, "non-vacuity: the drain asked for the verify"
+    assert spawns == [], "the drain spawned a second process for its verify"
+    if verify_due:
+        assert execs == [(sys.executable, [
+            sys.executable, os.path.realpath(sys.argv[0]),
+            quota.CODEX_QUOTA_VERIFY_COMMAND], False)], (
+            "the drain did not end as its verify, once, after its record "
+            "and locks were released", execs)
+        return
+    assert execs == [], "the drain ran a verify its throttle had refused"
+    assert _ledger_rows_after_watermark(ns) == debt, (
+        "the throttled hand-off settled the ledger's debt")
+    _age(marker)
+    result = quota.reconcile_codex_quota_projection(now=now,
+                                                    full_pass="defer")
+    assert result.status == quota.PROJECTION_DEFERRED_VERIFY
+    assert spawns == [quota.CODEX_QUOTA_VERIFY_COMMAND], (
+        "the debt the throttled drain left was not re-requested", spawns)
+
+
+@pytest.mark.parametrize("failure", ["contended", "failed", "raised"])
+def test_a_verify_that_does_not_complete_leaves_its_debt(
+        primed, spawns, monkeypatch, failure):
+    """#862 §1 F2.4(e), revision 5 (recheck P1 on revision 4). Failure it
+    detects: a verify that is contended (a live drain outlasted its wait),
+    fails (an unavailable pass) or raises being taken as having covered
+    the work it was asked for, so the ledger's debt is acknowledged and
+    nothing asks for it again. The debt stays, the next request makes the
+    verify, and that verify completes it."""
+    ns, quota, now = primed
+    _over_limit_ledger(ns, quota)
+    debt = _ledger_rows_after_watermark(ns)
+    assert debt > quota._MAX_INCREMENTAL_UNITS, "non-vacuity"
+    real = quota.reconcile_codex_quota_projection
+    release = None
+    if failure == "contended":
+        monkeypatch.setattr(quota, "_CODEX_VERIFY_DRAIN_POLL_SECONDS", 0.01,
+                            raising=False)
+        monkeypatch.setattr(quota, "CODEX_QUOTA_VERIFY_DRAIN_WAIT_SECONDS",
+                            0.05, raising=False)
+        release = _drain_worker_lock(ns)
+    else:
+        def broken(**kwargs):
+            if failure == "raised":
+                raise RuntimeError("the pass failed")
+            return types.SimpleNamespace(status=quota.PROJECTION_UNAVAILABLE)
+
+        monkeypatch.setattr(quota, "reconcile_codex_quota_projection",
+                            broken)
+    try:
+        assert quota.cmd_codex_quota_verify_internal(None) == 0
+    finally:
+        if release is not None:
+            release()
+        monkeypatch.setattr(quota, "reconcile_codex_quota_projection", real)
+    assert _ledger_rows_after_watermark(ns) == debt, (
+        f"a {failure} verify settled the ledger's debt")
+    assert quota.reconcile_codex_quota_projection(
+        now=now, full_pass="defer").status == quota.PROJECTION_DEFERRED_VERIFY
+    assert spawns == [quota.CODEX_QUOTA_VERIFY_COMMAND], (
+        f"the debt a {failure} verify left was not requested again", spawns)
+    assert quota.cmd_codex_quota_verify_internal(None) == 0
+    assert _ledger_rows_after_watermark(ns) == 0, (
+        "the next verify did not complete the debt")
 
 
 def test_every_other_caller_still_verifies_inline(primed):

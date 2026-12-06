@@ -158,6 +158,222 @@ jobs:
           CCTALLY_TEST_EVIDENCE_ROOT: ${{ runner.temp }}/cctally-test-evidence
         run: bin/cctally-test-all
 
+      # #1121, NON-GATING and temporary. The first `v*` tag carrying the
+      # read-scope freshness fix must show its seven nodes ran among ordinary
+      # neighbours and passed on this leg, and a passing run publishes no
+      # per-node outcome. This prints a closed-vocabulary report of those nodes
+      # from the suite's own per-node durations artifact: fixed tokens only,
+      # never a path, node id, worker id, leg name or message from it.
+      # `continue-on-error` and the two-minute bound keep it from changing the
+      # job's conclusion, which is all promotion reads. Pinned by
+      # tests/test_private_ci_routing.py; the step and that test are removed
+      # in one commit once #1121 closes.
+      - name: Report the watched nodes
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          CCTALLY_WATCHED_ARTIFACT: ${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}/timings/pytest-tests.jsonl.gz
+        run: |
+          python3 - "$CCTALLY_WATCHED_ARTIFACT" <<'WATCHED_PY'
+          import gzip, json, re, sys
+
+          # The seven #1121 nodes, in the specification's order. Every printed
+          # name comes from this literal, never from the artifact.
+          WATCHED = (
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_retained_evidence_is_reused_at_the_bound",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_retained_evidence_expires_past_the_bound",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_root_changes_rediscover_at_once",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_sync_scope_is_used_at_the_bound",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_evidence_retained_from_a_sync_is_reused_at_the_bound",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_sync_scope_expires_past_the_bound",
+              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_targeted_sync_exposes_no_whole_walk_scope",
+          )
+          PHASES = ("setup", "call", "teardown")
+          OUTCOMES = ("passed", "failed", "skipped")
+          # The two legs' recorded names (bin/cctally-test-all).
+          LEGS = {"pytest": "bulk", "benchmark": "serial"}
+          WORKER = re.compile(r"gw[0-9]+")
+          ODD = object()
+
+
+          def _start(value):
+              """A finite number, or None. JSON also decodes NaN and Infinity,
+              for which `value - value` is not zero."""
+              if isinstance(value, bool) or not isinstance(value, (int, float)):
+                  return None
+              return value if value - value == 0 else None
+
+
+          def _leg(mine):
+              """`(token, recorded name)`; the name only for one string leg."""
+              legs = {r.get("leg") if isinstance(r.get("leg"), str) else ODD for r in mine}
+              if not legs:
+                  return "absent", None
+              if len(legs) > 1:
+                  return "other", None
+              (leg,) = legs
+              if leg is ODD:
+                  return "other", None
+              return LEGS.get(leg, "other"), leg
+
+
+          def _phase(mine, phase):
+              found = [r for r in mine if r.get("phase") == phase]
+              if not found:
+                  return "absent"
+              if len(found) > 1:
+                  return "repeated"
+              outcome = found[0].get("outcome")
+              return outcome if isinstance(outcome, str) and outcome in OUTCOMES else "other"
+
+
+          def _worker(mine):
+              """`(token, worker id)`; the id only when all three phases ran
+              on one valid worker."""
+              ids = set()
+              for phase in PHASES:
+                  found = [r for r in mine if r.get("phase") == phase]
+                  if not found:
+                      return "unknown", None
+                  for r in found:
+                      value = r.get("workerId")
+                      if not isinstance(value, str) or not WORKER.fullmatch(value):
+                          return "unknown", None
+                      ids.add(value)
+              if len(ids) == 1:
+                  return "single", ids.pop()
+              return "split", None
+
+
+          def _placements(rows, worker, leg):
+              """`{node: setup start}` for every execution of `worker` in
+              `leg`, or None when any of them cannot be placed. A record in
+              `leg` without a valid worker id could belong to any worker, so it
+              unplaces them all."""
+              runs = {}
+              for r in rows:
+                  if r.get("leg") != leg:
+                      continue
+                  owner = r.get("workerId")
+                  if not isinstance(owner, str) or not WORKER.fullmatch(owner):
+                      return None
+                  if owner != worker:
+                      continue
+                  node = r.get("nodeId")
+                  if not isinstance(node, str):
+                      return None
+                  runs.setdefault(node, []).append(r)
+              placed = {}
+              for node, mine in runs.items():
+                  setups = [r for r in mine if r.get("phase") == "setup"]
+                  start = _start(setups[0].get("startedAt")) if len(setups) == 1 else None
+                  if start is None:
+                      return None
+                  placed[node] = start
+              return placed
+
+
+          def _adjacent(placed, node, later):
+              """`(class, node)` of the execution adjacent to `node` on one
+              side. A start shared with `node` leaves its order unknown on both
+              sides; two executions in the adjacent slot leave that side
+              unknown."""
+              own = placed[node]
+              if any(start == own for other, start in placed.items() if other != node):
+                  return "unknown", None
+              near = [start for start in placed.values() if (start > own if later else start < own)]
+              if not near:
+                  return "none", None
+              edge = min(near) if later else max(near)
+              adjacent = [other for other, start in placed.items() if start == edge]
+              if len(adjacent) != 1:
+                  return "unknown", None
+              return ("watched" if adjacent[0] in WATCHED else "ordinary"), adjacent[0]
+
+
+          def _side(placed, node, later):
+              return _adjacent(placed, node, later)[0]
+
+
+          def _beyond_run(placed, node, later):
+              """The class of the first execution past the run of consecutive
+              watched executions that holds `node`, walking one way: `ordinary`,
+              `none` or `unknown`, never `watched`."""
+              for _ in WATCHED:
+                  side, other = _adjacent(placed, node, later)
+                  if side != "watched":
+                      return side
+                  node = other
+              return "unknown"
+
+
+          def report(records):
+              objects = [r for r in records if isinstance(r, dict)]
+              footers = [r for r in objects if r.get("footer") is True]
+              rows = [r for r in objects if r.get("footer") is not True]
+              # A record that is not an object, or anything but one footer,
+              # leaves the artifact's completeness unknown.
+              intact = len(objects) == len(records) and len(footers) == 1
+              complete = footers[0].get("complete") if intact else None
+              if complete is True:
+                  artifact = "complete"
+              elif complete is False:
+                  artifact = "incomplete"
+              else:
+                  artifact = "unknown"
+              shown = artifact == "complete"
+              lines = []
+              for node in WATCHED:
+                  mine = [r for r in rows if r.get("nodeId") == node]
+                  leg, leg_name = _leg(mine)
+                  worker, worker_id = _worker(mine)
+                  phases = [_phase(mine, phase) for phase in PHASES]
+                  before = after = "unknown"
+                  among = False
+                  if worker_id is not None and leg_name is not None:
+                      placed = _placements(rows, worker_id, leg_name)
+                      if placed is not None:
+                          before, after = _side(placed, node, False), _side(placed, node, True)
+                          # Watched nodes the scheduler ran back to back are judged
+                          # as one run, by what ran just outside it.
+                          among = "ordinary" in (_beyond_run(placed, node, False),
+                                                 _beyond_run(placed, node, True))
+                  shown = (shown and leg == "bulk" and worker == "single"
+                           and phases == ["passed"] * 3 and among)
+                  lines.append(
+                      "watched %s: leg=%s worker=%s setup=%s call=%s teardown=%s before=%s after=%s"
+                      % (node.split("::", 1)[1], leg, worker, phases[0], phases[1], phases[2],
+                         before, after))
+              lines.append("watched summary: artifact=%s shown=%s"
+                           % (artifact, "yes" if shown else "no"))
+              return lines
+
+
+          def main(path):
+              """Print the report and return 0 whatever happens: a missing,
+              truncated or undecodable artifact prints the unreadable summary."""
+              try:
+                  records = []
+                  with gzip.open(path, "rt", encoding="utf-8") as handle:
+                      for line in handle:
+                          if line.strip():
+                              records.append(json.loads(line))
+                  lines = report(records)
+              except Exception:
+                  lines = ["watched summary: artifact=unreadable shown=no"]
+              try:
+                  for line in lines:
+                      print(line)
+              except Exception:
+                  pass
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main(sys.argv[1] if len(sys.argv) > 1 else ""))
+          WATCHED_PY
+
       # Failure-only, and BOUNDED: only the two export files, never logs/.
       # `export/` is a sibling of `logs/` and never a parent, so this path
       # cannot capture a raw log even by accident. The independent validator
@@ -190,10 +406,11 @@ jobs:
                         % (violation["index"], violation["reason"]))
               # Refuse by REMOVING it: the upload step below is set to ignore a
               # missing file, so nothing unvalidated can reach an artifact. The
-              # complete unsanitized logs stay on the runner either way.
+              # raw logs are not uploaded either, and this GitHub-hosted job's
+              # machine and RUNNER_TEMP do not outlive the job (#1122, R6/R7).
               path.unlink()
               print("::error::refusing to upload the failure extract; "
-                    "the complete unsanitized logs stay on the runner")
+                    "this hosted job's raw logs are deleted when the job ends")
           VALIDATE_PY
 
       - name: Upload the sanitized failure extract

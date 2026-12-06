@@ -189,12 +189,12 @@
                 {
                     "details": {
                         "path": "$HOME/.local/share/cctally/cache.db",
-                        "registry_size": 53,
-                        "user_version": 53
+                        "registry_size": 58,
+                        "user_version": 58
                     },
                     "id": "db.cache.file",
                     "severity": "ok",
-                    "summary": "version 53 / 53 known",
+                    "summary": "version 58 / 58 known",
                     "title": "cache.db"
                 },
                 {
@@ -212,8 +212,8 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 53,
-                            "user_version": 53
+                            "registry_size": 58,
+                            "user_version": 58
                         },
                         "stats.db": {
                             "epoch": 1024,
@@ -330,7 +330,12 @@
                                     "050_preserve_claude_cost_attribution",
                                     "051_codex_retained_identities",
                                     "052_codex_delete_trigger_plans",
-                                    "053_codex_reset_anchor_evidence"
+                                    "053_codex_reset_anchor_evidence",
+                                    "054_accounting_read_models",
+                                    "055_claude_attribution_revisions",
+                                    "056_codex_quota_recent_read_indexes",
+                                    "057_codex_quota_anchor_capture_index",
+                                    "058_discovery_source_evidence"
                                 ],
                                 "failed": [],
                                 "pending": [],
@@ -360,7 +365,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "66/66 applied",
+                    "summary": "71/71 applied",
                     "title": "Migrations"
                 },
                 {
@@ -407,7 +412,7 @@
                     "details": {
                         "cache_db_free_ratio": 0.0,
                         "cache_db_freelist_count": 0,
-                        "cache_db_page_count": 155,
+                        "cache_db_page_count": 267,
                         "warn_ratio": 0.25
                     },
                     "id": "db.reclaimable",

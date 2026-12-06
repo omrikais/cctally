@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1017,6 +1018,55 @@ _BACKSTOP_CHILD_TEST = '''
 _BACKSTOP_WRITTEN_FILE = "a-write-the-detector-could-not-see.jsonl"
 
 
+#: The child's one-test progress record on stdout, e.g. ".E    [100%]",
+#: matched once terminal colour codes (PY_COLORS=1) are removed.
+_CHILD_PROGRESS_RECORD = re.compile(r"(?m)^([.sxXEF]+) *\[100%\][ \t]*$")
+_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _child_timeout_report(exc):
+    """What a timed-out backstop child had done, read from its own output (#958).
+
+    The failure #958 investigated said only that `subprocess.run` timed out;
+    the child's output went with it. This names the last milestone the output
+    shows, and stops there: the child's own hooks, not its output, locate its
+    session finish. pytest prints the child's one-test progress record on
+    stdout (".E" then "[100%]": a passing call, then the backstop's teardown
+    error) once that test's teardown has reported. That is the last milestone
+    #940's child printed before it failed to exit; there the child, without a
+    basetemp of its own, ran pytest's numbered-directory cleanup over older
+    siblings outside the retained range that held no live lock. Without the
+    record the child may still have been starting, building the tiny corpus,
+    or in its test or teardown, or its last output never reached the pipe. On
+    POSIX `subprocess.run` leaves the output read so far on the exception, as
+    bytes even under `text=True`, or None.
+    """
+    def _text(raw):
+        if raw is None:
+            return ""
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+
+    stdout, stderr = _text(exc.stdout), _text(exc.stderr)
+    record = _CHILD_PROGRESS_RECORD.search(_TERMINAL_ESCAPE.sub("", stdout))
+    if record and record.group(1) == ".E":
+        milestone = ("its stdout shows its test's progress record (.E [100%]): "
+                     "the child had finished its test and its teardown had "
+                     "reported, the last milestone #940's child printed before "
+                     "it failed to exit")
+    elif record:
+        milestone = ("its stdout shows the progress record %s [100%%], not the .E "
+                     "the backstop's child is built to produce: its test ran to "
+                     "the end, but not as designed" % record.group(1))
+    else:
+        milestone = ("no progress record was captured on stdout: it was still "
+                     "starting, building the tiny corpus, or in its test or "
+                     "teardown, or its last output never reached the pipe")
+    output = (stdout + stderr).strip()
+    return ("the backstop's child pytest did not exit within %g s; %s.\n"
+            "Its output before the kill:\n%s"
+            % (exc.timeout, milestone, output[-4000:] or "(none)"))
+
+
 def test_the_session_fingerprint_backstop_fails_a_run_it_should_fail(tmp_path):
     """The `pytest.fail` in `shared_corpus`'s finalizer must be able to fire.
 
@@ -1045,13 +1095,24 @@ def test_the_session_fingerprint_backstop_fails_a_run_it_should_fail(tmp_path):
     # every unlocked older one: in the benchmark leg that is the whole main
     # phase's basetemp, which on the runner's external drive took longer than
     # this timeout to remove (#940 fix round).
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest",
-         str(tmp_path / "test_backstop_child.py"),
-         "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
-         "--basetemp", str(tmp_path / "child-basetemp")],
-        cwd=str(tmp_path), capture_output=True, text=True, timeout=90,
-    )
+    #
+    # 90 s stays (#958): the child's observed maximum was 1.86 s over 2,094
+    # rounds beside a loaded full run on omri-162 (load1 up to 23 on 12
+    # cores; the record is docs/superpowers/specs/2026-11-20-958-bench-
+    # backstop-child-timeout-design.md). PYTHONUNBUFFERED keeps the child's
+    # writes out of its own buffers, so a timeout can report the last
+    # milestone that reached the pipe.
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest",
+             str(tmp_path / "test_backstop_child.py"),
+             "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+             "--basetemp", str(tmp_path / "child-basetemp")],
+            cwd=str(tmp_path), capture_output=True, text=True, timeout=90,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(_child_timeout_report(exc), pytrace=False)
     combined = result.stdout + result.stderr
     assert result.returncode != 0, (
         "the shared corpus was written to and the session still passed, so "

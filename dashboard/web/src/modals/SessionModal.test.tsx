@@ -163,3 +163,38 @@ describe('SessionModal gates refetch on the change signal (#300)', () => {
     await waitFor(() => expect(sessionCalls()).toBe(2));
   });
 });
+
+// #862 spec "Session detail after a deletion": refetches run only on a
+// data_version change (#300), so a revalidation that answers 404 is the new
+// data saying the session is gone (its last member was deleted). The modal
+// shows its existing not-found state at once instead of keeping the stale
+// detail until some later, unrelated data change. A later change whose refetch
+// answers 200 again (a rollover blip) brings the detail back.
+describe('SessionModal not-found after a revalidation 404 (#862)', () => {
+  const snap = (generated_at: string, data_version: string) =>
+    ({ generated_at, data_version } as unknown as Envelope);
+
+  it('evicts to the not-found state on the first revalidation 404 and recovers on a later 200', async () => {
+    let status = 200;
+    global.fetch = vi.fn(async (url: string) => {
+      const body = String(url).includes('/outline') ? OUTLINE : SESSION_DETAIL;
+      return { ok: status === 200, status, json: async () => body } as Response;
+    }) as never;
+    updateSnapshot(snap('t1', 'v1'));
+    render(<SessionModal />);
+    await waitFor(() => expect(document.getElementById('msess-content')).toBeTruthy());
+
+    status = 404;
+    await act(async () => { updateSnapshot(snap('t2', 'v2')); await Promise.resolve(); });
+    await waitFor(() =>
+      expect(document.getElementById('msess-error')?.textContent)
+        .toBe('Session not found (the cache may have rolled forward).'),
+    );
+    expect(document.getElementById('msess-content')).toBeNull();
+
+    status = 200;
+    await act(async () => { updateSnapshot(snap('t3', 'v3')); await Promise.resolve(); });
+    await waitFor(() => expect(document.getElementById('msess-content')).toBeTruthy());
+    expect(document.getElementById('msess-error')).toBeNull();
+  });
+});

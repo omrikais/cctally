@@ -34,6 +34,7 @@
       "tests/test_dashboard_codex_ingest_backlog_envelope.py",
       "tests/test_dashboard_debug_backend.py",
       "tests/test_dashboard_envelope_cache_report.py",
+      "tests/test_dashboard_json_wire.py",
       "tests/test_dashboard_source_kernel.py",
       "tests/test_dashboard_source_read_model.py",
       "tests/test_dashboard_source_routes.py",

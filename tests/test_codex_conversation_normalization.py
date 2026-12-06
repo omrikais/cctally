@@ -3998,6 +3998,335 @@ def test_browse_rollup_fast_path_is_constant_query_count(tmp_path, monkeypatch):
         conn.close()
 
 
+# ── #862 I8o: exact reuse of browse page costs ───────────────────────────────
+
+
+_PAGE_COST_MIX = [*_BROWSE_MIX, "session-a-turn-contract"]
+
+
+def _browse_bytes(env) -> str:
+    return json.dumps(env, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def _cold_browse(conn, **kwargs):
+    """The browse a process with no retained page costs answers."""
+    getattr(q, "_page_cost_reuse_clear", lambda: None)()
+    return q.list_codex_conversations(conn, **kwargs)
+
+
+def _conversation_of(conn, scenario: str) -> str:
+    return conn.execute(
+        "SELECT conversation_key FROM codex_conversation_threads "
+        "WHERE source_path LIKE ?", (f"%rollout-{scenario}.jsonl",),
+    ).fetchone()[0]
+
+
+def _row_costs(env) -> dict:
+    return {row["conversation_key"]: row["cost_usd"] for row in env["rows"]}
+
+
+def _append_token_count(rollout: pathlib.Path) -> None:
+    """One more priced turn: a rising cumulative total, as Codex writes it."""
+    with rollout.open("a") as handle:
+        handle.write(json.dumps({
+            "payload": {"info": {
+                "last_token_usage": {"cached_input_tokens": 120,
+                                     "input_tokens": 480, "output_tokens": 160,
+                                     "reasoning_output_tokens": 40,
+                                     "total_tokens": 640},
+                "model_context_window": 272000, "rate_limits": {},
+                "total_token_usage": {"total_tokens": 1120}},
+                "type": "token_count"},
+            "timestamp": "2026-07-21T10:00:45Z", "type": "event_msg"}) + "\n")
+
+
+def test_browse_page_costs_reuse_unchanged_conversations(tmp_path, monkeypatch):
+    """#862 I8o: a browse re-priced every accounting row on its page.
+
+    At full size one ``/api/conversations?source=codex`` request priced
+    17,444 rows (65% of its 58.9 ms of CPU), and the browser repeats it after
+    every change signal although a change touches one conversation. A request
+    must price only the conversations whose accounting rows changed since an
+    earlier request, and answer exactly what a process that retained nothing
+    answers (accuracy: a stale or wrong cost on the rail).
+    """
+    ns, _root, rollouts = _stage_codex_provider(
+        tmp_path, monkeypatch, _PAGE_COST_MIX)
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+        priced = []
+        real = q._calculate_codex_entry_cost
+        monkeypatch.setattr(
+            q, "_calculate_codex_entry_cost",
+            lambda *a, **k: priced.append(a[0]) or real(*a, **k))
+        first = _cold_browse(conn, effective_speed="standard")
+        all_rows = conn.execute(
+            "SELECT COUNT(*) FROM codex_session_entries").fetchone()[0]
+        assert len(priced) == all_rows > 0
+        priced.clear()
+        again = q.list_codex_conversations(conn, effective_speed="standard")
+        assert _browse_bytes(again) == _browse_bytes(first)
+        assert priced == [], "an unchanged conversation was priced again"
+
+        # #862 I8q: the cold-measurement and test reset drops retained page
+        # costs too; otherwise a "cold" measurement silently reused them.
+        q.reset_outline_derivation_cache()
+        assert dict(q.page_cost_cache_stats())["pageCostEntryCount"] == 0, (
+            "the cold reset left retained page costs behind")
+        cold = q.list_codex_conversations(conn, effective_speed="standard")
+        assert len(priced) == all_rows
+        assert _browse_bytes(cold) == _browse_bytes(first)
+
+        key = _conversation_of(conn, "session-a-turn-contract")
+        _append_token_count(rollouts["session-a-turn-contract"])
+        ns["sync_codex_cache"](conn)
+        changed_rows = conn.execute(
+            "SELECT COUNT(*) FROM codex_session_entries "
+            "WHERE conversation_key=?", (key,)).fetchone()[0]
+        priced.clear()
+        after = q.list_codex_conversations(conn, effective_speed="standard")
+        assert len(priced) == changed_rows
+        assert _row_costs(after)[key] != _row_costs(first)[key]
+        assert _browse_bytes(after) == _browse_bytes(
+            _cold_browse(conn, effective_speed="standard"))
+    finally:
+        conn.close()
+
+
+def _entry_ids(conn, key: str) -> list[int]:
+    return [row[0] for row in conn.execute(
+        "SELECT id FROM codex_session_entries WHERE conversation_key=? "
+        "ORDER BY id", (key,))]
+
+
+def _cache_path(conn) -> str:
+    schemas = {row[1]: row[2] for row in conn.execute("PRAGMA database_list")}
+    return schemas.get("cache_db") or schemas["main"]
+
+
+def _write_cache(conn, sql: str, params=()) -> None:
+    """Commit one accounting write the way a writer does: on its own cache.db
+    connection (the reader attaches cache.db read-only), triggers armed."""
+    writer = sqlite3.connect(_cache_path(conn))
+    try:
+        writer.execute(sql, params)
+        writer.commit()
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("mutation", [
+    "append", "delete", "update", "move", "title", "account_scope",
+    "store_replacement", "pricing", "speed", "second_process",
+])
+def test_browse_page_cost_reuse_equals_a_cold_read(
+        tmp_path, monkeypatch, mutation):
+    """#862 I8o: every input of a retained page cost forces a recompute.
+
+    For each key input of the reuse (an append, a deletion, an in-place
+    accounting revision, a row moved between conversations, a title change,
+    the account scope, a replaced store, the pricing tables, the speed
+    selector and a write committed by another process), a browse after the
+    change must be byte-identical to the browse of a process that retained
+    nothing, and the change must be visible (accuracy: a stale cost).
+    """
+    ns, _root, rollouts = _stage_codex_provider(
+        tmp_path, monkeypatch, _PAGE_COST_MIX)
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+        key = _conversation_of(conn, "session-a-turn-contract")
+        other = _conversation_of(conn, "modern-full")
+        warm = _cold_browse(conn, effective_speed="standard")
+        speed = "standard"
+        reader = conn
+        if mutation == "append":
+            _append_token_count(rollouts["session-a-turn-contract"])
+            ns["sync_codex_cache"](conn)
+        elif mutation == "delete":
+            _write_cache(conn, "DELETE FROM codex_session_entries WHERE id=?",
+                         (_entry_ids(conn, key)[-1],))
+        elif mutation == "update":
+            _write_cache(conn, "UPDATE codex_session_entries "
+                         "SET output_tokens=output_tokens+100000 WHERE id=?",
+                         (_entry_ids(conn, key)[0],))
+        elif mutation == "move":
+            _write_cache(conn, "UPDATE codex_session_entries "
+                         "SET conversation_key=? WHERE id=?",
+                         (other, _entry_ids(conn, key)[0]))
+        elif mutation == "title":
+            conn.execute("UPDATE codex_conversation_rollups SET title=? "
+                         "WHERE conversation_key=?", ("Renamed rail row", key))
+            conn.commit()
+        elif mutation == "account_scope":
+            conn.execute("UPDATE codex_conversation_messages "
+                         "SET account_key='acct-i8o' WHERE conversation_key=?",
+                         (key,))
+            conn.execute("UPDATE codex_conversation_events "
+                         "SET account_key='acct-i8o' WHERE conversation_key=?",
+                         (key,))
+            conn.commit()
+            _write_cache(conn, "UPDATE codex_session_entries "
+                         "SET account_key='acct-i8o' WHERE id=?",
+                         (_entry_ids(conn, key)[0],))
+            # The unscoped rail retains every cost at the new head first.
+            warm = q.list_codex_conversations(conn, effective_speed=speed)
+            import _cctally_cache as cache_mod
+            reader = ns["open_cache_db"]()
+            cache_mod.scope_conversations_db_to_account(reader, "acct-i8o")
+        elif mutation == "store_replacement":
+            # Same path, same schema cookie, same incarnation id and the same
+            # accounting sequence: only the file (its inode) is new.
+            path = _cache_path(conn)
+            conn.close()
+            side = path + ".i8o-replacement"
+            src = sqlite3.connect(path)
+            try:
+                src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst = sqlite3.connect(side)
+                src.backup(dst)
+            finally:
+                src.close()
+            try:
+                seq = dst.execute(
+                    "SELECT value FROM cache_meta "
+                    "WHERE key='codex_accounting_mutation_seq'").fetchone()[0]
+                dst.execute(
+                    "UPDATE codex_session_entries "
+                    "SET output_tokens=output_tokens+100000 WHERE id=("
+                    "SELECT MIN(id) FROM codex_session_entries "
+                    "WHERE conversation_key=?)", (key,))
+                dst.execute(
+                    "UPDATE cache_meta SET value=? "
+                    "WHERE key='codex_accounting_mutation_seq'", (seq,))
+                dst.commit()
+            finally:
+                dst.close()
+            os.replace(side, path)
+            conn = reader = ns["open_cache_db"]()
+        elif mutation == "pricing":
+            # Patch the snapshot the kernel itself reads: another test may
+            # have loaded a second copy of the pricing module.
+            kernel_globals = q._calculate_codex_entry_cost.__globals__
+            live = kernel_globals["current_pricing_snapshot"]()
+            doubled = {
+                model: {name: (value * 2 if isinstance(value, float) else value)
+                        for name, value in card.items()}
+                for model, card in live.codex_pricing.items()}
+            monkeypatch.setitem(kernel_globals, "_LIVE_PRICING_SNAPSHOT",
+                                type(live)(
+                                    snapshot_date=live.snapshot_date,
+                                    claude_pricing=live.claude_pricing,
+                                    codex_pricing=doubled,
+                                    aliases=live.aliases,
+                                    tier_thresholds=live.tier_thresholds,
+                                    fallback_model=live.fallback_model,
+                                    cache_write_1h_multiplier=(
+                                        live.cache_write_1h_multiplier),
+                                    fast_multipliers=live.fast_multipliers))
+        elif mutation == "speed":
+            speed = "fast"
+        elif mutation == "second_process":
+            import subprocess
+            subprocess.run(
+                [sys.executable, "-c",
+                 "import sqlite3, sys\n"
+                 "c = sqlite3.connect(sys.argv[1])\n"
+                 "c.execute('UPDATE codex_session_entries SET output_tokens="
+                 "output_tokens+100000 WHERE id=?', (int(sys.argv[2]),))\n"
+                 "c.commit()\n",
+                 _cache_path(conn), str(_entry_ids(conn, key)[0])],
+                check=True, timeout=60)
+        try:
+            reused = q.list_codex_conversations(reader, effective_speed=speed)
+            cold = _cold_browse(reader, effective_speed=speed)
+        finally:
+            if reader is not conn:
+                reader.close()
+        assert _browse_bytes(reused) == _browse_bytes(cold)
+        if mutation == "title":
+            assert ([r["title"] for r in reused["rows"]
+                     if r["conversation_key"] == key] == ["Renamed rail row"])
+        else:
+            assert _row_costs(reused).get(key) != _row_costs(warm)[key]
+        if mutation == "move":
+            assert _row_costs(reused)[other] != _row_costs(warm)[other]
+    finally:
+        conn.close()
+
+
+def test_browse_page_enrichment_does_not_grow_with_retained_history(
+        tmp_path, monkeypatch):
+    """#862 I8g: retained history must not multiply a browse request's work.
+
+    At full size (2,780 Codex conversations) one ``/api/conversations?
+    source=codex`` request cost 808 ms of CPU, 764 ms of it in the page
+    statement: its ORDER BY sat on the enriched statement, so the three
+    correlated probes of the compound thread views ran for EVERY retained
+    conversation before 51 rows were kept. The browser repeats the request on
+    every change signal, which made it the largest request-path CPU term of
+    the sustained regime. Statement count cannot see this (it was constant);
+    SQLite VM steps can. Unrelated older history may add the cost of a plain
+    scan of its rollup rows (the facets and the total read every row by
+    contract), measured here as a yardstick, not a multiple of it.
+    """
+    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+
+        def steps(fn):
+            count = [0]
+
+            def tick():
+                count[0] += 1
+                return 0
+            conn.set_progress_handler(tick, 1)
+            try:
+                result = fn()
+            finally:
+                conn.set_progress_handler(None, 0)
+            return count[0], result
+
+        def browse():
+            return q.list_codex_conversations(
+                conn, effective_speed="standard", limit=2)
+
+        def yardstick():
+            return conn.execute(
+                "SELECT conversation_key, project_key, project_label, "
+                "models_json FROM codex_conversation_rollups").fetchall()
+
+        base_steps, base = steps(browse)
+        base_yard, _ = steps(yardstick)
+        root_key, parent = conn.execute(
+            "SELECT source_root_key, parent_thread_id "
+            "FROM codex_conversation_rollups "
+            "WHERE parent_thread_id IS NOT NULL LIMIT 1").fetchone()
+        added = 200
+        conn.executemany(
+            "INSERT INTO codex_conversation_rollups (conversation_key, "
+            "source_root_key, parent_thread_id, item_count, started_utc, "
+            "last_activity_utc, project_key, project_label, models_json, title) "
+            "VALUES (?,?,?,1,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',"
+            "NULL,NULL,'[]',NULL)",
+            [(f"v1.retained-history-{i:04d}", root_key, parent)
+             for i in range(added)])
+        grown_steps, grown = steps(browse)
+        grown_yard, _ = steps(yardstick)
+
+        assert grown["rows"] == base["rows"]
+        assert grown["page"]["total"] == base["page"]["total"] + added
+        per_row = (grown_steps - base_steps) / added
+        yard_per_row = (grown_yard - base_yard) / added
+        assert per_row <= 4 * yard_per_row, (per_row, yard_per_row)
+    finally:
+        conn.set_progress_handler(None, 0)
+        conn.close()
+
+
 def test_codex_facets_do_not_build_or_price_a_browse_page(tmp_path, monkeypatch):
     """The facets endpoint owns facet aggregation, not a discarded browse page."""
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
@@ -9146,13 +9475,17 @@ def test_860_project_filtered_browse_bounds_binds_below_variable_limit(
     try:
         q.undecodable_codex_conversation_keys(counted)
         counted.executions.clear()
+        # #862 I8o: count the request that prices its page. A retained page
+        # cost (an unchanged ledger head) skips that read, and the three
+        # reads that certify the head are part of every browse.
+        q._page_cost_reuse_clear()
         result = q.list_codex_conversations(
             counted, effective_speed="standard", project_key=shared_key,
             model="gpt-5", limit=2, cursor="v850-b", selected="v850-b")
         assert result["rows"] == baseline["rows"]
         assert result["page"] == baseline["page"]
         assert result["selected"] == baseline["selected"]
-        assert len(counted.executions) == 14
+        assert len(counted.executions) == 17
         assert max(bound for _sql, bound in counted.executions) == 6
 
         unfiltered = q.list_codex_conversations(
@@ -9183,16 +9516,20 @@ def test_860_stored_browse_statement_count_is_key_population_constant(
     # that exact object, then count only the steady-state request.
     q.undecodable_codex_conversation_keys(one)
     one.executions.clear()
+    # #862 I8o: both requests price their page (no retained page cost), so the
+    # comparison is the population's alone.
+    q._page_cost_reuse_clear()
     q.list_codex_conversations(
         one, effective_speed="standard", project_key=shared_key, limit=2)
     _seed_many_undecodable_stored_rollups(cache, conversations, 16)
     many = _StatementCounter(conversations)
     q.undecodable_codex_conversation_keys(many)
     many.executions.clear()
+    q._page_cost_reuse_clear()
     q.list_codex_conversations(
         many, effective_speed="standard", project_key=shared_key, limit=2)
 
-    assert len(one.executions) == len(many.executions) == 9
+    assert len(one.executions) == len(many.executions) == 12
     assert max(bound for _sql, bound in many.executions) == 2
 
 
@@ -9553,6 +9890,55 @@ def test_850_undecodable_key_set_still_answers_empty_without_the_table(
     finally:
         bare.close()
 
+
+
+def test_undecodable_key_scan_decodes_only_rows_without_a_cwd(monkeypatch):
+    """#862 I8o: every Codex conversation request (browse, detail, outline)
+    scans the whole threads table for this set, and fully decoding each of the
+    2,791 rows was most of a Codex detail request's kernel at full size. A row
+    whose ``cwd`` reads as a non-empty string is never a member (the resolver
+    stops at a usable ``cwd``) and an unreadable ``cwd`` always is, so only a
+    row with an absent ``cwd`` needs the full decoder; the set must still equal
+    the reference predicate over every row (accuracy: a corrupted project
+    attribution served, or a healthy one withheld).
+    """
+    rows = [
+        ("readable-cwd", b"/p", None),
+        ("readable-cwd-bad-git", b"/p", b"\xff"),
+        ("utf8-cwd", "/pr\u00f6j".encode(), b"\xff"),
+        ("bad-cwd", b"\xff\xfe", None),
+        ("truncated-cwd", b"/ok\xc3", b"{}"),
+        ("empty-cwd-bad-git", b"", b"\xff"),
+        ("null-cwd-bad-git", None, b"\xff"),
+        ("null-both", None, None),
+        ("empty-cwd-good-git", b"", b'{"branch":"x"}'),
+        ("text-cwd", "/text", None),
+        (None, b"\xff", None),
+        ("", b"\xff", None),
+    ]
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE codex_conversation_threads "
+                     "(conversation_key TEXT, cwd, git_json)")
+        conn.executemany(
+            "INSERT INTO codex_conversation_threads VALUES (?,?,?)", rows)
+        reference = frozenset(
+            key for key, cwd, git_json in conn.execute(
+                "SELECT conversation_key, CAST(cwd AS BLOB), "
+                "CAST(git_json AS BLOB) FROM codex_conversation_threads")
+            if key and q.codex_metadata_is_malformed(
+                q.decode_codex_project_metadata(cwd, git_json), None))
+        assert reference == {"bad-cwd", "truncated-cwd", "empty-cwd-bad-git",
+                             "null-cwd-bad-git"}
+        decoded = []
+        real = q.decode_codex_project_metadata
+        monkeypatch.setattr(q, "decode_codex_project_metadata",
+                            lambda *a: decoded.append(a) or real(*a))
+        assert q.undecodable_codex_conversation_keys(conn) == reference
+        assert sorted((repr(cwd) for cwd, _git in decoded)) == [
+            "None", "None", "b''", "b''"]
+    finally:
+        conn.close()
 
 # --- #972 T2/T4: rollups converge to the current thread metadata and filesystem
 

@@ -4905,6 +4905,78 @@ def test_mid_sync_index_loss_defers_and_keeps_committed_predecessors(
     assert ("_quota-index-rebuild", True) in spawned
 
 
+def test_a_mid_walk_index_loss_during_the_first_build_spawns_nothing(
+    tmp_path, monkeypatch,
+):
+    """#862 §1 F2.4(d), final recheck P2. Failure it detects: the quota
+    index becoming invalid between the pre-lock check and a quota append
+    during a dashboard's first full build, whose post-lock path then stamps
+    the rebuild marker and spawns `_quota-index-rebuild` beside the first
+    build's 1.25-1.32 GB peak, bypassing the startup deferral every other
+    Codex maintenance requester honours. Nothing is stamped or spawned
+    during the first build, and the request is re-derived from the index's
+    own state after the release: exactly one rebuild runs."""
+    ns, _quota, jr, _jl = _load(tmp_path, monkeypatch)
+    update = importlib.import_module("_cctally_update")
+    dash = ns["_load_sibling"]("_cctally_dashboard")
+    _codex_home_with_rollouts(
+        tmp_path, monkeypatch, "rollout-a.jsonl", "rollout-b.jsonl")
+    ns["open_db"]().close()
+    assert jr.rebuild_quota_index() == "published"
+    spawned: list[str] = []
+    monkeypatch.setattr(update, "_spawn_detached",
+                        lambda command: spawned.append(command) or True)
+    rebuilds: list[int] = []
+    real_rebuild = jr.rebuild_quota_index
+
+    def counting_rebuild(*args, **kwargs):
+        rebuilds.append(1)
+        return real_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(jr, "rebuild_quota_index", counting_rebuild)
+    keys_path, _meta_path = _quota_index_paths()
+    lost: list[str] = []
+
+    def lose_index(path_str):
+        if not lost:
+            lost.append(path_str)
+            copy = keys_path.with_name("replacement")
+            shutil.copyfile(keys_path, copy)
+            os.replace(copy, keys_path)
+
+    results: list = []
+
+    def tick(**_kwargs):
+        cache = ns["open_cache_db"]()
+        try:
+            results.append(ns["sync_codex_cache"](
+                cache, quota_reconcile="defer",
+                **({} if lost else {"_on_file_prepared": lose_index})))
+        finally:
+            cache.close()
+        return {"warnings": []}
+
+    release = dash._StartupMaintenanceRelease()
+    run = dash._startup_maintenance_iteration(tick, release)
+    try:
+        run()
+        assert lost and results[0].deferred_reason == "quota_index_pending", (
+            "non-vacuity: the first build lost the index mid-walk")
+        assert spawned == [], (
+            "the first build spawned a quota-index rebuild", spawned)
+        assert not jr._quota_index_rebuild_marker_path().exists(), (
+            "the first build stamped the rebuild marker")
+        rebuilds.clear()
+        run()
+        run()
+    finally:
+        release.close()
+    assert len(rebuilds) + spawned.count("_quota-index-rebuild") == 1, (
+        "the dropped rebuild request was not re-derived exactly once from "
+        "the index's state after the release", rebuilds, spawned)
+    assert jr.quota_index_valid()
+
+
 @pytest.mark.parametrize("hazard", ["history_sized", "rebuild_in_progress"])
 def test_a_segment_appearing_after_the_pre_lock_check_never_rebuilds_under_flocks(
     tmp_path, monkeypatch, hazard,

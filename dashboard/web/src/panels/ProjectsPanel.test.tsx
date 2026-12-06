@@ -418,6 +418,113 @@ describe('<ProjectsPanel /> during a cache repair', () => {
   });
 });
 
+// #1156 §5.7 — a failed Projects read on a dashboard with a periodic publisher
+// is retried automatically, and the server says so with
+// `projects_retry_pending`. Telling the user to restart (or that the server is
+// the wrong version) would prescribe an action for a panel that fills in by
+// itself, so the panel waits on the loading state instead. The flag only
+// covers what a Claude read withholds: the Codex tab, and an All ranking
+// withheld for a Codex cause, keep their own copy.
+describe('<ProjectsPanel /> while a Projects retry is scheduled (#1156)', () => {
+  function expectLoading(container: HTMLElement) {
+    expect(container.querySelector('.panel-skeleton')).not.toBeNull();
+    expect(container.querySelector('.panel-withheld')).toBeNull();
+    expect(container.textContent).not.toContain('restart the dashboard');
+    expect(container.querySelector('.panel-header h2 .sub')?.textContent).toBe('(loading)');
+  }
+
+  function allEnvelope(mutate: (env: Envelope) => void): Envelope {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    mutate(env);
+    return env;
+  }
+
+  it('shows the loading skeleton for a missing Claude envelope', () => {
+    updateSnapshot({ ...baseEnvelope(), projects_retry_pending: true });
+    const { container } = render(<ProjectsPanel />);
+    expectLoading(container);
+  });
+
+  it('shows the loading skeleton for an All ranking the Claude read withheld', () => {
+    for (const mutate of [
+      (env: Envelope) => {
+        env.sources!.all.data!.aggregates!.projects =
+          { state: 'withheld', code: 'claude_fold_failed', provider: 'claude' } as never;
+      },
+      (env: Envelope) => {
+        (env.sources!.claude!.data!.projects as unknown as { aggregate: unknown }).aggregate = null;
+      },
+    ]) {
+      updateSnapshot({ ...allEnvelope(mutate), projects_retry_pending: true });
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+      const { container, unmount } = render(<ProjectsPanel />);
+      expectLoading(container);
+      unmount();
+    }
+  });
+
+  it('keeps the existing copy without the flag', () => {
+    updateSnapshot(baseEnvelope());
+    const claude = render(<ProjectsPanel />);
+    expect(claude.container.textContent).toContain('Projects data unavailable — restart the dashboard.');
+    expect(claude.container.querySelector('.panel-skeleton')).toBeNull();
+    claude.unmount();
+
+    // The fixture's frame is older than `baseEnvelope()`'s, and the store
+    // drops an older frame.
+    _resetForTests();
+    updateSnapshot(allEnvelope((env) => {
+      env.sources!.all.data!.aggregates!.projects =
+        { state: 'withheld', code: 'claude_fold_failed', provider: 'claude' } as never;
+    }));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    const all = render(<ProjectsPanel />);
+    expect(all.container.querySelector('.panel-withheld')).not.toBeNull();
+    expect(all.container.querySelector('.panel-header h2 .sub')?.textContent).toBe('(withheld)');
+    expect(all.container.querySelector('.panel-skeleton')).toBeNull();
+  });
+
+  it('keeps the existing copy where the retry does not cover the view', () => {
+    // The Codex tab reads no Claude input.
+    updateSnapshot({
+      ...allEnvelope((env) => { env.sources!.codex!.data!.projects = null as never; }),
+      projects_retry_pending: true,
+    });
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    const codex = render(<ProjectsPanel />);
+    expect(codex.container.textContent).toContain('Projects data unavailable — restart the dashboard.');
+    expect(codex.container.querySelector('.panel-skeleton')).toBeNull();
+    codex.unmount();
+
+    // An All ranking withheld for a Codex cause is not what the retry repairs.
+    updateSnapshot({
+      ...allEnvelope((env) => {
+        env.sources!.all.data!.aggregates!.projects =
+          { state: 'withheld', code: 'provider_incoherent', provider: 'codex' } as never;
+      }),
+      projects_retry_pending: true,
+    });
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    const all = render(<ProjectsPanel />);
+    expect(all.container.querySelector('.panel-withheld')!.textContent).toContain('Codex data is out of date');
+    expect(all.container.querySelector('.panel-skeleton')).toBeNull();
+  });
+
+  it('still waits on a cache repair with the flag absent', () => {
+    updateSnapshot({
+      ...baseEnvelope(),
+      sync_failure: {
+        kind: 'maintenance_active',
+        label: 'cache repair in progress',
+        detail: 'Another cctally process is repairing the server cache.',
+        action: null,
+      },
+    });
+    const { container } = render(<ProjectsPanel />);
+    expectLoading(container);
+  });
+});
+
 // #556 S2 QA P1-1 — a COLD load of the All tab must not accuse the server.
 //
 // The store's initial snapshot is `null` and `activeSource` is persisted, so a

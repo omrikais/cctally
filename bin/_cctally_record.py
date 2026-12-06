@@ -7607,8 +7607,12 @@ def _run_codex_lifecycle_core(
                         c.load_config())
                     stats, cache = cache_mod._run_cache_operation_with_recovery(
                         cache,
-                        lambda active_conn: c.sync_codex_cache(
-                            active_conn, lock_timeout=0,
+                        lambda active_conn: cache_mod.discovery_sync(
+                            active_conn, "codex", "accounting",
+                            role="one_shot",
+                            sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                                conn, **kw),
+                            lock_timeout=0,
                             budget_seconds=budget_seconds,
                             active_transcript_path=transcript_path or None,
                             # public #5 spec §4: ONE reconcile per tick. The
@@ -7617,7 +7621,7 @@ def _run_codex_lifecycle_core(
                             # by `not alert_eligible_roots`), so the
                             # sync-internal one was pure duplicated cost.
                             quota_reconcile="defer",
-                        ),
+                        ).stats,
                         origin="hook.codex_quota.sync",
                     )
                 finally:
@@ -8134,13 +8138,25 @@ def cmd_hook_tick(args: argparse.Namespace) -> int:
 
                 def _claude_sync(active_conn):
                     claude_sync_calls["n"] += 1
+                    # #789/#863 D12: through the one sync adapter.
                     if claude_sync_calls["n"] > 1:
-                        return sync_cache(active_conn)
+                        return cache_mod.discovery_sync(
+                            active_conn, "claude", "accounting",
+                            role="one_shot",
+                            sync_fn=lambda conn, **kw: sync_cache(conn, **kw),
+                            carry_outstanding=True,
+                        ).stats
                     import _lib_codex_drain_admission as _drain_adm
-                    return sync_cache(
-                        active_conn,
+                    # #789 spec 5.8 (D11): the hook child is not a report;
+                    # like the Codex hook it carries a path its covered
+                    # targeted read left outstanding to the next plan.
+                    return cache_mod.discovery_sync(
+                        active_conn, "claude", "accounting",
+                        role="one_shot",
+                        sync_fn=lambda conn, **kw: sync_cache(conn, **kw),
+                        carry_outstanding=True,
                         drain_wait_seconds=(
-                            _drain_adm.CLAUDE_HOOK_DRAIN_WAIT_SECONDS))
+                            _drain_adm.CLAUDE_HOOK_DRAIN_WAIT_SECONDS)).stats
 
                 stats, cache_conn = (
                     cache_mod._run_cache_operation_with_recovery(

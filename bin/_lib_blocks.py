@@ -212,6 +212,71 @@ def partition_entries_by_owner(entries, windows):
     return owned, leftovers
 
 
+def recorded_interval(
+    R: dt.datetime,
+    block_start_overrides: "dict | None" = None,
+    canonical_intervals: "dict | None" = None,
+) -> tuple[dt.datetime, dt.datetime]:
+    """The exact ``(bs, rs)`` interval of the accepted anchor ``R``: its
+    canonical interval when known, else ``(override or R - 5h, R)`` (see
+    ``_group_entries_into_blocks``)."""
+    if canonical_intervals and R in canonical_intervals:
+        return canonical_intervals[R]
+    bs = (block_start_overrides or {}).get(R, R - BLOCK_DURATION)
+    return (bs, R)
+
+
+def recorded_owned_windows(
+    recorded_windows,
+    block_start_overrides: "dict | None" = None,
+    canonical_intervals: "dict | None" = None,
+) -> "list[OwnedWindow]":
+    """The ownership candidates ``_group_entries_into_blocks`` partitions
+    entries across, one per accepted anchor (#862 T9: shared with the
+    dashboard's read-model block path so both apply one rule)."""
+    return [
+        OwnedWindow(key=R, start=bs, reset=rs)
+        for R, (bs, rs) in (
+            (R, recorded_interval(R, block_start_overrides,
+                                  canonical_intervals))
+            for R in sorted(recorded_windows or []))
+    ]
+
+
+def block_burn_and_projection(
+    total_tokens: int,
+    total_cost: float,
+    start_time: dt.datetime,
+    end_time: dt.datetime,
+    now: dt.datetime,
+) -> "tuple[dict | None, dict | None]":
+    """An active block's burn rate and end-of-block projection (both None
+    for an inactive block or one with no elapsed time)."""
+    burn_rate = None
+    projection = None
+    if now < end_time:
+        elapsed = (now - start_time).total_seconds()
+        elapsed_minutes = elapsed / 60.0
+        remaining_seconds = (end_time - now).total_seconds()
+        remaining_minutes = max(remaining_seconds / 60.0, 0)
+        if elapsed_minutes > 0:
+            tokens_per_minute = total_tokens / elapsed_minutes
+            cost_per_hour = (total_cost / elapsed_minutes) * 60
+            burn_rate = {
+                "tokensPerMinute": tokens_per_minute,
+                "costPerHour": cost_per_hour,
+            }
+            total_block_minutes = BLOCK_DURATION.total_seconds() / 60.0
+            projected_tokens = tokens_per_minute * total_block_minutes
+            projected_cost = (cost_per_hour / 60.0) * total_block_minutes
+            projection = {
+                "totalTokens": int(projected_tokens),
+                "totalCost": round(projected_cost, 2),
+                "remainingMinutes": int(remaining_minutes),
+            }
+    return burn_rate, projection
+
+
 def _group_entries_into_blocks(
     entries: list[UsageEntry],
     mode: str = "auto",
@@ -282,10 +347,7 @@ def _group_entries_into_blocks(
     # block whenever R was off the 10-min boundary; routing both
     # surfaces through this helper keeps them consistent.
     def _exact_interval(R: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
-        if R in canonical_intervals:
-            return canonical_intervals[R]
-        bs = block_start_overrides.get(R, R - BLOCK_DURATION)
-        return (bs, R)
+        return recorded_interval(R, block_start_overrides, canonical_intervals)
 
     # ── Partition entries by recorded windows ──────────────────────────
     # For each R in recorded_windows, entries whose timestamp falls in
@@ -463,7 +525,10 @@ def _aggregate_block(
     total_output = 0
     total_cc = 0
     total_cr = 0
-    total_cost = 0.0
+    # #862 spec §5.3a: a block's cost is an exact sum rounded once inside a
+    # dashboard/TUI build, the left fold everywhere else.
+    import _lib_exact_sum
+    total_cost = _lib_exact_sum.money_zero()
     model_set: set[str] = set()
     for entry in entries:
         usage = entry.usage
@@ -471,35 +536,15 @@ def _aggregate_block(
         total_output += usage.get("output_tokens", 0)
         total_cc += usage.get("cache_creation_input_tokens", 0)
         total_cr += usage.get("cache_read_input_tokens", 0)
-        total_cost += _calculate_entry_cost(
+        total_cost = _lib_exact_sum.money_add(total_cost, _calculate_entry_cost(
             entry.model, usage, mode=mode, cost_usd=entry.cost_usd,
-        )
+        ))
         model_set.add(entry.model)
+    total_cost = _lib_exact_sum.money_value(total_cost)
     total_tokens = total_input + total_output + total_cc + total_cr
 
-    burn_rate = None
-    projection = None
-    is_active = now < end_time
-    if is_active:
-        elapsed = (now - start_time).total_seconds()
-        elapsed_minutes = elapsed / 60.0
-        remaining_seconds = (end_time - now).total_seconds()
-        remaining_minutes = max(remaining_seconds / 60.0, 0)
-        if elapsed_minutes > 0:
-            tokens_per_minute = total_tokens / elapsed_minutes
-            cost_per_hour = (total_cost / elapsed_minutes) * 60
-            burn_rate = {
-                "tokensPerMinute": tokens_per_minute,
-                "costPerHour": cost_per_hour,
-            }
-            total_block_minutes = BLOCK_DURATION.total_seconds() / 60.0
-            projected_tokens = tokens_per_minute * total_block_minutes
-            projected_cost = (cost_per_hour / 60.0) * total_block_minutes
-            projection = {
-                "totalTokens": int(projected_tokens),
-                "totalCost": round(projected_cost, 2),
-                "remainingMinutes": int(remaining_minutes),
-            }
+    burn_rate, projection = block_burn_and_projection(
+        total_tokens, total_cost, start_time, end_time, now)
 
     return {
         "input_tokens": total_input,

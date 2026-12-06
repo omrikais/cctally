@@ -640,3 +640,76 @@ def test_core_refresh_survives_locked_then_missing_conversation_store(
         ).fetchall() == core_before["quota"]
     finally:
         cache.close()
+
+
+@pytest.mark.parametrize("state", ["current", "absent", "repair_marker",
+                                   "ahead_in_wal"])
+def test_conversation_open_skips_a_no_op_owner_cache_open(
+    tmp_path, monkeypatch, state,
+):
+    """#862 Task B: every conversation pass made a full owner cache.db open
+    (guarded connect, schema probe, migration-error reconciliation) only to
+    ensure the compact schema exists before attaching it read-only, about
+    13 ms of each full-size caught-up pass while the refresh owner opens the
+    same store every tick. Detects that repeated no-op open, and a skip that
+    would attach a cache.db the effect-free classification says needs the
+    owner (absent, or with a recovery artifact).
+
+    ``ahead_in_wal`` (I8m): a version-ahead user_version still in the WAL.
+    The classifier's immutable header probe reads no WAL, so it reports the
+    old head as the current WRITE state; skipping the owner open there left
+    the store unhealed (the `--no-sync` heal, whose schema-writer wake runs
+    this opener, never trimmed it back)."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    core = sys.modules["_cctally_core"]
+    cache_mod = sys.modules["_cctally_cache"]
+    db = sys.modules["_cctally_db"]
+    cache_path = pathlib.Path(core.CACHE_DB_PATH)
+    with core.establish_authority("process"):
+        ns["open_cache_db"]().close()
+        ns["open_conversations_db"]().close()
+        if state == "absent":
+            for suffix in ("", "-wal", "-shm"):
+                pathlib.Path(f"{cache_path}{suffix}").unlink(missing_ok=True)
+        elif state == "repair_marker":
+            db._repair_marker_path(cache_path).write_text("{}")
+        keeper = None
+        if state == "ahead_in_wal":
+            head = len(cache_mod._CACHE_MIGRATIONS)
+            # An open connection keeps the stamp in the WAL (no checkpoint
+            # on the stamping connection's close).
+            keeper = sqlite3.connect(cache_path)
+            keeper.execute("SELECT 1 FROM sqlite_master").fetchone()
+            stamp = sqlite3.connect(cache_path)
+            stamp.execute(f"PRAGMA user_version = {head + 1}")
+            stamp.commit()
+            stamp.close()
+            assert core._immutable_header_probe(cache_path) == ("ok", head)
+        opens = []
+        real = cache_mod._cache_open_guarded
+
+        def guarded():
+            opens.append(1)
+            return real()
+
+        monkeypatch.setattr(cache_mod, "_cache_open_guarded", guarded)
+        try:
+            conversations = ns["open_conversations_db"]()
+        except sqlite3.DatabaseError:
+            conversations = None
+        try:
+            if state == "current":
+                assert opens == [], "a current cache.db was owner-opened again"
+                assert conversations.execute(
+                    "SELECT COUNT(*) FROM cache_db.session_entries"
+                ).fetchone() == (0,)
+            else:
+                assert opens, f"a {state} cache.db was attached unopened"
+                if state == "absent":
+                    assert cache_path.exists()
+        finally:
+            if conversations is not None:
+                conversations.close()
+            if keeper is not None:
+                keeper.close()

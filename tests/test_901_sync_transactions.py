@@ -2905,8 +2905,20 @@ def _wal_salt(db_path: pathlib.Path) -> "bytes | None":
 
 
 def _shm_backfill(db_path: pathlib.Path) -> tuple[int, int]:
-    """(mxFrame, nBackfill) from the wal-index, as the reclaim planner reads it."""
-    sys.path.insert(0, str(BIN_DIR))
+    """(mxFrame, nBackfill) from the wal-index, as the reclaim planner reads it.
+
+    It opens and closes its own descriptor of the -shm. Closing any descriptor
+    of a file releases every POSIX lock this process holds on that inode, so
+    the read drops this process's SQLite read-mark and dead-man-switch locks on
+    the -shm (SQLite's in-process bookkeeping still sees them; another process
+    does not). Do not call it while this process holds a lock there that
+    another process relies on now or will rely on later, for example while a
+    reader of this process is pinned and a child process checkpoints, or is
+    yet to start and checkpoint (#1098)."""
+    if str(BIN_DIR) not in sys.path:
+        # Once per process: an insertion per call grew a worker's sys.path by
+        # one entry per poll (#1126 review F7).
+        sys.path.insert(0, str(BIN_DIR))
     import _lib_reclaim_planner as planner
 
     raw = pathlib.Path(f"{db_path}-shm").read_bytes()

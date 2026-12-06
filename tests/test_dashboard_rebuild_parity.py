@@ -15,12 +15,14 @@ real ingest — which is exactly the "8-10 → 1" story the change lands.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import inspect
 import json
 import pathlib
 import sqlite3
 import sys
+import types
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1415,7 +1417,7 @@ def test_sessions_from_scratch_call_does_not_populate_cache(monkeypatch, tmp_pat
 def _spy_heavy_builders(monkeypatch):
     """Count every heavy re-aggregation a full rebuild runs: the three Group A
     period builders (each wraps `_aggregate_daily/_monthly/_weekly`) + the
-    sessions aggregator. The idle path must invoke NONE of them. All four are
+    sessions aggregator (or its read-model projection read). The idle path must invoke NONE of them. All four are
     resolved by `_tui_build_snapshot` through the `cctally` namespace shims, so
     patching that dict intercepts the real calls."""
     cd = sys.modules["cctally"].__dict__
@@ -1431,6 +1433,17 @@ def _spy_heavy_builders(monkeypatch):
             return _real(*a, **k)
 
         monkeypatch.setitem(cd, _name, _spy)
+    # #862 T9: with a matching read-model cut the sessions list is built from
+    # the session projection instead of the aggregator; either is the
+    # sessions consumer's heavy work.
+    import _cctally_read_model_query as _rmq
+    _real_sessions = _rmq.claude_sessions
+
+    def _spy_sessions(*a, **k):
+        calls["n"] += 1
+        return _real_sessions(*a, **k)
+
+    monkeypatch.setattr(_rmq, "claude_sessions", _spy_sessions)
     return calls
 
 
@@ -2113,10 +2126,17 @@ def test_snapshot_warm_rebuild_serves_closed_reset_week_from_cache(monkeypatch, 
     `use_weekref_cost_cache=True` reached the trend + weekly-history builders
     (else the closed week would recompute on every non-idle tick). Spy on
     `_compute_cost_for_weekref`: zero calls on the warm rebuild; and the warm
-    trend/weekly-history equal a from-scratch (reset-cache) rebuild."""
+    trend/weekly-history equal a from-scratch (reset-cache) rebuild.
+
+    The builds are cold (no read-model cut): a build that serves the
+    projections costs every week from them and never from this cache
+    (#862 F9, `test_a_delete_inside_a_closed_reset_week_reaches_the_trend`)."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     import _lib_snapshot_cache as sc
+    import _cctally_read_model_query as rmq
+    monkeypatch.setattr(sys.modules["_cctally_tui"], "_tui_install_build_cut",
+                        lambda: rmq.install_build_cut(None))
 
     _reset_rebuild_caches(sc)
     _seed_multiday_jsonl(tmp_path)      # includes a 2026-06-20 entry (closed week)
@@ -2179,18 +2199,30 @@ def test_snapshot_warm_rebuild_serves_closed_reset_week_from_cache(monkeypatch, 
     )
 
 
-def test_snapshot_reconcile_evicts_late_ingest_closed_week(monkeypatch, tmp_path):
+@pytest.mark.parametrize("prior_cli_caller", [False, True])
+def test_snapshot_reconcile_evicts_late_ingest_closed_week(
+        monkeypatch, tmp_path, prior_cli_caller):
     """`_tui_build_snapshot` DRIVES `reconcile_weekref_cache` on the non-idle
     path: a late-ingest whose event time lands INSIDE the CLOSED reset week
     advances the new-entry watermark, so reconcile evicts that week and the warm
     rebuild recomputes it (spy delta >= 1) — and the warm trend equals a
     from-scratch rebuild. Were reconcile NOT driven (flag set but no reconcile),
-    the stale cached cost would persist and the warm trend would diverge."""
+    the stale cached cost would persist and the warm trend would diverge.
+
+    ``prior_cli_caller`` (#862 §5.3a): an accelerator touched first under the
+    CLI's left-fold arithmetic (a CLI kernel in the dashboard process) makes the
+    next build's arithmetic guard discard the accelerators. That discard must
+    happen at reconcile, before the watermark is recorded: discarding at the
+    first accessor, after reconcile, lost the recorded watermark, so the next
+    build re-recorded it cold and served the late-ingested week stale."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     import _lib_snapshot_cache as sc
 
     _reset_rebuild_caches(sc)
+    if prior_cli_caller:
+        sc.projects_env_week_get(sc.projects_env_week_key(
+            dt.datetime(2020, 1, 6, tzinfo=dt.timezone.utc)))
     _seed_multiday_jsonl(tmp_path)
     _prime_cache(ns)
 
@@ -2700,7 +2732,8 @@ def test_projects_env_rollover_populates_previously_current_week(tmp_path):
     assert cached == fresh
 
 
-def test_projects_env_reconstruction_picks_global_earliest_week_key():
+@pytest.mark.parametrize("prior_build", [False, True])
+def test_projects_env_reconstruction_picks_global_earliest_week_key(prior_build):
     """Codex-M4 P1 non-vacuity: when ONE ``bucket_path`` is reached by two
     DIFFERENT raw ``project_path`` spellings across two closed weeks, the no-git
     fallback (`_resolve_project_key`, `bin/_cctally_cache.py`) gives each week a
@@ -2724,6 +2757,15 @@ def test_projects_env_reconstruction_picks_global_earliest_week_key():
     import _lib_snapshot_cache as sc
 
     sc.reset_projects_env_state()
+    if prior_build:
+        # #862 §5.3a: a dashboard build touched the accelerators earlier in
+        # this process, under exact arithmetic. A week cached afterwards under
+        # the CLI's arithmetic is guarded on the write as on the read, so the
+        # read does not discard it.
+        import _cctally_read_model_query as rmq
+        with rmq.using_cut(None):
+            sc.projects_env_week_get(sc.projects_env_week_key(
+                dt.datetime(2020, 1, 6, tzinfo=dt.timezone.utc)))
 
     # Minimal conn whose CURRENT-week slice is EMPTY (no session_entries rows), so
     # the ONLY contributors to key_by_bucket are the two cached CLOSED weeks
@@ -4132,6 +4174,22 @@ class _RegroupDashboard:
             text.replace("2026-07-14", "2026-07-02")
             .replace("/synthetic/root-a/project-red", str(cwd)))
 
+    def cold_range(self, monkeypatch, *, fail=False):
+        """Keep the All-only Claude range legs on the #567 accumulator: the
+        build's matching cut otherwise serves them from the read-model
+        projections (#862 T9), which never reach the cold capture these
+        acknowledgement checks fail. ``fail`` makes the projection raise
+        instead, so the build falls back to the accumulator itself."""
+        query = sys.modules["_cctally_read_model_query"]
+
+        def projection(**_kwargs):
+            if fail:
+                raise RuntimeError("range projection failed")
+            return query.MISS
+
+        monkeypatch.setattr(self.dash, "_rm_claude_range_aggregates",
+                            projection)
+
     @staticmethod
     def codex_labels(snap):
         data = snap.source_bundle.sources["codex"].data
@@ -4334,17 +4392,24 @@ def test_explicit_skip_sync_build_sweeps_only_when_due(monkeypatch, tmp_path):
 def test_regroup_marker_survives_a_failed_envelope_build(monkeypatch, tmp_path):
     """Acknowledgement case (i): a regroup whose envelope build raised must
     stay pending and be republished by the cadence retry, with no database
-    or filesystem change in between."""
+    or filesystem change in between.
+
+    #1156: the failed envelope opens a panel-retry episode, so the unchanged
+    build at +10 s is an immediate retry; the injection fails it too. The
+    panel-retry clock is held, so that retry's 120 s cooldown outlasts the
+    +65 s build, which therefore rebuilds through the regroup cadence's own
+    generation bump, as before."""
     from conftest import remove_worktree
     h = _RegroupDashboard(monkeypatch, tmp_path)
+    monkeypatch.setattr(h.tui, "_tui_panel_retry_now", lambda: 1000.0)
     h.build()
     real = h.ns["_build_projects_envelope"]
     calls = {"n": 0}
 
     def flaky(*args, **kwargs):
         calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("envelope build failed once")
+        if calls["n"] <= 2:
+            raise RuntimeError("envelope build failed")
         return real(*args, **kwargs)
 
     monkeypatch.setitem(h.ns, "_build_projects_envelope", flaky)
@@ -4353,23 +4418,31 @@ def test_regroup_marker_survives_a_failed_envelope_build(monkeypatch, tmp_path):
     assert failed.projects_envelope is None
     pending = h.sc.project_regroup_pending()
     assert pending is not None, "a failed regroup must stay pending"
-    idle = h.build(advance=10)
+    retry = h.build(advance=10)
+    assert calls["n"] == 2, "non-vacuity: the panel retry ran and failed"
     assert h.sc.project_regroup_pending() == pending
-    assert idle.projects_envelope is None
+    assert retry.projects_envelope is None
+    assert h.sc.dispatch_state()[1].panel_retry.not_before == 1120.0, (
+        "precondition: the failed retry's cooldown outlasts the next build")
     retried = h.build(advance=55)
     assert h.sc.project_identity_stats()["retryBumps"] == 1
     h.assert_regrouped(retried)
     assert h.sc.project_regroup_pending() is None
 
 
+@pytest.mark.parametrize("projection", ["miss", "raises"])
 def test_regroup_marker_survives_an_uncommitted_range_fold(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, projection,
 ):
     """Acknowledgement case (ii): the projects fold succeeds but the daily
     fold fails, so the range state does not commit under `G`; clearing `G`
-    then would leave the range rows stale with nothing left to retry."""
+    then would leave the range rows stale with nothing left to retry. The
+    accumulator serves either because no cut matched (``miss``) or because
+    the projection raised and the build fell back (``raises``, #862 T9): a
+    failed projection records no committed generation of its own."""
     from conftest import remove_worktree
     h = _RegroupDashboard(monkeypatch, tmp_path)
+    h.cold_range(monkeypatch, fail=projection == "raises")
     h.build()
     real = h.dash._fold_prepared_daily_entries
     calls = {"n": 0}
@@ -4431,6 +4504,21 @@ def test_regroup_marker_survives_a_rejected_source_generation(
         return signature
 
     monkeypatch.setitem(h.ns, "compute_signature", moved_after_build)
+    # #862 §1 Amendment F1 (F1.2): a held build's post-build read is the
+    # stats legs alone, read outside its cut handle, so the moved
+    # generation is injected there as well; exactly one of the two reads
+    # runs per build.
+    real_legs = h.tui._tui_stats_signature_legs
+
+    def legs_moved_after_build(stats_conn):
+        legs = real_legs(stats_conn)
+        if armed["on"]:
+            armed["hits"] += 1
+            return legs._replace(max_wus_id=legs.max_wus_id + 1)
+        return legs
+
+    monkeypatch.setattr(h.tui, "_tui_stats_signature_legs",
+                        legs_moved_after_build)
     remove_worktree(h.tree)
     armed["on"] = True
     rejected = h.build(advance=61)
@@ -4441,9 +4529,9 @@ def test_regroup_marker_survives_a_rejected_source_generation(
     assert rejected.projects_envelope is not None
     assert str(h.tree.feature) not in h.env_buckets(rejected), (
         "non-vacuity: the envelope itself was rebuilt and regrouped")
-    base = h.dash._CLAUDE_RANGE_AGGREGATE_MEMO["state"]["base"]
-    assert int(base[3]) >= pending, (
-        "non-vacuity: the range memo committed under G, so only (b1) holds G")
+    committed = h.dash.committed_range_aggregate_generation()
+    assert committed is not None and committed >= pending, (
+        "non-vacuity: the range legs committed under G, so only (b1) holds G")
     assert "feature" in h.range_labels(rejected), "the prior bundle published"
     retried = h.build(advance=61)
     assert "feature" not in h.range_labels(retried)
@@ -4459,6 +4547,7 @@ def test_regroup_marker_survives_a_range_memo_left_behind(
     the retained memo at its pre-flip base for the next warm fold."""
     from conftest import remove_worktree
     h = _RegroupDashboard(monkeypatch, tmp_path)
+    h.cold_range(monkeypatch)
     h.build()
     real = h.ns["capture_cached_claude_range_aggregates"]
     calls = {"armed": False, "failed": 0}
@@ -4548,3 +4637,441 @@ def test_regroup_lifecycle_unchanged_sweeps_are_free_and_a_second_change_regroup
     remove_worktree(h.tree)
     h.assert_regrouped(h.build(advance=61))
     assert sc.project_regroup_pending() is None
+
+
+# ===========================================================================
+# #1157 §3.1 — streamed folds of the year-scale sessions read.
+#
+# The sessions panel's 365-day joined read used to be materialized
+# (`fetchall()` plus one `_JoinedClaudeEntry` per row) before
+# `_aggregate_claude_sessions` folded it; on macOS the freed pymalloc arenas
+# stay resident for the dashboard's lifetime. The read is now an ordered row
+# stream folded INSIDE the query session (`query_entries(..., consume=)`).
+# These tests pin the three ways that can go wrong: input dropped or
+# reordered by the stream, input still materialized, and the WAL read
+# snapshot held past the fold (title reads, rendering).
+# ===========================================================================
+
+_STREAM_ROOT = "/fx/.claude/projects"
+_P_ALPHA = f"{_STREAM_ROOT}/-Users-u-alpha/sess-r.jsonl"
+_P_BETA = f"{_STREAM_ROOT}/-Users-u-beta/sess-r-2.jsonl"
+# No session_files row: the LEFT JOIN yields NULL session_id/project_path
+# (the lazy-backfill window), so the aggregator falls back to the filename
+# stem and the decoded project directory.
+_P_ORPHAN = f"{_STREAM_ROOT}/-Users-u-gamma/orphan-uuid.jsonl"
+_SONNET = "claude-sonnet-4-5"
+_OPUS = "claude-opus-4-8"
+
+
+def _utc(*args):
+    return dt.datetime(*args, tzinfo=dt.timezone.utc)
+
+
+def _seed_stream_fixture(ns):
+    """Seed cache.db directly so row ids (the tie-break) are explicit.
+
+    Rows: (id, source_path, ts, model, in, out, cache_create, cache_read,
+    cost_usd_raw, cache_create_1h). Ids are deliberately not in timestamp
+    order, so the fold order comes from ``ORDER BY timestamp_utc, id``."""
+    rows = [
+        # Resumed session `sess-r`, file 1 (alpha): 4000 of 10000 cache-write
+        # tokens are 1h-TTL — sonnet: 1000*3e-6 + 200*15e-6
+        # + (4000*6e-6 + 6000*3.75e-6) + 50000*3e-7 = 0.0675.
+        (1, _P_ALPHA, "2026-07-01T10:00:00+00:00", _SONNET,
+         1000, 200, 10000, 50000, None, 4000),
+        # Resumed session, file 2 (beta): a cost-bearing raw entry.
+        (2, _P_BETA, "2026-07-02T09:00:00+00:00", _OPUS,
+         10, 5, 0, 0, 0.25, None),
+        # Equal timestamps across the two files: id 3 (alpha) folds before
+        # id 4 (beta), so beta wins the latest-project tie.
+        (3, _P_ALPHA, "2026-07-02T11:00:00+00:00", _SONNET,
+         100, 10, 0, 0, None, None),          # 0.00045
+        (4, _P_BETA, "2026-07-02T11:00:00+00:00", _SONNET,
+         200, 20, 0, 0, None, None),          # 0.0009
+        # A synthetic marker contributes nothing.
+        (5, _P_BETA, "2026-07-01T12:00:00+00:00", "<synthetic>",
+         999, 999, 999, 999, 9.0, None),
+        # NULL-identity session: an all-1h write (2000*6e-6 = 0.012) and an
+        # all-5m write with a known zero 1h split (1000*3.75e-6 = 0.00375).
+        (6, _P_ORPHAN, "2026-06-30T08:00:00+00:00", _SONNET,
+         0, 0, 2000, 0, None, 2000),
+        (7, _P_ORPHAN, "2026-06-30T09:00:00+00:00", _SONNET,
+         0, 0, 1000, 0, None, 0),
+        # Outside the 365-day window: must never be folded.
+        (8, _P_ALPHA, "2025-01-01T00:00:00+00:00", _OPUS,
+         1, 1, 0, 0, 100.0, None),
+    ]
+    conn = ns["open_cache_db"]()
+    try:
+        for path, sid, proj in ((_P_ALPHA, "sess-r", "/Users/u/alpha"),
+                                (_P_BETA, "sess-r", "/Users/u/beta")):
+            conn.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns, "
+                "last_byte_offset, last_ingested_at, session_id, project_path) "
+                "VALUES (?, 0, 0, 0, '2026-07-04T00:00:00+00:00', ?, ?)",
+                (path, sid, proj))
+        conn.executemany(
+            "INSERT INTO session_entries (id, source_path, line_offset, "
+            "timestamp_utc, model, msg_id, req_id, input_tokens, "
+            "output_tokens, cache_create_tokens, cache_read_tokens, "
+            "cost_usd_raw, cache_create_1h_tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(r[0], r[1], r[0], r[2], r[3], f"m{r[0]}", f"r{r[0]}", *r[4:])
+             for r in rows])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# Hand-specified oracle (independent of every reader under test).
+_EXPECTED_STREAM_SESSIONS = [
+    {
+        "session_id": "sess-r",
+        "project_path": "/Users/u/beta",          # the timestamp-tie winner
+        "source_paths": [_P_ALPHA, _P_BETA],
+        "first_activity": _utc(2026, 7, 1, 10),
+        "last_activity": _utc(2026, 7, 2, 11),
+        "input_tokens": 1310, "output_tokens": 235,
+        "cache_creation_tokens": 10000, "cache_read_tokens": 50000,
+        "total_tokens": 61545,
+        "models": [_SONNET, _OPUS],                # first-seen order
+        "cost_usd": 0.31885,
+        "breakdowns": [(_OPUS, 0.25), (_SONNET, 0.06885)],
+    },
+    {
+        "session_id": "orphan-uuid",
+        "project_path": "/Users/u/gamma",
+        "source_paths": [_P_ORPHAN],
+        "first_activity": _utc(2026, 6, 30, 8),
+        "last_activity": _utc(2026, 6, 30, 9),
+        "input_tokens": 0, "output_tokens": 0,
+        "cache_creation_tokens": 3000, "cache_read_tokens": 0,
+        "total_tokens": 3000,
+        "models": [_SONNET],
+        "cost_usd": 0.01575,
+        "breakdowns": [(_SONNET, 0.01575)],
+    },
+]
+
+
+def _assert_sessions_match_oracle(sessions):
+    assert len(sessions) == len(_EXPECTED_STREAM_SESSIONS), sessions
+    for got, want in zip(sessions, _EXPECTED_STREAM_SESSIONS):
+        for field in ("session_id", "project_path", "first_activity",
+                      "last_activity", "input_tokens", "output_tokens",
+                      "cache_creation_tokens", "cache_read_tokens",
+                      "total_tokens"):
+            assert getattr(got, field) == want[field], (field, got)
+        assert list(got.source_paths) == want["source_paths"]
+        assert list(got.models) == want["models"]
+        assert got.cost_usd == pytest.approx(want["cost_usd"], abs=1e-12)
+        assert [(mb["model"], pytest.approx(mb["cost"], abs=1e-12))
+                for mb in got.model_breakdowns] == want["breakdowns"]
+
+
+def test_streamed_sessions_match_hand_specified_expectations(
+        monkeypatch, tmp_path):
+    """Detects a stream that drops, reorders or double-counts rows: the
+    streamed sessions aggregate, the rendered session rows (cached and
+    uncached builds, the panel limit applied after aggregation) and the slow
+    detail must equal hand-computed sessions and totals, including the
+    project chosen on an equal-timestamp tie across files, NULL identity,
+    a skipped synthetic entry and 1h/5m TTL pricing; and the list read and
+    the stream read must fold to the same value."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_stream_fixture(ns)
+    cache = sys.modules["_cctally_cache"]
+    agg = ns["_aggregate_claude_sessions"]
+    start = NOW_UTC - dt.timedelta(days=365)
+
+    listed = agg(cache.query_entries("claude_session_entries", start, NOW_UTC))
+    streamed = cache.query_entries("claude_session_entries", start, NOW_UTC,
+                                   consume=agg)
+    _assert_sessions_match_oracle(listed)
+    _assert_sessions_match_oracle(streamed)
+    assert streamed == listed, "list path and stream path must agree"
+
+    expected_rows = [
+        ("sess-r", _utc(2026, 7, 1, 10), 1500.0, _SONNET, 0.31885,
+         50000 / 61310 * 100.0, "beta", "/Users/u/beta"),
+        ("orphan-uuid", _utc(2026, 6, 30, 8), 60.0, _SONNET, 0.01575,
+         0.0, "gamma", "/Users/u/gamma"),
+    ]
+
+    def project(rows):
+        return [(r.session_id, r.started_at, r.duration_minutes,
+                 r.model_primary, pytest.approx(r.cost_usd, abs=1e-12),
+                 pytest.approx(r.cache_hit_pct, abs=1e-9), r.project_label,
+                 r.project_path) for r in rows]
+
+    for enabled in (True, False):
+        rows = _build_sessions(ns, enabled=enabled)
+        assert project(rows) == expected_rows, enabled
+        limited = _build_sessions(ns, enabled=enabled, limit=1)
+        assert project(limited) == expected_rows[:1], enabled
+
+    tui = sys.modules["_cctally_tui"]
+    monkeypatch.setattr(tui, "_tui_build_session_detail_indexed",
+                        lambda *a, **k: None)
+    for want in _EXPECTED_STREAM_SESSIONS:
+        detail = ns["_tui_build_session_detail"](want["session_id"],
+                                                 now_utc=NOW_UTC)
+        assert detail is not None, want["session_id"]
+        assert detail.project_path == want["project_path"]
+        assert detail.source_paths == want["source_paths"]
+        assert [m for m, _role in detail.models] == want["models"]
+        assert detail.models[0][1] == "primary"
+        assert detail.cost_total_usd == pytest.approx(want["cost_usd"],
+                                                      abs=1e-12)
+        assert [(m, pytest.approx(c, abs=1e-12))
+                for m, c in detail.cost_per_model] == want["breakdowns"]
+        assert detail.input_tokens == want["input_tokens"]
+        assert detail.cache_creation_tokens == want["cache_creation_tokens"]
+
+
+class _OnePassCursor:
+    """A cursor that can be walked once and refuses ``fetchall()``."""
+
+    def __init__(self, rows):
+        self._rows = iter(rows)
+        self.fetched = 0
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = next(self._rows)
+        self.fetched += 1
+        return row
+
+    def fetchall(self):
+        raise AssertionError("fetchall() materializes the year-scale read")
+
+    def close(self):
+        self.closed = True
+
+
+_JOINED_ROW = ("2026-07-01T10:00:00+00:00", _SONNET, 1, 1, 0, 0,
+               _P_ALPHA, "sess-r", "/Users/u/alpha", None, None, None)
+_USAGE_ROW = ("2026-07-01T10:00:00+00:00", _SONNET, 1, 1, 0, 0, None,
+              None, _P_ALPHA, None)
+
+
+@pytest.mark.parametrize("kind,row", [
+    ("claude_session_entries", _JOINED_ROW),
+    ("entries", _USAGE_ROW),
+])
+def test_consume_never_materializes(monkeypatch, kind, row):
+    """Detects a materialized read behind the consumer: the reducer must see
+    its first entry after exactly one row was fetched from a one-pass cursor
+    that rejects ``fetchall()``, and the cursor is closed afterwards."""
+    ns = load_script()
+    import _cctally_store_access as access
+    cache = sys.modules["_cctally_cache"]
+    total = 5
+
+    class _Conn:
+        cursor = None
+
+        def execute(self, _sql, _params=()):
+            self.cursor = _OnePassCursor([row] * total)
+            return self.cursor
+
+    conn = _Conn()
+
+    @contextlib.contextmanager
+    def fake_session(_primary, **_kw):
+        yield types.SimpleNamespace(conn=conn)
+
+    monkeypatch.setattr(access.QueryService, "session",
+                        staticmethod(fake_session))
+
+    def reducer(entries):
+        first_seen_at = None
+        n = 0
+        for entry in entries:
+            if first_seen_at is None:
+                first_seen_at = conn.cursor.fetched
+            assert entry.model == _SONNET
+            n += 1
+        return first_seen_at, n
+
+    first_seen_at, n = cache.query_entries(
+        kind, _utc(2026, 1, 1), NOW_UTC, consume=reducer)
+    assert n == total
+    assert first_seen_at == 1 < total, "reduction must start before the last row"
+    assert conn.cursor.closed
+
+
+def test_consume_session_closes_and_fallback_rules(monkeypatch, tmp_path):
+    """Detects a fold that leaks its query session (WAL snapshot) or that runs
+    twice: the real session closes after an early return and after a
+    reducer raise; a reducer exception — even a ``StoreUnavailable`` raised
+    by the reducer itself — never invokes the direct-JSONL fallback, while a
+    ``StoreUnavailable`` from the store selects it with one reducer call."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_stream_fixture(ns)
+    import _cctally_core
+    import _cctally_store_access as access
+    cache = sys.modules["_cctally_cache"]
+    start = NOW_UTC - dt.timedelta(days=365)
+
+    real_session = access.QueryService.session
+    conns = []
+
+    @contextlib.contextmanager
+    def recording_session(primary, **kw):
+        with real_session(primary, **kw) as s:
+            conns.append(s.conn)
+            yield s
+
+    monkeypatch.setattr(access.QueryService, "session",
+                        staticmethod(recording_session))
+    fallback_calls = []
+    monkeypatch.setattr(cache, "_direct_parse_claude_session_entries",
+                        lambda *a, **k: fallback_calls.append(a) or [])
+
+    def assert_closed():
+        with pytest.raises(sqlite3.ProgrammingError):
+            conns[-1].execute("SELECT 1")
+
+    iterators = []
+
+    def early(entries):
+        iterators.append(entries)
+        return next(iter(entries)).source_path
+
+    assert cache.query_entries("claude_session_entries", start, NOW_UTC,
+                               consume=early) == _P_ORPHAN
+    assert_closed()
+    assert iterators[-1].gi_frame is None, "the row stream must be closed"
+
+    class Boom(Exception):
+        pass
+
+    def raising(entries):
+        iterators.append(entries)
+        next(iter(entries))
+        raise Boom()
+
+    with pytest.raises(Boom):
+        cache.query_entries("claude_session_entries", start, NOW_UTC,
+                            consume=raising)
+    assert_closed()
+    assert iterators[-1].gi_frame is None
+
+    def raising_unavailable(entries):
+        raise _cctally_core.StoreUnavailable("reducer", store="cache",
+                                             reason="corrupt")
+
+    with pytest.raises(_cctally_core.StoreUnavailable):
+        cache.query_entries("claude_session_entries", start, NOW_UTC,
+                            consume=raising_unavailable)
+    assert fallback_calls == [], "a reducer failure must not run the fallback"
+
+    def unavailable_session(_primary, **_kw):
+        raise _cctally_core.StoreUnavailable("store", store="cache",
+                                             reason="corrupt")
+
+    monkeypatch.setattr(access.QueryService, "session",
+                        staticmethod(unavailable_session))
+    fallback_list = [object()]
+    monkeypatch.setattr(cache, "_direct_parse_claude_session_entries",
+                        lambda *a, **k: fallback_calls.append(a)
+                        or fallback_list)
+    seen = []
+    result = cache.query_entries("claude_session_entries", start, NOW_UTC,
+                                 consume=lambda entries: seen.append(entries)
+                                 or "folded")
+    assert result == "folded"
+    assert len(fallback_calls) == 1
+    assert seen == [fallback_list], "exactly one reducer call, over the list"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_title_reads_run_after_fold_session_closes(monkeypatch, tmp_path,
+                                                   enabled):
+    """Detects the WAL read snapshot held through title reads: the sessions
+    fold runs while its query session is open, and the transcript title
+    lookup runs only after every query session has closed (cached and
+    uncached sessions builds)."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_stream_fixture(ns)
+    import _cctally_store_access as access
+    import _lib_aggregators
+    import _lib_snapshot_cache as sc
+    cache = sys.modules["_cctally_cache"]
+    tui = sys.modules["_cctally_tui"]
+
+    real_session = access.QueryService.session
+    state = {"open": 0}
+
+    @contextlib.contextmanager
+    def tracking_session(primary, **kw):
+        with real_session(primary, **kw) as s:
+            state["open"] += 1
+            try:
+                yield s
+            finally:
+                state["open"] -= 1
+
+    monkeypatch.setattr(access.QueryService, "session",
+                        staticmethod(tracking_session))
+    fold_open = []
+    real_agg = _lib_aggregators._aggregate_claude_sessions
+
+    def spy_agg(entries, *a, **k):
+        fold_open.append(state["open"])
+        return real_agg(entries, *a, **k)
+
+    monkeypatch.setattr(_lib_aggregators, "_aggregate_claude_sessions",
+                        spy_agg)
+    monkeypatch.setitem(ns, "_aggregate_claude_sessions", spy_agg)
+    title_open = []
+
+    def titles(session_ids):
+        title_open.append(state["open"])
+        return {sid: f"title {sid}" for sid in session_ids}
+
+    monkeypatch.setattr(cache, "read_session_titles_bounded", titles)
+
+    sc.reset_session_cache_state()
+    monkeypatch.setattr(tui, "_SESSION_CACHE_ENABLED", enabled)
+    rows = ns["_tui_build_sessions"](NOW_UTC, skip_sync=True,
+                                     use_session_cache=True, with_titles=True)
+    assert [r.title for r in rows] == ["title sess-r", "title orphan-uuid"]
+    assert fold_open and all(n >= 1 for n in fold_open), (
+        "the fold must run inside the query session", fold_open)
+    assert title_open == [0], "titles must be read after the session closes"
+
+
+def test_monthly_wide_fallback_streams_and_matches_list_fold(
+        monkeypatch, tmp_path):
+    """Detects a monthly wide fallback that still materializes its
+    ``UsageEntry`` list, or whose streamed buckets drift from the list fold:
+    with the list kernel (``iter_entries``) made unusable, the from-scratch
+    monthly rows must equal the rows the list read produced."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_multimonth_jsonl(tmp_path)
+    _prime_cache(ns)
+    cache = sys.modules["_cctally_cache"]
+    entries = cache.query_entries("entries", _utc(2025, 8, 1), NOW_UTC)
+    expected = list(ns["build_monthly_view"](
+        entries, now_utc=NOW_UTC, n=12, display_tz=UTC_TZ).rows)
+    assert len(expected) >= 4 and any(r.cost_usd > 0 for r in expected)
+
+    def no_list(*_a, **_k):
+        raise AssertionError("the monthly fallback materialized its entries")
+
+    monkeypatch.setattr(cache, "iter_entries", no_list)
+    stats = ns["open_db"]()
+    try:
+        wide = _build_monthly(ns, stats, enabled=False, display_tz=UTC_TZ)
+    finally:
+        stats.close()
+    assert wide == expected

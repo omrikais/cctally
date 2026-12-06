@@ -45,6 +45,7 @@ from test_901_wal_keeper import (  # noqa: F401 — `w9` is a fixture
     PassiveSpy,
     Product,
     _caught_up_iterations,
+    _complete,
     _count,
     _drained,
     _fill,
@@ -672,10 +673,20 @@ def test_m_a_caught_up_process_resumes_from_the_timer_and_copies_retained_frames
     product, w9, monkeypatch, store,
 ):
     """After a yield and the fence's removal, a process whose iterations are
-    all caught up reopens its keeper from the timer thread, and a completed
-    PASSIVE copies the frames retained while it was suspended."""
+    all caught up reopens its keeper from the timer thread, and its first
+    attempt, a completed PASSIVE, copies the frames retained while it was
+    suspended; the next timed attempt then copies frames committed after it.
+
+    Nothing iterates between the withdrawal and that first attempt's return,
+    and each copy is read from the attempt's own result row: a caught-up tick
+    may itself commit to cache.db (the read-model projector's fenced
+    maintenance, #862 T10), and a commit after the attempt waits for the next
+    one, which the frozen clock makes due only when the test advances it
+    (#1126)."""
     wal, clock = w9
     path, observer = _warm(product, wal, monkeypatch, store)
+    other = next(p for name, p in product.stores().items() if name != store)
+    passive = PassiveSpy(wal, monkeypatch)
     try:
         _publish("request", path)
         assert _wait(lambda: os.path.realpath(path) not in wal.kept_stores()), (
@@ -691,14 +702,39 @@ def test_m_a_caught_up_process_resumes_from_the_timer_and_copies_retained_frames
         iterate = _caught_up_iterations(product, monkeypatch)
         iterate()
         clock.advance(120)
+        # The other store's due attempt shows a timer round ran after the
+        # advance while the request was live.
+        assert _wait(lambda: bool(passive.for_path(other))), (
+            "no timer round ran after the clock advanced")
         time.sleep(0.3)  # many timer rounds while the request is live
         assert _retained(path), "a suspended store was checkpointed"
         assert os.path.realpath(path) not in wal.kept_stores()
+        assert passive.for_path(path) == [], "a suspended store was attempted"
+        retained_through, _backfill = _shm_backfill(path)
+        assert retained_through > 0
         _withdraw("request", path)
-        iterate()
-        assert _wait(lambda: not _retained(path)), (
+        assert _wait(lambda: bool(passive.for_path(path))), (
             "no completed PASSIVE copied the retained frames after resuming",
-            wal.kept_stores(), wal.suspended_stores())
+            "no attempt", wal.kept_stores(), wal.suspended_stores())
+        first = passive.for_path(path)[0]
+        assert _complete(first) and int(first[2]) >= retained_through, (
+            "no completed PASSIVE copied the retained frames after resuming",
+            first, retained_through)
+        assert os.path.realpath(path) in wal.kept_stores()
+        assert not _retained(path)
+        iterate()
+        _retain_frames(path)
+        committed_through, _backfill = _shm_backfill(path)
+        assert _retained(path)
+        attempts = len(passive.for_path(path))
+        clock.advance(60)
+        assert _wait(lambda: len(passive.for_path(path)) > attempts), (
+            "the next timed attempt after the resume never ran",
+            passive.for_path(path))
+        later = passive.for_path(path)[attempts]
+        assert _complete(later) and int(later[2]) >= committed_through, (
+            later, committed_through)
+        assert not _retained(path)
         assert os.path.realpath(path) in wal.kept_stores()
     finally:
         observer.close()
@@ -926,8 +962,9 @@ def stores(tmp_path, monkeypatch):
 
 
 def _retain_frames(path: pathlib.Path) -> None:
-    """Commit frames from an unarmed connection whose close is not the last
-    (another process's keeper is open), so they stay in the WAL."""
+    """Commit frames from an unarmed connection whose close is not the store's
+    last (a keeper or another connection, in this process or another, is
+    open), so they stay in the WAL."""
     writer = sqlite3.connect(path)
     try:
         writer.execute("PRAGMA wal_autocheckpoint = 0")

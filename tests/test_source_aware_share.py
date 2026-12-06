@@ -1,6 +1,7 @@
 """RED/GREEN coverage for provider-aware CLI share snapshots."""
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -1763,3 +1764,125 @@ def test_a_failed_fixture_builder_retains_its_evidence_too(tmp_path):
     raw = kept[0].read_text(encoding="utf-8")
     assert raw.splitlines()[0].startswith("resolve attempted"), raw.splitlines()[:3]
     assert "self-test probe=match" in raw
+
+
+@contextlib.contextmanager
+def _host_tz(value: str):
+    """Set the process's host zone (``TZ`` + ``tzset``) and restore it after,
+    including the C library's cached zone."""
+    import time
+    saved = os.environ.get("TZ")
+    os.environ["TZ"] = value
+    time.tzset()
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+
+@pytest.mark.parametrize("zone", ["Pacific/Kiritimati", None],
+                         ids=["explicit-zone", "host-fallback"])
+def test_codex_current_window_share_names_one_zone_and_no_identifiers(
+    tmp_path, monkeypatch, capsys, zone,
+):
+    """T8 (spec §5.8). Failures it detects: the artifact's Window cell,
+    period or note computed in a different zone from the one it names (a
+    UTC+14 zone moves the window's start date from Jul 13 to Jul 14); in the
+    host fallback, the Window cell reusing the view's host-local bucket
+    while the artifact names the resolved fallback zone (the host is a POSIX
+    UTC+14 zone with no IANA name, so the two disagree on the start date);
+    the current-window title, Window header or note missing from a format;
+    a root key, logical limit key, account key or rollout path leaking into
+    any format."""
+    import html as _html
+    from zoneinfo import ZoneInfo
+
+    import _lib_accounts
+    from test_codex_quota_cli import _CwRollout, _cw_cache_exec, _cw_home
+
+    reset = "2026-07-20T12:00:00Z"                  # start 2026-07-13T12:00Z
+    rollout = (_CwRollout("cw-share")
+               .quota("2026-07-15T10:00:00Z", reset, 41.6)
+               .usage("2026-07-15T10:10:00Z", 1_234))
+    ns, roots = _cw_home(tmp_path, monkeypatch, {"home-a": [rollout]},
+                         as_of="2026-07-15T12:00:00Z")
+    account = _lib_accounts.account_key("codex", "acct-share")
+    assert _cw_cache_exec(
+        ns, "UPDATE quota_window_snapshots SET account_key = ?", (account,)) >= 1
+    assert _cw_cache_exec(
+        ns, "UPDATE codex_session_entries SET account_key = ?", (account,)) == 1
+    conn = ns["open_cache_db"]()
+    try:
+        canaries = [roots["home-a"], account, str(tmp_path)] + [
+            row[0] for row in conn.execute(
+                "SELECT DISTINCT logical_limit_key FROM quota_window_snapshots")]
+    finally:
+        conn.close()
+    canaries.append(json.dumps(roots["home-a"])[1:-1])
+    start_utc = datetime(2026, 7, 13, 12, 0, tzinfo=UTC)
+    # The host fallback runs under a POSIX UTC+14 host zone: host-local time
+    # (the view's bucket) moves the start to Jul 14 while the fallback name
+    # resolves to another zone (an IANA name is required).
+    with _host_tz("XXX-14") if zone is None else contextlib.nullcontext():
+        from _lib_display_tz import resolve_display_tz_name
+        named = zone or resolve_display_tz_name(None)
+        start = start_utc.astimezone(ZoneInfo(named))
+        as_of = datetime(2026, 7, 15, 12, 0, tzinfo=UTC).astimezone(ZoneInfo(named))
+        reset_local = datetime(2026, 7, 20, 12, 0, tzinfo=UTC).astimezone(ZoneInfo(named))
+        expected = start.date().isoformat()
+        # internal fallback: host-local intentional (the view's bucket zone)
+        host_start = start_utc.astimezone().date().isoformat()
+        if zone is not None:
+            assert expected == "2026-07-14", "premise: the zone moves the date"
+            wrong = start_utc.date().isoformat()
+        else:
+            assert host_start == "2026-07-14", "premise: the host is UTC+14"
+            wrong = host_start
+        assert wrong != expected, (
+            "premise: a zone other than the named one gives another start date",
+            named, wrong)
+        note = (f"Window: {start:%b %d, %Y %H:%M} → now ({as_of:%b %d, %Y %H:%M}),"
+                f" {named} · resets {reset_local:%b %d, %Y %H:%M} · 41% used")
+        period = f"{expected} → {as_of.date().isoformat()} ({named})"
+        for fmt in ("md", "html", "svg"):
+            target = tmp_path / f"artifact.{fmt}"
+            argv = ["codex", "weekly", "--current-window", "--format", fmt,
+                    "--output", str(target)]
+            if zone is not None:
+                argv += ["-z", zone]
+            capsys.readouterr()
+            assert ns["main"](argv) == 0, capsys.readouterr().err
+            rendered = target.read_text(encoding="utf-8")
+            if fmt == "svg":
+                texts = [_html.unescape(text) for text in
+                         re.findall(r"<text\b[^>]*>(.*?)</text>", rendered, re.S)]
+                text = " ".join(texts)
+                assert "Window" in texts, (fmt, texts)
+                assert expected in texts, (fmt, texts)
+            else:
+                text = _html.unescape(rendered)
+                if fmt == "md":
+                    assert "| Window | Tokens | $ Cost |" in text
+                    assert f"| {expected} | 1,234 |" in text, text
+                    assert note in text
+                else:
+                    assert ">Window</th>" in rendered
+                    assert f">{expected}</td>" in rendered
+                    assert f">{note}</div>" in text
+            flat = re.sub(r"\s+", "", text)
+            assert "Codex Token Usage — Current Reset Window" in text, fmt
+            # One start date: the Window cell (above), the period and the
+            # note all state the named zone's date, never the other zone's.
+            assert re.sub(r"\s+", "", period) in flat, (fmt, period)
+            assert re.sub(r"\s+", "", note) in flat, (fmt, note)
+            assert re.sub(r"\s+", "", f"{wrong} →") not in flat, (fmt, wrong)
+            assert f"| {wrong} |" not in text and f">{wrong}</td>" not in text, (
+                fmt, wrong)
+            if fmt == "svg":
+                assert wrong not in texts, (fmt, wrong)
+            for canary in canaries:
+                assert canary not in rendered, (fmt, canary)

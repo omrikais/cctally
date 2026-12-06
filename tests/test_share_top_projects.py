@@ -120,6 +120,84 @@ def test_top_projects_helper_swallows_query_errors(monkeypatch):
     assert out == []
 
 
+def test_top_projects_helper_streams_real_cache_without_materializing(
+        monkeypatch, tmp_path):
+    """Detects a top-projects fold that still materializes the twelve-month
+    joined read, drops or misattributes rows, or swallows its own fold error
+    into an empty table: over a real cache, with the list reader made
+    unusable, the totals equal hand-computed per-project costs, and a pricing
+    failure inside the fold propagates instead of returning []."""
+    import sys
+    import pytest
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    root = "/fx/.claude/projects"
+    alpha = f"{root}/-Users-u-alpha/a.jsonl"
+    beta = f"{root}/-Users-u-beta/b.jsonl"
+    orphan = f"{root}/-Users-u-gamma/c.jsonl"   # no session_files row
+    conn = ns["open_cache_db"]()
+    try:
+        for path, proj in ((alpha, "/Users/u/alpha"), (beta, "/Users/u/beta")):
+            conn.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns, "
+                "last_byte_offset, last_ingested_at, session_id, project_path) "
+                "VALUES (?, 0, 0, 0, '2026-05-01T00:00:00+00:00', ?, ?)",
+                (path, path, proj))
+        rows = [
+            # sonnet 4.5: 1000*3e-6 + 100*15e-6 + 2000*6e-6 (all 1h) = 0.0165
+            (1, alpha, "2026-05-02T00:00:00+00:00", "claude-sonnet-4-5",
+             1000, 100, 2000, 0, None, 2000),
+            (2, beta, "2026-05-03T00:00:00+00:00", "claude-opus-4-8",
+             0, 0, 0, 0, 0.5, None),
+            (3, alpha, "2026-05-04T00:00:00+00:00", "claude-opus-4-8",
+             0, 0, 0, 0, 0.25, None),
+            (4, orphan, "2026-05-05T00:00:00+00:00", "claude-opus-4-8",
+             0, 0, 0, 0, 0.125, None),
+            # Outside the range.
+            (5, beta, "2026-04-01T00:00:00+00:00", "claude-opus-4-8",
+             0, 0, 0, 0, 7.0, None),
+        ]
+        conn.executemany(
+            "INSERT INTO session_entries (id, source_path, line_offset, "
+            "timestamp_utc, model, msg_id, req_id, input_tokens, "
+            "output_tokens, cache_create_tokens, cache_read_tokens, "
+            "cost_usd_raw, cache_create_1h_tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(r[0], r[1], r[0], r[2], r[3], f"m{r[0]}", f"r{r[0]}", *r[4:])
+             for r in rows])
+        conn.commit()
+    finally:
+        conn.close()
+
+    cache = sys.modules["_cctally_cache"]
+
+    def no_list(*_a, **_k):
+        raise AssertionError("top projects materialized the joined read")
+
+    monkeypatch.setattr(cache, "_read_claude_session_entries", no_list)
+    start = dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc)
+    end = dt.datetime(2026, 5, 10, tzinfo=dt.timezone.utc)
+    out = ns["_share_top_projects_for_range"](start, end)
+    assert [p for p, _c in out] == ["/Users/u/beta", "/Users/u/alpha",
+                                    "(unknown)"]
+    assert [c for _p, c in out] == [
+        pytest.approx(0.5, abs=1e-12),
+        pytest.approx(0.2665, abs=1e-12),
+        pytest.approx(0.125, abs=1e-12),
+    ]
+
+    class PricingBoom(Exception):
+        pass
+
+    def boom(*_a, **_k):
+        raise PricingBoom()
+
+    share = sys.modules["_cctally_dashboard_share"]
+    monkeypatch.setattr(share, "_calculate_entry_cost", boom)
+    with pytest.raises(PricingBoom):
+        ns["_share_top_projects_for_range"](start, end)
+
+
 # ----------------------------------------------------------------------
 # Per-builder wiring — spy on the helper to confirm correct range.
 # ----------------------------------------------------------------------

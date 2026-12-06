@@ -8013,6 +8013,15 @@ def build_per_migration_050_preserve_claude_cost_attribution(
                     "VALUES (?, ?)",
                     (name, _TS_PUBLIC_5),
                 )
+            # A pre-050 store predates 055's revisions too, and their link
+            # triggers name the decisions table and the link column.
+            for name in db.CLAUDE_ATTRIBUTION_REVISION_TRIGGERS:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(
+                f"DROP TABLE IF EXISTS {db.CLAUDE_ATTRIBUTION_REVISION_TABLE}")
+            conn.execute(
+                "DELETE FROM cache_meta WHERE key = ?",
+                (db.CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,))
             conn.execute("DROP INDEX IF EXISTS idx_entries_attr_unlinked")
             conn.execute("DROP INDEX IF EXISTS idx_entries_attr_nonkeyed")
             for table in db._CLAUDE_ATTRIBUTION_CACHE_TABLES:
@@ -8730,6 +8739,466 @@ def build_per_migration_053_codex_reset_anchor_evidence(scenario_dir: Path) -> N
     _build_post(pre, post)
 
 
+def build_per_migration_054_accounting_read_models(scenario_dir: Path) -> None:
+    """Per-migration goldens for #862's accounting change feed (cache 054).
+
+    ``pre.sqlite`` is a 053-head install: the current schema apply creates
+    every 054 table (its triggers wait for ``schema_migrations``), so they are
+    dropped again. It holds one Claude entry, one Codex entry, their file
+    rows and a stale ``accounting_feed_armed`` key, as a store re-upgraded
+    after a downgrade would. ``post.sqlite`` is the handler's result: every
+    054 object present and empty, the arm key gone, nothing seeded.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "054_accounting_read_models"
+
+    def _build_pre(path: Path) -> None:
+        if path.exists():
+            path.unlink()
+        register_fixture_db(path)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            db._apply_cache_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            for name in (*_PRIOR_CHAIN_THROUGH_035,
+                         "036_codex_quota_window_identity_index",
+                         "037_codex_quota_change_ledger",
+                         "038_codex_session_files_ingest_complete",
+                         "039_codex_quota_observed_model_backfill",
+                         "040_codex_quota_physical_group_index",
+                         "041_codex_quota_unresolved_model_index",
+                         "042_codex_entries_root_path_index",
+                         "043_codex_window_attributions",
+                         "044_codex_accounting_change_ledger",
+                         "045_conversation_render_revision_columns",
+                         "046_codex_source_file_identity",
+                         "047_spill_free_read_paths",
+                         "048_codex_quota_physical_group_order",
+                         "049_codex_rollout_containers",
+                         "050_preserve_claude_cost_attribution",
+                         "051_codex_retained_identities",
+                         "052_codex_delete_trigger_plans",
+                         "053_codex_reset_anchor_evidence"):
+                conn.execute(
+                    "INSERT INTO schema_migrations(name, applied_at_utc) "
+                    "VALUES (?, ?)",
+                    (name, _TS_PUBLIC_5),
+                )
+            for name in reversed(db.ACCOUNTING_READ_MODEL_TRIGGERS):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            for name in reversed(db.ACCOUNTING_READ_MODEL_TABLES):
+                conn.execute(f"DROP TABLE IF EXISTS {name}")
+            conn.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, session_id,"
+                " project_path) VALUES (?, 10, 1, 10, ?, 's-1', '/p')",
+                ("/fixtures/claude/projects/p/s-1.jsonl", _TS_PUBLIC_5))
+            conn.execute(
+                "INSERT INTO session_entries (source_path, line_offset,"
+                " timestamp_utc, model, msg_id, req_id, input_tokens,"
+                " output_tokens, cost_usd_raw) VALUES (?, 0,"
+                " '2026-11-17T10:00:00Z', 'claude-sonnet-4-5', 'm-1', 'r-1',"
+                " 100, 20, 0.25)",
+                ("/fixtures/claude/projects/p/s-1.jsonl",))
+            conn.execute(
+                "INSERT INTO codex_session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, source_root_key)"
+                " VALUES (?, 10, 1, 10, ?, 'rk-fixture')",
+                ("/fixtures/codex/sessions/2026/11/17/rollout.jsonl",
+                 _TS_PUBLIC_5))
+            conn.execute(
+                "INSERT INTO codex_session_entries (source_path, line_offset,"
+                " timestamp_utc, session_id, model, input_tokens,"
+                " cached_input_tokens, output_tokens, source_root_key,"
+                " conversation_key) VALUES (?, 0, '2026-11-17T10:05:00Z',"
+                " 'cs-1', 'gpt-5', 150, 100, 10, 'rk-fixture', 'conv-1')",
+                ("2026/11/17/rollout.jsonl",))
+            conn.execute(
+                "INSERT INTO cache_meta (key, value) VALUES"
+                " ('accounting_feed_armed', '1')")
+            conn.execute("PRAGMA user_version=53")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _build_post(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        import shutil
+        shutil.copy(src, dst)
+        register_fixture_db(dst)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(dst)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _cache_handler(db, migration)(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at_utc) "
+                "VALUES (?, ?)",
+                (migration, _TS_PUBLIC_5),
+            )
+            conn.execute("PRAGMA user_version=54")
+            conn.commit()
+        finally:
+            conn.close()
+
+    _build_pre(pre)
+    _build_post(pre, post)
+
+
+def build_per_migration_055_claude_attribution_revisions(
+        scenario_dir: Path) -> None:
+    """Per-migration goldens for #862 I8k's cost-attribution revisions.
+
+    ``pre.sqlite`` is a 054-head install: the current schema apply creates
+    the revision table and its six triggers, so they are removed again with
+    the generation key BEFORE any decision or row is written, exactly as a
+    head-54 store never maintained them. It holds three decisions on two
+    UTC days, two rows linking them and one unlinked row, so ``post.sqlite``
+    shows the handler reading and changing none of them: the table empty,
+    generation 1.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "055_claude_attribution_revisions"
+
+    def _build_pre(path: Path) -> None:
+        if path.exists():
+            path.unlink()
+        register_fixture_db(path)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            db._apply_cache_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            for name in (*_PRIOR_CHAIN_THROUGH_035,
+                         "036_codex_quota_window_identity_index",
+                         "037_codex_quota_change_ledger",
+                         "038_codex_session_files_ingest_complete",
+                         "039_codex_quota_observed_model_backfill",
+                         "040_codex_quota_physical_group_index",
+                         "041_codex_quota_unresolved_model_index",
+                         "042_codex_entries_root_path_index",
+                         "043_codex_window_attributions",
+                         "044_codex_accounting_change_ledger",
+                         "045_conversation_render_revision_columns",
+                         "046_codex_source_file_identity",
+                         "047_spill_free_read_paths",
+                         "048_codex_quota_physical_group_order",
+                         "049_codex_rollout_containers",
+                         "050_preserve_claude_cost_attribution",
+                         "051_codex_retained_identities",
+                         "052_codex_delete_trigger_plans",
+                         "053_codex_reset_anchor_evidence",
+                         "054_accounting_read_models"):
+                conn.execute(
+                    "INSERT INTO schema_migrations(name, applied_at_utc) "
+                    "VALUES (?, ?)",
+                    (name, _TS_PUBLIC_5),
+                )
+            # A head-54 store carries the 054 triggers (their delivery path
+            # waits for schema_migrations); they stay disarmed.
+            db._apply_accounting_read_models(conn)
+            for name in reversed(db.CLAUDE_ATTRIBUTION_REVISION_TRIGGERS):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(
+                f"DROP TABLE IF EXISTS {db.CLAUDE_ATTRIBUTION_REVISION_TABLE}")
+            conn.execute(
+                "DELETE FROM cache_meta WHERE key = ?",
+                (db.CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,))
+            for key, msg, basis, decided in (
+                    ("k-1", "m-1", "timeline_agreement",
+                     "2026-11-19T10:00:00Z"),
+                    ("k-2", "m-2", "fallback", "2026-11-20T09:00:00Z"),
+                    ("k-3", "m-3", "preserved_history",
+                     "2026-11-20T09:30:00Z")):
+                conn.execute(
+                    "INSERT INTO claude_cost_decisions (decision_key, form,"
+                    " msg_id, req_id, account_key, basis, reason, rule,"
+                    " decided_at_utc, journal_segment, journal_offset)"
+                    " VALUES (?, 'k1', ?, ?, NULL, ?, NULL, 1, ?,"
+                    " 'observations-2026-11.jsonl', 0)",
+                    (key, msg, f"r{msg[1:]}", basis, decided))
+            for offset, msg, link in ((0, "m-1", "k-1"), (1, "m-2", "k-2"),
+                                      (2, "m-4", None)):
+                conn.execute(
+                    "INSERT INTO session_entries (source_path, line_offset,"
+                    " timestamp_utc, model, msg_id, req_id, input_tokens,"
+                    " output_tokens, cost_usd_raw, attribution_decision_key)"
+                    " VALUES (?, ?, '2026-11-20T08:00:00Z',"
+                    " 'claude-sonnet-4-5', ?, ?, 100, 20, 0.25, ?)",
+                    ("/fixtures/claude/projects/p/s-1.jsonl", offset, msg,
+                     f"r{msg[1:]}", link))
+            conn.execute("PRAGMA user_version=54")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _build_post(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        import shutil
+        shutil.copy(src, dst)
+        register_fixture_db(dst)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(dst)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _cache_handler(db, migration)(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at_utc) "
+                "VALUES (?, ?)",
+                (migration, _TS_PUBLIC_5),
+            )
+            conn.execute("PRAGMA user_version=55")
+            conn.commit()
+        finally:
+            conn.close()
+
+    _build_pre(pre)
+    _build_post(pre, post)
+
+
+def build_per_migration_056_codex_quota_recent_read_indexes(
+        scenario_dir: Path) -> None:
+    """Per-migration goldens for #862 Task B item 3's quota read indexes.
+
+    ``pre.sqlite`` is a 055-head install: the current schema apply creates
+    the two expression indexes, so they are dropped again BEFORE any quota
+    row is written, exactly as a head-55 store never had them. It holds Codex
+    rows that are active, closed, and one with an unreadable reset, plus a
+    Claude row the partial indexes leave out, so ``post.sqlite`` shows the
+    handler adding the two indexes and changing no row.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "056_codex_quota_recent_read_indexes"
+
+    def _build_pre(path: Path) -> None:
+        if path.exists():
+            path.unlink()
+        register_fixture_db(path)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            db._apply_cache_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            for name in (*_PRIOR_CHAIN_THROUGH_035,
+                         "036_codex_quota_window_identity_index",
+                         "037_codex_quota_change_ledger",
+                         "038_codex_session_files_ingest_complete",
+                         "039_codex_quota_observed_model_backfill",
+                         "040_codex_quota_physical_group_index",
+                         "041_codex_quota_unresolved_model_index",
+                         "042_codex_entries_root_path_index",
+                         "043_codex_window_attributions",
+                         "044_codex_accounting_change_ledger",
+                         "045_conversation_render_revision_columns",
+                         "046_codex_source_file_identity",
+                         "047_spill_free_read_paths",
+                         "048_codex_quota_physical_group_order",
+                         "049_codex_rollout_containers",
+                         "050_preserve_claude_cost_attribution",
+                         "051_codex_retained_identities",
+                         "052_codex_delete_trigger_plans",
+                         "053_codex_reset_anchor_evidence",
+                         "054_accounting_read_models",
+                         "055_claude_attribution_revisions"):
+                conn.execute(
+                    "INSERT INTO schema_migrations(name, applied_at_utc) "
+                    "VALUES (?, ?)",
+                    (name, _TS_PUBLIC_5),
+                )
+            # A head-55 store carries the 054 triggers (their delivery path
+            # waits for schema_migrations); they stay disarmed.
+            db._apply_accounting_read_models(conn)
+            for name in reversed(db.CODEX_QUOTA_RECENT_READ_INDEXES):
+                conn.execute(f"DROP INDEX IF EXISTS {name}")
+            conn.execute(
+                "INSERT INTO codex_source_roots (source_root_key,"
+                " canonical_root_path, first_seen_utc, last_seen_utc)"
+                " VALUES (?, '/fixtures/codex', ?, ?)",
+                ("f" * 32, "2026-11-01T00:00:00Z", "2026-11-20T00:00:00Z"))
+            for source, root, offset, captured, resets in (
+                    ("codex", "f" * 32, 0, "2026-11-13T09:00:00Z",
+                     "2026-11-20T09:00:00Z"),
+                    ("codex", "f" * 32, 1, "2026-11-20T08:00:00Z",
+                     "2026-11-27T09:00:00Z"),
+                    ("codex", "f" * 32, 2, "2026-11-20T08:30:00Z",
+                     "not-a-time"),
+                    ("claude", None, 0, "2026-11-20T08:00:00Z",
+                     "2026-11-27T09:00:00Z")):
+                conn.execute(
+                    "INSERT INTO quota_window_snapshots (source,"
+                    " source_root_key, source_path, line_offset,"
+                    " captured_at_utc, observed_slot, logical_limit_key,"
+                    " limit_id, window_minutes, used_percent, resets_at_utc)"
+                    " VALUES (?, ?, ?, ?, ?, 'secondary', 'weekly', 'codex',"
+                    " 10080, 42.0, ?)",
+                    (source, root, f"/fixtures/{source}/rollout.jsonl",
+                     offset, captured, resets))
+            conn.execute("PRAGMA user_version=55")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _build_post(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        import shutil
+        shutil.copy(src, dst)
+        register_fixture_db(dst)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(dst)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _cache_handler(db, migration)(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at_utc) "
+                "VALUES (?, ?)",
+                (migration, _TS_PUBLIC_5),
+            )
+            conn.execute("PRAGMA user_version=56")
+            conn.commit()
+        finally:
+            conn.close()
+
+    _build_pre(pre)
+    _build_post(pre, post)
+
+
+def build_per_migration_057_codex_quota_anchor_capture_index(
+        scenario_dir: Path) -> None:
+    """Per-migration goldens for #862 I8t's anchor-range capture index.
+
+    ``pre.sqlite`` is a 056-head install: the current schema apply creates
+    the index, so it is dropped again BEFORE any quota row is written,
+    exactly as a head-56 store never had it. It holds Codex rows with a
+    stored canonical anchor, with none (the raw reset decides), and with an
+    unreadable reset, plus a Claude row the partial index leaves out, so
+    ``post.sqlite`` shows the handler adding the index and changing no row.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "057_codex_quota_anchor_capture_index"
+
+    def _build_pre(path: Path) -> None:
+        if path.exists():
+            path.unlink()
+        register_fixture_db(path)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            db._apply_cache_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            for name in (*_PRIOR_CHAIN_THROUGH_035,
+                         "036_codex_quota_window_identity_index",
+                         "037_codex_quota_change_ledger",
+                         "038_codex_session_files_ingest_complete",
+                         "039_codex_quota_observed_model_backfill",
+                         "040_codex_quota_physical_group_index",
+                         "041_codex_quota_unresolved_model_index",
+                         "042_codex_entries_root_path_index",
+                         "043_codex_window_attributions",
+                         "044_codex_accounting_change_ledger",
+                         "045_conversation_render_revision_columns",
+                         "046_codex_source_file_identity",
+                         "047_spill_free_read_paths",
+                         "048_codex_quota_physical_group_order",
+                         "049_codex_rollout_containers",
+                         "050_preserve_claude_cost_attribution",
+                         "051_codex_retained_identities",
+                         "052_codex_delete_trigger_plans",
+                         "053_codex_reset_anchor_evidence",
+                         "054_accounting_read_models",
+                         "055_claude_attribution_revisions",
+                         "056_codex_quota_recent_read_indexes"):
+                conn.execute(
+                    "INSERT INTO schema_migrations(name, applied_at_utc) "
+                    "VALUES (?, ?)",
+                    (name, _TS_PUBLIC_5),
+                )
+            # A head-56 store carries the 054 triggers (their delivery path
+            # waits for schema_migrations); they stay disarmed.
+            db._apply_accounting_read_models(conn)
+            conn.execute(
+                f"DROP INDEX IF EXISTS {db.CODEX_QUOTA_ANCHOR_CAPTURE_INDEX}")
+            conn.execute(
+                "INSERT INTO codex_source_roots (source_root_key,"
+                " canonical_root_path, first_seen_utc, last_seen_utc)"
+                " VALUES (?, '/fixtures/codex', ?, ?)",
+                ("f" * 32, "2026-11-01T00:00:00Z", "2026-11-20T00:00:00Z"))
+            for source, root, offset, captured, resets, canonical in (
+                    ("codex", "f" * 32, 0, "2026-11-13T09:00:00Z",
+                     "2026-11-20T09:00:03Z", "2026-11-20T09:00:00Z"),
+                    ("codex", "f" * 32, 1, "2026-11-20T08:00:00Z",
+                     "2026-11-27T09:00:00+00:00", None),
+                    ("codex", "f" * 32, 2, "2026-11-20T08:30:00Z",
+                     "not-a-time", None),
+                    ("claude", None, 0, "2026-11-20T08:00:00Z",
+                     "2026-11-27T09:00:00Z", None)):
+                conn.execute(
+                    "INSERT INTO quota_window_snapshots (source,"
+                    " source_root_key, source_path, line_offset,"
+                    " captured_at_utc, observed_slot, logical_limit_key,"
+                    " limit_id, window_minutes, used_percent, resets_at_utc,"
+                    " canonical_resets_at_utc)"
+                    " VALUES (?, ?, ?, ?, ?, 'secondary', 'weekly', 'codex',"
+                    " 10080, 42.0, ?, ?)",
+                    (source, root, f"/fixtures/{source}/rollout.jsonl",
+                     offset, captured, resets, canonical))
+            conn.execute("PRAGMA user_version=56")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _build_post(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        import shutil
+        shutil.copy(src, dst)
+        register_fixture_db(dst)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(dst)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _cache_handler(db, migration)(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at_utc) "
+                "VALUES (?, ?)",
+                (migration, _TS_PUBLIC_5),
+            )
+            conn.execute("PRAGMA user_version=57")
+            conn.commit()
+        finally:
+            conn.close()
+
+    _build_pre(pre)
+    _build_post(pre, post)
+
+
 def build_per_migration_conversations_010_codex_conversation_source_file_identity(
     scenario_dir: Path,
 ) -> None:
@@ -9055,6 +9524,182 @@ def build_per_migration_conversations_013_conversation_sessions_input_fingerprin
             (migration, TS_STATS_FIVE_APPLIED),
         )
         conn.execute("PRAGMA user_version=13")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_DISCOVERY_EVIDENCE_COLUMNS = {
+    "session_files": ("source_dev", "source_ino", "source_ctime_ns",
+                      "prefix_sha256", "prefix_offset"),
+    "codex_session_files": ("source_ctime_ns", "head_sha256", "tail_sha256"),
+    "conversation_source_files": ("source_ctime_ns",),
+    "codex_conversation_source_files": (
+        "source_ctime_ns", "head_sha256", "tail_sha256"),
+}
+
+
+def _drop_discovery_evidence(conn, tables) -> None:
+    """Return a current schema apply's cursor tables to their pre-evidence
+    shape: the evidence columns are the last ones appended, so dropping them
+    leaves the predecessor's column order."""
+    for table in tables:
+        for column in reversed(_DISCOVERY_EVIDENCE_COLUMNS[table]):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+
+def build_per_migration_058_discovery_source_evidence(
+        scenario_dir: Path) -> None:
+    """Per-migration goldens for #789/#863 Task B's source evidence.
+
+    ``pre.sqlite`` is a 057-head install: the current schema apply creates
+    the evidence columns and ``discovery_orphan_candidates``, so both are
+    removed again before any cursor row is written. It holds a Claude cursor
+    and a Codex cursor over synthetic paths, so ``post.sqlite`` shows the
+    handler adding NULL evidence (no backfill) and changing no cursor.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "058_discovery_source_evidence"
+
+    def _build_pre(path: Path) -> None:
+        if path.exists():
+            path.unlink()
+        register_fixture_db(path)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            db._apply_cache_schema(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+            )
+            for item in db._CACHE_MIGRATIONS:
+                if item.name == migration:
+                    break
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(name, "
+                    "applied_at_utc) VALUES (?, ?)",
+                    (item.name, _TS_PUBLIC_5),
+                )
+            db._apply_accounting_read_models(conn)
+            _drop_discovery_evidence(
+                conn, ("session_files", "codex_session_files"))
+            conn.execute("DROP TABLE discovery_orphan_candidates")
+            conn.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at) VALUES"
+                " ('/fixtures/claude/projects/p/s.jsonl', 2048,"
+                " 1764000000000000000, 2048, '2026-11-20T00:00:00Z')")
+            conn.execute(
+                "INSERT INTO codex_session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, last_session_id,"
+                " last_model) VALUES"
+                " ('/fixtures/codex/sessions/2026/11/20/rollout-a.jsonl',"
+                " 4096, 1764000000000000000, 4096, '2026-11-20T00:00:00Z',"
+                " 'session-a', 'gpt-5')")
+            conn.execute("PRAGMA user_version=57")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _build_post(src: Path, dst: Path) -> None:
+        if dst.exists():
+            dst.unlink()
+        import shutil
+        shutil.copy(src, dst)
+        register_fixture_db(dst)
+        db = _load_cctally_for_fixture()
+        conn = sqlite3.connect(dst)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _cache_handler(db, migration)(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(name, applied_at_utc) "
+                "VALUES (?, ?)",
+                (migration, _TS_PUBLIC_5),
+            )
+            conn.execute("PRAGMA user_version=58")
+            conn.commit()
+        finally:
+            conn.close()
+
+    _build_pre(pre)
+    _build_post(pre, post)
+
+
+def build_per_migration_conversations_014_discovery_source_evidence(
+    scenario_dir: Path,
+) -> None:
+    """Per-migration goldens for #789/#863 Task B's transcript evidence.
+
+    ``pre.sqlite`` is a 013-head conversations store whose Claude and Codex
+    source cursors lack the evidence columns (the current schema apply
+    creates them, so they are dropped again), each holding one synthetic
+    cursor. ``post.sqlite`` is that store after the handler: the columns
+    present and NULL on both rows.
+    """
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre = scenario_dir / "pre.sqlite"
+    post = scenario_dir / "post.sqlite"
+    migration = "014_discovery_source_evidence"
+
+    if pre.exists():
+        pre.unlink()
+    register_fixture_db(pre)
+    mod = _load_db_module()
+    conn = sqlite3.connect(pre)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        mod._apply_conversations_schema(conn)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations "
+            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
+        )
+        for m in mod._CONVERSATIONS_MIGRATIONS:
+            if m.name == migration:
+                break
+            conn.execute(
+                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
+                (m.name, TS_STATS_FIVE_APPLIED),
+            )
+        _drop_discovery_evidence(
+            conn, ("conversation_source_files",
+                   "codex_conversation_source_files"))
+        conn.execute(
+            "INSERT INTO conversation_source_files (path, size_bytes,"
+            " mtime_ns, last_byte_offset, last_ingested_at) VALUES"
+            " ('/fixtures/claude/projects/p/s.jsonl', 2048,"
+            " 1764000000000000000, 2048, '2026-11-20T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO codex_conversation_source_files (path, size_bytes,"
+            " mtime_ns, last_byte_offset, last_ingested_at) VALUES"
+            " ('/fixtures/codex/sessions/2026/11/20/rollout-a.jsonl', 4096,"
+            " 1764000000000000000, 4096, '2026-11-20T00:00:00Z')")
+        conn.execute("PRAGMA user_version=13")
+        conn.commit()
+    finally:
+        conn.close()
+
+    if post.exists():
+        post.unlink()
+    import shutil
+    shutil.copy(pre, post)
+    register_fixture_db(post)
+    handler = next(
+        m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration
+    )
+    conn = sqlite3.connect(post)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        handler(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
+            (migration, TS_STATS_FIVE_APPLIED),
+        )
+        conn.execute("PRAGMA user_version=14")
         conn.commit()
     finally:
         conn.close()
@@ -9839,6 +10484,18 @@ def main() -> int:
     build_per_migration_053_codex_reset_anchor_evidence(
         FIXTURES_ROOT / "per-migration" / "053_codex_reset_anchor_evidence"
     )
+    build_per_migration_054_accounting_read_models(
+        FIXTURES_ROOT / "per-migration" / "054_accounting_read_models"
+    )
+    build_per_migration_055_claude_attribution_revisions(
+        FIXTURES_ROOT / "per-migration" / "055_claude_attribution_revisions"
+    )
+    build_per_migration_056_codex_quota_recent_read_indexes(
+        FIXTURES_ROOT / "per-migration" / "056_codex_quota_recent_read_indexes"
+    )
+    build_per_migration_057_codex_quota_anchor_capture_index(
+        FIXTURES_ROOT / "per-migration" / "057_codex_quota_anchor_capture_index"
+    )
     build_per_migration_conversations_010_codex_conversation_source_file_identity(
         FIXTURES_ROOT / "per-migration"
         / "conversations_010_codex_conversation_source_file_identity"
@@ -9854,6 +10511,13 @@ def main() -> int:
     build_per_migration_conversations_013_conversation_sessions_input_fingerprint(
         FIXTURES_ROOT / "per-migration"
         / "conversations_013_conversation_sessions_input_fingerprint"
+    )
+    build_per_migration_058_discovery_source_evidence(
+        FIXTURES_ROOT / "per-migration" / "058_discovery_source_evidence"
+    )
+    build_per_migration_conversations_014_discovery_source_evidence(
+        FIXTURES_ROOT / "per-migration"
+        / "conversations_014_discovery_source_evidence"
     )
     print(f"Wrote fixtures to {FIXTURES_ROOT}")
     return 0

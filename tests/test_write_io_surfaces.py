@@ -72,7 +72,7 @@ def test_the_write_io_object_matches_its_golden():
         "windowSeconds", "bytesWritten", "bytesPerMinute", "tickCount",
         "meanBytesPerTick", "excludedDeletions", "excludedIndexMaintenance",
         "coldStartup",
-        "maintenance", "reclaimRefusal", "budget"]
+        "maintenance", "children", "reclaimRefusal", "budget"]
 
 
 def test_a_held_startup_keeps_the_warming_phrase_and_publishes_the_hold():

@@ -251,7 +251,7 @@ export function BlocksPanel() {
         <div className="panel-header-actions">
           <ShareIcon
             panel="blocks"
-            panelLabel="5-hour blocks"
+            placement="panel"
             triggerId="blocks-panel"
             onClick={() => dispatch(openShareModal('blocks', 'blocks-panel'))}
           />

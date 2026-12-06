@@ -1276,6 +1276,13 @@ _R8_DERIVED_COLUMN_SITES = {
     ("_cctally_five_hour.py", "_load_breakdown"): "dynamic-table-not-blocks",
     ("_cctally_quota.py",
      "load_codex_quota_observations"): "dynamic-table-not-blocks",
+    # #862 §1 F3.9 Q8: a direct bootstrap page's pending map reads one row
+    # of a page table by its key (`_fetch`) or its open key (`open_row`),
+    # always one of the applier's `page_tables` (the cache.db 054 versioned
+    # read-model tables, attached read-only as `src`); five_hour_blocks is
+    # a stats.db table and never a page table.
+    ("_cctally_read_model_owner.py", "_fetch"): "dynamic-table-not-blocks",
+    ("_cctally_read_model_owner.py", "open_row"): "dynamic-table-not-blocks",
 }
 
 _R8_COLUMN_TOKENS = (

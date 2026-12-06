@@ -313,7 +313,7 @@ function CanonicalTrendModal({
   const headerExtras = (
     <ShareIcon
       panel="trend"
-      panelLabel="Trend"
+      placement="modal"
       triggerId="trend-modal"
       onClick={() => dispatch(openShareModal('trend', 'trend-modal'))}
     />
@@ -639,7 +639,7 @@ export function TrendModal() {
   const headerExtras = (
     <ShareIcon
       panel="trend"
-      panelLabel="Trend"
+      placement="modal"
       triggerId="trend-modal"
       onClick={() => dispatch(openShareModal('trend', 'trend-modal'))}
     />

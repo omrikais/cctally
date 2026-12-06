@@ -981,8 +981,12 @@ def test_dynamic_container_helpers_write_only_their_store_and_temp_views(
                     "codex_barrier_targets", "codex_barrier_membership",
                     "codex_barrier_certificates", "codex_barrier_repairs",
                     "codex_barrier_entry_threads"}
+    # #862: the 054 feed triggers on the cursor table write only the feed's
+    # own state, and only from inside those triggers.
+    feed = set(sys.modules["_cctally_db"].ACCOUNTING_READ_MODEL_TABLES)
     assert not [(action, target, schema, origin) for action, target, schema, origin in seen
-                if schema == "main" and target not in allowed_main]
+                if schema == "main" and target not in allowed_main
+                and not (target in feed and (origin or "").startswith("trg_rm_"))]
     assert {schema for _action, _target, schema, _origin in seen} <= {"main", "temp"}
     assert {target for _action, target, schema, _origin in seen if schema == "temp"} <= {
         "sqlite_temp_master", "codex_conversation_threads", view}
@@ -1035,6 +1039,10 @@ def _full_state(ns):
             rows = [dict(r) for r in conn.execute(
                 f"SELECT * FROM {cursor_table} ORDER BY path")]
             locations[opener] = [r.pop("container_path") for r in rows]
+            # #789 D7: a rename moves the ctime, and a metadata-only change
+            # refreshes that evidence by design; it is not content work.
+            for r in rows:
+                r.pop("source_ctime_ns", None)
             out[opener + ":cursors"] = rows
             out[opener + ":seq"] = conn.execute(
                 "SELECT value FROM cache_meta "
@@ -1111,9 +1119,13 @@ def test_location_adoption_writes_only_its_cursor_table(env, monkeypatch, compre
     def observed(conn, table, path, selected, snap):
         main = {r[1]: r[2] for r in conn.execute("PRAGMA database_list")}["main"]
         seen = []
+        feed = set(sys.modules["_cctally_db"].ACCOUNTING_READ_MODEL_TABLES)
 
         def authorizer(action, target, column, schema, origin):
-            if action in writes:
+            # #862: the 054 feed triggers' writes to their own state tables
+            # are maintenance, not the adoption's write set.
+            if action in writes and not (
+                    target in feed and (origin or "").startswith("trg_rm_")):
                 seen.append((target, schema))
             return sqlite3.SQLITE_OK
 

@@ -282,3 +282,230 @@ def test_cache_module_has_no_unwrapped_selection():
 
     visit(ast.parse(source), None)
     assert offenders == []
+
+
+# ── #862 Task B: one enumeration per directory, paced inside ────────────────
+
+def _glob_reference(top, *, recursive):
+    """The enumeration as it was before #862 Task B, kept as the oracle: one
+    ``Path.glob`` per container spelling (6a7f852cb `_codex_root_logicals`)."""
+    patterns = (("**/*.jsonl", "**/*.jsonl.zst") if recursive
+                else ("*.jsonl", "*.jsonl.zst"))
+    return [c for p in patterns for c in pathlib.Path(top).glob(p)]
+
+
+def _pacer():
+    return _cc()._lib_cpu_pacer
+
+
+#: The current `os.scandir` audit observer (audit hooks cannot be removed, so
+#: one process-wide hook forwards to it only while a test sets it).
+_SCANDIR_AUDIT = [None]
+sys.addaudithook(
+    lambda event, args: _SCANDIR_AUDIT[0] and _SCANDIR_AUDIT[0](event, args))
+
+
+def test_one_discovery_reads_each_directory_once(env):
+    """Detects: a full walk that lists every Codex dated directory and the
+    flat archive once per container spelling (two globs each), which doubled
+    the enumeration inside the dashboard's 120 s certificate walk at full
+    size (#862 Task B, Codex Q1)."""
+    import collections
+    _ns, provider, day = env
+    plain = day / NAME
+    write_rollout(plain, token_records(2, session_id="s1"))
+    plain.with_name(plain.name + ".zst").write_bytes(b"\x28\xb5\x2f\xfdx")
+    other = (provider / "sessions" / "2026" / "07" / "21"
+             / f"rollout-2026-07-21T10-00-00-{UUID[:-1]}2.jsonl")
+    write_rollout(other, token_records(1, session_id="s2"))
+    compress_in_place(other)
+    write_rollout(provider / "archived_sessions" / ARCH_NAME,
+                  token_records(1, session_id="s3"))
+    reads = collections.Counter()
+    boundary = provider.resolve()
+
+    def counting(event, args):
+        # The audit event sees every `os.scandir`, including one a stdlib
+        # glob bound at import (3.13's `_StringGlobber`).
+        if event != "os.scandir" or not args:
+            return
+        path = args[0]
+        if isinstance(path, (str, bytes, os.PathLike)):
+            resolved = pathlib.Path(os.path.realpath(os.fsdecode(path)))
+            if resolved == boundary or boundary in resolved.parents:
+                reads[str(resolved)] += 1
+
+    _SCANDIR_AUDIT[0] = counting
+    try:
+        found = _cc()._discover_codex_files_with_roots()
+    finally:
+        _SCANDIR_AUDIT[0] = None
+    assert len(found) == 3
+    assert reads and set(reads.values()) == {1}, dict(reads)
+
+
+@pytest.mark.parametrize("layout", ["dated-tree", "flat-archive"])
+def test_long_enumerations_reach_a_pacer_checkpoint(env, monkeypatch, layout):
+    """Detects: a discovery whose directory listing runs to its end before
+    its first CPU-pacer checkpoint. Both globs and the sort preceded the
+    first per-rollout checkpoint, so a large tree or a large flat archive
+    was one unpaceable burst inside the 120 s walk (#862 Task B, Codex Q1)."""
+    _ns, provider, day = env
+    if layout == "dated-tree":
+        for index in range(140):
+            (provider / "sessions" / "2025" / f"{index // 28 + 1:02d}"
+             / f"{index % 28 + 1:02d}").mkdir(parents=True, exist_ok=True)
+    else:
+        archive = provider / "archived_sessions"
+        archive.mkdir()
+        for index in range(1200):
+            (archive / f"not-a-rollout-{index}.jsonl").write_bytes(b"")
+    (day / NAME).write_bytes(b"")
+    events = []
+    cache_mod = _cc()
+    real_select = cache_mod._select_codex_container
+
+    def select(*args, **kwargs):
+        events.append("select")
+        return real_select(*args, **kwargs)
+
+    def checkpoint():
+        events.append("checkpoint")
+        return 0.0
+
+    with monkeypatch.context() as m:
+        m.setattr(cache_mod, "_select_codex_container", select)
+        m.setattr(_pacer(), "auto_pace", checkpoint)
+        found = cache_mod._discover_codex_files_with_roots()
+    assert [f.source_path for f in found] == [day / NAME]
+    first = events.index("select") if "select" in events else len(events)
+    assert "checkpoint" in events[:first], events[:8]
+
+
+def _oracle_estate(provider, day, tmp_path):
+    """Every discovery shape the enumeration must reproduce exactly."""
+    sessions = provider / "sessions"
+    both = day / NAME                                      # plain + twin
+    write_rollout(both, token_records(2, session_id="both"))
+    both.with_name(both.name + ".zst").write_bytes(b"\x28\xb5\x2f\xfdx")
+    zonly = day / f"rollout-2026-07-20T10-05-00-{UUID[:-1]}5.jsonl"
+    write_rollout(zonly, token_records(1, session_id="zonly"))
+    compress_in_place(zonly)                               # compressed only
+    outside = tmp_path / "outside" / "o.jsonl"
+    write_rollout(outside, token_records(1, session_id="outside"))
+    (day / "file-link.jsonl").symlink_to(outside)          # file symlink
+    linked = tmp_path / "linked-dir"
+    write_rollout(linked / "behind-link.jsonl", token_records(1, session_id="l"))
+    (sessions / "2026" / "dir-link").symlink_to(linked)    # never descended
+    write_rollout(day / ".hidden.jsonl", token_records(1, session_id="h"))
+    (day / "UPPER.JSONL").write_bytes(b"{}\n")              # not a match
+    (day / ".jsonl").write_bytes(b"")                       # empty prefix
+    write_rollout(day / "dir.jsonl" / "inner.jsonl",       # dir named *.jsonl
+                  token_records(1, session_id="inner"))
+    (day / "broken.jsonl").symlink_to(tmp_path / "missing.jsonl")
+    locked = sessions / "2026" / "08" / "01"
+    write_rollout(locked / "rollout-2026-08-01T10-00-00-" f"{UUID}.jsonl",
+                  token_records(1, session_id="locked"))
+    archive = provider / "archived_sessions"
+    write_rollout(archive / ARCH_NAME, token_records(1, session_id="arch"))
+    zarch = archive / f"rollout-2026-07-20T12-30-00-{UUID[:-1]}7.jsonl"
+    write_rollout(zarch, token_records(1, session_id="zarch"))
+    compress_in_place(zarch)
+    write_rollout(archive / NAME, token_records(1, session_id="shadowed"))
+    write_rollout(archive / "nested" / NAME, token_records(1, session_id="n"))
+    for index in range(1100):                              # crosses checkpoints
+        (archive / f"junk-{index}.jsonl").write_bytes(b"")
+    (archive / "junk.jsonl.zst").write_bytes(b"")
+    (archive / "dirent.jsonl").mkdir()
+    return locked
+
+
+def test_a_listing_that_fails_midway_skips_its_directory_like_glob(
+        env, tmp_path, monkeypatch):
+    """Detects (#862 F11): an ``OSError`` raised while a directory's listing
+    is read (an I/O error or a directory removed under the walk) escaping
+    discovery and failing the whole walk, where the glob enumeration skips
+    that directory whole: nothing it listed, and nothing under it."""
+    import errno
+    top = tmp_path / "tree"
+    flaky = top / "flaky"
+    for path in (top / "a.jsonl", flaky / "b.jsonl",
+                 flaky / "deeper" / "c.jsonl", top / "other" / "d.jsonl.zst"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    real = os.scandir
+
+    class Failing:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self._inner.close()
+
+        def close(self):
+            self._inner.close()
+
+        def __iter__(self):
+            yield from self._inner
+            raise OSError(errno.EIO, "injected listing failure")
+
+    def scandir(path="."):
+        listing = real(path)
+        return Failing(listing) if os.fspath(path) == str(flaky) else listing
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    found = _cc()._codex_tree_containers(top, recursive=True)
+    assert sorted(found) == [top / "a.jsonl", top / "other" / "d.jsonl.zst"]
+
+
+@pytest.mark.parametrize("roots", ["one", "nested-second", "nested-first"])
+def test_discovery_equals_the_glob_enumeration(env, tmp_path, monkeypatch,
+                                               roots):
+    """Detects: an enumeration that is cheaper but not the same, so a full
+    walk would lose, add, re-own or re-select a rollout, or change the
+    archive's unmapped count: every field of every discovered rollout, the
+    skip counts, the direct fallback and each tree's raw listing must equal
+    the glob enumeration's, across dated, compressed, archived, symlinked,
+    hidden, unreadable and overlapping-root shapes (#862 Task B)."""
+    _ns, provider, day = env
+    locked = _oracle_estate(provider, day, tmp_path)
+    nested = provider / "sessions" / "2026"
+    if roots == "nested-second":
+        monkeypatch.setenv("CODEX_HOME", f"{provider},{nested}")
+    elif roots == "nested-first":
+        monkeypatch.setenv("CODEX_HOME", f"{nested},{provider}")
+    cache_mod = _cc()
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("the runner can read a mode-000 directory")
+
+        def observe():
+            skipped = {}
+            found = cache_mod._discover_codex_files_with_roots(skipped=skipped)
+            direct = list(cache_mod._iter_codex_jsonl_paths(
+                cache_mod._codex_home_locations()))
+            listings = {
+                (str(top), recursive): sorted(
+                    map(str, cache_mod._codex_tree_containers(
+                        top, recursive=recursive)))
+                for root in cache_mod._codex_provider_roots()
+                for top, recursive in ((root.walk_root, True),
+                                       (root.archive_root, False))
+                if top is not None
+            }
+            return found, skipped, direct, listings
+
+        candidate = observe()
+        with monkeypatch.context() as m:
+            m.setattr(cache_mod, "_codex_tree_containers", _glob_reference)
+            reference = observe()
+    finally:
+        locked.chmod(0o700)
+    assert candidate == reference
+    found, skipped, _direct, listings = candidate
+    assert skipped == {"archive-unmapped": 1102}
+    assert len(found) >= 6 and listings

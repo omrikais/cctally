@@ -490,6 +490,10 @@ class SourceDashboardBundle:
     default_source: DashboardSelection
     source_order: tuple[DashboardSelection, ...]
     sources: Mapping[DashboardSelection, SourceDashboardState]
+    #: #862 §5.10: the ``(claude, codex)`` source-deletion counts the bundle
+    #: was built at (server-private, never serialized). The next build reuses
+    #: or retains a provider's prior state only at an equal count.
+    retractions: tuple[int, int] = (0, 0)
 
     def __post_init__(self) -> None:
         if self.source_schema_version != SOURCE_SCHEMA_VERSION:
@@ -2059,11 +2063,32 @@ _STATS_RELATIONS_DIGEST_MEMO: "dict[tuple, str]" = {}
 # file's newest timestamp is at least this old. Any later commit then carries a
 # strictly newer timestamp, whatever the granularity up to this bound.
 _STATS_DIGEST_MEMO_SETTLE_SECONDS = 2.0
+# #862: a stamp with sub-second digits comes from a filesystem that stores
+# them, whose resolution is a kernel tick at the coarsest (Linux HZ=100 gives
+# 10 ms; NTFS updates write times every 15.6 ms) or finer (APFS: nanoseconds).
+# Waiting this bound, above every such resolution, gives the next commit a
+# strictly newer stamp. The dashboard's activity tick writes stats in its own
+# ingest just before it builds, so the full window left every digest of that
+# build on the cold path (three Codex rescans, ~0.9 s at full size).
+_STATS_DIGEST_MEMO_FINE_SETTLE_SECONDS = 0.025
 
 
 def _stats_memo_now() -> float:
     """The wall clock the settle window is measured on (a test seam)."""
     return time.time()
+
+
+def _stats_file_stat(path: str):
+    """``os.stat`` of the stats file (a test seam for coarse timestamps)."""
+    return os.stat(path)
+
+
+def _stats_digest_settle_seconds(signal: tuple) -> float:
+    """The settle window for the stamps in ``signal``: the fine bound when
+    either stamp carries sub-second digits, the whole window otherwise."""
+    if signal[4] % 1_000_000_000 or signal[5] % 1_000_000_000:
+        return _STATS_DIGEST_MEMO_FINE_SETTLE_SECONDS
+    return _STATS_DIGEST_MEMO_SETTLE_SECONDS
 
 
 def _stats_relations_digest_signal(
@@ -2101,7 +2126,7 @@ def _stats_relations_digest_signal(
             str(row[2]) for row in rows
             if len(row) > 2 and str(row[1]) == "main" and row[2]
         )
-        stat = os.stat(path)
+        stat = _stats_file_stat(path)
     except (OSError, StopIteration, sqlite3.Error, TypeError, ValueError):
         return None
     return (
@@ -2126,7 +2151,7 @@ def _stats_relations_digest_memoizable(
     has to be re-checked.
     """
     newest = max(signal[4], signal[5]) / 1e9
-    if observed_at - newest < _STATS_DIGEST_MEMO_SETTLE_SECONDS:
+    if observed_at - newest < _stats_digest_settle_seconds(signal):
         return False
     try:
         if stats_conn.in_transaction:
@@ -2134,7 +2159,7 @@ def _stats_relations_digest_memoizable(
         mode = stats_conn.execute("PRAGMA journal_mode").fetchone()
         if mode is None or str(mode[0]).lower() == "wal":
             return False
-        stat = os.stat(signal[0])
+        stat = _stats_file_stat(signal[0])
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
     return signal[1:] == (
@@ -2184,6 +2209,344 @@ def _stats_relation_rows(
     return [list(row) for row in rows]
 
 
+def _stats_relations_digest_cold(
+    stats_conn: sqlite3.Connection,
+    relations: tuple[tuple, ...],
+) -> str:
+    """The digest itself: SHA-256 of the canonical JSON of every relation's
+    rows, read now."""
+    relation_rows: list[list[list[object]]] = [
+        _stats_relation_rows(stats_conn, entry) for entry in relations
+    ]
+    canonical = json.dumps(
+        relation_rows,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+# #862 Task B: the content-addressed key. The file key above misses on every
+# commit to the stats file, and during Codex activity the hook commits to it
+# every tick while the digest relations stay unchanged (M2 route W: the Codex
+# digest was identical across the whole active window), so each activity tick
+# rescanned them cold: two 47K-row milestone reads and ~41 MB of canonical
+# JSON, ~300 ms of CPU at full size. This key is the bytes of every b-tree page
+# of the relations' tables, read from the main file inside the read
+# transaction the relations are then read in.
+#
+# It is exact. In rollback-journal mode a reader's SHARED lock keeps every
+# writer out of the main file, so the pages read are the snapshot the
+# statements read. Equal schema (each table's root page and SQL) and equal
+# bytes in every page of the stored page set mean equal tables: the pages
+# reachable from a root are found by following pointers inside those very
+# bytes (interior children, overflow chains), so the reachable set is the
+# stored set again, and a table's rows are fully encoded in it. Any insert,
+# update or delete rewrites a page of that set (or its root, a member), so the
+# key moves; free-space residue may move it with no row change, which only
+# costs a cold read. The page set comes from SQLite's own `dbstat`; a build
+# without it, a WAL store, a table shadowed by another schema, a view, or a
+# header that disagrees with the connection's view all take the cold path.
+#
+# The file is read through a descriptor the key borrows and never owns
+# (#862 FIX6a3). The key runs inside the stats session's read transaction,
+# so this process already holds a descriptor on the stats.db inode: the
+# session connection's own. The key finds one of this process's descriptors
+# on that inode, reads pages through it with `os.pread`, and never closes
+# it. A descriptor of the key's own would be a stats handle: held past its
+# digest, the drain check that gates every physical replacement (the
+# dashboard's own heal, the detached heal worker's cutover in another
+# process, `db rebuild --db stats`) saw a dashboard that had built once as
+# still holding the family, and refused; closed, it would drop every POSIX
+# lock this process holds on the file, including another connection's
+# SHARED or EXCLUSIVE lock; and opened at all under a query scope, it is a
+# connection outside the session factory (spec 5.4 / X16). Borrowing changes
+# no SQLite state: `pread` takes no lock, moves no file offset and writes
+# nothing, and the descriptor is never closed or seeked. The descriptor is
+# `fstat`ed again after the reads; when it is no longer on the inode it was
+# closed and its number reused during them, and the pages are discarded.
+# When the process holds no descriptor on the inode (a stats file replaced
+# under the path, or a descriptor table that cannot be listed) the key takes
+# the cold path; it never opens one.
+#
+# #862 I8v: the key is kept per table, and the digest is reused when every
+# relation is proven unchanged. Each dashboard certificate walk runs a full
+# Codex sync whose quota reconcile restamps `quota_projection_state`'s
+# `generation` and `completed_at_utc`, columns no relation reads, so a key
+# over all the tables' pages at once missed on every walk and rescanned the
+# 56K-row milestones twice (0.40-0.57 s of the walk tick's CPU at full size)
+# for an identical digest. A table whose stored pages kept their bytes holds
+# the same rows, by the argument above, applied table by table; each relation
+# over a changed table is read again in the same snapshot and compared by the
+# SHA-256 of its canonical JSON. When every relation's bytes are the stored
+# ones the canonical JSON is the stored one, so the stored digest is the cold
+# digest; any difference recomputes the whole digest cold.
+#
+# The build's own stats reader (`StatementReader`) reads each statement in a
+# session of its own, so outside a unit the key and the relations could read
+# two snapshots; its explicit BEGIN opens one session whose own read
+# transaction every bracketed statement reads (AD21), which is the snapshot
+# the key needs, and it says so with `brackets_read_snapshot`.
+_STATS_CONTENT_MEMO_NAMESPACES = frozenset({"codex"})
+#: Contiguous pages read per `pread` (1 MiB at 4 KiB pages).
+_STATS_PAGE_READ_RUN = 256
+#: The descriptor tables this process lists to find a descriptor to borrow,
+#: in order: the first that can be listed is used.
+_STATS_FD_DIRS = ("/dev/fd", "/proc/self/fd")
+
+
+def _stats_borrowed_fd(path: str) -> "tuple[tuple[int, int], int] | None":
+    """``(inode, fd)``: one of this process's open descriptors on the file at
+    ``path`` now, to read through and never close; None for the cold path."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    inode = (stat.st_dev, stat.st_ino)
+    for table in _STATS_FD_DIRS:
+        try:
+            names = os.listdir(table)
+        except OSError:
+            continue
+        for name in sorted(names, key=lambda n: (len(n), n)):
+            try:
+                fd = int(name)
+                found = os.fstat(fd)
+            except (ValueError, OSError):
+                continue
+            if (found.st_dev, found.st_ino) == inode:
+                return inode, fd
+        return None
+    return None
+
+
+def _stats_fd_on_inode(fd: int, inode: "tuple[int, int]") -> bool:
+    """Whether ``fd`` still reads ``inode``: the read is trusted only when
+    the descriptor it went through is still the file's after it."""
+    try:
+        stat = os.fstat(fd)
+    except OSError:
+        return False
+    return (stat.st_dev, stat.st_ino) == inode
+
+
+def _stats_pages_hash(fd: int, page_size: int, pages: "tuple[int, ...]"):
+    """SHA-256 of the pages' bytes, in page order, or None on a short read."""
+    digest = hashlib.sha256()
+    index = 0
+    count = len(pages)
+    while index < count:
+        first = pages[index]
+        run = 1
+        while (index + run < count and run < _STATS_PAGE_READ_RUN
+               and pages[index + run] == first + run):
+            run += 1
+        size = run * page_size
+        data = os.pread(fd, size, (first - 1) * page_size)
+        if len(data) != size:
+            return None
+        digest.update(data)
+        index += run
+    return digest.digest()
+
+
+def _stats_content_identity(conn, tables: "tuple[str, ...]"):
+    """``(identity, fd, page_size)`` for the relations' tables in the open
+    read transaction, or None when the content key cannot be trusted. ``fd``
+    is borrowed (`_stats_borrowed_fd`): it is read and never closed."""
+    marks = ",".join("?" * len(tables))
+    path = None
+    for row in conn.execute("PRAGMA database_list").fetchall():
+        name = str(row[1])
+        if name == "main":
+            path = row[2]
+            continue
+        quoted = '"' + name.replace('"', '""') + '"'
+        if conn.execute(
+            f"SELECT 1 FROM {quoted}.sqlite_schema WHERE name IN ({marks}) "
+            "LIMIT 1", tables,
+        ).fetchone() is not None:
+            return None             # an unqualified read could resolve there
+    if not path:
+        return None
+    # Sorted here, not by an ORDER BY: `sqlite_schema` has no index, and the
+    # recurring build path builds no sorter (#901 plan guard).
+    schema = tuple(sorted(
+        tuple(row) for row in conn.execute(
+            "SELECT name, type, rootpage, sql FROM main.sqlite_schema "
+            f"WHERE name IN ({marks})", tables)
+    ))
+    if any(row[1] != "table" for row in schema):
+        return None
+    mode = conn.execute("PRAGMA main.journal_mode").fetchone()
+    if mode is None or str(mode[0]).lower() == "wal":
+        return None
+    page_size = int(conn.execute("PRAGMA main.page_size").fetchone()[0])
+    page_count = int(conn.execute("PRAGMA main.page_count").fetchone()[0])
+    freelist = int(conn.execute("PRAGMA main.freelist_count").fetchone()[0])
+    cookie = int(conn.execute("PRAGMA main.schema_version").fetchone()[0])
+    borrowed = _stats_borrowed_fd(str(path))
+    if borrowed is None:
+        return None
+    inode, fd = borrowed
+    found = _stats_page_identity(
+        fd, (str(path), inode, page_size, cookie, schema),
+        page_count, freelist)
+    if found is None:
+        return None
+    return found, fd, page_size
+
+
+def _stats_page_identity(fd: int, identity: tuple, page_count: int,
+                         freelist: int) -> "tuple | None":
+    """``identity`` when the header read through ``fd`` is the file the
+    connection reads, as it reads it; None otherwise."""
+    _path, _inode, page_size, cookie, _schema = identity
+    header = os.pread(fd, 100, 0)
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        return None
+    header_page_size = int.from_bytes(header[16:18], "big")
+    if header_page_size == 1:
+        header_page_size = 65536
+    # The file must be the one the connection reads, as it reads it: the
+    # header's page count is valid only when its version-valid-for number
+    # equals its change counter.
+    if header[24:28] != header[92:96] or (
+        header_page_size,
+        int.from_bytes(header[28:32], "big"),
+        int.from_bytes(header[36:40], "big"),
+        int.from_bytes(header[40:44], "big"),
+    ) != (page_size, page_count, freelist, cookie):
+        return None
+    return identity
+
+
+def _stats_relation_encoding(stats_conn, entry: tuple) -> bytes:
+    """One relation's canonical JSON, exactly as it appears inside the
+    digest's canonical JSON."""
+    return json.dumps(
+        _stats_relation_rows(stats_conn, entry),
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _stats_relations_digest_parts(
+    stats_conn, relations: tuple[tuple, ...],
+) -> "tuple[str, tuple[bytes, ...]]":
+    """``(digest, per-relation SHA-256)``: the cold digest computed relation
+    by relation. With no indent and these separators, the canonical JSON of
+    the list of relations is ``[`` + each relation's canonical JSON joined by
+    ``,`` + ``]``, so the streamed hash is `_stats_relations_digest_cold`'s
+    bit for bit."""
+    digest = hashlib.sha256(b"[")
+    parts = []
+    for index, entry in enumerate(relations):
+        encoded = _stats_relation_encoding(stats_conn, entry)
+        if index:
+            digest.update(b",")
+        digest.update(encoded)
+        parts.append(hashlib.sha256(encoded).digest())
+    digest.update(b"]")
+    return digest.hexdigest(), tuple(parts)
+
+
+def _stats_table_pages(conn, tables: "tuple[str, ...]") -> dict:
+    """Each table's b-tree and overflow pages, from SQLite's `dbstat`."""
+    pages: "dict[str, list[int]]" = {table: [] for table in tables}
+    for row in conn.execute(
+            "SELECT name, pageno FROM dbstat('main') WHERE name IN "
+            f"({','.join('?' * len(tables))})", tables):
+        pages[str(row[0])].append(int(row[1]))
+    return {table: tuple(sorted(found)) for table, found in pages.items()}
+
+
+def _stats_content_digest(
+    stats_conn, relations: tuple[tuple, ...], namespace: str,
+) -> "str | None":
+    """The digest through the content key, or None for the caller's cold
+    path. Reads the key, and on a miss the relations, inside one read
+    transaction, so the stored digest is the one those pages encode."""
+    reader = not isinstance(stats_conn, sqlite3.Connection)
+    if reader and getattr(
+            type(stats_conn), "brackets_read_snapshot", False) is not True:
+        return None                 # a per-statement session wrapper
+    began = False
+    if stats_conn.in_transaction:
+        # Only a query session's snapshot (mode=ro under the authorizer):
+        # any other open transaction may hold its own uncommitted writes,
+        # which the file does not show. A reader's open unit is its
+        # caller's, so it is left alone.
+        if reader or not getattr(stats_conn, "query_session_snapshot", False):
+            return None
+    else:
+        try:
+            stats_conn.execute("BEGIN")
+        except sqlite3.Error:
+            return None
+        began = True
+    try:
+        tables = tuple(sorted({str(entry[0]) for entry in relations}))
+        memo_key = (f"{namespace}:content",)
+        prior = _STATS_RELATIONS_DIGEST_MEMO.get(memo_key)
+        try:
+            found = _stats_content_identity(stats_conn, tables)
+            if found is None:
+                return None
+            identity, fd, page_size = found
+            inode = identity[1]
+            if prior is not None and (
+                    prior[0] != identity or prior[1] != relations):
+                prior = None
+            changed = tables
+            if prior is not None:
+                changed = tuple(
+                    table for table in tables
+                    if _stats_pages_hash(fd, page_size, prior[2][table][0])
+                    != prior[2][table][1])
+                if not changed:
+                    if not _stats_fd_on_inode(fd, inode):
+                        return None
+                    return prior[4]
+            fresh = _stats_table_pages(stats_conn, changed)
+            table_pages = dict(prior[2]) if prior is not None else {}
+            for table in changed:
+                pages_hash = _stats_pages_hash(fd, page_size, fresh[table])
+                if pages_hash is None:
+                    return None
+                table_pages[table] = (fresh[table], pages_hash)
+            if not _stats_fd_on_inode(fd, inode):
+                return None
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return None
+        digest = None
+        parts = None
+        if prior is not None:
+            parts = prior[3]
+            if all(
+                hashlib.sha256(
+                    _stats_relation_encoding(stats_conn, entry)).digest()
+                == parts[index]
+                for index, entry in enumerate(relations)
+                if str(entry[0]) in changed
+            ):
+                digest = prior[4]
+        if digest is None:
+            digest, parts = _stats_relations_digest_parts(
+                stats_conn, relations)
+        _STATS_RELATIONS_DIGEST_MEMO[memo_key] = (
+            identity, relations, table_pages, parts, digest)
+        return digest
+    finally:
+        if began and stats_conn.in_transaction:
+            try:
+                stats_conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+
+
 def _stats_relations_digest(
     stats_conn: sqlite3.Connection,
     relations: tuple[tuple, ...],
@@ -2202,16 +2565,11 @@ def _stats_relations_digest(
         cached = _STATS_RELATIONS_DIGEST_MEMO.get(key)
         if cached is not None:
             return cached
-    relation_rows: list[list[list[object]]] = [
-        _stats_relation_rows(stats_conn, entry) for entry in relations
-    ]
-    canonical = json.dumps(
-        relation_rows,
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()
+    digest = None
+    if memo_namespace in _STATS_CONTENT_MEMO_NAMESPACES:
+        digest = _stats_content_digest(stats_conn, relations, memo_namespace)
+    if digest is None:
+        digest = _stats_relations_digest_cold(stats_conn, relations)
     if key is not None and _stats_relations_digest_memoizable(
         stats_conn, signal, observed_at,
     ):

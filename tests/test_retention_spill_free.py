@@ -615,7 +615,8 @@ def test_spill_free_deletion_writes_each_dirty_page_once(
             "the product deletion re-spilled dirty pages to the WAL",
             product_frames, unbounded_frames)
         assert (seen[0]["temp_store"], seen[0]["cache_size"]) == (
-            2, -262144), "temp_store=MEMORY under the 256 MiB cache cap"
+            2, -retention.DELETION_GROUP_CACHE_KIB), (
+            "temp_store=MEMORY under the whole-group cache target")
         assert all(s["attributed"] for s in seen), (_BYPASS, seen)
         # #940 revision 7j: temp-file bytes are counted directly, per file
         # class, so no frame or baseline is subtracted.
@@ -665,8 +666,9 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
       caps the WAL it leaves behind (`journal_size_limit`), so a visit that
       grew the WAL never leaves it at its peak size on disk;
     * a spill-free group commits under temp_store=MEMORY
-    * and under the 256 MiB cache cap;
-    * the bounded fallback keeps that cap and moves only its statement
+    * and under the whole-group cache target (#1157: 128 MiB, spill
+      enabled), while the connection enumerates at 8 MiB;
+    * the bounded fallback keeps that target and moves only its statement
       journal to the file temp store, charged as its reservation says;
     * a writer opened afterwards keeps SQLite's default cache size with
       in-memory statement journals (#901 spec 5.3a, Q11).
@@ -682,7 +684,7 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
     _seed_small_claude_group(conn, "expire-large", 60, old)
     _seed_small_claude_group(conn, "keep", 5, fresh_ts)
     monkeypatch.setattr(retention, "DELETION_FALLBACK_ROW_THRESHOLD", 40)
-    opened, commits, bounds = [], [], []
+    opened, commits, bounds, spills, enumerated = [], [], [], [], []
     real_open = retention._open_deletion_connection
 
     class Spy:
@@ -693,6 +695,8 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
             commits.append((
                 int(self._conn.execute("PRAGMA temp_store").fetchone()[0]),
                 int(self._conn.execute("PRAGMA cache_size").fetchone()[0])))
+            spills.append(
+                int(self._conn.execute("PRAGMA cache_spill").fetchone()[0]))
             bounds.append((
                 int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0]),
                 int(self._conn.execute(
@@ -708,6 +712,14 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
         return spy
 
     monkeypatch.setattr(retention, "_open_deletion_connection", spying_open)
+    real_count = retention.group_row_count
+
+    def counting(count_conn, group):
+        enumerated.append(int(count_conn.execute(
+            "PRAGMA main.cache_size").fetchone()[0]))
+        return real_count(count_conn, group)
+
+    monkeypatch.setattr(retention, "group_row_count", counting)
     ops = []
     try:
         stats = retention._maybe_prune_conversation_retention(
@@ -732,11 +744,22 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
         # commits after them.
         assert len(commits) >= len(deletes) == 2, (commits, ops)
         by_mode = {op["mode"]: commit for op, commit in zip(deletes, commits)}
-        # temp_store=MEMORY under the 256 MiB cache cap.
-        assert by_mode["spill_free"] == (2, -retention.DELETION_CACHE_SIZE_KIB)
-        assert retention.DELETION_CACHE_SIZE_KIB == 262_144
-        # The bounded fallback: the cap kept, the file temp store, its charge.
-        assert by_mode["fallback"] == (1, -retention.DELETION_CACHE_SIZE_KIB)
+        # #1157 spec §3.6: temp_store=MEMORY under the 128 MiB whole-group
+        # target, spill enabled, at the production values; the connection
+        # enumerates at 8 MiB, before and between its groups.
+        assert by_mode["spill_free"] == (2, -retention.DELETION_GROUP_CACHE_KIB)
+        assert (retention.DELETION_CACHE_SIZE_KIB,
+                retention.DELETION_GROUP_CACHE_KIB,
+                retention.DELETION_GROUP_CACHE_FALLBACK_KIB) == (
+                    8_192, 131_072, 262_144)
+        # `PRAGMA cache_spill` reads the spill threshold in pages: nonzero is
+        # enabled.
+        assert all(spill > 0 for spill in spills[:len(deletes)]), spills
+        assert enumerated and set(enumerated) == {
+            -retention.DELETION_CACHE_SIZE_KIB}, enumerated
+        # The bounded fallback: the target kept, the file temp store, its
+        # charge.
+        assert by_mode["fallback"] == (1, -retention.DELETION_GROUP_CACHE_KIB)
         [fallback] = [op for op in deletes if op["mode"] == "fallback"]
         assert fallback["rows"] == 60
         assert fallback["charged_bytes"] == retention.recompute_charge(
@@ -772,7 +795,7 @@ def test_a_group_above_the_row_threshold_takes_the_bounded_fallback(
         assert op["charged_bytes"] == retention.recompute_charge(
             {"phase": "delete", **op})
         assert (seen[0]["temp_store"], seen[0]["cache_size"]) == (
-            1, -262144), (
+            1, -retention.DELETION_GROUP_CACHE_KIB), (
             "the file temp store for the statement journal, the cache cap "
             "kept")
         assert all(s["attributed"] for s in seen), (_BYPASS, seen)
@@ -806,7 +829,7 @@ def test_the_fallback_actually_spills_and_stays_within_its_bound(
                                                    "claude")
     try:
         monkeypatch.setattr(retention, "DELETION_FALLBACK_ROW_THRESHOLD", 100)
-        monkeypatch.setattr(retention, "DELETION_CACHE_SIZE_KIB",
+        monkeypatch.setattr(retention, "DELETION_GROUP_CACHE_KIB",
                             _SPILLING_CACHE_KIB)
         seen = []
         assert _instrument(monkeypatch, retention, seen)
@@ -1274,7 +1297,8 @@ def test_control_reporting_preserves_intervals_failure_and_physical_families(
             kwargs["report"]["starting"] = {"observationPoint": "builder"}
         return ({"open_conversations_db": lambda **kw: Fresh()}, Connection(),
                 types.SimpleNamespace(_maybe_prune_conversation_retention=
-                                      lambda *a, **kw: {}),
+                                      lambda *a, **kw: {},
+                                      DELETION_GROUP_CACHE_KIB=131_072),
                 paths["product"], {k: paths[k] for k in ("default", "unbounded")})
 
     class Pinned:
@@ -1306,7 +1330,7 @@ def test_control_reporting_preserves_intervals_failure_and_physical_families(
         return _ChildControl(frames, 4096, writes)
 
     def instrument(mp, retention, seen):
-        seen.append({"frames": 5, "temp_store": 2, "cache_size": -262144,
+        seen.append({"frames": 5, "temp_store": 2, "cache_size": -131_072,
                      "attributed": True})
         return True
 

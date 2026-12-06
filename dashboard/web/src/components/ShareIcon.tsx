@@ -7,12 +7,18 @@
 // hardcoding the trigger-id convention.
 //
 // a11y:
-//   - `aria-label="Share <panelLabel> report"` — distinct per panel so
-//     screen readers don't read 8 identical "share" buttons.
-//   - `title="Share (Shift+S)"` — names the gesture `keyboardShare.ts`
-//     actually binds. It read "Share (S)" from before the shortcut existed
-//     (#503 F30); the binding compares `e.key` literally, so an unshifted
-//     `s` has never opened the share modal.
+//   - `aria-label` is `shareReportTitle(panel)`: it names the destination
+//     report, and it is exactly the title of the share dialog the button
+//     opens, so a screen reader announces the report the user is about to
+//     export. It is derived from `panel` alone; no caller supplies a label,
+//     so the button and the dialog cannot drift apart (#888 S3).
+//   - `title` names the Shift+S gesture only where `keyboardShare.ts` makes
+//     it work: on a panel card (`placement="panel"`) above the mobile
+//     breakpoint. Shift+S shares the focused panel card, is inert while a
+//     modal is open and at phone width, so a modal-header button and a
+//     panel card at <=640px read plain `Share`. `useIsMobile()` reads the
+//     same `MOBILE_MEDIA_QUERY` as the binding's mobile gate, so the hint
+//     appears and disappears at the width the shortcut does.
 //   - `data-share-panel` — CSS / future keyboard-test hook.
 //   - `triggerId` (optional) — sets `id=<triggerId>` on the button so
 //     `ShareModalRoot`'s focus-restore (spec §12.8) can re-resolve the
@@ -23,18 +29,22 @@
 //     button so tests nested inside an enclosing `<section onClick>`
 //     can target the share button directly without a wrapper element.
 import { useSyncExternalStore, type MouseEvent } from 'react';
+import { useIsMobile } from '../hooks/useIsMobile';
 import { getState, subscribeStore } from '../store/store';
+import { shareReportTitle } from '../share/panelLabels';
 import { isSharePanelAllowed, type SharePanelId } from '../share/types';
 
 interface Props {
   panel: SharePanelId;
-  panelLabel: string;
+  // Where the button sits: a panel card's header or a modal header. Only a
+  // panel-card button may advertise the Shift+S shortcut (see a11y above).
+  placement: 'panel' | 'modal';
   onClick: () => void;
   triggerId?: string;
   dataTestId?: string;
 }
 
-export function ShareIcon({ panel, panelLabel, onClick, triggerId, dataTestId }: Props) {
+export function ShareIcon({ panel, placement, onClick, triggerId, dataTestId }: Props) {
   // #294 S5 §7 — the per-source share matrix gates the affordance itself, not
   // just the keyboard `S` binding. A (source, panel) pair absent from
   // SHARE_PANEL_MATRIX renders NO share button at all — not merely an inert
@@ -44,6 +54,8 @@ export function ShareIcon({ panel, panelLabel, onClick, triggerId, dataTestId }:
   // the gate in keyboardShare.ts. Reads active source the component-layer way
   // (like HeroStrip) rather than importing the panels/ hook.
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  // Called before the early return below so the hook order never changes.
+  const isMobile = useIsMobile();
   if (!isSharePanelAllowed(activeSource, panel)) return null;
 
   // Stop the click from bubbling to the enclosing panel/modal section.
@@ -60,9 +72,9 @@ export function ShareIcon({ panel, panelLabel, onClick, triggerId, dataTestId }:
       type="button"
       className="share-icon"
       data-share-panel={panel}
-      aria-label={`Share ${panelLabel} report`}
+      aria-label={shareReportTitle(panel)}
       onClick={handleClick}
-      title="Share (Shift+S)"
+      title={placement === 'panel' && !isMobile ? 'Share (Shift+S)' : 'Share'}
       {...(triggerId ? { id: triggerId } : {})}
       {...(dataTestId ? { 'data-testid': dataTestId } : {})}
     >

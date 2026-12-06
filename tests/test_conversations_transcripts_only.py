@@ -82,3 +82,13 @@ def test_no_uncovered_accounting_family_survives_into_conversations_db():
     present = sorted(
         set(_UNCOVERED_ACCOUNTING_FAMILIES) & _fresh_conversations_tables())
     assert present == []
+
+
+def test_no_054_read_model_table_survives_into_conversations_db():
+    """#862: every table migration 054 delivers is cache.db accounting state.
+    Derived from the 054 registry, so a read-model table added later without
+    its drop fails here; ``claude_path_state`` and ``codex_alias_count`` rode
+    into conversations.db through ``_apply_cache_schema`` unnoticed."""
+    present = sorted(
+        set(db.ACCOUNTING_READ_MODEL_TABLES) & _fresh_conversations_tables())
+    assert present == []

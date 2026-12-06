@@ -146,6 +146,13 @@ class SnapshotSignature(NamedTuple):
     # never-mutated, never-repaired, never-published store (byte-neutral), and
     # a fresh `"?"` nonce per read on an untrusted one, so it never idles.
     claude_content_revision: str = ""
+    # #862 §5.10: the durable per-provider source-deletion counts
+    # (`accounting_feed_state.retraction_seq`, `(claude, codex)`), which the
+    # delete and probe triggers move in the writer's own transaction. A
+    # non-maximum delete by any process moves no leg above, so without this
+    # the dispatch would idle on a snapshot taken before the deletion.
+    # `(0, 0)` on a store with the feed never armed.
+    retraction_seq: tuple[int, int] = (0, 0)
 
 
 def _max_id(conn: sqlite3.Connection, table: str) -> int:
@@ -231,6 +238,22 @@ def _codex_ingest_backlog_sig(conn: sqlite3.Connection) -> str:
     return hashlib.sha256(str(row[0]).encode("utf-8")).hexdigest()[:16]
 
 
+def accounting_retractions(conn: sqlite3.Connection) -> tuple[int, int]:
+    """``(claude, codex)`` ``accounting_feed_state.retraction_seq`` (#862
+    §5.10): one primary-key read per provider; ``(0, 0)`` on a store without
+    the feed (pre-054, or a reader that cannot see the table)."""
+    try:
+        rows = dict(conn.execute(
+            "SELECT provider, retraction_seq FROM accounting_feed_state"
+        ).fetchall())
+    except sqlite3.Error:
+        return (0, 0)
+    try:
+        return (int(rows.get("claude") or 0), int(rows.get("codex") or 0))
+    except (TypeError, ValueError):
+        return (0, 0)
+
+
 def _reset_sig(conn: sqlite3.Connection) -> tuple[int, int]:
     """Change-signal over the two reset-event tables combined (spec §3).
 
@@ -292,6 +315,7 @@ def compute_signature(
         claude_stats_digest=str(claude_stats_digest),
         claude_weekly_retired_digest=str(claude_weekly_retired_digest),
         claude_content_revision=str(claude_content_revision),
+        retraction_seq=accounting_retractions(cache_conn),
     )
 
 
@@ -1138,6 +1162,9 @@ def build_cached_group_a(
     order, and updates this builder's last-seen state.
     """
     _assert_owner()
+    # #862 §5.3a: a bucket folded under one money arithmetic is never served
+    # under the other (a build's exact sums vs a caller's left folds).
+    money_arithmetic_guard()
     cur_max_id = _max_id(cache_conn, "session_entries")
     # #270 §7c: split max_id's two duties — the incremental watermark + "any
     # new work?" gate move to the O(1) `cache_meta` mutation counter (an
@@ -1285,6 +1312,7 @@ _SESSION_LAST_SEEN: "dict" = _ObservedSnapshotDict()
 
 def session_cache() -> SessionCache:
     """Return the shared Group B ``SessionCache`` (all sessions in-window)."""
+    money_arithmetic_guard()
     return _SESSION_CACHE
 
 
@@ -1384,6 +1412,9 @@ def codex_accounting_consumed_provenance() -> int | None:
     every writer is owner-asserted and every gate reads on the owner thread, so
     no read can land between a capture's state write and its consume call.
     """
+    route = _route_codex_state()
+    if route is not None:
+        return route["consumed"]
     return _CODEX_ACCOUNTING_CONSUMED_PROVENANCE
 
 
@@ -1395,8 +1426,99 @@ def _mint_codex_accounting_provenance() -> int:
 def _consume_codex_accounting_provenance(token: int) -> int:
     """Record ``token`` as the last consumed population's name and return it."""
     global _CODEX_ACCOUNTING_CONSUMED_PROVENANCE
+    route = _route_codex_state()
+    if route is not None:
+        route["consumed"] = token
+        return token
     _CODEX_ACCOUNTING_CONSUMED_PROVENANCE = token
     return token
+
+
+# #862 FIX5 (§5.8, items 5 and 8): a request route's Codex fold keeps its
+# accounting state ROUTE-LOCAL. The share route folds the Codex read model on
+# an HTTP request thread; the process carrier above belongs to the owner
+# thread (`_assert_owner`), so checkpointing it there raised once the owner
+# was marked, and restoring it from a request thread could roll back a
+# population the owner built meanwhile. Inside `route_private_codex_state`
+# this thread's Codex accounting functions read and write a private carrier
+# instead: its state dictionary (population, cursor, signature, forced paths,
+# provenance token), its requalify-all marker and its consumed token. The
+# owner's carrier is never mutated, checkpointed or restored by the route.
+#
+# The private carrier is SEEDED from a copy of the owner's
+# (`seed_route_private_codex_state`) when the route's journal opens, under
+# the dashboard source gate, while no owner build is open. It has to be:
+# the derived source caches the route reads consume the carrier's DELTAS, so
+# a cold private carrier over the owner's warm caches would apply the whole
+# population on top of a generation that already holds it. Under the gate
+# the copy and the caches name one generation, and the route's fold is the
+# warm fold whose bytes equal the cold one's. The copy is a shallow `dict`
+# of immutable values; nothing in the owner's state is shared mutably. The
+# token allocator stays shared: it only mints.
+_ROUTE_CODEX_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def route_private_codex_state():
+    """Run this thread's Codex accounting against a private carrier for the
+    ``with`` block (#862 FIX5); empty until seeded."""
+    prior = getattr(_ROUTE_CODEX_STATE, "state", None)
+    _ROUTE_CODEX_STATE.state = {
+        "accounting": {},
+        "identity": {"codex_requalify_all": False,
+                     "codex_requalify_sets": 0},
+        "consumed": None,
+    }
+    try:
+        yield
+    finally:
+        _ROUTE_CODEX_STATE.state = prior
+
+
+def seed_route_private_codex_state() -> None:
+    """Copy the owner's carrier, marker and consumed token into this
+    thread's private carrier (a read; the owner's state is not touched).
+    Only meaningful while no owner build can be mutating it (the caller holds
+    the dashboard source gate's route section)."""
+    route = _route_codex_state()
+    if route is None:
+        return
+    route["accounting"] = dict(_CODEX_ACCOUNTING_CACHE_STATE)
+    route["identity"] = {
+        "codex_requalify_all": bool(
+            _PROJECT_IDENTITY_STATE.get("codex_requalify_all")),
+        "codex_requalify_sets": int(
+            _PROJECT_IDENTITY_STATE.get("codex_requalify_sets", 0)),
+    }
+    route["consumed"] = _CODEX_ACCOUNTING_CONSUMED_PROVENANCE
+
+
+def _route_codex_state() -> "dict | None":
+    return getattr(_ROUTE_CODEX_STATE, "state", None)
+
+
+def in_route_private_codex_state() -> bool:
+    return _route_codex_state() is not None
+
+
+def _codex_accounting_state() -> dict:
+    """The Codex accounting carrier this thread reads and writes."""
+    route = _route_codex_state()
+    return _CODEX_ACCOUNTING_CACHE_STATE if route is None else (
+        route["accounting"])
+
+
+def _codex_identity_state() -> dict:
+    """Where this thread's Codex requalify-all marker lives."""
+    route = _route_codex_state()
+    return _PROJECT_IDENTITY_STATE if route is None else route["identity"]
+
+
+def _assert_codex_owner() -> None:
+    """`_assert_owner`, except for a route-private carrier, which no other
+    thread can see."""
+    if _route_codex_state() is None:
+        _assert_owner()
 
 
 def reset_codex_accounting_cache_state() -> None:
@@ -1409,9 +1531,9 @@ def reset_codex_accounting_cache_state() -> None:
     #1059: a reset that discards pending forced paths collapses them into the
     requalify-all marker first, so the next capture re-qualifies everything.
     """
-    _assert_owner()
+    _assert_codex_owner()
     _collapse_codex_forced_paths()
-    _CODEX_ACCOUNTING_CACHE_STATE.clear()
+    _codex_accounting_state().clear()
 
 
 def checkpoint_codex_accounting_cache_state() -> dict[str, object]:
@@ -1420,8 +1542,8 @@ def checkpoint_codex_accounting_cache_state() -> dict[str, object]:
     The copy carries the population's provenance token (#857), so a restore
     puts back exactly the state that token names.
     """
-    _assert_owner()
-    return dict(_CODEX_ACCOUNTING_CACHE_STATE)
+    _assert_codex_owner()
+    return dict(_codex_accounting_state())
 
 
 def restore_codex_accounting_cache_state(state: dict[str, object]) -> None:
@@ -1434,9 +1556,9 @@ def restore_codex_accounting_cache_state(state: dict[str, object]) -> None:
     population again; if it preserved the token, it consumed nothing and that
     generation correctly stays current.
     """
-    _assert_owner()
-    _CODEX_ACCOUNTING_CACHE_STATE.clear()
-    _CODEX_ACCOUNTING_CACHE_STATE.update(state)
+    _assert_codex_owner()
+    _codex_accounting_state().clear()
+    _codex_accounting_state().update(state)
 
 
 # #1059 §6.4: the state key of the pending forced re-qualification set — an
@@ -1454,8 +1576,28 @@ def _collapse_codex_forced_paths() -> None:
     collapse into `codex_requalify_all`, which lives in the identity state that
     no clear helper touches. The next capture goes cold and clears it.
     """
-    if _CODEX_ACCOUNTING_CACHE_STATE.get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY):
-        _PROJECT_IDENTITY_STATE["codex_requalify_all"] = True
+    if _codex_accounting_state().get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY):
+        _codex_identity_state()["codex_requalify_all"] = True
+        _codex_identity_state()["codex_requalify_sets"] = (
+            int(_codex_identity_state().get("codex_requalify_sets", 0)) + 1)
+
+
+def codex_requalify_all_mark() -> "tuple[bool, int]":
+    """The requalify-all marker and how many times it has been set.
+
+    #862 T10 (I5e): a projected capture, which re-resolves every identity
+    live, takes this before it reads and discharges the marker only when the
+    mark is unchanged once its resolution is done, so a marker set while it
+    read survives it."""
+    return (bool(_codex_identity_state().get("codex_requalify_all")),
+            int(_codex_identity_state().get("codex_requalify_sets", 0)))
+
+
+def discharge_codex_requalify_all() -> None:
+    """Clear the requalify-all marker for a capture that re-qualified every
+    identity (#862 T10 I5e; a cold capture clears it itself)."""
+    _assert_codex_owner()
+    _codex_identity_state()["codex_requalify_all"] = False
 
 
 def force_codex_accounting_paths(select: "Callable[[object], bool]") -> int:
@@ -1467,8 +1609,8 @@ def force_codex_accounting_paths(select: "Callable[[object], bool]") -> int:
     next warm capture's ordinary replacement path. Returns the number of
     identities newly added.
     """
-    _assert_owner()
-    state = _CODEX_ACCOUNTING_CACHE_STATE
+    _assert_codex_owner()
+    state = _codex_accounting_state()
     if not state:
         # An empty state is cold by construction: nothing is retained, so
         # nothing can be stale.
@@ -1488,8 +1630,8 @@ def force_codex_accounting_paths(select: "Callable[[object], bool]") -> int:
 def codex_accounting_work_outstanding() -> bool:
     """Whether a regroup's Codex re-qualification has not been consumed yet."""
     return bool(
-        _CODEX_ACCOUNTING_CACHE_STATE.get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY)
-        or _PROJECT_IDENTITY_STATE.get("codex_requalify_all")
+        _codex_accounting_state().get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY)
+        or _codex_identity_state().get("codex_requalify_all")
     )
 
 
@@ -1580,8 +1722,8 @@ def current_codex_population_signature() -> tuple | None:
     Read by the project and label caches, which are built from that population
     but are not handed the `CodexAccountingCacheResult` that produced it.
     """
-    _assert_owner()
-    signature = _CODEX_ACCOUNTING_CACHE_STATE.get("population_signature")
+    _assert_codex_owner()
+    signature = _codex_accounting_state().get("population_signature")
     return signature if isinstance(signature, tuple) else None
 
 
@@ -1592,13 +1734,13 @@ def codex_accounting_cache_pending(conn: sqlite3.Connection) -> bool:
     outstanding, so exact-version reuse and settled retention are refused
     until a capture consumes it.
     """
-    _assert_owner()
+    _assert_codex_owner()
     if codex_accounting_work_outstanding():
         return True
     current = _codex_accounting_mutation_seq(conn)
-    if current is None or not _CODEX_ACCOUNTING_CACHE_STATE:
+    if current is None or not _codex_accounting_state():
         return True
-    return current != int(_CODEX_ACCOUNTING_CACHE_STATE.get("seq", -1))
+    return current != int(_codex_accounting_state().get("seq", -1))
 
 
 def build_cached_codex_accounting(
@@ -1632,7 +1774,8 @@ def build_cached_codex_accounting(
     ledger head, no dirty path, an upper bound that revealed no row — PRESERVES
     the state's token. A failed load publishes nothing, token included.
     """
-    _assert_owner()
+    money_arithmetic_guard()
+    _assert_codex_owner()
     if (
         range_start.tzinfo is None or range_start.utcoffset() is None
         or range_end.tzinfo is None or range_end.utcoffset() is None
@@ -1642,7 +1785,7 @@ def build_cached_codex_accounting(
     current_seq = _codex_accounting_mutation_seq(cache_conn)
     database_path = codex_main_database_path(cache_conn)
     attribution_revision = _codex_window_attribution_revision(cache_conn)
-    state = _CODEX_ACCOUNTING_CACHE_STATE
+    state = _codex_accounting_state()
     prior_cached_entries = tuple(state.get("entries", ())) if state else ()
     # #872: the delta's base, read before any branch below mutates the state.
     prior_signature = state.get("population_signature") if state else None
@@ -1681,7 +1824,7 @@ def build_cached_codex_accounting(
         current_seq is None
         or not state
         # #1059 §6.4: a discarded population had pending forced paths.
-        or bool(_PROJECT_IDENTITY_STATE.get("codex_requalify_all"))
+        or bool(_codex_identity_state().get("codex_requalify_all"))
         or state.get("extra") != extra_signature
         or state.get("start") != range_start
         or range_end < state.get("end", range_end)
@@ -1752,8 +1895,8 @@ def build_cached_codex_accounting(
         population_signature = signature(generation)
         # #857: a reconstruction is a new population, whatever it contains.
         provenance_token = _mint_codex_accounting_provenance()
-        _CODEX_ACCOUNTING_CACHE_STATE.clear()
-        _CODEX_ACCOUNTING_CACHE_STATE.update({
+        _codex_accounting_state().clear()
+        _codex_accounting_state().update({
             "entries": entries,
             "seq": 0 if current_seq is None else current_seq,
             "start": range_start,
@@ -1765,7 +1908,7 @@ def build_cached_codex_accounting(
         })
         # #1059 §6.4: a committed cold capture re-qualified everything, so it
         # consumed every forced path (the clear above) and the marker.
-        _PROJECT_IDENTITY_STATE["codex_requalify_all"] = False
+        _codex_identity_state()["codex_requalify_all"] = False
         return CodexAccountingCacheResult(
             entries, (), accounts, True, prior_cached_entries, entries,
             population_signature=population_signature,
@@ -1890,6 +2033,9 @@ def build_cached_sessions(
     fallback sessions), so the cache keys match ``affected_session_keys``.
     """
     _assert_owner()
+    # #862 §5.3a: a bucket folded under one money arithmetic is never served
+    # under the other (a build's exact sums vs a caller's left folds).
+    money_arithmetic_guard()
     cur_max_id = _max_id(cache_conn, "session_entries")
     # #270 §7c/§7d: the warm "any new work?" gate + the affected-set query key
     # on the `mutation_seq` counter (an id-stable in-place finalization of an
@@ -2192,6 +2338,20 @@ def cached_weekref_cost(*, week_start_at, week_end_at, now_utc, compute):
     (``_compute_cost_for_weekref`` for B1, ``_sum_cost_for_range`` for B3), so
     the returned float is bit-identical to today's.
     """
+    money_arithmetic_guard()
+    import _cctally_read_model_query as _rmq
+    if _rmq.build_cut("claude") is not None:
+        # #862 F9 (spec §5.9): a build holding a matching Claude cut costs
+        # every week from the projections (`_sum_cost_for_range`), bounded
+        # by the week's slots, so the cache retires for it: its reconcile
+        # has no deletion leg, and a closed week kept here would hold its
+        # pre-delete cost after another process deleted one of its entries.
+        # Dropped while the projections serve, so a later build without a
+        # cut starts cold rather than from values the deletes never reached.
+        if _WEEKREF_COST_CACHE:
+            _WEEKREF_COST_CACHE.clear()
+        note_project_work("weekrefCostComputes")
+        return compute()
     if week_end_at > now_utc:
         note_project_work("weekrefCostComputes")
         return compute()
@@ -2239,6 +2399,7 @@ def reconcile_weekref_cache(cache_conn, *, max_entry_id, max_mutation_seq, reset
     ``max_mutation_seq > last_seen_seq`` branch; the caller passes a short-lived
     cache connection, opened for that query.
     """
+    money_arithmetic_guard()
     _assert_owner()
     ls = _WEEKREF_COST_LAST_SEEN
     if not ls:  # cold
@@ -2382,6 +2543,34 @@ def reset_projects_env_state():
     reset_projects_env_current_state()
 
 
+#: #862 §5.3a: the money arithmetic the cross-build accelerators were filled
+#: under (``None`` until the first use). A value folded as a left fold is never
+#: served to a build that publishes exact sums, nor the reverse.
+_ACCELERATOR_MONEY: dict = {"exact": None}
+
+
+def money_arithmetic_guard() -> None:
+    """Discard every cross-build accelerator (response-preserving, as the
+    overflow fallback does) when the caller's money arithmetic
+    (``_lib_exact_sum.exact_money``) differs from the one they were filled
+    under. A dashboard process builds under one arithmetic, so this fires
+    only where one process mixes a build with a CLI-arithmetic caller.
+
+    Every reconcile calls it before it reads or records its last-seen
+    watermarks, and every accessor before it reads or writes: a discard at the
+    first accessor of a build, after the reconcile, would drop the watermark
+    the reconcile just recorded, and the next build would re-record it cold
+    and serve a late-ingested closed week stale."""
+    import _lib_exact_sum
+    exact = _lib_exact_sum.exact_money()
+    if _ACCELERATOR_MONEY["exact"] not in (None, exact):
+        # The Doctor block carries no money, and the build computes it
+        # before its first accessor (#862 §5.5 amendment 5a: before the cut
+        # handle opens), so an arithmetic switch must not discard it.
+        _clear_snapshot_accelerators(keep_doctor=True)
+    _ACCELERATOR_MONEY["exact"] = exact
+
+
 def reset_projects_env_current_state():
     """Drop the projects-envelope CURRENT-week accumulator slot (#271 §20).
 
@@ -2434,6 +2623,7 @@ def projects_env_week_get(week_iso):
     the distinct-bucket_path count is small (project count), so the scan is
     cheap.
     """
+    money_arithmetic_guard()
     if week_iso not in _PROJECTS_ENV_WEEK_TOTALS:
         return None
     total = _PROJECTS_ENV_WEEK_TOTALS[week_iso]
@@ -2452,6 +2642,7 @@ def projects_env_week_put(week_iso, buckets_by_bp, total) -> None:
     computed-empty week is a HIT (not a perpetual miss). Values are stored
     as-is (immutable); this never mutates a stored aggregate in place.
     """
+    money_arithmetic_guard()
     _assert_owner()
     _PROJECTS_ENV_WEEK_TOTALS[week_iso] = total
     for bp, agg in buckets_by_bp.items():
@@ -2525,6 +2716,8 @@ def accumulate_projects_current_week(*, week_key, cur_max_id, cur_max_seq,
     ``mut`` next tick cannot tear a prior snapshot.
     """
     _assert_owner()
+    import _lib_exact_sum
+    money_arithmetic_guard()
     prior = _PROJECTS_ENV_CURRENT["state"]
     cold = (
         prior is None
@@ -2562,7 +2755,7 @@ def accumulate_projects_current_week(*, week_key, cur_max_id, cur_max_seq,
             "reconciled_max_id": cur_max_id,
             "reconciled_max_seq": cur_max_seq,
         }
-        return finalize(mut), week_total
+        return finalize(mut), _lib_exact_sum.money_value(week_total)
     # Warm: append the delta onto the running mut in (ts_iso, id) order. The
     # week_total is its OWN entry-order accumulator (never re-summed from the
     # per-bucket costs — spec §14(a) non-association rule).
@@ -2573,13 +2766,13 @@ def accumulate_projects_current_week(*, week_key, cur_max_id, cur_max_seq,
         entry_cost = fold(mut, row)
         if entry_cost is None:  # defensive: fetch_delta_rows pre-filters
             continue
-        week_total += entry_cost
+        week_total = _lib_exact_sum.money_add(week_total, entry_cost)
         tail = (row[1], row[0])
     prior["week_total"] = week_total
     prior["tail"] = tail
     prior["reconciled_max_id"] = cur_max_id
     prior["reconciled_max_seq"] = cur_max_seq
-    return finalize(mut), week_total
+    return finalize(mut), _lib_exact_sum.money_value(week_total)
 
 
 def reconcile_projects_env_cache(cache_conn, *, max_entry_id, max_mutation_seq,
@@ -2611,6 +2804,7 @@ def reconcile_projects_env_cache(cache_conn, *, max_entry_id, max_mutation_seq,
     watermark query). The short-lived ``cache_conn`` is used only for the
     watermark query on the ``max_mutation_seq > last_seen_seq`` branch (Codex-4).
     """
+    money_arithmetic_guard()
     _assert_owner()
     ls = _PROJECTS_ENV_LAST_SEEN
     if not ls:  # cold
@@ -2747,6 +2941,7 @@ _PROJECT_IDENTITY_STATE: dict = {
     "next_due": None,
     "regroup_generation": None,
     "codex_requalify_all": False,
+    "codex_requalify_sets": 0,
 }
 _PROJECT_IDENTITY_STATS_LOCK = threading.Lock()
 
@@ -2829,6 +3024,9 @@ def observing_project_memo(initial=None) -> ObservedProjectMemo:
     calls ``__setitem__``, and every copied raw entry was recorded when it was
     first written by the memo it came from.
     """
+    if _route_codex_state() is not None:
+        # #862 FIX5: a route's resolutions never feed the owner's registry.
+        return {} if initial is None else dict(initial)
     _assert_owner()
     if initial is None:
         return ObservedProjectMemo()
@@ -3278,12 +3476,16 @@ def _snapshot_accelerator_entry_count() -> int:
     return sum(len(root) for root in _snapshot_accelerator_roots())
 
 
-def _clear_snapshot_accelerators() -> None:
-    """Response-preserving overflow fallback: the next tick recomputes cold."""
+def _clear_snapshot_accelerators(*, keep_doctor: bool = False) -> None:
+    """Response-preserving overflow fallback: the next tick recomputes cold.
+    ``keep_doctor``: keep the Doctor memo (an arithmetic switch, which changes
+    no value that carries no money)."""
     # #1059 §6.4: eviction discards the Codex population too; pending forced
     # paths survive it as the requalify-all marker.
     _collapse_codex_forced_paths()
     for root in _snapshot_accelerator_roots():
+        if keep_doctor and root is _DOCTOR_MEMO:
+            continue
         root.clear()
     # Preserve the single-slot mapping shape expected by its callers.
     _PROJECTS_ENV_CURRENT["state"] = None
@@ -3495,6 +3697,7 @@ def reconcile_cache_report_cache(
        same-signature second call sees ``max_mutation_seq == last_seen_seq`` and
        no sig delta → no watermark re-query, no eviction.
     """
+    money_arithmetic_guard()
     _assert_owner()
     ls = _CACHE_REPORT_LAST_SEEN
     if not ls:  # cold

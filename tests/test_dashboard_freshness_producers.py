@@ -8,6 +8,7 @@ red, where it used to report "synced 3s ago" in green.
 """
 import dataclasses
 import datetime as dt
+import sys
 import types
 
 import pytest
@@ -199,3 +200,129 @@ def test_tui_health_renders_daemon_error_not_sync_paused(mods):
     line = "\n".join(tui._tui_panel_current_week_hero(snap, runtime, 100))
     assert "daemon error" in line
     assert "sync paused" not in line
+
+
+# ── #1156 spec §5.4 (T5): a frame with an outstanding panel retry ──────────
+
+
+class _Hub:
+    def __init__(self):
+        self.frames = []
+
+    def publish(self, snap):
+        self.frames.append(snap)
+
+
+def _retry_frame(tui, dash, *, last_sync_at):
+    """A hand-built frame in the retained-return frame's shape (spec §5.2):
+    clean reads of its own, a record naming a missing panel, and the one
+    carried entry already present. It exercises only what the publisher
+    does with such a frame; production assembly of the carried entry on a
+    real retained return is pinned by
+    `test_a_retry_whose_source_generation_is_rejected_stays_outstanding` in
+    tests/test_snapshot_bounded_work.py."""
+    rec = tui._TuiPanelRetry(legs=("sessions",), not_before=1120.0)
+    text, failure = tui._tui_panel_retry_carried(rec)
+    return dataclasses.replace(
+        dash._empty_dashboard_snapshot(), last_sync_at=last_sync_at,
+        last_sync_error=text, sync_failures=(failure,), panel_retry=rec)
+
+
+def _carried(snap):
+    return [f for f in snap.sync_failures if f.leg == "panel-retry"]
+
+
+def _publish(ns, ref, frame, monkeypatch):
+    hub = _Hub()
+    monkeypatch.setitem(ns, "_tui_build_snapshot", lambda **kw: frame)
+    ns["_make_run_sync_now_locked"](
+        ref=ref, hub=hub, pinned_now=None, display_tz_pref_override=None,
+    )(skip_sync=False)
+    return hub.frames[-1]
+
+
+@pytest.mark.parametrize("shape", ["retained-return", "idle-copies"])
+def test_a_frame_awaiting_a_panel_retry_publishes_a_truthful_sync_chip(
+        mods, monkeypatch, shape):
+    """#1156 T5 (a, b): a frame that still serves a failed panel publishes
+    through the real final publisher as `server_sync` with no action, keeps
+    the last published success's stamp and carries exactly one entry. (a)
+    re-checks the publisher's stamp and classification rules on the
+    hand-built retained-return frame (`_retry_frame`; its production
+    assembly is pinned in tests/test_snapshot_bounded_work.py); (b) runs
+    the real idle builder three times over it, so it also pins that idle
+    copies never stack a second carried entry. Detects the false "synced
+    just now" an idle copy reported over an empty panel (RED `8ff818edf`)."""
+    ns, tui, dash = mods
+    env = sys.modules["_cctally_dashboard_envelope"]
+    ref = dash._SnapshotRef(dataclasses.replace(
+        dash._empty_dashboard_snapshot(), last_sync_at=100.0))
+    if shape == "retained-return":
+        frames = [_retry_frame(tui, dash, last_sync_at=500.0)]
+    else:
+        prior = _retry_frame(tui, dash, last_sync_at=100.0)
+        frames = []
+        for _ in range(3):
+            prior = tui._tui_build_idle_snapshot(
+                prior, now_utc=NOW, precompute_envelope=False,
+                runtime_bind=None, raw_config={}, errors=[],
+                codex_dependency=None, claude_input_identity=None)
+            frames.append(prior)
+    for frame in frames:
+        published = _publish(ns, ref, frame, monkeypatch)
+        assert len(_carried(published)) == 1, published.sync_failures
+        assert published.last_sync_at == 100.0
+        chip = env._sync_failure_envelope(
+            published.last_sync_error, published.sync_failures)
+        assert chip["kind"] == "server_sync" and chip["action"] is None, chip
+
+
+def test_a_fresh_marker_error_outranks_the_carried_panel_retry_entry(
+        mods, monkeypatch):
+    """#1156 T5 (producer): the carried entry is historical evidence only.
+    A fresh ingest failure with the repair marker's text, merged by the real
+    publisher over a frame awaiting a retry, still classifies by that text,
+    so the chip names the repair rather than a generic sync error."""
+    ns, tui, dash = mods
+    env = sys.modules["_cctally_dashboard_envelope"]
+    cache_mod = sys.modules["_cctally_cache"]
+
+    def refused(*_a, **_k):
+        raise RuntimeError("cache maintenance is in progress")
+
+    monkeypatch.setattr(cache_mod, "_run_cache_plan_with_recovery", refused)
+    ref = dash._SnapshotRef(dataclasses.replace(
+        dash._empty_dashboard_snapshot(), last_sync_at=100.0))
+    published = _publish(
+        ns, ref, _retry_frame(tui, dash, last_sync_at=500.0), monkeypatch)
+    assert "maintenance is in progress" in published.last_sync_error
+    assert len(_carried(published)) == 1
+    chip = env._sync_failure_envelope(
+        published.last_sync_error, published.sync_failures)
+    assert chip["kind"] == "maintenance_active", chip
+
+
+def test_erroring_a2_partials_keep_the_pre_build_stamp(mods):
+    """#1156 T5 (A2): `build_partial` stamps every partial as a fresh
+    success. Two successive erroring partials (a frame awaiting a panel
+    retry always carries an error) keep the stamp held before each build on
+    the stored frame and on the published copy, both times; the first used
+    to leave a fresh stamp on the reference for the second to inherit."""
+    ns, tui, dash = mods
+    ref = dash._SnapshotRef(dataclasses.replace(
+        dash._empty_dashboard_snapshot(), last_sync_at=100.0))
+    hub = _Hub()
+    stamps = iter((500.0, 600.0))
+    cb = tui._make_a2_progress_cb(
+        ref=ref, hub=hub,
+        build_partial=lambda: _retry_frame(tui, dash,
+                                           last_sync_at=next(stamps)),
+        throttle=tui._A2ThrottleClock(0.0, start=0.0),
+        monotonic=lambda: 10.0,
+    )
+    for expected_frames in (1, 2):
+        cb(None)
+        assert len(hub.frames) == expected_frames, "precondition: it fired"
+        assert ref.get().last_sync_at == 100.0
+        assert hub.frames[-1].last_sync_at == 100.0
+        assert hub.frames[-1].hydrating is True

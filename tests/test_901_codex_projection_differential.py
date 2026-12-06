@@ -1,9 +1,9 @@
 """#901 G9: the Codex search projection is maintained differentially (Q12).
 
 Spec ``docs/superpowers/specs/2026-10-03-901-dashboard-disk-writes.md`` §5.3b
-(W6) and §6.2 G9. ``materialize_codex_find_projection`` builds a conversation's
-complete projection in memory and writes only the difference against the stored
-rows; ``codex_find_projection_generation`` advances exactly once per committing
+(W6) and §6.2 G9. ``materialize_codex_find_projection`` compares each canonical
+surface with its stored row and writes only the difference. The counter
+``codex_find_projection_generation`` advances exactly once per committing
 transaction that changes the find-visible state (its own row changes, or a
 writer's message deletions that cascade projection rows away) and never for a
 true no-op. Every conversation here is built through the product's own ingest

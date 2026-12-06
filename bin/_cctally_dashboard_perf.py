@@ -221,9 +221,16 @@ def _mean_or_none(values):
     return int(sum(values) / len(values)) if values else None
 
 
+def _record_cpu_ns(row) -> int:
+    """A record's charged thread CPU: its own ``cpu_ns`` plus any catch-up
+    step it carries (#862 F1.4, ``catch_up_cpu_ns``; absent on conversation
+    passes and on an older dashboard, so it reads as zero)."""
+    return int(row.get("cpu_ns") or 0) + int(row.get("catch_up_cpu_ns") or 0)
+
+
 def _cpu_duty(rows):
     paired = [
-        (int(row.get("cpu_ns") or 0), int(row["period_ns"]))
+        (_record_cpu_ns(row), int(row["period_ns"]))
         for row in rows or ()
         if row.get("cpu_ns") is not None
         and row.get("period_ns") is not None
@@ -380,7 +387,7 @@ def render_dashboard_perf(payload: dict, *, display_tz=None) -> str:
         lines.append(
             f"  thread cpu     mean {_millis(_mean_or_none(cpu))}")
         paired_cpu = [
-            (int(r.get("cpu_ns") or 0), int(r["period_ns"]))
+            (_record_cpu_ns(r), int(r["period_ns"]))
             for r in records
             if r.get("cpu_ns") is not None
             and r.get("period_ns") is not None

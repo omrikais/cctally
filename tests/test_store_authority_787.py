@@ -981,3 +981,48 @@ def test_config_first_run_still_creates_under_an_owner(monkeypatch, tmp_path):
     assert config.load_config()["collector"]["token"] == \
         data["collector"]["token"]
     assert (app.stat().st_mode & 0o777) == 0o700
+
+
+def test_header_probe_reuses_its_verdict_only_while_the_main_file_is_unchanged(
+        isolated, monkeypatch):
+    """Detects the full-open branch decision re-parsing an unchanged store's
+    schema on every open (#862 I8h: about 18 ms of every idle dashboard tick
+    on a full-size cache.db), and, the accuracy half, a reused verdict that
+    misses a migrated, replaced or corrupted main file."""
+    import sys as _sys
+    core_ = _sys.modules["_cctally_core"]
+    path = pathlib.Path(core_.CACHE_DB_PATH)
+    _seed_state(path, "behind", 3)
+    opened = []
+    real_connect = sqlite3.connect
+
+    def spy(*args, **kwargs):
+        target = str(args[0] if args else kwargs.get("database"))
+        if "immutable=1" in target:
+            opened.append(target)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(core_.sqlite3, "connect", spy)
+    probe = core_._immutable_header_probe
+    assert probe(path) == ("ok", 3)
+    assert probe(path) == ("ok", 3)
+    assert len(opened) == 1
+    # A migration rewrites the main file: the next probe reads it again.
+    conn = real_connect(path)
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+    conn.close()
+    assert probe(path) == ("ok", 4)
+    assert len(opened) == 2
+    # A replacement (new inode) is a different file.
+    replacement = path.with_name("replacement.db")
+    _seed_state(replacement, "behind", 5)
+    os.replace(replacement, path)
+    assert probe(path) == ("ok", 5)
+    # A corrupt file is never reused: each probe reads it.
+    path.write_bytes(b"this is not a database" * 64)
+    assert probe(path) == ("invalid", None)
+    assert probe(path) == ("invalid", None)
+    assert len(opened) == 5
+    path.unlink()
+    assert probe(path) == ("absent", None)

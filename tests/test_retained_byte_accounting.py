@@ -24,6 +24,7 @@ from __future__ import annotations
 import random
 import sys
 from collections import OrderedDict
+from dataclasses import dataclass
 
 import pytest
 
@@ -97,6 +98,86 @@ def test_setdefault_charges_only_when_it_inserts(cache):
     assert cache.retained_owner_bytes == charged, (
         "setdefault over an existing key inserts nothing and must charge "
         "nothing")
+
+
+class _CountingCharge:
+    """A nonzero per-entry charge that counts its calls."""
+
+    def __init__(self, entry_bytes: int = 64):
+        self.entry_bytes = entry_bytes
+        self.calls = 0
+
+    def __call__(self, key, value) -> int:
+        self.calls += 1
+        return self.entry_bytes
+
+
+@pytest.fixture
+def dirty_marks(monkeypatch):
+    marks = []
+    monkeypatch.setattr(
+        sources, "_mark_codex_source_accelerators_dirty",
+        lambda: marks.append(1))
+    return marks
+
+
+@pytest.mark.parametrize(
+    "mapping_type",
+    [sources._ObservedDict, sources._ObservedOrderedDict],
+    ids=["dict", "ordered"])
+def test_setdefault_charges_once_on_either_mapping(mapping_type, dirty_marks):
+    """#862 §1 F3.9 Q10: an ordered-map miss charged twice.
+
+    `OrderedDict.setdefault` routes a miss through the overridden
+    `__setitem__`, which charges and dirties, and the mixin then charged the
+    same key again: the running total held 2C beside a one-C ledger entry, and
+    removing the key left C charged to an empty map.
+    """
+    charge = _CountingCharge(64)
+    subject = mapping_type()
+    subject._cache_owner_name = "test-owner"
+    subject._cache_owner_charge = charge
+    inserted = ("x",) * 8
+
+    assert subject.setdefault("a", inserted) is inserted
+    assert charge.calls == 1
+    assert len(dirty_marks) == 1
+    assert subject.retained_owner_bytes == 64
+
+    # A hit returns the stored object and changes nothing at all.
+    recency = dict(subject._cache_entry_recency)
+    generation_marks = len(dirty_marks)
+    assert subject.setdefault("a", ("y",) * 900) is inserted
+    assert charge.calls == 1
+    assert len(dirty_marks) == generation_marks
+    assert subject._cache_entry_recency == recency
+    assert subject.retained_owner_bytes == 64
+
+    del subject["a"]
+    assert subject.retained_owner_bytes == 0
+    assert not subject._cache_entry_bytes
+
+
+@pytest.mark.parametrize(
+    "mapping_type",
+    [sources._ObservedDict, sources._ObservedOrderedDict],
+    ids=["dict", "ordered"])
+def test_an_oversized_setdefault_returns_its_default_and_retains_nothing(
+        mapping_type, dirty_marks, monkeypatch):
+    monkeypatch.setattr(sources, "_CODEX_SOURCE_ACCELERATOR_MAX_BYTES", 10)
+    monkeypatch.setattr(
+        sources, "_CODEX_SOURCE_ACCELERATOR_ADMISSION_REFUSALS", 0)
+    charge = _CountingCharge(64)
+    subject = mapping_type()
+    subject._cache_owner_name = "test-owner"
+    subject._cache_owner_charge = charge
+    oversized = ("z",) * 4
+
+    assert subject.setdefault("big", oversized) is oversized
+    assert sources._CODEX_SOURCE_ACCELERATOR_ADMISSION_REFUSALS == 1
+    assert "big" not in subject
+    assert subject.retained_owner_bytes == 0
+    assert not subject._cache_entry_bytes
 
 
 def test_bulk_update_charges_every_key_it_wrote(cache):
@@ -351,6 +432,184 @@ def test_the_running_total_equals_a_full_recomputation(cache):
         assert cache.retained_owner_bytes == _recompute(cache), (
             f"drifted at step {step} after {action:.2f}")
     assert cache.retained_owner_bytes == _recompute(cache)
+
+
+def _codex_entry(index: int):
+    import datetime as dt
+    # The class the module under test classifies as a borrowed payload: a
+    # test module that rebinds `sys.modules["_lib_jsonl"]` at collection
+    # (`test_parse_health_codex`) would otherwise hand this a second class.
+    CodexEntry = sources.CodexEntry
+    return CodexEntry(
+        timestamp=dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)
+        + dt.timedelta(minutes=index),
+        session_id=f"s{index % 5}", model="gpt-5", input_tokens=index,
+        cached_input_tokens=0, output_tokens=1, reasoning_output_tokens=0,
+        total_tokens=index + 1, source_path=f"/p/{index % 5}.jsonl",
+        cost_usd=0.01 * index, cache_entry_id=index + 1)
+
+
+@dataclass(frozen=True, slots=True)
+class _Row:
+    """A rendered row: a component of a delta-advanced entry. Slotted: an
+    instance's managed ``__dict__`` (CPython 3.13) changes the size a later
+    walk reads after an earlier walk materializes it, which would move an
+    independent walk away from any charge taken before it."""
+
+    label: str
+    cost: float
+    usage: dict
+    group: tuple = ()
+
+
+def _incremental_value(rng, pool):
+    """One delta-advanced entry: a signature, a view of rows, and groups of
+    borrowed entries (and a tuple of ids, which is not a component), carrying
+    some components of ``pool`` forward by identity and building the rest
+    afresh; a row may hold a group of its own (a nested component)."""
+    from types import SimpleNamespace
+
+    def component():
+        kind = rng.randrange(3)
+        if kind == 0:
+            nested = rng.choice(pool) if pool and rng.random() < 0.3 else ()
+            return _Row(
+                label=f"row{rng.randrange(1000)}", cost=rng.random(),
+                usage={"input_tokens": rng.randrange(10**6)},
+                group=nested if isinstance(nested, tuple) else ())
+        if kind == 1:
+            return tuple(_codex_entry(rng.randrange(200))
+                         for _ in range(rng.randrange(1, 6)))
+        return tuple(rng.randrange(10**6) for _ in range(rng.randrange(1, 6)))
+
+    parts = []
+    for _ in range(rng.randrange(1, 9)):
+        if pool and rng.random() < 0.6:
+            parts.append(rng.choice(pool))
+        else:
+            made = component()
+            pool.append(made)
+            parts.append(made)
+    view = SimpleNamespace(rows=tuple(parts[: len(parts) // 2 + 1]),
+                           total=rng.random())
+    groups = {f"g{index}": part for index, part in enumerate(parts)}
+    return (("signature", rng.randrange(4)), view, groups)
+
+
+def test_the_incremental_component_charge_equals_an_independent_walk():
+    """#862 §1 F3.3: the delta-advanced caches are charged by component, a
+    component when it is first retained and released at its final release.
+    After every insertion, replacement (carrying components forward by
+    identity), discard and eviction, each entry's ledger charge equals an
+    independent walk (``_component_charge`` with nothing known), and the
+    charge retains exactly the components the live entries hold, each with
+    one holder per entry. Detects: a component released while an entry
+    still holds it, one kept after its last holder went (an id reused
+    against a stale charge), or a replacement that releases before it
+    acquires and so walks its unchanged components again."""
+    subject = sources._ObservedDict()
+    subject._cache_owner_name = "test-incremental"
+    subject._cache_owner_charge = sources._IncrementalComponentCharge()
+    rng = random.Random(8623)
+    pool: list = []
+    keys = [f"k{index}" for index in range(12)]
+    actions = set()
+    for step in range(500):
+        key = rng.choice(keys)
+        action = rng.random()
+        if action < 0.45:
+            actions.add("replace" if key in subject else "insert")
+            subject[key] = _incremental_value(rng, pool)
+        elif action < 0.6:
+            actions.add("discard")
+            subject.pop(key, None)
+        elif action < 0.7 and subject:
+            actions.add("evict")
+            subject.popitem()
+        elif action < 0.75:
+            actions.add("clear")
+            subject.clear()
+        elif action < 0.85:
+            actions.add("update")
+            subject.update({rng.choice(keys): _incremental_value(rng, pool)})
+        elif action < 0.9:
+            subject.setdefault(key, _incremental_value(rng, pool))
+        expected_ids: dict[int, int] = {}
+        for live_key, value in subject.items():
+            charged, closure = sources._component_charge(value)
+            if subject._cache_entry_bytes[live_key] != charged:
+                records = subject._cache_owner_charge._components
+                drift = [
+                    (type(component).__name__, records[object_id][1],
+                     fresh_bytes)
+                    for object_id, (component, fresh_bytes, _n)
+                    in closure.items()
+                    if object_id in records
+                    and records[object_id][1] != fresh_bytes]
+                missing = [type(component).__name__ for object_id,
+                           (component, _b, _n) in closure.items()
+                           if object_id not in records]
+                raise AssertionError(
+                    f"step {step}: {live_key} ledger "
+                    f"{subject._cache_entry_bytes[live_key]} against an "
+                    f"independent walk of {charged}; components whose "
+                    f"retained charge drifted {drift}, unretained "
+                    f"{missing}")
+            for object_id in closure:
+                expected_ids[object_id] = expected_ids.get(object_id, 0) + 1
+        retained = subject._cache_owner_charge.retained_components()
+        assert {object_id: holders for object_id, (_c, holders)
+                in retained.items()} == expected_ids, (
+            f"step {step}: the retained components drifted from the live "
+            f"entries'")
+        assert subject.retained_owner_bytes == sum(
+            subject._cache_entry_bytes.values())
+    assert actions >= {"insert", "replace", "discard", "evict", "clear"}
+
+
+def test_an_incremental_replacement_walks_only_its_changed_components():
+    """#862 §1 F3.3: replacing a session-view entry whose groups are carried
+    forward by identity walks the new entry's own structure and its one
+    changed group, and not the borrowed entries inside the unchanged groups.
+    Detects: an accelerator charge that re-walks every unchanged retained
+    component at every replacement (D-TC3 Q3: 3.9 M walk steps a fold)."""
+    import _lib_retained_size as rs
+
+    declared = sources._CODEX_SESSION_VIEW_CACHE._cache_owner_charge
+
+    def steps(unchanged: int) -> int:
+        subject = sources._ObservedDict()
+        subject._cache_owner_name = "test-incremental-steps"
+        # The session views' declared charge, fresh when it keeps state.
+        subject._cache_owner_charge = (
+            type(declared)() if hasattr(declared, "release") else declared)
+        groups = {f"g{index}": tuple(_codex_entry(index * 7 + offset)
+                                     for offset in range(40))
+                  for index in range(unchanged)}
+        subject["k"] = ("signature", dict(groups))
+        groups["changed"] = tuple(_codex_entry(9000 + offset)
+                                  for offset in range(3))
+        counted = [0]
+        real = rs._CompactObjectIdSet.__contains__
+
+        def contains(self, object_id):
+            counted[0] += 1
+            return real(self, object_id)
+
+        rs._CompactObjectIdSet.__contains__ = contains
+        try:
+            subject["k"] = ("signature", dict(groups))
+        finally:
+            rs._CompactObjectIdSet.__contains__ = real
+        return counted[0], unchanged
+
+    small, big = steps(2), steps(8)
+    per_group = (big[0] - small[0]) / (big[1] - small[1])
+    # Each unchanged group costs its key and its reference in the new
+    # mapping (a few steps), never a step per borrowed entry inside it.
+    assert per_group < 10, (
+        f"each unchanged group of 40 borrowed entries cost {per_group} walk "
+        f"steps at a replacement")
 
 
 # ── admission reads the total instead of scheduling a traversal ───────────

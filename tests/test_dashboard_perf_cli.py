@@ -8,6 +8,7 @@ measured", and a dash or a zero cannot say the second.
 """
 import argparse
 import json
+import sys
 import socket
 import socketserver
 import threading
@@ -167,7 +168,15 @@ def test_the_report_names_the_ingest_and_builder_halves_and_the_mix():
     ts.reset_for_tests()
 
 
-def test_the_report_names_main_tick_cpu_duty_over_the_same_periods():
+@pytest.mark.parametrize("catch_up_ns, main_duty, combined_duty", [
+    (None, "25.0%", "37.5%"),
+    # #862 F1.4: a catch-up step's thread CPU rides on the record whose
+    # period spans it as ``catch_up_cpu_ns``. A report that sums ``cpu_ns``
+    # alone under-states main-loop and combined duty against the 0.25 gate.
+    (500_000_000, "37.5%", "50.0%"),
+], ids=["refresh-only", "catch-up-charged"])
+def test_the_report_names_main_tick_cpu_duty_over_the_same_periods(
+        catch_up_ns, main_duty, combined_duty):
     load_script()
     import _cctally_dashboard_perf as dp
 
@@ -196,12 +205,18 @@ def test_the_report_names_main_tick_cpu_duty_over_the_same_periods():
         },
         "tracing": {}, "phases": None, "generated_at": None,
     }
+    if catch_up_ns is not None:
+        payload["tick"]["records"][1]["catch_up_cpu_ns"] = catch_up_ns
     text = dp.render_dashboard_perf(payload)
-    assert "cpu duty" in text
-    assert "25.0% of one core" in text
-    assert "Combined background work" in text
-    assert "37.5% of one core" in text
+    lines = text.splitlines()
+    main = [line for line in lines if line.strip().startswith("cpu duty")]
+    assert main == [f"  cpu duty       {main_duty} of one core"], text
+    combined_at = lines.index("Combined background work")
+    assert lines[combined_at + 1].startswith(
+        f"  duty           {combined_duty} of one core"), text
     assert "ceiling 75.0%" in text
+    summary = dp.summarise_combined_background_duty(payload["tick"])
+    assert f"{summary['main'] * 100:.1f}%" == main_duty
 
 
 def test_report_names_the_retained_ingest_tree_separately():
@@ -310,9 +325,20 @@ def test_json_mode_stamps_the_envelope_and_passes_the_payload_through(
         assert {
             "codexSourceAccelerators", "snapshotAccelerators",
             "claudeAssembly", "codexOutline",
-            "codexOutlineDerivation", "outlineTransfers", "sseDelivery",
-            "mainIngestFrontier",
+            "codexOutlineDerivation", "codexPageCost", "outlineTransfers",
+            "sseDelivery", "mainIngestFrontier", "closedWindows",
         } <= set(memory["owners"])
+        # #862 §5.11: the closed-window LRU is charged on admission and
+        # counted among the owners the 768 MiB gate sums; the process's
+        # allocation high-water and the child-lifecycle log ride beside them.
+        assert memory["owners"]["closedWindows"]["maxBytes"] == 32 * 1024 * 1024
+        high = memory["allocationHighWater"]
+        if sys.platform == "darwin":
+            assert high["lifetimeMaxPhysFootprintBytes"] >= high[
+                "physFootprintBytes"] > 0
+        else:
+            assert high is None
+        assert isinstance(memory["childLifecycle"], list)
         # A write-time admission refusal is counted on its OWN counter, not on
         # `fallbackCount`, and until it was published here nothing outside the
         # process could see it: `_debug_memory_owner` returns a fixed six-key

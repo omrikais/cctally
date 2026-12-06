@@ -256,6 +256,10 @@ export CCTALLY_DISABLE_DEV_AUTODETECT=1
 # "Conversation retention is off in test environments (#965)"); every child
 # harness and the pytest leg also assign it themselves.
 export CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF=1
+# #1122 spec 5.8: the retention disposition is resolved by THIS run, never
+# inherited. A stale value from the caller would otherwise choose the wording
+# of every retention message; it is passed explicitly, per call, below.
+unset EV_LOGS_DISCARDED
 
 # ---- harness discovery (Codex Q10; read-only, so safe in plan mode) -----
 # Every regular file matching bin/cctally-*-test is a harness, sorted
@@ -564,11 +568,12 @@ REQUIRED = (
     "build_private_failure_detail", "extract_pytest_failure_sections",
     "_coverage_gaps",
     "LEGACY_STORE", "retention_store", "carried_seeded_loss", "retention_coverage",
+    "PYTEST_DETAIL_SUBJECTS", "guard_extract", "evidence_logs_discarded",
     "build_disclosure_predicate", "build_known_tokens",
     "merge_duration_legs", "plan_evidence_evictions",
     "render_retention_notice",
     "resolve_evidence_layout", "resolve_run_id", "select_failure_windows",
-    "validate_export",
+    "subject_failure_windows", "validate_export",
 )
 
 KERNEL, MODE = sys.argv[1], sys.argv[2]
@@ -600,6 +605,37 @@ def _int(name, default=0):
         return int(_env(name, str(default)))
     except ValueError:
         return default
+
+
+# The retention disposition (#1122 spec 5.8): the aggregator resolves once
+# whether this run'\''s evidence directory is temporary and passes it, `1` or
+# `0`, on each call that prints a retention message. `1` is temporary and
+# anything else is kept, so an absent value promises no more than today.
+LOGS_DISCARDED = _env("EV_LOGS_DISCARDED") == "1"
+
+# R2, the export'\''s second header line, and R3, the unreadable-log refusal,
+# one definition per state (spec section 8, in the wording the operator
+# approved on 2026-11-21). Each speaks only of the logs that were recorded,
+# because the export can head a body that recorded none and R3 is reached
+# for a missing log too. R2 is an extract line, so both forms must pass
+# `validate_export`'\''s free-form-text leg (under 95% letters and spaces).
+EXPORT_RETENTION_KEPT = (
+    "[cctally-test-all] recorded unsanitized logs are retained under logs/"
+)
+EXPORT_RETENTION_TEMPORARY = (
+    "[cctally-test-all] recorded unsanitized logs under logs/ may not outlive "
+    "this run"
+)
+UNREADABLE_LOG_KEPT = (
+    "cctally-test-all: %s'\''s log is missing or could not be read as text, "
+    "so no export file was written; any other recorded unsanitized logs are "
+    "retained under logs/\n"
+)
+UNREADABLE_LOG_TEMPORARY = (
+    "cctally-test-all: %s'\''s log is missing or could not be read as text, "
+    "so no export file was written; any other recorded unsanitized logs under "
+    "logs/ may not outlive this run\n"
+)
 
 
 def _process_start(pid):
@@ -780,20 +816,27 @@ def _read_log(path):
 BLOCK_OVERHEAD_LINES = 2
 
 
-def _subject_windows(lines):
-    """`(clusters, hard_lines, supplemental_lines)` for one subject'\''s log."""
-    windows = EV.select_failure_windows(lines, failing=True)
-    hard = sum(
-        win["end"] - win["start"] + 1 for win in windows if win["kind"] == "hard"
-    )
-    supplemental = sum(
-        win["end"] - win["start"] + 1 for win in windows if win["kind"] != "hard"
-    )
-    return windows, hard, supplemental
+def _subject_windows(name, lines):
+    """`(clusters, hard_lines, supplemental_lines, extra_lines)` for one
+    subject'\''s log; `extra_lines` is the failing pytest sections'\'' third
+    demand tier (#1122), 0 for every other subject."""
+    return EV.subject_failure_windows(name, lines)
 
 
 if MODE == "pid-start":
     sys.stdout.write(_process_start(ARGS[0]) + "\n")
+    raise SystemExit(0)
+
+if MODE == "logs-discarded":
+    # `1` when the evidence directory is temporary storage, else `0` (#1122
+    # spec 5.8). Both roots are already-classified variables: RUNNER_TEMP,
+    # which GitHub empties at each job'\''s end, and the supervisor'\''s run
+    # directory, which it removes when the run ends.
+    discarded = EV.evidence_logs_discarded(
+        ARGS[0], os.environ.get("RUNNER_TEMP"),
+        os.environ.get("CCTALLY_RUNNER_RUN_DIR"),
+    )
+    sys.stdout.write("1\n" if discarded else "0\n")
     raise SystemExit(0)
 
 if MODE == "scrub-log":
@@ -805,28 +848,42 @@ if MODE == "scrub-log":
     if lines is None:
         sys.stdout.write("[REDACTED: %s log unreadable]\n" % subject)
         raise SystemExit(0)
-    clusters, hard, supplemental = _subject_windows(lines)
-    allocation = EV.allocate_budget(
-        [
-            {
-                "name": subject,
-                "hard": hard + BLOCK_OVERHEAD_LINES,
-                "supplemental": supplemental,
-            }
-        ]
-    )
+    clusters, hard, supplemental, extra = _subject_windows(subject, lines)
+    demand = {
+        "name": subject,
+        "hard": hard + BLOCK_OVERHEAD_LINES,
+        "supplemental": supplemental,
+    }
     context = _context()
-    body = EV.build_scrubbed_extract(
-        {subject: lines},
-        context,
-        allocation,
-        log_names={subject: "logs/%s.log" % subject},
-        clusters={subject: clusters},
-    )
-    # The parent already printed `---- <subject> … ----`, so the kernel'\''s own
-    # subject header would nest a block inside a block.
-    if body and body[0] == "---- %s ----" % subject:
-        body = body[1:]
+    # The real log'\''s name, as the export names it (#1122): the benchmark leg
+    # logs to `pytest-benchmark.log`, so `logs/<subject>.log` named a file
+    # that does not exist.
+    log_name = "logs/%s" % os.path.basename(logfile)
+
+    def _console_block(subject_demand, sections):
+        body = EV.build_scrubbed_extract(
+            {subject: lines},
+            context,
+            EV.allocate_budget([subject_demand]),
+            log_names={subject: log_name},
+            clusters={subject: clusters},
+            sections=sections,
+            logs_discarded=LOGS_DISCARDED,
+        )
+        # The parent already printed `---- <subject> … ----`, so the
+        # kernel'\''s own subject header would nest a block inside a block.
+        if body and body[0] == "---- %s ----" % subject:
+            body = body[1:]
+        return body
+
+    body = _console_block(dict(demand, extra=extra), True)
+    # The byte guard (#1122 spec 5.6): a pytest block grown by its sections
+    # that would reach the byte ceiling publishes today'\''s selection instead.
+    # Decided before validation, so only the published rendering is checked.
+    legacy = None
+    if subject in EV.PYTEST_DETAIL_SUBJECTS:
+        legacy = _console_block(demand, False)
+    body = EV.guard_extract(body, legacy)
     body, _stats = EV.bound_extract_lines(body)
     violations = EV.validate_export(body, _roots())
     # Per LINE for a structural leg, whole-block only when a CONTENT leg
@@ -887,16 +944,15 @@ if MODE == "export":
         if lines is None:
             # Refusing the WHOLE export rather than dropping this subject: an
             # export missing one failed subject with nothing saying so is the
-            # silent half-answer the validator exists to prevent. Nothing is
-            # lost — the raw logs are retained and the caller prints where.
+            # silent half-answer the validator exists to prevent. The caller
+            # then prints where the recorded raw logs are.
             sys.stderr.write(
-                "cctally-test-all: %s'\''s log could not be read as text, so no "
-                "export file was written; the complete unsanitized logs are "
-                "retained under logs/\n" % name
+                (UNREADABLE_LOG_TEMPORARY if LOGS_DISCARDED
+                 else UNREADABLE_LOG_KEPT) % name
             )
             raise SystemExit(1)
         seen.add(name)
-        window, hard, supplemental = _subject_windows(lines)
+        window, hard, supplemental, extra = _subject_windows(name, lines)
         subject_lines[name] = lines
         clusters[name] = window
         log_names[name] = "logs/%s" % os.path.basename(path)
@@ -905,28 +961,45 @@ if MODE == "export":
                 "name": name,
                 "hard": hard + BLOCK_OVERHEAD_LINES,
                 "supplemental": supplemental,
+                "extra": extra,
             }
         )
     context = _context()
     header = [
         "[cctally-test-all] run %s: sanitized failure extract over %d subjects"
         % (_env("EV_RUN_ID"), len(subjects)),
-        "[cctally-test-all] the complete unsanitized logs are retained "
-        "under logs/ on the runner",
+        EXPORT_RETENTION_TEMPORARY if LOGS_DISCARDED else EXPORT_RETENTION_KEPT,
     ]
     coverage = _env("EV_COVERAGE_NOTE")
     if coverage:
         header.append(coverage)
-    body = EV.build_scrubbed_extract(
-        subject_lines, context, EV.allocate_budget(subjects),
-        log_names=log_names, clusters=clusters,
-    )
-    if not body:
-        body = [
-            "[cctally-test-all] 0 subject logs were recorded for this run; "
-            "see the run manifest for the verdict"
-        ]
-    out, _stats = EV.bound_extract_lines(header + body)
+
+    def _export_body(demand, sections):
+        body = EV.build_scrubbed_extract(
+            subject_lines, context, EV.allocate_budget(demand),
+            log_names=log_names, clusters=clusters, sections=sections,
+            logs_discarded=LOGS_DISCARDED,
+        )
+        if not body:
+            body = [
+                "[cctally-test-all] 0 subject logs were recorded for this run; "
+                "see the run manifest for the verdict"
+            ]
+        return header + body
+
+    rendered = _export_body(subjects, True)
+    # The byte guard (#1122 spec 5.6): subjects render in sorted order, so a
+    # pytest block grown by its sections that reaches the byte ceiling would
+    # cut a later subject'\''s block. Today'\''s selection, over today'\''s
+    # allocation (no `extra`), is published instead. Decided before
+    # validation, so a refusal of the published rendering stands.
+    legacy = None
+    if any(name in EV.PYTEST_DETAIL_SUBJECTS for name in subject_lines):
+        legacy = _export_body(
+            [dict((k, v) for k, v in s.items() if k != "extra") for s in subjects],
+            False,
+        )
+    out, _stats = EV.bound_extract_lines(EV.guard_extract(rendered, legacy))
     violations = EV.validate_export(out, _roots())
     # DEGRADE PER LINE for a STRUCTURAL leg, refuse the whole export for a
     # content one. A validator violation used to destroy the whole extract, so
@@ -1783,6 +1856,11 @@ EVIDENCE_ROOT=${CCTALLY_TEST_EVIDENCE_ROOT:-}
 EVIDENCE_REMOTE_DIR=${CCTALLY_REMOTE_DIR:-local}
 EVIDENCE_DIR=""
 LOGDIR_IS_TEMPORARY=1
+# `1` when EVIDENCE_DIR is temporary storage, `0` when it outlives the run,
+# empty without an evidence directory (#1122 spec 5.8). Unexported: it reaches
+# the bridge only through the per-call `EV_LOGS_DISCARDED=` assignments on the
+# two calls that print a retention message.
+ev_logs_discarded=""
 RUN_STARTED_EPOCH=$(date +%s)
 RUN_PID=$$
 RUN_PID_START=$(_ev pid-start "$$" 2>/dev/null || printf '')
@@ -1859,6 +1937,16 @@ if [ -n "$EVIDENCE_ROOT" ]; then
     fi
     LOGDIR="$EVIDENCE_DIR/logs"
     LOGDIR_IS_TEMPORARY=0
+    # Resolved once, before any leg starts: temporary when the directory's
+    # spelling or real path lies inside RUNNER_TEMP (emptied at each job's
+    # end) or CCTALLY_RUNNER_RUN_DIR (removed by the supervisor at the run's
+    # end). A failed classification promises nothing (temporary).
+    ev_logs_discarded=$(_ev logs-discarded "$EVIDENCE_DIR" 2>/dev/null) \
+        || ev_logs_discarded=1
+    case $ev_logs_discarded in
+        0|1) ;;
+        *) ev_logs_discarded=1 ;;
+    esac
     # S1's outcome record lands inside the evidence tree by default, so the
     # wrapper and CI fetch it and the extract from one place. An explicit
     # CCTALLY_TEST_ALL_OUTCOME_FILE still wins: the wrapper pins that path.
@@ -2183,8 +2271,9 @@ trap '_interrupted 143' TERM
 # CCTALLY_TEST_EVIDENCE_ROOT — stderr stays raw, because nothing leaves the
 # machine that produced it and the temporary log is the operator's only copy.
 # The rule is that sanitization applies exactly where bytes leave the machine
-# that produced them, and it never destroys information: in every sanitized
-# case the raw log is retained under logs/ beside the sanitized copy. That
+# that produced them, and only where the raw log is also written: in every
+# sanitized case the raw log lands under logs/ beside the sanitized copy, kept
+# for as long as the evidence destination keeps it (#1122 spec 5.8). That
 # second half is why the root is never inferred — a root a caller did not ask
 # for is a root nobody collects, and sanitizing against an uncollected log
 # destroys the information it claims to preserve.
@@ -2200,14 +2289,25 @@ _record_failed_subject() {   # $1 subject, $2 logfile
     return 0
 }
 
+# R4, the console's sanitizer fallback, one definition per state (#1122 spec
+# section 8, in the wording the operator approved on 2026-11-21). The log
+# may or may not have been read when the sanitizer process fails, so it is
+# spoken of only as recorded.
+RETENTION_R4_KEPT='[REDACTED: the sanitizer failed for %s; its raw log, if recorded, is retained under logs/]\n'
+RETENTION_R4_TEMPORARY='[REDACTED: the sanitizer failed for %s; its raw log, if recorded, may not outlive this run]\n'
+
 _emit_failure_context() {   # $1 subject, $2 logfile
+    local r4=$RETENTION_R4_KEPT
     _record_failed_subject "$1" "$2"
     if [ -z "$EVIDENCE_DIR" ]; then
         cat "$2" >&2
         return 0
     fi
-    _ev scrub-log "$1" "$2" >&2 \
-        || printf '[REDACTED: the sanitizer failed for %s; the raw log is retained under logs/]\n' "$1" >&2
+    [ "$ev_logs_discarded" = 1 ] && r4=$RETENTION_R4_TEMPORARY
+    # The format is one of the two constants above; the subject is a %s
+    # argument, so a % or backslash in it is never interpreted.
+    EV_LOGS_DISCARDED="$ev_logs_discarded" _ev scrub-log "$1" "$2" >&2 \
+        || printf "$r4" "$1" >&2
     return 0
 }
 
@@ -2731,10 +2831,20 @@ fi
 # reported through a diagnostic line and the artifact's own absence and never
 # changes the class or the exit code. Letting an observability subsystem fail
 # the merge gate would convert a detector into an outage.
+# R5, one definition per state (#1122 spec section 8, in the wording the
+# operator approved on 2026-11-21). It follows any non-zero export exit, a
+# missing log's refusal included, so it speaks only of the recorded logs; its
+# path is EVIDENCE_DIR as spelled, which the disposition classified in both
+# its spelled and its real form.
+RETENTION_R5_KEPT='evidence: the sanitized failure extract was not published for run %s — any recorded unsanitized logs are retained at %s/logs'
+RETENTION_R5_TEMPORARY='evidence: the sanitized failure extract was not published for run %s — any recorded unsanitized logs at %s/logs may not outlive this run'
 if [ -n "$EVIDENCE_DIR" ] && [ "$CONTRACT_CLASS" != "none" ]; then
     export EV_FAILED_LIST="$PROGRESS_DIR/failed-subjects" EV_RUN_ID="$RUN_ID"
-    if ! _ev export "$EVIDENCE_DIR"; then
-        contract_note "evidence: the sanitized failure extract was not published for run $RUN_ID — the complete unsanitized logs are retained at $EVIDENCE_DIR/logs"
+    if ! EV_LOGS_DISCARDED="$ev_logs_discarded" _ev export "$EVIDENCE_DIR"; then
+        _r5=$RETENTION_R5_KEPT
+        [ "$ev_logs_discarded" = 1 ] && _r5=$RETENTION_R5_TEMPORARY
+        # A constant format; the run id and the path are %s arguments.
+        contract_note "$(printf "$_r5" "$RUN_ID" "$EVIDENCE_DIR")"
     fi
 fi
 

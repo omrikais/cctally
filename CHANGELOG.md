@@ -5,6 +5,89 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.125.0] - 2026-12-06
+
+### Added
+- `cctally codex weekly --current-window` shows Codex usage for the 7-day quota window you are in now, from its start until now, instead of calendar weeks.
+
+### Changed
+- Dashboard: large histories no longer slow every refresh. Totals, sessions, projects and cost views update from compact summaries in `cache.db`, so CPU and memory stay bounded; the first start after upgrading builds them in the background.
+- If you used GPT-6.2, GPT-6 Cyber, Claude Fable 5.2 or Mythos 5.2 before upgrading to 1.122.0, run `cctally db rederive --family claude-usage --yes` once so `report` and `percent-breakdown` show that usage at its new prices.
+- On macOS, the dashboard, the TUI and reports now notice new and changed Claude transcripts through file-change notifications, so new Claude usage appears sooner without hooks and reports stop rescanning every Claude transcript.
+
+### Fixed
+- Dashboard: a panel whose data failed to load now fills in on the next refresh, instead of staying empty until new usage arrives. If it keeps failing, the sync error stays, retries run at most every 2 minutes and `Projects` shows loading.
+- `cctally codex quota breakdown --account` now counts only the chosen account's spending when accounts share a Codex home.
+- The dashboard's memory now stays bounded during large ingests. A full Codex re-ingest or a full conversation-index rebuild runs in a short-lived helper process that exits when it finishes.
+- The dashboard no longer keeps the memory from its first sessions-panel load for its whole lifetime.
+- Dashboard: a conversation's find bar no longer re-runs its search when the conversation has not changed (for example when the live view reconnects).
+- Dashboard: scrolling up to load earlier messages while the live view refreshes no longer occasionally loses the loaded page.
+- Dashboard: a `Projects` count of 100 or more no longer runs into the panel's buttons on desktop windows about 1200–1245 px wide; when the heading wraps, its count now starts under the folder icon.
+- Dashboard: on touch screens at desktop widths (about 1200–1440 px), a `Projects` count of any size no longer runs into the panel's buttons; they move below the heading when it cannot fit beside them.
+- Dashboard: each share button now names the report its dialog opens, so the `Current Usage` button reads `Share Current week report`, and its tooltip shows the `Shift+S` hint only where the shortcut works.
+- Dashboard: on touch screens wider than 640 px, the `Share` button on each card and in each detail dialog is now a full-size tap target, like the Expand and drag buttons beside it.
+- Dashboard: the `Recent Sessions` card's model caption and `partial` badge no longer run under its filter, search and sort buttons, and an open search or filter no longer pushes those buttons past the card's edge on touch screens.
+- Dashboard: on touch screens about 1200–1345 px wide, the `$/1% Trend` title is no longer cut short; the card's buttons move below it instead.
+- The `dashboard` uses less memory to rebuild search results for long Codex conversations when re-indexing transcripts or removing rollouts.
+- The dashboard's block detail now opens for every listed Claude 5-hour block: `/api/source/claude/block/<key>` had answered `400` for all but the newest, and a block chosen from conflicting reset readings showed "not found".
+- Conversations: a conversation opened before its first message was indexed (for example from the Sessions panel just after a session starts) now shows every message as it arrives, without a reload.
+- `cctally transcript export -o PATH` writes the export to `PATH` again, instead of exiting with "--output requires --format".
+- A pending migration-error warning now goes to stderr for `transcript export`, `--format` reports, `config get <key>`, `range-cost --total-only` and `alerts test`, so it no longer ends up in an export, a shared report or a captured value.
+
+## [1.124.0] - 2026-12-05
+
+### Added
+- `cctally codex weekly --current-window` shows Codex usage for the 7-day quota window you are in now, from its start until now, instead of calendar weeks.
+
+### Changed
+- Dashboard: large histories no longer slow every refresh. Totals, sessions, projects and cost views update from compact summaries in `cache.db`, so CPU and memory stay bounded; the first start after upgrading builds them in the background.
+- If you used GPT-6.2, GPT-6 Cyber, Claude Fable 5.2 or Mythos 5.2 before upgrading to 1.122.0, run `cctally db rederive --family claude-usage --yes` once so `report` and `percent-breakdown` show that usage at its new prices.
+- On macOS, the dashboard, the TUI and reports now notice new and changed Claude transcripts through file-change notifications, so new Claude usage appears sooner without hooks and reports stop rescanning every Claude transcript.
+
+### Fixed
+- Dashboard: a panel whose data failed to load now fills in on the next refresh, instead of staying empty until new usage arrives. If it keeps failing, the sync error stays, retries run at most every 2 minutes and `Projects` shows loading.
+- `cctally codex quota breakdown --account` now counts only the chosen account's spending when accounts share a Codex home.
+- The dashboard's memory now stays bounded during large ingests. A full Codex re-ingest or a full conversation-index rebuild runs in a short-lived helper process that exits when it finishes.
+- The dashboard no longer keeps the memory from its first sessions-panel load for its whole lifetime.
+- Dashboard: a conversation's find bar no longer re-runs its search when the conversation has not changed (for example when the live view reconnects).
+- Dashboard: scrolling up to load earlier messages while the live view refreshes no longer occasionally loses the loaded page.
+- Dashboard: a `Projects` count of 100 or more no longer runs into the panel's buttons on desktop windows about 1200–1245 px wide; when the heading wraps, its count now starts under the folder icon.
+- Dashboard: on touch screens at desktop widths (about 1200–1440 px), a `Projects` count of any size no longer runs into the panel's buttons; they move below the heading when it cannot fit beside them.
+- Dashboard: each share button now names the report its dialog opens, so the `Current Usage` button reads `Share Current week report`, and its tooltip shows the `Shift+S` hint only where the shortcut works.
+- Dashboard: on touch screens wider than 640 px, the `Share` button on each card and in each detail dialog is now a full-size tap target, like the Expand and drag buttons beside it.
+- Dashboard: the `Recent Sessions` card's model caption and `partial` badge no longer run under its filter, search and sort buttons, and an open search or filter no longer pushes those buttons past the card's edge on touch screens.
+- Dashboard: on touch screens about 1200–1345 px wide, the `$/1% Trend` title is no longer cut short; the card's buttons move below it instead.
+- The `dashboard` uses less memory to rebuild search results for long Codex conversations when re-indexing transcripts or removing rollouts.
+- The dashboard's block detail now opens for every listed Claude 5-hour block: `/api/source/claude/block/<key>` had answered `400` for all but the newest, and a block chosen from conflicting reset readings showed "not found".
+- Conversations: a conversation opened before its first message was indexed (for example from the Sessions panel just after a session starts) now shows every message as it arrives, without a reload.
+
+## [1.123.0] - 2026-12-05
+
+### Added
+- `cctally codex weekly --current-window` shows Codex usage for the 7-day quota window you are in now, from its start until now, instead of calendar weeks.
+
+### Changed
+- Dashboard: large histories no longer slow every refresh. Totals, sessions, projects and cost views update from compact summaries in `cache.db`, so CPU and memory stay bounded; the first start after upgrading builds them in the background.
+- If you used GPT-6.2, GPT-6 Cyber, Claude Fable 5.2 or Mythos 5.2 before upgrading to 1.122.0, run `cctally db rederive --family claude-usage --yes` once so `report` and `percent-breakdown` show that usage at its new prices.
+- On macOS, the dashboard, the TUI and reports now notice new and changed Claude transcripts through file-change notifications, so new Claude usage appears sooner without hooks and reports stop rescanning every Claude transcript.
+
+### Fixed
+- Dashboard: a panel whose data failed to load now fills in on the next refresh, instead of staying empty until new usage arrives. If it keeps failing, the sync error stays, retries run at most every 2 minutes and `Projects` shows loading.
+- `cctally codex quota breakdown --account` now counts only the chosen account's spending when accounts share a Codex home.
+- The dashboard's memory now stays bounded during large ingests. A full Codex re-ingest or a full conversation-index rebuild runs in a short-lived helper process that exits when it finishes.
+- The dashboard no longer keeps the memory from its first sessions-panel load for its whole lifetime.
+- Dashboard: a conversation's find bar no longer re-runs its search when the conversation has not changed (for example when the live view reconnects).
+- Dashboard: scrolling up to load earlier messages while the live view refreshes no longer occasionally loses the loaded page.
+- Dashboard: a `Projects` count of 100 or more no longer runs into the panel's buttons on desktop windows about 1200–1245 px wide; when the heading wraps, its count now starts under the folder icon.
+- Dashboard: on touch screens at desktop widths (about 1200–1440 px), a `Projects` count of any size no longer runs into the panel's buttons; they move below the heading when it cannot fit beside them.
+- Dashboard: each share button now names the report its dialog opens, so the `Current Usage` button reads `Share Current week report`, and its tooltip shows the `Shift+S` hint only where the shortcut works.
+- Dashboard: on touch screens wider than 640 px, the `Share` button on each card and in each detail dialog is now a full-size tap target, like the Expand and drag buttons beside it.
+- Dashboard: the `Recent Sessions` card's model caption and `partial` badge no longer run under its filter, search and sort buttons, and an open search or filter no longer pushes those buttons past the card's edge on touch screens.
+- Dashboard: on touch screens about 1200–1345 px wide, the `$/1% Trend` title is no longer cut short; the card's buttons move below it instead.
+- The `dashboard` uses less memory to rebuild search results for long Codex conversations when re-indexing transcripts or removing rollouts.
+- The dashboard's block detail now opens for every listed Claude 5-hour block: `/api/source/claude/block/<key>` had answered `400` for all but the newest, and a block chosen from conflicting reset readings showed "not found".
+- Conversations: a conversation opened before its first message was indexed (for example from the Sessions panel just after a session starts) now shows every message as it arrives, without a reload.
+
 ## [1.122.0] - 2026-11-18
 
 ### Added

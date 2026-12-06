@@ -1186,13 +1186,13 @@ def _dpp_candidate_comparability(regime, week_start_at, week_end_at, *,
     c = _cctally()
     try:
         qcg = c._load_sibling("_cctally_quota_calibration")
-        entries = _week_entry_records(
-            week_start_at, week_end_at, account_key=account_key,
+        population = _week_population(
+            regime, week_start_at, week_end_at, account_key=account_key,
             cache_conn_factory=cache_conn_factory)
     except Exception:                                  # noqa: BLE001
         return "unreadable"
-    applied = qcg.apply_regime(regime, entries,
-                               interval=(week_start_at, week_end_at))
+    applied = _apply_week_population(
+        qcg, regime, population, interval=(week_start_at, week_end_at))
     if isinstance(applied, qcg.ApplyRejection):
         return "incomparable"
     return "comparable"
@@ -1662,16 +1662,16 @@ def _calibrated_week_detail(
 
     horizon = min(now_utc, week_end_at)
     try:
-        entries = _week_entry_records(
-            week_start_at, horizon, account_key=account_key)
+        population = _week_population(
+            read.regime, week_start_at, horizon, account_key=account_key)
     except sqlite3.Error:
         return CalibratedWeek(code="unavailable")
     # The interval is the whole week the projection extrapolates over, not
     # the entries' span: a week straddling the regime's coefficient era is
     # refused as `unvalidated-coefficient-era` even when every retained entry
     # so far is in-era (#978 spec 4.6).
-    applied = qcg.apply_regime(read.regime, entries,
-                               interval=(week_start_at, week_end_at))
+    applied = _apply_week_population(
+        qcg, read.regime, population, interval=(week_start_at, week_end_at))
     if isinstance(applied, qcg.ApplyRejection):
         return CalibratedWeek(code=applied.value)
 
@@ -1699,6 +1699,41 @@ def _calibrated_week_detail(
         # not express.
         headroom_pct=max(0.0, 100.0 - consumed),
     )
+
+
+class _ProjectedWeek(tuple):
+    """A week's calibration population read from the read-model lanes
+    (`LanePopulation` rows), as opposed to the cold entry records."""
+
+
+def _week_population(regime, start, end, *, account_key,
+                     cache_conn_factory=None):
+    """The calibration population of `[start, end)` for `regime`.
+
+    #862 T9: inside a dashboard or TUI build that captured a matching Claude
+    cut, the per-model calibration lanes over the window (complete slots
+    from the rollup, the two edge slots from base rows), so no week of
+    entries is read; otherwise, and in every CLI command (which never
+    installs a cut), `_week_entry_records` unchanged. UTC bounds only: with
+    another offset the cold text predicate cannot be reproduced from slots.
+    """
+    zero = dt.timedelta(0)
+    if start.utcoffset() == zero and end.utcoffset() == zero:
+        import _cctally_read_model_query as rmq
+        hit = rmq.read_through("claude", lambda cut: rmq.calibration_lanes(
+            cut, regime.coefficient_era,
+            rmq.Window.half_open_text(start, end), account=account_key))
+        if hit is not rmq.MISS:
+            return _ProjectedWeek(hit)
+    return _week_entry_records(start, end, account_key=account_key,
+                               cache_conn_factory=cache_conn_factory)
+
+
+def _apply_week_population(qcg, regime, population, *, interval):
+    """`apply_regime` over either population `_week_population` returns."""
+    if isinstance(population, _ProjectedWeek):
+        return qcg.apply_regime_lanes(regime, population, interval=interval)
+    return qcg.apply_regime(regime, population, interval=interval)
 
 
 def _week_entry_records(start, end, *, account_key,

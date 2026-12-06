@@ -1178,6 +1178,32 @@ def holds_stats_maintenance() -> bool:
 # and the dashboard arms it once for the whole server.
 QUOTA_PROJECTION_RECONCILE_ENABLED = False
 
+#: #1157 §3.3: a `_bulk-pass` child opens its stores with recovery disabled.
+#: It holds each dependency's admission lock SHARED from before its identity
+#: check until its connections are open, so an opener that upgraded to
+#: EXCLUSIVE to resume a quarantine or reclaim a stale marker would wait on
+#: its own process; and recovery is the owning dashboard thread's, through
+#: its existing plan. A process global: it is a property of the whole child.
+RECOVERY_DISABLED = False
+
+
+class RecoveryPendingRefusal(RuntimeError):
+    """A store needs recovery (a pending quarantine, a stale repair marker,
+    an interrupted rebuild) that this process must not perform: a bulk
+    child, which reports ``recovery_pending`` to its parent."""
+
+
+def disable_recovery() -> None:
+    """Disable store recovery for the rest of this process (bulk child)."""
+    global RECOVERY_DISABLED
+    RECOVERY_DISABLED = True
+
+
+def refuse_recovery(store: str, what: str) -> None:
+    """Raise `RecoveryPendingRefusal` when recovery is disabled here."""
+    if RECOVERY_DISABLED:
+        raise RecoveryPendingRefusal(f"{store}: {what} needs recovery")
+
 
 def enable_quota_projection_reconciliation() -> None:
     """Arm the open-time quota-projection reconciliation for this process.
@@ -2024,19 +2050,57 @@ def remaining_deadline() -> "float | None":
     return max(0.0, d - _time.monotonic())
 
 
+#: #862 I8h: the last ``ok`` verdict per probed path, with the main file's
+#: identity when it was read. See ``_immutable_header_probe``.
+_HEADER_PROBE_MEMO: "dict[str, tuple[tuple, tuple[str, int | None]]]" = {}
+
+
+def _main_file_identity(p: pathlib.Path) -> "tuple | None":
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _immutable_header_probe(path) -> "tuple[str, int | None]":
     """``("absent" | "invalid" | "ok", user_version)`` of a store's main file.
 
     Read through an ``immutable=1`` SQLite connection, never a raw descriptor:
     the unix VFS defers closing its descriptor while another connection of
     this process holds a lock on the same inode, so the probe releases no
-    POSIX lock, and an immutable open creates no sidecar."""
+    POSIX lock, and an immutable open creates no sidecar.
+
+    #862 I8h: the verdict is a function of the main file's bytes alone (an
+    immutable open reads no WAL), so an ``ok`` verdict is reused while the
+    file's identity (device, inode, size, modification and change times) is
+    the one stat'ed before AND after the read that produced it. Every write to
+    the main file (a checkpoint, a migration, a truncate) moves its times, and
+    a replacement moves its inode, so a changed file is always read again.
+    ``invalid`` is never reused. On a full-size cache.db the read parses the
+    whole schema, about 18 ms of every idle dashboard tick."""
     p = pathlib.Path(path)
     try:
         if not p.exists():
             return ("absent", None)
     except OSError:
         return ("invalid", None)
+    key = str(p)
+    identity = _main_file_identity(p)
+    if identity is not None:
+        memo = _HEADER_PROBE_MEMO.get(key)
+        if memo is not None and memo[0] == identity:
+            return memo[1]
+    verdict = _immutable_header_probe_read(p)
+    if verdict[0] == "ok" and identity is not None \
+            and _main_file_identity(p) == identity:
+        _HEADER_PROBE_MEMO[key] = (identity, verdict)
+    else:
+        _HEADER_PROBE_MEMO.pop(key, None)
+    return verdict
+
+
+def _immutable_header_probe_read(p: pathlib.Path) -> "tuple[str, int | None]":
     try:
         probe = sqlite3.connect(p.resolve().as_uri() + "?mode=ro&immutable=1",
                                 uri=True)
@@ -2159,6 +2223,22 @@ def register_owner_attention(cb) -> "Any":
         except ValueError:
             pass
     return unregister
+
+
+#: #1157 spec §3.8 rule 6: True while this process is a running dashboard
+#: (set by ``cmd_dashboard``). A Codex conversation pass in such a process
+#: never runs the forced retention visit inline: it leaves the debt armed for
+#: the owner path to service in a bulk child.
+_DASHBOARD_PROCESS = False
+
+
+def set_dashboard_process(value: bool) -> None:
+    global _DASHBOARD_PROCESS
+    _DASHBOARD_PROCESS = bool(value)
+
+
+def dashboard_process() -> bool:
+    return _DASHBOARD_PROCESS
 
 
 #: AD28 (#787 / #861 spec rev 25): the Doctor-only owner obligation. Not a
@@ -5521,7 +5601,49 @@ def _segment_instant(value: "str | None") -> "dt.datetime | None":
         return None
 
 
+_SEGMENT_BOUNDS_MEMO: dict = {}
+
+
+def reset_segment_bounds_memo() -> None:
+    _SEGMENT_BOUNDS_MEMO.clear()
+
+
 def segment_capture_bounds(
+    conn: sqlite3.Connection, subweeks, *, account_key: "str | None",
+    memo_legs: "tuple | None" = None,
+) -> "dict[str, tuple[str | None, str | None]]":
+    """``_segment_capture_bounds``, reused while ``memo_legs`` hold (#862).
+
+    The bounds read only ``week_reset_events`` and ``weekly_credit_floors``,
+    which the dispatch signature's reset signal (inserts and deletes of both)
+    and Claude content revision (in-place rewrites) certify; ``memo_legs`` are
+    those legs as the build read them, ``None`` (no reuse) otherwise. Keyed
+    also by the store, the account and every segment's identity and bounds.
+    """
+    segments = list(subweeks)
+    if memo_legs is None:
+        return _segment_capture_bounds(conn, segments,
+                                       account_key=account_key)
+    try:
+        store = next((str(row[2]) for row in conn.execute(
+            "PRAGMA database_list") if row[1] == "main"), None)
+    except sqlite3.Error:
+        store = None
+    if not store:
+        return _segment_capture_bounds(conn, segments,
+                                       account_key=account_key)
+    key = (memo_legs, store, account_key, tuple(
+        (sw.segment_key, sw.start_ts, sw.end_ts, sw.start_date.isoformat())
+        for sw in segments))
+    held = _SEGMENT_BOUNDS_MEMO.get("bounds")
+    if held is not None and held[0] == key:
+        return dict(held[1])
+    value = _segment_capture_bounds(conn, segments, account_key=account_key)
+    _SEGMENT_BOUNDS_MEMO["bounds"] = (key, dict(value))
+    return value
+
+
+def _segment_capture_bounds(
     conn: sqlite3.Connection, subweeks, *, account_key: "str | None",
 ) -> "dict[str, tuple[str | None, str | None]]":
     """``{SubWeek.segment_key -> (since_utc, before_utc)}`` (#750 S4 §2.1).
@@ -5639,6 +5761,7 @@ def latest_usage_by_segment(
     account_key: "str | None" = None,
     as_of_utc: "str | None" = None,
     rows=None,
+    memo_legs: "tuple | None" = None,
 ) -> "dict[str, float | None]":
     """``{SubWeek.segment_key -> the latest weekly_percent in that cycle}``.
 
@@ -5668,7 +5791,7 @@ def latest_usage_by_segment(
     if not segments:
         return {}
     bounds = segment_capture_bounds(
-        conn, segments, account_key=account_key)
+        conn, segments, account_key=account_key, memo_legs=memo_legs)
     by_date: dict = {}
     for sw in segments:
         by_date.setdefault(sw.start_date.isoformat(), []).append(sw)

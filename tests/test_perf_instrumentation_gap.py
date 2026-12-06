@@ -238,6 +238,16 @@ _AUDITED_FUNCTION = "_tui_build_snapshot_once"
 _INSTRUMENTATION_MODULES = {"_perf", "_tick_stats"}
 
 _ALLOWLISTED_UNPHASED_CALLS = {
+    "_tui_restamp_uncovered": (
+        "#862 F1.2: rebuilds the signature, dependency and dispatch tuples "
+        "from the uncovered Codex read already taken inside its own phase; "
+        "no I/O, constant work."
+    ),
+    "_tui_drop_retired_claude_owners": (
+        "#862 T11: in the build's `finally`, after every phase has closed; "
+        "a cut check and a bounded set of in-memory cache resets (#1135), "
+        "no I/O."
+    ),
     "load_config": (
         "One small JSON read, taken once per rebuild before the first child "
         "phase opens and reused by every consumer below it."
@@ -285,6 +295,10 @@ _ALLOWLISTED_UNPHASED_CALLS = {
         "Pure string derivation from the dispatch signature already computed "
         "inside the `signature` phase."
     ),
+    "_tui_captured_retractions": (
+        "#862 §5.10: reads the build's installed cut (an in-memory contextvar) "
+        "and the dispatch signature's retraction leg; no I/O."
+    ),
     "_tui_render_key": (
         "#787 / #861 round 9: the idle gate's render key, a tuple of the "
         "display-tz override and one `json.dumps` of the already-loaded "
@@ -299,6 +313,11 @@ _ALLOWLISTED_UNPHASED_CALLS = {
         "#836: a pure comparison of the prior snapshot's retained "
         "`evidence_eligible_at` with `now_utc`, part of the idle decision "
         "and computed before it opens its phase."
+    ),
+    "_tui_note_cold_claude_build": (
+        "#1135: records in a process flag, before the panels, that this full "
+        "build reads them cold (no covering Claude cut, not frozen); reads "
+        "only the build's already-installed cut. No I/O."
     ),
     "_tui_common_source_range_start": (
         "Pure range resolution over the daily panel already built; it issues "
@@ -322,6 +341,29 @@ _ALLOWLISTED_UNPHASED_CALLS = {
     '_cctally()._load_sibling("_lib_snapshot_cache").store_dispatch_state': (
         "An in-memory memo write of two references at the end of the full "
         "path. It performs no query and touches no database."
+    ),
+    "_cctally_read_model_query.uninstall_build_cut": (
+        "#862: resets the build-cut context variable in the build's "
+        "`finally`; one `ContextVar.reset`, no query and no I/O."
+    ),
+    "_tui_doctor_precompute_leg": (
+        "#862 §5.5 amendment 5a: settles the Doctor outcome the build "
+        "computed in its `doctor` phase before the cut handle opened (the "
+        "fail block and the failure capture of a failed gather); no query "
+        "and no I/O."
+    ),
+    "_tui_envelope_config_precompute_leg": (
+        "#862 §5.5 amendment 5a: settles the config / update-state outcome "
+        "the build computed in its `envelope.precompute` phase before the "
+        "cut handle opened; no query and no I/O."
+    ),
+    "_tui_release_cut_handle": (
+        "#862 §5.5 amendment 5a: the build's `finally` ends a cut handle a "
+        "build that raised before its release point still holds (one "
+        "rollback and close of a read-only session, no query) and records "
+        "its hold. The release points of a build that publishes are phased "
+        "(`read_model.release`, `read_model.release_panels`, and the idle "
+        "decision's own phase)."
     ),
     "_tui_retain_failed_source_bundle": (
         "#857: runs only on an already-failing source-bundle leg, and does at "
@@ -352,6 +394,44 @@ _ALLOWLISTED_UNPHASED_CALLS = {
         "`envelope.precompute` phases around its whole body that the "
         "build's own precompute call opens at its call site. Phased at "
         "run time; listed only because the phases are inside the helper."
+    ),
+    # ── #1156. The panel-retry record is private in-memory state: no helper
+    # below queries a store or touches the filesystem. The retried reads
+    # themselves run in the build's ordinary phases.
+    "_tui_panel_retry_claim": (
+        "#1156 spec §5.3: takes the panel-retry admission when no enclosing "
+        "build call holds it, one `ContextVar` read and set; no query and "
+        "no I/O."
+    ),
+    "_tui_panel_retry_gate": (
+        "#1156 spec §5.3: part of the idle decision and computed before it "
+        "opens its phase. A context-variable read, a monotonic clock read "
+        "and at most one in-memory re-store of the reserved copy (the same "
+        "memo write the `store_dispatch_state` entry above covers). No "
+        "query and no I/O."
+    ),
+    "_tui_panel_retry_legs": (
+        "#1156 spec §5.1: a pure walk over this build's own failure "
+        "attributions from `read_failures_start` on, plus the tail flag and "
+        "the inherited legs; bounded by the build's failure count, no I/O."
+    ),
+    "_tui_claude_projection_legs": (
+        "#1156 spec §5.5: filters and sorts the memo record's legs against "
+        "two constant leg sets; no I/O. Its other call site, the source "
+        "bundle's `claude_failed_legs` argument, is already phased."
+    ),
+    "_tui_panel_retry_carried": (
+        "#1156 spec §5.4: builds the frame's one carried error text and "
+        "attribution from the record's legs; a string join and one "
+        "dataclass, no I/O."
+    ),
+    "_tui_panel_retry_release": (
+        "#1156 spec §5.3: the build's innermost `finally`, after the "
+        "connection closes. For a direct caller it settles the in-memory "
+        "dispatch memo (the `dispatch_state` read and at most one "
+        "`store_dispatch_state` write already listed above) and resets the "
+        "context variable; inside `_tui_build_snapshot_impl` its token is "
+        "None and it returns at once. No query and no I/O."
     ),
 }
 

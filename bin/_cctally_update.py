@@ -1482,10 +1482,58 @@ def take_detached_pid() -> "int | None":
     return pid
 
 
+# #862 FIX5 item 2: every detached child this process launched, until it is
+# reaped. A detached worker is its own session leader but still this
+# process's child, so one that exits stays a zombie until this process waits
+# for it; D-R6 listed an exited prune drain as a zombie of the dashboard for
+# 749 s. `reap_detached_children` waits for every exited one (non-blocking
+# `Popen.poll`, `waitpid(WNOHANG)` on its pid), which the dashboard runs once
+# per sync iteration (#862 §1 F2.4(e)). Every spawn also reaps and drops the
+# children that already exited (`_remember_detached_child`, FIX14 item 3), so
+# a process that never runs the dashboard's reap (the TUI, any long-lived
+# spawner of Codex workers, update checks or telemetry) keeps no zombie past
+# its next spawn and the list stays bounded, as subprocess's own cleanup did
+# for an unreferenced handle before FIX5. A drain that execs into its verify
+# keeps its pid, so its handle reaps the verify.
+_DETACHED_CHILDREN: "list[tuple[subprocess.Popen, str]]" = []
+_DETACHED_CHILDREN_LOCK = threading.Lock()
+
+
+def _reap_detached_children_locked() -> list:
+    """Under ``_DETACHED_CHILDREN_LOCK``: wait for every exited child, drop
+    it, and return ``(pid, command)`` of each."""
+    reaped: list = []
+    kept: list = []
+    for proc, command in _DETACHED_CHILDREN:
+        try:
+            finished = proc.poll() is not None
+        except Exception:  # noqa: BLE001 — a lost child is not ours to keep
+            finished = True
+        if finished:
+            reaped.append((int(proc.pid), command))
+        else:
+            kept.append((proc, command))
+    _DETACHED_CHILDREN[:] = kept
+    return reaped
+
+
+def _remember_detached_child(proc, command: str) -> None:
+    with _DETACHED_CHILDREN_LOCK:
+        _reap_detached_children_locked()
+        _DETACHED_CHILDREN.append((proc, str(command)))
+
+
+def reap_detached_children() -> "tuple[tuple[int, str], ...]":
+    """Wait for every exited detached child; ``(pid, command)`` of each."""
+    with _DETACHED_CHILDREN_LOCK:
+        return tuple(_reap_detached_children_locked())
+
+
 def _spawn_detached_pid(command: str, *, env: "dict | None" = None) -> "int | None":
     """`_spawn_detached`'s launch with its environment merge, returning the
     child's pid (``None`` when the spawn raised)."""
     extra = {**detached_env_current(), **(env or {})}
+    _detached_spawn_trap(command)
     try:
         proc = subprocess.Popen(
             [sys.executable, os.path.realpath(sys.argv[0]), command],
@@ -1499,6 +1547,8 @@ def _spawn_detached_pid(command: str, *, env: "dict | None" = None) -> "int | No
     except Exception:
         # Fire-and-forget: never let a spawn failure propagate.
         return None
+    _remember_detached_child(proc, command)
+    _admit_detached_child(proc)
     try:
         # #939 R8-04: keep the handle, so a worker-liveness probe can see
         # that this child exited without `os.waitid` (macOS Python < 3.13).
@@ -1548,6 +1598,7 @@ def _spawn_detached_with_pid(
     need the pid that `_spawn_detached`'s bool contract (kept for its other
     callers) does not carry. ``None`` when the spawn raised.
     """
+    _detached_spawn_trap(command)
     try:
         proc = subprocess.Popen(
             [sys.executable, os.path.realpath(sys.argv[0]), command],
@@ -1560,7 +1611,41 @@ def _spawn_detached_with_pid(
         )
     except Exception:
         return None
+    _remember_detached_child(proc, command)
+    _admit_detached_child(proc)
     return proc.pid
+
+
+def _exec_after_bulk_fence(exec_fn, entrypoint, argv) -> None:
+    """#1157 §3.3: replace this process's image only after its bulk
+    children are ended and reaped (`shutdown_fence`), so none outlives the
+    image as an orphan holding store locks. A failed exec reopens the
+    coordinator: the dashboard keeps serving."""
+    import _lib_bulk_pass
+    _lib_bulk_pass.shutdown_fence()
+    try:
+        exec_fn(entrypoint, argv)
+    except BaseException:
+        _lib_bulk_pass.reopen_after_fence()
+        raise
+
+
+def _detached_spawn_trap(command: str) -> None:
+    """#1157 §3.3: a `_bulk-pass` child never spawns detached; every
+    launcher it can reach captures its launch first, so one that gets here
+    escaped capture (and its worker would overlap the admission point)."""
+    import _lib_bulk_pass
+    _lib_bulk_pass.assert_spawn_allowed(command)
+
+
+def _admit_detached_child(proc) -> None:
+    """#1157 §3.5: hand the child to the admission reservation the launcher
+    bound on this thread, which holds the slot until the child is reaped."""
+    try:
+        import _lib_child_admission
+        _lib_child_admission.attach_current(proc)
+    except Exception:  # noqa: BLE001 — bookkeeping never fails a spawn
+        pass
 
 
 def _spawn_background_update_check() -> None:
@@ -2638,7 +2723,7 @@ class UpdateWorker:
             time.sleep(0.5)
             c._release_update_lock(lock_fd)
             released = True
-            os.execvp(entrypoint, exec_argv)
+            _exec_after_bulk_fence(os.execvp, entrypoint, exec_argv)
         except UpdateError as e:
             self._emit(run_id, {"type": "error_event", "message": str(e)})
         except Exception as e:
@@ -2807,7 +2892,7 @@ class InstallWatch:
             if self._stop.is_set():
                 worker.release_automatic_restart()
                 return "stopped"
-            self._exec(entrypoint, argv)
+            _exec_after_bulk_fence(self._exec, entrypoint, argv)
         except Exception as exc:  # noqa: BLE001 — a failed attempt keeps serving
             if claimed:
                 worker.release_automatic_restart()
@@ -2883,6 +2968,7 @@ class _DashboardUpdateCheckThread(threading.Thread):
         snapshot_ref: "_SnapshotRef | None" = None,
         runtime_bind: "str | None" = None,
         sync_lock: "threading.Lock | None" = None,
+        codex_owner: "Callable[[], object | None] | None" = None,
     ) -> None:
         super().__init__(name="cctally-update-check")
         self._stop_event = stop_event
@@ -2893,6 +2979,11 @@ class _DashboardUpdateCheckThread(threading.Thread):
         # land after (and supersede) a newer locked publish. ``None`` keeps
         # the unserialized behaviour for callers that publish nothing else.
         self._sync_lock = sync_lock
+        # #789 fix round 1: the dashboard sync loop's read-scope owner (a
+        # callable, since the owner exists only after its first build), whose
+        # memoized Codex listing this republish's Doctor census reads without
+        # writing (it runs outside the owner's lock).
+        self._codex_owner = codex_owner
 
     def run(self) -> None:
         # #787 / #861 spec 5.1: a dashboard owner thread establishes
@@ -2975,9 +3066,13 @@ class _DashboardUpdateCheckThread(threading.Thread):
         c = _cctally()
         tui = c._cctally_tui
         c._load_sibling("_lib_snapshot_cache").reset_doctor_memo()
-        doctor_payload = tui._tui_precompute_doctor_payload(
-            _now_utc(), self._runtime_bind,
-        )
+        owner = self._codex_owner() if self._codex_owner is not None else None
+        with (c._load_sibling("_cctally_cache").codex_census_owner(
+                owner, writable=False)
+              if owner is not None else contextlib.nullcontext()):
+            doctor_payload = tui._tui_precompute_doctor_payload(
+                _now_utc(), self._runtime_bind,
+            )
         envelope_precompute = tui._tui_precompute_envelope_config(load_config())
         lock = (self._sync_lock if self._sync_lock is not None
                 else contextlib.nullcontext())

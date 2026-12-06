@@ -107,7 +107,6 @@ export function SourceDetailModal() {
   }
 
   const panel = open.resource === 'session' ? 'sessions' : `${open.resource}s` as SharePanelId;
-  const resourceLabel = `${open.resource[0].toUpperCase()}${open.resource.slice(1)}`;
   const title = open.resource === 'session'
     ? 'Session detail'
     : open.resource === 'project' ? 'Project detail' : 'Block detail';
@@ -127,7 +126,7 @@ export function SourceDetailModal() {
       headerExtras={(
         <ShareIcon
           panel={panel}
-          panelLabel={resourceLabel}
+          placement="modal"
           triggerId="source-detail-share"
           onClick={() => dispatch({
             type: 'OPEN_SHARE',

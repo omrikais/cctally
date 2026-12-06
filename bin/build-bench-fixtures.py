@@ -1012,7 +1012,11 @@ PRODUCER_SOURCE_EXCLUSIONS = (
 #: kernel and glue to 167, and #1015's correction-lineage kernel to 168, and
 #: #939's Codex worker attempt records to 169, and #1054's deep-scan
 #: checkpoint kernel to 172, and #1094's conversation FTS integrity kernel
-#: to 173 entries (counted on the tuple below).
+#: to 173, and #862's read-model modules (the query side last) to 179,
+#: and #862 T14's process-memory kernel to 180, and #789's shared source
+#: discovery (its producer, FSEvents binding, source predicate and work
+#: counters) to 186 entries, and #1157's bulk child, its admission point,
+#: operations and predicate to 190 (counted on the tuple below).
 #: The cost is
 #: independent of corpus scale. Roughly a quarter of recent commits
 #: touch one of these files, and each such change rebuilds any corpus root
@@ -1055,6 +1059,10 @@ PRODUCER_SOURCES = (
     "bin/_cctally_quota.py",
     "bin/_cctally_quota_calibration.py",
     "bin/_cctally_quota_model.py",
+    "bin/_cctally_read_model_apply.py",
+    "bin/_cctally_read_model_owner.py",
+    "bin/_cctally_read_model_query.py",
+    "bin/_cctally_read_model_serving.py",
     "bin/_cctally_record.py",
     "bin/_cctally_rederive.py",
     "bin/_cctally_refresh.py",
@@ -1084,13 +1092,18 @@ PRODUCER_SOURCES = (
     "bin/_lib_background_mcp.py",
     "bin/_lib_blocks.py",
     "bin/_lib_budget.py",
+    "bin/_lib_bulk_operations.py",
+    "bin/_lib_bulk_pass.py",
+    "bin/_lib_bulk_predicate.py",
     "bin/_lib_cache_coverage.py",
     "bin/_lib_cache_report.py",
     "bin/_lib_cache_report_wire.py",
     "bin/_lib_cache_writer_lock.py",
     "bin/_lib_changelog.py",
+    "bin/_lib_child_admission.py",
     "bin/_lib_claude_attribution.py",
     "bin/_lib_clone_copy.py",
+    "bin/_lib_cpu_pacer.py",
     "bin/_lib_codex_account_adoption.py",
     "bin/_lib_codex_drain_admission.py",
     "bin/_lib_codex_publication_barrier.py",
@@ -1128,12 +1141,15 @@ PRODUCER_SOURCES = (
     "bin/_lib_detector_access_registry.py",
     "bin/_lib_diagnosis.py",
     "bin/_lib_diff_kernel.py",
+    "bin/_lib_discovery_producer.py",
     "bin/_lib_display_tz.py",
     "bin/_lib_doctor.py",
     "bin/_lib_doctor_scan_index.py",
+    "bin/_lib_exact_sum.py",
     "bin/_lib_five_hour.py",
     "bin/_lib_fmt.py",
     "bin/_lib_forecast.py",
+    "bin/_lib_fsevents.py",
     "bin/_lib_ingest_frontier.py",
     "bin/_lib_journal.py",
     "bin/_lib_journal_router.py",
@@ -1150,6 +1166,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_pricing.py",
     "bin/_lib_pricing_check.py",
     "bin/_lib_pricing_debug.py",
+    "bin/_lib_process_memory.py",
     "bin/_lib_provider_activity.py",
     "bin/_lib_quota.py",
     "bin/_lib_quota_alert_axes.py",
@@ -1159,6 +1176,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_quota_lineage.py",
     "bin/_lib_quota_model.py",
     "bin/_lib_rate_change_delivery.py",
+    "bin/_lib_read_models.py",
     "bin/_lib_rebuild_progress.py",
     "bin/_lib_reclaim_planner.py",
     "bin/_lib_record.py",
@@ -1174,6 +1192,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_snapshot_cache.py",
     "bin/_lib_source_analytics.py",
     "bin/_lib_source_identity.py",
+    "bin/_lib_source_predicate.py",
     "bin/_lib_source_retry.py",
     "bin/_lib_sqlite_close.py",
     "bin/_lib_stale_proof.py",
@@ -1188,6 +1207,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_transcript_access.py",
     "bin/_lib_view_models.py",
     "bin/_lib_wal_checkpoint.py",
+    "bin/_lib_work_counters.py",
     "bin/_lib_worker_launches.py",
     "bin/_lib_write_budget.py",
     "bin/_lib_write_io.py",

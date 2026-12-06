@@ -1981,6 +1981,51 @@ def test_claude_targeted_truncation_applies_the_open_batch_first(
     assert not conn.in_transaction
 
 
+def test_claude_targeted_ingest_reads_only_its_own_source_cursors(isolated):
+    """Detects: a targeted (live-tail) ingest loading every retained Claude
+    source's cursor although it consults only its own paths' (#862 I8i: 48 of
+    55 ms per append at full size), or deciding a path differently once it
+    stops loading them."""
+    ns, conn, projects, _sync = isolated
+    a, b = _d1_files(projects, ["a", "b"], lines=2)
+    ns["sync_claude_conversations"](conn)
+
+    def targeted_steps():
+        with a.open("a") as fh:
+            fh.write(_d1_line("s-a", f"a-{a.stat().st_size}", "more"))
+        count = [0]
+
+        def tick():
+            count[0] += 1
+            return 0
+        conn.set_progress_handler(tick, 1)
+        try:
+            stats = ns["sync_claude_conversations"](
+                conn, only_paths={str(a), str(b)})
+        finally:
+            conn.set_progress_handler(None, 0)
+        return count[0], stats
+
+    base_steps, base = targeted_steps()
+    added = 2000
+    conn.executemany(
+        "INSERT INTO conversation_source_files(path,size_bytes,mtime_ns,"
+        "last_byte_offset,last_ingested_at) VALUES(?,1,1,1,'t')",
+        [(str(projects / f"retained-{i:05d}.jsonl"),) for i in range(added)])
+    conn.commit()
+    grown_steps, grown = targeted_steps()
+
+    # The same decisions with the retained rows present: `a` appended and
+    # processed from its cursor, `b` unchanged and skipped.
+    for stats in (base, grown):
+        assert (stats.files_processed, stats.files_skipped_unchanged) == (1, 1)
+        assert stats.deferred_reason is None
+    assert _d1_committed_cursors(ns)["a"] == a.stat().st_size
+    # A full load costs several VM steps per retained row; two keyed seeks
+    # cost a logarithm. Allow well under one step per added row.
+    assert (grown_steps - base_steps) / added < 0.5, (base_steps, grown_steps)
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 @pytest.mark.parametrize("fails", [False, True], ids=["success", "exception"])
 def test_conversation_sync_cache_scope(isolated, provider, fails):

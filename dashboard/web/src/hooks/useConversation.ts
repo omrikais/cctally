@@ -131,8 +131,9 @@ export interface UseConversation {
   // page or a drain is visibly in progress rather than silently pending.
   // Distinct from `loading`, which covers only the pre-detail open.
   fetching: boolean;
-  // #217 S4 / I-1.6 — a monotonic counter bumped on each successful pollTail
-  // merge (live-tail growth). The open find bar keys its auto-refetch on this
+  // #217 S4 / I-1.6 — a monotonic counter bumped on each pollTail merge that
+  // changed the find corpus (an appended, replaced or dropped item; never an
+  // unchanged poll, #1123). The open find bar keys its auto-refetch on this
   // (debounced) so tail growth re-runs the query. It is deliberately NOT
   // `detail.items.length`: pollTail can REPLACE/DELETE items inside the overlap
   // window without changing the length while the find corpus still changed
@@ -158,6 +159,13 @@ type PageFetchResult = WindowOp | typeof PAGE_FETCH_FAILED | null;
 // this is documented (vitest) and not picked up — widen here if it proves too
 // tight. Items OUTSIDE the window are never touched (earlier pages preserved).
 const TAIL_WINDOW = 10;
+
+// #1123 — whether a re-fetched overlap item carries exactly what the mounted
+// one does. Both come from the same detail decode of the server's JSON, so their
+// key order matches and a serialized comparison is exact.
+function sameConversationItem(a: ConversationItem, b: ConversationItem): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
 
 // #228 S3 B3 — the soft windowed-DOM cap, in ITEMS. Page-aligned to PAGE so the
 // trim drops whole pages and never strands a partial page. Kept ≤ 2 pages so the
@@ -210,6 +218,29 @@ export interface UseConversationOptions {
   // pre-#278 behavior (live=false → global tick still fires).
   growthNonce?: number;
   live?: boolean;
+  // #1154 — called when any pollTail of the current open of a live ref that
+  // carries an account appended items (the reconciliation read an accepted
+  // dashboard envelope runs, the post-load catch-up, a coalesced replay). That
+  // ref's stream can suppress a `tail` another writer's ingest already
+  // committed, so the parent feeds this into the outline's growth path. Held in
+  // a ref: a changing callback never re-runs an effect.
+  onReconciledGrowth?: () => void;
+}
+
+// #1154 — the live-tail poll slot of one open generation. Each open gets a fresh
+// slot, so a poll still held by an older open of the same ref (A→B→A) neither
+// blocks nor coalesces the current open's polls, and its `finally` clears only
+// its own slot.
+interface PollSlot {
+  gen: number;
+  polling: boolean;
+  pending: boolean;
+}
+
+// #1154 — a failure worth retrying once absence was observed: a server error or
+// a network failure. Never an abort, another 4xx or a degraded store.
+function isTransientFailure(e: unknown): boolean {
+  return (e instanceof HttpError && e.status >= 500) || e instanceof TypeError;
 }
 
 async function fetchConversationDetail(
@@ -230,7 +261,11 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
   // Existing paging machinery uses a scalar generation key. Make that scalar
   // the injective qualified tuple, while all network paths use the opaque ref.
   const sessionId = conversationRef ? conversationRefKey(conversationRef) : null;
-  const { outlineTurns, outlinePositions, openIntent, protectedUuids, growthNonce = 0, live = false } = opts;
+  const { outlineTurns, outlinePositions, openIntent, protectedUuids, growthNonce = 0, live = false, onReconciledGrowth } = opts;
+  const onReconciledGrowthRef = useRef(onReconciledGrowth);
+  onReconciledGrowthRef.current = onReconciledGrowth;
+  const liveRef = useRef(live);
+  liveRef.current = live;
   // Live mirror so the ref-stable trim effect reads the latest protected set
   // without re-creating itself (mirrors outlineTurnsRef).
   const protectedUuidsRef = useRef<Set<string> | undefined>(protectedUuids);
@@ -247,7 +282,21 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
   const detail = windowState.detail;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [degraded, setDegraded] = useState<ConversationDegradedNotice | null>(null);
+  const [degraded, setDegradedState] = useState<ConversationDegradedNotice | null>(null);
+  // #1154 — which path set the current degraded notice: the initial load or a
+  // live-tail poll ('load'), or a page request ('paging'). A healthy load or
+  // poll clears only a notice the load or poll path set; a paging notice keeps
+  // its Retry until a reload or the next open.
+  const degradedOriginRef = useRef<'load' | 'paging' | null>(null);
+  const setDegraded = useCallback((notice: ConversationDegradedNotice | null, origin: 'load' | 'paging' | null = null) => {
+    degradedOriginRef.current = notice ? origin : null;
+    setDegradedState(notice);
+  }, []);
+  const clearLoadDegraded = useCallback(() => {
+    if (degradedOriginRef.current === 'paging') return;
+    degradedOriginRef.current = null;
+    setDegradedState(null);
+  }, []);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [openScrollIntent, setOpenScrollIntent] = useState<'top' | 'bottom' | null>(null);
   // #228 S3 B3 — the latest window-mutation metadata + its monotonic source.
@@ -313,8 +362,32 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
   const conversationRefRef = useRef<ConversationRef | null>(conversationRef);
   // #175 F4 live-tail bookkeeping.
   const hasMoreRef = useRef(false);
-  const pollingRef = useRef(false);
-  const pendingTickRef = useRef(false);
+  // #1154 — the open generation. Every open (identity change, intent change or
+  // retry nonce) increments it, and every async continuation of the initial load,
+  // its absence retries and pollTail compares its captured value: identity alone
+  // cannot reject an obsolete result after A→B→A.
+  const openGenRef = useRef(0);
+  const pollSlotRef = useRef<PollSlot>({ gen: 0, polling: false, pending: false });
+  // #1154 — absence recovery for the current generation. `absentRef` is the
+  // retry eligibility (the initial GET answered 404 or normalization_pending),
+  // kept apart from the displayed error text. `initialInFlightRef` marks an
+  // initial-load request of the generation in flight; a trigger that lands then
+  // (including during the first request, before eligibility is known) records
+  // ONE pending signal. `startInitialRef` re-issues the generation's initial load.
+  const absentRef = useRef(false);
+  const initialInFlightRef = useRef(false);
+  const initialPendingRef = useRef(false);
+  const startInitialRef = useRef<(() => void) | null>(null);
+  // #1154 — a successful initial load that had a pending signal asks for one
+  // pollTail AFTER the new window commits (detailRef holds it then).
+  const [catchUp, setCatchUp] = useState(0);
+  const catchUpGenRef = useRef(0);
+  // #1123 — whether the trim effect last skipped a trim because a fetch was in
+  // flight. A fetch that ends with an op of its own re-runs the effect through
+  // that op. A live-tail poll that changed nothing emits none, so it bumps
+  // `trimRetry` instead and the skipped trim runs once the poll is done.
+  const trimDeferredRef = useRef(false);
+  const [trimRetry, setTrimRetry] = useState(0);
   // Synchronous mirror of `detail` so loadToTarget() can poll the latest
   // accumulated items without a re-render dependency or a stale closure.
   const detailRef = useRef<ConversationDetail | null>(null);
@@ -364,12 +437,18 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     setDegraded(null);
     setLoading(true);
     setReloadNonce((nonce) => nonce + 1);
-  }, [sessionId]);
+  }, [sessionId, setDegraded]);
 
   // ── Initial fetch (hook-owned, precedence-correct — Codex P1) ──────────────
   useEffect(() => {
+    const gen = ++openGenRef.current;
     sessionRef.current = sessionId;
     conversationRefRef.current = conversationRef;
+    pollSlotRef.current = { gen, polling: false, pending: false };
+    absentRef.current = false;
+    initialInFlightRef.current = false;
+    initialPendingRef.current = false;
+    startInitialRef.current = null;
     if (!sessionId) {
       setDetailSynced(null); setLoadedSessionId(null); setLoading(false); setError(null); setDegraded(null);
       nextAfterRef.current = null; prevBeforeRef.current = null; setHasPrev(false);
@@ -380,6 +459,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     nextAfterRef.current = null; prevBeforeRef.current = null; setHasPrev(false);
     setOpenScrollIntent(null);
     const ctl = new AbortController();
+    const ref = conversationRef!;
 
     // The FIRST request URL follows the open intent. 'anchor'/'restore' resolve
     // through loadToTarget after a tail fetch (so the window starts at the
@@ -389,48 +469,101 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     // For an anchor/restore open we still START from the tail (the natural
     // resting place) and let loadToTarget walk to the target; for a bare tail
     // open we land per has_prev; with NO intent we keep the legacy head page.
-    const firstUrl = conversationEntityUrl(conversationRef!, 'detail', intentKind == null
+    const firstUrl = conversationEntityUrl(ref, 'detail', intentKind == null
       ? { limit: PAGE }
       : { tail: 1, limit: PAGE });
+    const owns = () => openGenRef.current === gen && !ctl.signal.aborted;
 
-    fetchConversationDetail(conversationRef!, firstUrl, ctl.signal)
-      .then((body) => {
-        if (ctl.signal.aborted || sessionRef.current !== sessionId) return;  // stale request
-        applyWindow(body);
-        setLoadedSessionId(sessionId);
-        setLoading(false);
-        if (intentKind === 'tail') {
-          // Multi-page (has_prev) ⇒ land at the bottom (live-tail engaged);
-          // single page ⇒ scroll to the top (read from the start, Q1).
-          setOpenScrollIntent(body.page.has_prev ? 'bottom' : 'top');
-        } else if (intentKind == null) {
-          // Legacy head-fetch: no scroll intent (the reader keeps its prior
-          // top-default behavior).
-          setOpenScrollIntent(null);
-        }
-        // 'anchor'/'restore' leave openScrollIntent null — the jump pipeline
-        // drives the scroll. The reader fires loadToTarget(openIntent.uuid)
-        // after this resolves.
-      })
-      .catch((e) => {
-        if (isAbortError(e) || ctl.signal.aborted || sessionRef.current !== sessionId) return;
-        if (e instanceof HttpError && e.status === 404) { setError('Conversation not found.'); setLoading(false); return; }
-        if (e instanceof ConversationDegraded) {
-          setDegraded(conversationDegradedNotice(e.reason));
-          setError(null);
+    // #1154 — one initial-load request of this generation. A retry runs the
+    // SAME request and applies its result exactly as the first load does, but
+    // never resets the shell: no `setLoading(true)`, no `setDetailSynced(null)`,
+    // and the absent text stays until a fetch succeeds.
+    const start = () => {
+      initialInFlightRef.current = true;
+      fetchConversationDetail(ref, firstUrl, ctl.signal)
+        .then((body) => {
+          if (!owns()) return;  // stale request (switch, A→B→A, unmount)
+          initialInFlightRef.current = false;
+          absentRef.current = false;
+          const signalled = initialPendingRef.current;
+          initialPendingRef.current = false;
+          applyWindow(body);
+          setLoadedSessionId(sessionId);
           setLoading(false);
-          return;
-        }
-        setError(e instanceof ConversationNormalizationPending
-          ? 'Conversation indexing is still finishing.'
-          : "Couldn't load the conversation."); setLoading(false);
-      });
+          setError(null);
+          clearLoadDegraded();
+          if (intentKind === 'tail') {
+            // Multi-page (has_prev) ⇒ land at the bottom (live-tail engaged);
+            // single page ⇒ scroll to the top (read from the start, Q1).
+            setOpenScrollIntent(body.page.has_prev ? 'bottom' : 'top');
+          } else if (intentKind == null) {
+            // Legacy head-fetch: no scroll intent (the reader keeps its prior
+            // top-default behavior).
+            setOpenScrollIntent(null);
+          }
+          // 'anchor'/'restore' leave openScrollIntent null — the jump pipeline
+          // drives the scroll. The reader fires loadToTarget(openIntent.uuid)
+          // after this resolves.
+          // #1154 — a signal that arrived while this request was in flight may
+          // stand for a message the response predates: read the tail once the
+          // new window has committed.
+          if (signalled) { catchUpGenRef.current = gen; setCatchUp((n) => n + 1); }
+        })
+        .catch((e) => {
+          if (isAbortError(e) || !owns()) return;
+          initialInFlightRef.current = false;
+          // Absence already observed in this generation: this request is a retry.
+          const retryAfterAbsence = absentRef.current;
+          const notFound = e instanceof HttpError && e.status === 404;
+          if (notFound || e instanceof ConversationNormalizationPending) {
+            // #1154 — absent, not failed: the transcript may not have reached
+            // the store yet. Stay retry-eligible; a signal that arrived during
+            // this request replays it once.
+            absentRef.current = true;
+            setError(notFound ? 'Conversation not found.' : 'Conversation indexing is still finishing.');
+            setLoading(false);
+            if (initialPendingRef.current) { initialPendingRef.current = false; start(); }
+            return;
+          }
+          if (retryAfterAbsence && isTransientFailure(e)) {
+            // #1154 — a transient failure after absence was observed keeps the
+            // eligibility: its error shows, and the next trigger retries (a
+            // signal recorded during this request replays once).
+            setError("Couldn't load the conversation."); setLoading(false);
+            if (initialPendingRef.current) { initialPendingRef.current = false; start(); }
+            return;
+          }
+          // Every other outcome is terminal for recovery: it discards the
+          // eligibility and any pending signal.
+          absentRef.current = false;
+          initialPendingRef.current = false;
+          if (e instanceof ConversationDegraded) {
+            setDegraded(conversationDegradedNotice(e.reason), 'load');
+            setError(null);
+            setLoading(false);
+            return;
+          }
+          setError("Couldn't load the conversation."); setLoading(false);
+        });
+    };
+    startInitialRef.current = start;
+    start();
     return () => ctl.abort();
     // sessionId + the intent KIND/uuid + an explicit retry nonce — NOT generated_at (immutable
     // transcript). A changed intent for the SAME session would re-fetch; in
     // practice the reader sets the intent once per session open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, openIntent?.kind, openIntent && 'uuid' in openIntent ? openIntent.uuid : null, reloadNonce, setDetailSynced, applyWindow]);
+
+  // #1154 — route one trigger (a live-tail signal or an accepted envelope) to
+  // the initial-load path when it owns the open: record a pending signal while
+  // an initial request is in flight, or retry an absent conversation. Returns
+  // whether the trigger was consumed there.
+  const signalInitialLoad = useCallback((): boolean => {
+    if (initialInFlightRef.current) { initialPendingRef.current = true; return true; }
+    if (absentRef.current) { startInitialRef.current?.(); return true; }
+    return false;
+  }, []);
 
   // ── Forward paging (bottom edge) ───────────────────────────────────────────
   // #228 S3 B3 — resolves to the append's WindowOp (addedBottom = the count this
@@ -450,7 +583,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
         body = await fetchConversationDetail(ref, conversationEntityUrl(ref, 'detail', { limit: PAGE, after }));
       } catch (e) {
         if (e instanceof ConversationDegraded && sessionRef.current === sid) {
-          setDegraded(conversationDegradedNotice(e.reason));
+          setDegraded(conversationDegradedNotice(e.reason), 'paging');
           setError(null);
         }
         return PAGE_FETCH_FAILED;
@@ -474,7 +607,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
       loadingMoreRef.current = false;
       endFetch();
     }
-  }, [setDetailSynced, emitOp]);
+  }, [setDetailSynced, emitOp, setDegraded]);
 
   const loadMore = useCallback(async (): Promise<WindowOp | null> => {
     const result = await fetchNext();
@@ -500,7 +633,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
         body = await fetchConversationDetail(ref, conversationEntityUrl(ref, 'detail', { limit: PAGE, before }));
       } catch (e) {
         if (e instanceof ConversationDegraded && sessionRef.current === sid) {
-          setDegraded(conversationDegradedNotice(e.reason));
+          setDegraded(conversationDegradedNotice(e.reason), 'paging');
           setError(null);
         }
         return PAGE_FETCH_FAILED;
@@ -540,7 +673,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
       loadingPrevRef.current = false;
       endFetch();
     }
-  }, [setDetailSynced, emitOp]);
+  }, [setDetailSynced, emitOp, setDegraded]);
 
   // #228 S3 B3 — resolves to the prepend's WindowOp (or null for a genuine no-op).
   // The reader checks `op?.addedTop` for success rather than a count compare,
@@ -864,7 +997,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
       body = await fetchConversationDetail(ref, conversationEntityUrl(ref, 'detail', { tail: 1, limit: PAGE }));
     } catch (e) {
       if (e instanceof ConversationDegraded && sessionRef.current === sid) {
-        setDegraded(conversationDegradedNotice(e.reason));
+        setDegraded(conversationDegradedNotice(e.reason), 'paging');
         setError(null);
       }
       return false;
@@ -872,7 +1005,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     if (sessionRef.current !== sid) return false;
     applyWindow(body);
     return true;
-  }, [applyWindow]);
+  }, [applyWindow, setDegraded]);
 
   // #183 — derive (don't sync) the cross-session reset: only surface `detail`
   // when it was loaded FOR the requested session, so the previous session's
@@ -890,12 +1023,20 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
 
   // #175 F4 — tail-poll the open conversation (bottom-edge gated). Unchanged from
   // the prior implementation except the merge preserves the top-edge keys.
+  // #1154 — the current open generation owns admission, merge, pending replay
+  // and cleanup (see PollSlot).
   const pollTail = useCallback(async () => {
-    if (pollingRef.current) { pendingTickRef.current = true; return; }  // coalesce a mid-fetch tick
+    const slot = pollSlotRef.current;
+    if (slot.polling) { slot.pending = true; return; }                 // coalesce a mid-fetch tick
+    const gen = slot.gen;
+    const current = () => openGenRef.current === gen;
     const sid = sessionRef.current;
     const ref = conversationRefRef.current;
     if (!sid || !ref || hasMoreRef.current || loadingMoreRef.current) return;   // only at the tail, never racing loadMore
-    pollingRef.current = true;
+    slot.polling = true;
+    let emittedOp = false;
+    let appendedTotal = 0;
+    let healthy = false;
     try {
       for (let i = 0; i < 50; i++) {                                    // drain a >PAGE burst within one tick
         const items = detailRef.current?.items ?? [];
@@ -912,25 +1053,28 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
           });
           body = await fetchConversationDetail(ref, q);
         } catch (e) {
-          if (e instanceof ConversationDegraded && sessionRef.current === sid) {
-            setDegraded(conversationDegradedNotice(e.reason));
+          healthy = false;
+          if (e instanceof ConversationDegraded && current()) {
+            setDegraded(conversationDegradedNotice(e.reason), 'load');
             setError(null);
           }
           break;                                                        // transient blip — keep what we have
         }
-        if (sessionRef.current !== sid) return;                         // session switched mid-fetch
+        if (!current()) return;                                         // another open owns the window now
+        healthy = true;
 
         const returned = body.items;
         let merged: ConversationItem[];
         let appended = 0;
-        // Did this poll actually change the find corpus? An empty tail response
-        // (returned.length === 0 → merged === items) is a genuine no-op; only a
-        // non-empty response can append/replace/fold (#217 S4 / I-1.6).
+        // Did this poll actually change the find corpus (#217 S4 / I-1.6)? The
+        // overlap fetch re-returns the last TAIL_WINDOW items even when nothing
+        // changed, as fresh JSON objects, so a non-empty response is NOT a change
+        // (#1123): only a window item whose content differs, a window item the
+        // response dropped, or a genuinely-new id is.
         let corpusChanged = false;
         if (returned.length === 0) {
           merged = items;
         } else {
-          corpusChanged = true;
           const byId = new Map(returned.map((r) => [r.anchor.id, r] as const));
           const prevIds = new Set(items.map((it) => it.anchor.id));
           const head = items.slice(0, splitIdx);                        // outside window — untouched
@@ -938,17 +1082,38 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
           merged = [...head];
           for (const it of windowItems) {
             const fresh = byId.get(it.anchor.id);
-            if (fresh !== undefined) merged.push(fresh);                // replace in place (fold/update)
-            // else: folded away (Phase-4b drop / orphan pairing) → DELETE from window
+            if (fresh === undefined) {                                  // folded away (Phase-4b drop / orphan pairing) → DELETE
+              corpusChanged = true;
+            } else if (sameConversationItem(fresh, it)) {
+              merged.push(it);                                          // unchanged: keep the mounted object
+            } else {
+              merged.push(fresh);                                       // replace in place (fold/update)
+              corpusChanged = true;
+            }
           }
           for (const r of returned) {                                   // genuinely-new ids → append in order
-            if (!prevIds.has(r.anchor.id)) { merged.push(r); appended += 1; }
+            if (!prevIds.has(r.anchor.id)) { merged.push(r); appended += 1; corpusChanged = true; }
           }
+          if (!corpusChanged) merged = items;
         }
 
+        // `merged` is built from the pre-await snapshot, and a loadPrev may have
+        // prepended a page while this poll was in flight, so the write rebases
+        // onto the window as it is now (#1123). An unchanged poll keeps it
+        // as-is. A changed one keeps everything up to and including the cursor
+        // item and replaces what follows with the re-fetched tail. When the
+        // cursor item is gone (a reset replaced the window), the poll's items
+        // are dropped and the next poll re-syncs.
+        const rebase = (current: ConversationItem[]): ConversationItem[] => {
+          if (!corpusChanged) return current;
+          if (cursor == null) return merged;
+          const at = current.findIndex((it) => (
+            isQualifiedConversationRef(ref) ? it.anchor.uuid : it.anchor.id) === cursor);
+          return at < 0 ? current : [...current.slice(0, at + 1), ...merged.slice(splitIdx)];
+        };
         setDetailSynced((prev) => (prev ? {
           ...prev,
-          items: merged,
+          items: rebase(prev.items),
           cost_usd: body.cost_usd, models: body.models,                // refresh whole-session header even on empty
           title: body.title ?? prev.title,                            // #193 P1-4: a rewritten ai-title reaches the open reader
           git_branch: body.git_branch, project_label: body.project_label,
@@ -964,10 +1129,11 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
         // revision so a mounted find bar re-runs its query against the grown
         // corpus. Bumped even when `merged` length is unchanged (an in-place
         // overlap-window replace/delete still changes the find corpus) — the
-        // explicit reason it is NOT keyed off items.length (Codex P1). But an
-        // EMPTY tail response (`returned.length === 0`, merged === items) is a
-        // genuine no-op and must NOT bump, else an idle conversation with the
-        // find bar open refetches /find every ~5s snapshot tick for nothing.
+        // explicit reason it is NOT keyed off items.length (Codex P1). But a poll
+        // that changed nothing (an empty response, or the overlap window
+        // re-returned unchanged) must NOT bump: the find bar would abort its
+        // in-flight /find and re-run it on every live-tail `ready` and, with
+        // live-tail off, on every data change (#1123).
         if (corpusChanged) setTailRevision((r) => r + 1);
         // #228 S3 B3 — a live-tail merge that touched the corpus emits an append
         // op so the reader's stick-to-bottom / "↓ N new" paths fire off explicit
@@ -977,14 +1143,35 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
         // the reader re-seeds its trackers but neither sticks nor counts.
         if (corpusChanged) {
           emitOp({ op: 'append', addedTop: 0, addedBottom: appended, droppedTop: 0, droppedBottom: 0 });
+          emittedOp = true;
         }
+        appendedTotal += appended;
         if (appended === 0 || body.page.next_after == null) break;
       }
     } finally {
-      pollingRef.current = false;
-      if (pendingTickRef.current) { pendingTickRef.current = false; void pollTail(); }  // replay one coalesced tick
+      slot.polling = false;
+      // An older open's poll touches nothing the current open owns.
+      if (current()) {
+        if (!emittedOp && trimDeferredRef.current) setTrimRetry((n) => n + 1);  // #1123: retry a trim this poll blocked
+        // #1154 — a healthy read of the current open clears a degraded notice
+        // an earlier load or poll of this open set, so recovered rows are not
+        // left behind the degraded shell. A paging notice stays.
+        if (healthy) clearLoadDegraded();
+        // #1154 — an account-scoped live ref's stream can suppress a `tail`, so
+        // ANY poll of it that appended (a reconciliation read, the post-load
+        // catch-up, a coalesced replay) is reported for the outline to catch up.
+        // Unscoped refs never report: their streams emit on every clean ingest.
+        if (appendedTotal > 0 && liveRef.current
+            && conversationRefRef.current?.account_key !== undefined) {
+          onReconciledGrowthRef.current?.();
+        }
+        if (slot.pending) {                                             // replay one coalesced tick
+          slot.pending = false;
+          void pollTail();
+        }
+      }
     }
-  }, [setDetailSynced, emitOp]);
+  }, [setDetailSynced, emitOp, setDegraded, clearLoadDegraded]);
 
   // #278: the global-tick refetch is now only a FALLBACK — when the server is
   // actively live-tailing (`live`), genuine growth arrives via `growthNonce`
@@ -996,7 +1183,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
   // 5s `generated_at` heartbeat — mirroring #300's outline gating — so a
   // finished/static conversation body polls once and stays quiet until its data
   // actually changes. This narrows only WHEN the effect fires; `pollTail`'s body
-  // (the empty-poll no-op, the `corpusChanged` `tailRevision` bump, and the
+  // (the unchanged-poll no-op, the `corpusChanged` `tailRevision` bump, and the
   // bottom-edge/overlap guards) is unchanged. Documented residual (spec §Revision):
   // a human-turn-only or AI-title-only ingest bumps no signature leg, so with
   // live-tail off it lags until the next signature-moving change — default
@@ -1009,13 +1196,43 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, live]);
 
+  // #1154 — every ACCEPTED dashboard envelope: `updateSnapshot` installs a new
+  // snapshot object per accepted frame (the resume seed included), even when
+  // generated_at and data_version repeat (a pinned CCTALLY_AS_OF, a republished
+  // held snapshot), so the trigger is the object's identity, never a scalar.
+  // While the initial load owns the open it retries an absent conversation (or
+  // records a pending signal), whatever `live` says. Once loaded, a live ref
+  // that carries an account reconciles its tail: its stream suppresses a `tail`
+  // when another writer committed the same-account message first.
+  const lastEnvRef = useRef(env);
+  useEffect(() => {
+    if (env === lastEnvRef.current) return;
+    lastEnvRef.current = env;
+    if (signalInitialLoad()) return;
+    if (!live || conversationRefRef.current?.account_key === undefined) return;
+    if (detailRef.current && !hasMoreRef.current) void pollTail();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [env]);
+
+  // #1154 — the post-commit catch-up a successful initial load asked for.
+  useEffect(() => {
+    if (catchUp === 0 || catchUpGenRef.current !== openGenRef.current) return;
+    if (detailRef.current && !hasMoreRef.current) void pollTail();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catchUp]);
+
   // #278: genuine per-conversation growth push (from the shared live-tail hook,
   // via the `ready`/`tail` events). pollTail self-guards to the bottom edge
   // (hasMoreRef), so a head-open large conversation is a no-op here and catches
   // up when the user scrolls down (Codex F5) — unchanged behavior. Only the
   // trigger moves from the deleted local EventSource to this nonce.
+  // #1154 — while the initial load owns the open (in flight, or absent and
+  // retry-eligible) the signal goes there instead, whatever `live` says.
+  const lastGrowthNonceRef = useRef(growthNonce);
   useEffect(() => {
-    if (growthNonce === 0) return;          // 0 is the initial value; initial load is handled elsewhere
+    if (growthNonce === lastGrowthNonceRef.current) return;  // a change, never the mount value
+    lastGrowthNonceRef.current = growthNonce;
+    if (signalInitialLoad()) return;
     if (detailRef.current && !hasMoreRef.current) void pollTail();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [growthNonce]);
@@ -1034,7 +1251,8 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
     if (op.op !== 'append' && op.op !== 'prepend') return;  // reset / no op → nothing to trim
     // Never trim while ANY fetch is in flight (forward / reverse / live-tail) —
     // a trim must not race an in-progress page apply or the overlap re-fetch.
-    const fetchInFlight = loadingMoreRef.current || loadingPrevRef.current || pollingRef.current;
+    const fetchInFlight = loadingMoreRef.current || loadingPrevRef.current || pollSlotRef.current.polling;
+    trimDeferredRef.current = fetchInFlight;
     const items = detailRef.current?.items;
     if (!items) return;
     const plan = planTrim({
@@ -1111,7 +1329,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
       trim: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastOp?.rev]);
+  }, [lastOp?.rev, trimRetry]);
 
   return {
     detail: exposedDetail, loading: exposedLoading, error, degraded, retry,

@@ -230,12 +230,12 @@
                 {
                     "details": {
                         "path": "$HOME/.local/share/cctally/cache.db",
-                        "registry_size": 53,
+                        "registry_size": 58,
                         "user_version": 0
                     },
                     "id": "db.cache.file",
                     "severity": "ok",
-                    "summary": "version 0 / 53 known",
+                    "summary": "version 0 / 58 known",
                     "title": "cache.db"
                 },
                 {
@@ -253,7 +253,7 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 53,
+                            "registry_size": 58,
                             "user_version": 0
                         },
                         "stats.db": {
@@ -373,7 +373,12 @@
                                     "050_preserve_claude_cost_attribution",
                                     "051_codex_retained_identities",
                                     "052_codex_delete_trigger_plans",
-                                    "053_codex_reset_anchor_evidence"
+                                    "053_codex_reset_anchor_evidence",
+                                    "054_accounting_read_models",
+                                    "055_claude_attribution_revisions",
+                                    "056_codex_quota_recent_read_indexes",
+                                    "057_codex_quota_anchor_capture_index",
+                                    "058_discovery_source_evidence"
                                 ],
                                 "skipped": []
                             },
@@ -401,7 +406,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "0/66 applied",
+                    "summary": "0/71 applied",
                     "title": "Migrations"
                 },
                 {
@@ -670,13 +675,33 @@
                             [
                                 "cache.db",
                                 "053_codex_reset_anchor_evidence"
+                            ],
+                            [
+                                "cache.db",
+                                "054_accounting_read_models"
+                            ],
+                            [
+                                "cache.db",
+                                "055_claude_attribution_revisions"
+                            ],
+                            [
+                                "cache.db",
+                                "056_codex_quota_recent_read_indexes"
+                            ],
+                            [
+                                "cache.db",
+                                "057_codex_quota_anchor_capture_index"
+                            ],
+                            [
+                                "cache.db",
+                                "058_discovery_source_evidence"
                             ]
                         ]
                     },
                     "id": "db.migrations.pending",
                     "remediation": "Run any cctally command \u2014 opens the DB and applies pending migrations",
                     "severity": "warn",
-                    "summary": "66 pending",
+                    "summary": "71 pending",
                     "title": "Pending migrations"
                 },
                 {

@@ -23,13 +23,18 @@ import type { SessionDetail } from '../types/envelope';
 // swallowed so a transient blip does not yank good content. The
 // `|| data == null` clause in isInitialFetch is load-bearing: it covers the
 // case where a tick aborts an in-flight initial fetch before content has
-// rendered, so the retry is correctly classified as initial (404 evicts,
-// network error surfaces) rather than as a refetch (which would silently
-// keep non-existent stale content and leave the spinner stuck).
+// rendered, so the retry is correctly classified as initial (a network error
+// surfaces) rather than as a refetch (which would silently swallow it and
+// leave the spinner stuck).
 //
-// 404-grace policy: a single 404 on a refetch keeps stale content (transient
-// blip). Two consecutive refetch 404s evict to the "Session not found …"
-// error. A successful refetch (or non-404 error) clears the arm.
+// 404 policy (#862): a refetch runs only on a data_version change, so a 404
+// on it is that new data saying the session is gone (its last member was
+// deleted). It evicts to the "Session not found …" state at once. The former
+// two-strike grace dated from per-heartbeat refetches; under the change signal
+// its second strike waited for an unrelated data change that might never come,
+// leaving deleted content on screen. Eviction is not terminal: with data null,
+// the next data change refetches as initial, so a rollover blip that answers
+// 200 again restores the detail.
 //
 // Bound-id stability: the resolved session id (explicit openSessionId or
 // the fallback newest-row at open time) is captured into resolvedIdRef
@@ -65,9 +70,6 @@ export function SessionModal() {
   // session" → treat as initial (clear stale data, show spinner). Equal means
   // "same session, new tick" → stale-while-revalidate refetch.
   const lastResolvedIdRef = useRef<string | null>(null);
-  // True iff the most recent refetch returned 404. A second consecutive 404
-  // evicts content; a successful refetch (or non-404 error) clears this.
-  const consecutive404Ref = useRef(false);
   // Bound session id: set once when openSessionId changes (or on mount).
   // Stays stable across SSE ticks so a changing newest-row in the snapshot
   // does NOT silently swap which session the modal is showing.
@@ -79,9 +81,6 @@ export function SessionModal() {
     // and does not re-resolve on subsequent ticks.
     resolvedIdRef.current =
       sessionId ?? getState().snapshot?.sessions?.rows?.[0]?.session_id ?? null;
-    // Reset the 404 arm so a new session does not inherit the prior
-    // session's armed state.
-    consecutive404Ref.current = false;
   }, [sessionId]);
 
   useEffect(() => {
@@ -97,8 +96,7 @@ export function SessionModal() {
     // `data == null` covers the interrupt-and-retry case: if a tick aborts an
     // in-flight initial fetch before it resolves, lastResolvedIdRef is already
     // set to id but no content has rendered. Without this guard the retry
-    // would be classified as a refetch — a 404 would take the keep-stale path
-    // (without clearing loading) and a network error would be silently
+    // would be classified as a refetch — a network error would be silently
     // swallowed, leaving the modal stuck on the spinner.
     const isInitialFetch = lastResolvedIdRef.current !== id || data == null;
     lastResolvedIdRef.current = id;
@@ -115,27 +113,20 @@ export function SessionModal() {
     fetch(`/api/session/${encodeURIComponent(id)}`, { signal: ctl.signal })
       .then(async (r) => {
         if (r.status === 404) {
-          if (isInitialFetch || consecutive404Ref.current) {
-            // Either: (a) initial fetch 404 — evict immediately, or
-            // (b) second consecutive refetch 404 — likely permanent, evict.
-            setLoading(false);
-            setError('Session not found (the cache may have rolled forward).');
-            setData(null);
-          }
-          // First refetch 404 (non-consecutive): keep stale, arm for next.
-          consecutive404Ref.current = true;
+          // Initial or refetch alike: the session is not in the current data.
+          setLoading(false);
+          setError('Session not found (the cache may have rolled forward).');
+          setData(null);
           return;
         }
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const json = (await r.json()) as SessionDetail;
-        consecutive404Ref.current = false;  // success clears the arm
         setData(json);
         setError(null);
         setLoading(false);
       })
       .catch((err) => {
         if ((err as DOMException).name === 'AbortError') return;
-        consecutive404Ref.current = false;  // non-404 failure clears the arm
         if (isInitialFetch) {
           setError('Failed to load: ' + (err as Error).message);
           setLoading(false);
@@ -152,7 +143,7 @@ export function SessionModal() {
       headerExtras={
         <ShareIcon
           panel="sessions"
-          panelLabel="Session"
+          placement="modal"
           triggerId="session-modal"
           onClick={() => dispatch(openShareModal('sessions', 'session-modal'))}
         />

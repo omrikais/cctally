@@ -254,6 +254,10 @@ export function ComposerModal() {
         options: it.options,
         added_at: new Date().toISOString(),
         data_digest_at_add: resp.snapshot.data_digest,
+        // #862 §4.2 item 3: the version the new digest was computed under
+        // travels with it, as on "+ Basket" (ActionBar). Without it compose
+        // omits the version and the server can never report drift again.
+        data_digest_version_at_add: resp.snapshot.data_digest_version,
         kernel_version: resp.snapshot.kernel_version,
         label_hint: it.label_hint,
         source: it.source,

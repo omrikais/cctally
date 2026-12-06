@@ -1,0 +1,40 @@
+{
+  "agent_state": "idle",
+  "conversation_id": "00000000-0000-4000-8000-000000000002",
+  "cwd": "/fixtures/cctally/antigravity/synthetic-project",
+  "email": "alpha@example.invalid",
+  "model": {
+    "display_name": "Gemini Flash Fixture",
+    "id": "gemini-3.6-flash"
+  },
+  "plan_tier": "Pro",
+  "product": "antigravity",
+  "quota": {
+    "3p-5h": {
+      "remaining_fraction": 0.41,
+      "reset_in_seconds": 18000,
+      "reset_time": "2026-11-28T05:00:00Z"
+    },
+    "3p-weekly": {
+      "remaining_fraction": 0.0,
+      "reset_in_seconds": 172800,
+      "reset_time": "2026-11-30T00:00:00Z"
+    },
+    "gemini-5h": {
+      "remaining_fraction": 0.92,
+      "reset_in_seconds": 18000,
+      "reset_time": "2026-11-28T05:00:00Z"
+    },
+    "gemini-weekly": {
+      "remaining_fraction": 0.75,
+      "reset_in_seconds": 172800,
+      "reset_time": "2026-11-30T00:00:00Z"
+    }
+  },
+  "session_id": "00000000-0000-4000-8000-000000000002",
+  "version": "1.5.18",
+  "workspace": {
+    "current_dir": "/fixtures/cctally/antigravity/synthetic-project",
+    "project_dir": "/fixtures/cctally/antigravity/synthetic-project"
+  }
+}

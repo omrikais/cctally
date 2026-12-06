@@ -1089,3 +1089,97 @@ def test_an_explicit_prune_with_nothing_gated_does_not_say_stopped_early(
     assert code == 0, err
     assert "claude 1 session(s) / 3 message(s)" in err
     assert "stopped early" not in err
+
+
+def _step_clock(step=1.0):
+    """A clock that advances ``step`` per read (one read per enumerated
+    group in the budgeted enumeration)."""
+    state = [0.0]
+
+    def clock():
+        state[0] += step
+        return state[0]
+    return clock
+
+
+def test_a_budgeted_visit_enumerates_in_slices_and_deletes_what_a_whole_visit_would(
+        tmp_path, monkeypatch):
+    """#862 Task B: at full size the whole enumeration of expired groups
+    held the dashboard's conversation thread for ~27 s of cold reads (no
+    conversation publication meanwhile), on every visit, to delete the one
+    group the allowance funds. A budgeted visit reads at most its budget,
+    resumes from the last settled group on its next visit, deletes exactly
+    the groups and in exactly the order the whole visit deletes, keeps
+    every live group, and stamps only once both providers are enumerated."""
+    ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    for index in range(9):
+        _seed_claude(conn, f"old-{index:02d}", 1)
+        if index % 3 == 1:
+            _seed_claude(conn, f"old-{index:02d}-live", 1, FRESH)
+    for index in range(5):
+        _seed_codex(conn, f"cx-old-{index}", 2)
+    _seed_codex(conn, "cx-live", 2, FRESH)
+    cutoff = retention._cutoff_iso(NOW - dt.timedelta(days=DAYS))
+    expected = [(g.provider, g.value)
+                for g in retention.expired_groups(conn, cutoff)]
+    assert len(expected) == 14
+    slices, deleted = [], []
+    real_slice, real_delete = retention._keyed_slice, retention.delete_group
+
+    def spy_slice(*args, **kwargs):
+        rows, exhausted = real_slice(*args, **kwargs)
+        slices.append(len(rows))
+        return rows, exhausted
+
+    def spy_delete(conn_, group, **kwargs):
+        result = real_delete(conn_, group, **kwargs)
+        if result.outcome == "ok":
+            deleted.append((group.provider, group.value))
+        return result
+
+    monkeypatch.setattr(retention, "_keyed_slice", spy_slice)
+    monkeypatch.setattr(retention, "delete_group", spy_delete)
+    visits = []
+    for minute in range(200):
+        stats = retention._maybe_prune_conversation_retention(
+            conn, now_utc=NOW + dt.timedelta(minutes=minute),
+            retention_days=DAYS, clock=_step_clock(), scan_budget_s=2.5)
+        if stats is not None:
+            visits.append(stats)
+            if stats.complete:
+                break
+        assert _stamp(conn) is None or (stats is not None and stats.complete)
+    assert visits and visits[-1].complete is True
+    assert max(slices) <= 3, "a slice reads at most its budget's worth"
+    assert len(slices) > 1
+    assert deleted == expected
+    assert _claude_rows(conn, "old-01-live") == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM codex_conversation_events "
+        "WHERE conversation_key='cx-live'").fetchone()[0] == 2
+    assert _stamp(conn) is not None
+    assert retention.read_reclaim_pending(conn)["continuation_cutoff"] is None
+    conn.close()
+
+
+def test_the_dashboard_visit_bounds_its_enumeration(tmp_path, monkeypatch):
+    """#862 Task B: the dashboard's conversation thread runs the budgeted
+    enumeration, so a retention visit never holds it for a whole cold
+    enumeration of the store."""
+    ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    for index in range(4):
+        _seed_claude(conn, f"old-{index}", 1)
+    conn.close()
+    ns["CONFIG_PATH"].write_text(
+        json.dumps({"conversation": {"retention_days": DAYS}}) + "\n")
+    budgets = []
+    real_slice = retention._keyed_slice
+
+    def spy_slice(*args, **kwargs):
+        budgets.append(kwargs.get("budget_s"))
+        return real_slice(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_keyed_slice", spy_slice, raising=False)
+    importlib.import_module("_cctally_dashboard")._dashboard_maybe_prune_retention()
+    assert budgets, "the dashboard visit enumerated without a budget"
+    assert all(b <= retention.SCAN_SLICE_SECONDS for b in budgets)

@@ -4918,3 +4918,57 @@ describe('#463 S5 — ProviderThreadNav carries the account through thread navig
     expect(getState().selectedConversationRef).toEqual({ source: 'codex', key: 'v1.parent' });
   });
 });
+
+// #1154 — a late anchored or restored open whose detail arrives before its
+// outline (the outline is still recovering from an absent conversation) must
+// wait for the outline before running the jump; with no outline the legacy
+// no-outline drain would declare an early target exhausted.
+describe('ConversationReader defers a jump while the outline recovers (#1154)', () => {
+  function pageWithEdges(items: ConversationItem[], edges: { prev_before: number | null; has_prev: boolean }) {
+    const d = detail(items);
+    return { ...d, page: { ...d.page, ...edges } };
+  }
+  const outlineFor = (uuids: string[]): ConversationOutline => ({
+    session_id: 's',
+    stats: {
+      turns: { total: uuids.length, human: uuids.length, assistant: 0, tool_result: 0, meta: 0 },
+      tool_counts: {}, error_count: 0, models: {}, duration_seconds: null,
+      tokens: { input: 0, output: 0, cache_creation: 0, cache_read: 0 }, cost_usd: 0, cache_saved_usd: 0,
+    },
+    turns: uuids.map((uuid) => oTurn({ uuid, kind: 'human' })),
+  });
+
+  // Detects: a late anchored open landing nowhere (the jump cleared as
+  // exhausted before the outline arrived), or a later growth signal repeating
+  // the jump or resetting the window.
+  it('defers an anchored jump while the outline recovers', async () => {
+    const all = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((uuid) => makeItem({ uuid }));
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    mockFetchOnce(pageWithEdges(all.slice(4), { prev_before: _idFor('h5'), has_prev: true }));
+    mockFetchOnce(pageWithEdges(all.slice(0, 4), { prev_before: null, has_prev: false }));
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => detail(all) } as Response);
+    dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's', jump: { session_id: 's', uuid: 'h1' } });
+
+    const urls = () => fetchMock.mock.calls.map((c) => String(c[0]));
+    const { container, rerender } = render(<ConversationReader sessionId="s" outline={null} outlineRecovering growthNonce={0} />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="h6"]')).not.toBeNull());
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    // The jump waits: no reverse page, the target still pending.
+    expect(urls().some((u) => u.includes('before='))).toBe(false);
+    expect(getState().conversationJump).toEqual({ session_id: 's', uuid: 'h1' });
+
+    rerender(<ConversationReader sessionId="s" outline={outlineFor(all.map((it) => it.anchor.uuid))} outlineRecovering={false} growthNonce={0} />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="h1"]')).not.toBeNull());
+    await waitFor(() => expect(getState().conversationJump).toBeNull());
+    expect(urls().filter((u) => u.includes('before='))).toHaveLength(1);
+    const scrolls = virtuosoTestHandle.scrollToIndex.mock.calls.length;
+
+    // A later growth signal neither repeats the jump nor resets the window.
+    rerender(<ConversationReader sessionId="s" outline={outlineFor(all.map((it) => it.anchor.uuid))} outlineRecovering={false} growthNonce={1} />);
+    await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+    expect(urls().filter((u) => u.includes('before='))).toHaveLength(1);
+    expect(urls().filter((u) => u.includes('tail=1'))).toHaveLength(1);
+    expect(container.querySelector('[data-uuid="h1"]')).not.toBeNull();
+    expect(virtuosoTestHandle.scrollToIndex.mock.calls.length).toBe(scrolls);
+  });
+});
