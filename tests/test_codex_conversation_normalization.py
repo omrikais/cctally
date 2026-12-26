@@ -1558,6 +1558,48 @@ def test_detail_unattributed_bucket_for_unturned(tmp_path, monkeypatch, speed):
         conn.close()
 
 
+def test_conversation_prices_refresh_after_a_tier_only_change(tmp_path, monkeypatch):
+    import _lib_conversation_dispatch as dispatch
+    ns, _, _ = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+        ck = _single_ck(conn)
+        _write_cache(conn, "UPDATE codex_session_entries SET model='gpt-5'")
+        _write_cache(conn, """
+            INSERT INTO codex_session_entries (
+                source_path, line_offset, timestamp_utc, session_id, model, input_tokens,
+                cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
+                source_root_key, conversation_key)
+            SELECT source_path, line_offset + 1, timestamp_utc, session_id, model, input_tokens,
+                cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
+                source_root_key, conversation_key FROM codex_session_entries
+        """)
+        # Each row carries 900 uncached input, 300 cached input and 400 output.
+        for units in (2, 3):
+            if units == 3:
+                _write_cache(conn, "UPDATE codex_session_entries SET service_tier='fast' "
+                             "WHERE id=(SELECT MIN(id) FROM codex_session_entries)")
+            expected = pytest.approx(units * 0.0051625)
+            detail = dispatch.neutral_detail(conn, ck)
+            assert detail["total_cost_usd"] == expected
+            assert sum(item["cost_usd"] or 0 for item in detail["items"]) == pytest.approx(
+                (units - 1) * 0.0051625)
+            assert dispatch.neutral_outline(conn, ck)["stats"]["cost_usd"] == expected
+            assert _row_costs(dispatch.neutral_browse(conn, source="codex"))[ck] == expected
+            assert q._conversation_total_cost(conn, ck, "auto") == expected
+        # A warm page is no authority to reuse prices while enrichment is pending.
+        _write_cache(conn, "INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+        for read in (lambda: dispatch.neutral_browse(conn, source="codex"),
+                     lambda: dispatch.neutral_detail(conn, ck),
+                     lambda: dispatch.neutral_outline(conn, ck)):
+            with pytest.raises(ns["CodexHistoryUnavailable"]):
+                read()
+        assert q._conversation_total_cost(conn, ck, "fast") == pytest.approx(4 * 0.0051625)
+    finally:
+        conn.close()
+
+
 def test_detail_tokens_are_provider_native(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
     conn = ns["open_cache_db"]()
@@ -3992,7 +4034,9 @@ def test_browse_rollup_fast_path_is_constant_query_count(tmp_path, monkeypatch):
         # schema holds it. All three are per REQUEST, so the N+1 this bound
         # guards against — four SELECTs per conversation over five
         # conversations — still fails it.
-        assert len(selects) <= 11, selects
+        # #1201 additionally certifies the cache migration once per page.
+        assert sum("060_codex_service_tier" in sql for sql in selects) == 1
+        assert len(selects) <= 11 + 1, selects
     finally:
         conn.set_trace_callback(None)
         conn.close()
@@ -7713,6 +7757,8 @@ def test_outline_memo_separates_independent_databases(tmp_path, monkeypatch):
             "(conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL)"
         )
         conn.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
+        conn.execute("PRAGMA user_version=60")
+        conn.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?)",
             (q.CODEX_NORMALIZATION_MIGRATION,),
@@ -7756,6 +7802,8 @@ def test_outline_memo_misses_on_same_path_database_replacement(tmp_path, monkeyp
             "(conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL)"
         )
         conn.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
+        conn.execute("PRAGMA user_version=60")
+        conn.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
         conn.execute("CREATE TABLE marker (value TEXT NOT NULL)")
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?)",
@@ -9485,7 +9533,7 @@ def test_860_project_filtered_browse_bounds_binds_below_variable_limit(
         assert result["rows"] == baseline["rows"]
         assert result["page"] == baseline["page"]
         assert result["selected"] == baseline["selected"]
-        assert len(counted.executions) == 17
+        assert _without_tier_admission(counted) == 17
         assert max(bound for _sql, bound in counted.executions) == 6
 
         unfiltered = q.list_codex_conversations(
@@ -9502,6 +9550,15 @@ def test_860_project_filtered_browse_bounds_binds_below_variable_limit(
     finally:
         conversations.setlimit(
             sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit)
+
+
+def _without_tier_admission(counter):
+    """One schema lookup, one version read and one 060 marker per page."""
+    statements = [sql for sql, _ in counter.executions]
+    assert statements.count("PRAGMA database_list") >= 1
+    assert statements.count("PRAGMA cache_db.user_version") == 1
+    assert sum("060_codex_service_tier" in sql for sql in statements) == 1
+    return len(statements) - 3
 
 
 def test_860_stored_browse_statement_count_is_key_population_constant(
@@ -9529,7 +9586,7 @@ def test_860_stored_browse_statement_count_is_key_population_constant(
     q.list_codex_conversations(
         many, effective_speed="standard", project_key=shared_key, limit=2)
 
-    assert len(one.executions) == len(many.executions) == 12
+    assert _without_tier_admission(one) == _without_tier_admission(many) == 12
     assert max(bound for _sql, bound in many.executions) == 2
 
 
@@ -10240,6 +10297,139 @@ def test_the_writer_alone_keeps_each_aliased_cwd_label(tmp_path, monkeypatch, sw
     assert together == recompute(keys[::-1])
     assert together == {key: recompute([key])[key] for key in keys}
     assert {key: label for key, (_pk, label) in together.items()} == expected
+
+
+def _thread_facts(ns):
+    """conversation_key -> (source_root_key, cwd, git_json)."""
+    cache = ns["open_cache_db"]()
+    try:
+        return {row[0]: tuple(row[1:]) for row in cache.execute(
+            "SELECT conversation_key, source_root_key, cwd, git_json "
+            "FROM codex_conversation_threads")}
+    finally:
+        cache.close()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_pass_resolves_each_cwd_spelling_once(tmp_path, monkeypatch, swap):
+    """#1218. Threads share a `cwd` and differ in `git_json`, so keying the
+    memo on both walked the same directory's parents once per thread (50 ms
+    of a full-size conversation walk without a pause). Detects that work
+    returning, and what a wider memo would break: a label taken from another
+    spelling of the directory, or a project key taken from another root."""
+    import shutil
+
+    real = tmp_path / "fs" / "real-a"
+    real.mkdir(parents=True)
+    alias = tmp_path / "fs" / "alias-b"
+    alias.symlink_to(real, target_is_directory=True)
+    pair = [alias, real] if swap else [real, alias]
+    ns = _alias_env(tmp_path, monkeypatch, pair + [real, real])
+    # The last conversation belongs to a second root.
+    first = tmp_path / "codex"
+    second = tmp_path / "codex-two"
+    rollouts = sorted((first / "sessions").rglob("*.jsonl"))
+    moved = second / rollouts[-1].relative_to(first)
+    moved.parent.mkdir(parents=True)
+    shutil.move(rollouts[-1], moved)
+    shutil.copyfile(first / "auth.json", second / "auth.json")
+    monkeypatch.setenv("CODEX_HOME", f"{first},{second}")
+    _rollup_sync(ns)
+    cache = ns["open_cache_db"]()
+    try:
+        for index, key in enumerate(_thread_facts(ns)):
+            cache.execute(
+                "UPDATE codex_conversation_threads SET git_json=? "
+                "WHERE conversation_key=?",
+                (json.dumps({"branch": f"b{index}"}), key))
+        cache.commit()
+    finally:
+        cache.close()
+    _rollup_pass(ns)
+    settled = _rollup_rows(ns)
+    cc = sys.modules["_cctally_cache"]
+    facts = _thread_facts(ns)
+    assert len({root for root, _cwd, _git in facts.values()}) == 2
+    # What the replaced code stored: every thread resolved on its own.
+    assert {key: (pk, label) for key, pk, label, _rev in settled} == {
+        key: cc._codex_conversation_project_attribution(*fact)
+        for key, fact in facts.items()}
+
+    probed = []
+    resolver = cc._resolve_project_key
+
+    def counted(path, mode, memo):
+        before = len(memo)
+        result = resolver(path, mode, memo)
+        if len(memo) > before:
+            probed.append(path)          # this call walked the filesystem
+        return result
+
+    monkeypatch.setattr(cc, "_resolve_project_key", counted)
+    stats = _rollup_pass(ns)
+    assert stats.rollups_reattributed == 0
+    assert _rollup_rows(ns) == settled
+    assert sorted(probed) == sorted([str(real), str(alias)]), probed
+
+
+def test_a_repointed_directory_is_followed_by_the_next_pass(
+        tmp_path, monkeypatch):
+    """#1218. Guards an equality with the replaced code: the memo lives for
+    one pass. Detects a label that never refreshes once its `cwd` points at
+    another repository, in the stored rollup or beside the live answer."""
+    from _fixture_builders import make_git_repository_marker
+
+    for name in ("one", "two"):
+        make_git_repository_marker(tmp_path / "fs" / name)
+    link = tmp_path / "fs" / "current"
+    link.symlink_to(tmp_path / "fs" / "one", target_is_directory=True)
+    ns = _alias_env(tmp_path, monkeypatch, [link])
+    _rollup_sync(ns)
+    _rollup_pass(ns)
+    assert _rollup_state(ns)[0][2] == "one"
+    link.unlink()
+    link.symlink_to(tmp_path / "fs" / "two", target_is_directory=True)
+    assert _rollup_pass(ns).rollups_reattributed == 1
+    (key, project_key, label, _rev), _meta = _rollup_state(ns)
+    assert label == "two"
+    cc = sys.modules["_cctally_cache"]
+    assert (project_key, label) == cc._codex_conversation_project_attribution(
+        *_thread_facts(ns)[key])
+
+
+def test_an_undecodable_unrelated_thread_never_stops_a_repair(
+        tmp_path, monkeypatch):
+    """#1218. Guards an equality with the replaced point reads: detection now
+    reads every thread row in one statement, and one row of a conversation
+    with no rollup can make that statement fail. Detects a pass that fails,
+    or a drifted rollup left with its wrong project, because of it."""
+    ns = _alias_env(tmp_path, monkeypatch, ["/tmp/proj-drift"])
+    _rollup_sync(ns)
+    _rollup_pass(ns)
+    settled = [row[:3] for row in _rollup_rows(ns)]
+    conn = ns["open_conversations_db"]()
+    try:
+        conn.execute("UPDATE codex_conversation_rollups SET "
+                     "project_key='stale', project_label='stale'")
+        conn.commit()
+    finally:
+        conn.close()
+    cache = ns["open_cache_db"]()
+    try:
+        cache.execute(
+            "INSERT INTO codex_conversation_threads (conversation_key, "
+            "source_root_key, native_thread_id, root_thread_id, source_path, "
+            "parent_thread_id) SELECT 'v1.unrelated', source_root_key, "
+            "'native-u', 'root-u', '/unrelated.jsonl', CAST(X'80' AS TEXT) "
+            "FROM codex_conversation_threads LIMIT 1")
+        cache.commit()
+        with pytest.raises(sqlite3.OperationalError):
+            cache.execute("SELECT parent_thread_id FROM "
+                          "codex_conversation_threads").fetchall()
+    finally:
+        cache.close()
+    assert _rollup_pass(ns).rollups_reattributed == 1
+    assert [row[:3] for row in _rollup_rows(ns)] == settled
 
 
 # ── #1037 — the Codex reader header's project label and git branch ───────────

@@ -47,18 +47,20 @@ _MYTHOS_PREVIEW_LITELLM = {
     "cache_creation_input_token_cost": 1.25e-05,
     "cache_read_input_token_cost": 1e-06,
 }
-# OpenAI's promotional gpt-5.6 Sol rate, suppressed on all six fields, plus the
-# bare `gpt-5.6` identifier we alias to Sol rather than pricing directly (#643).
+# LiteLLM's gpt-5.6 Sol row, plus the bare `gpt-5.6` identifier we alias to
+# Sol rather than pricing directly; its model-only suppression needs the row
+# (#643). Since OpenAI's promotion ended on 2026-11-30 the row carries the
+# $5/$30 card our table holds, so Sol itself is not a divergence.
 _GPT_56_SOL = "gpt-5.6-sol"
 _GPT_56_ALIAS = "gpt-5.6"
 _GPT_56_SOL_LITELLM = {
     "litellm_provider": "openai",
-    "input_cost_per_token": 4e-06,
-    "cache_read_input_token_cost": 4e-07,
-    "output_cost_per_token": 2e-05,
-    "input_cost_per_token_above_272k_tokens": 8e-06,
-    "cache_read_input_token_cost_above_272k_tokens": 8e-07,
-    "output_cost_per_token_above_272k_tokens": 3e-05,
+    "input_cost_per_token": 5e-06,
+    "cache_read_input_token_cost": 5e-07,
+    "output_cost_per_token": 3e-05,
+    "input_cost_per_token_above_272k_tokens": 1e-05,
+    "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+    "output_cost_per_token_above_272k_tokens": 4.5e-05,
 }
 
 
@@ -159,6 +161,57 @@ def _seed_cache(db_path: pathlib.Path, *, unpriced: bool) -> None:
     _fixture_builders.register_fixture_db(db_path)
 
 
+# #1144 S1 §6.9.3: Antigravity scenarios. A full-schema cache.db (the one
+# schema source, `_fixture_builders.create_cache_db`) admitted at 059, with
+# attempt rows written directly: pricing-check reads the ledger, never the
+# producer stores, so no store or sync is involved.
+_AG_NEON_INPUT = 3e-06            # the embedded gemini-4-neon card rate
+_AG_DRIFT_NEON_INPUT = 3.5e-06    # the diverging LiteLLM value
+_AG_LANES = ("input_tokens", "output_tokens", "cache_write_tokens",
+             "cache_read_tokens", "thinking_tokens", "visible_output_tokens")
+
+
+def _ag_attempt(response_id: str, model, tokens=(1000, 200, None, 100, 50, 150)):
+    presence = sum(1 << i for i, value in enumerate(tokens) if value is not None)
+    return {"response_id": response_id, "model": model, "tokens": tokens,
+            "lane_presence": presence}
+
+
+def _seed_antigravity_cache(db_path: pathlib.Path, attempts) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = db_path.with_name(db_path.name + suffix)
+        if p.exists():
+            p.unlink()
+    _fixture_builders.create_cache_db(db_path)
+    import _cctally_db  # noqa: PLC0415 (bin/ is on sys.path; lazy like the helper)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "INSERT INTO cache_meta (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_cctally_db.ACCOUNTING_SHAPE_KEY,
+             ",".join(_cctally_db.ACCOUNTING_ALL_PROVIDERS)))
+        for index, attempt in enumerate(attempts):
+            lanes = dict(zip(_AG_LANES, attempt["tokens"]))
+            conn.execute(
+                "INSERT INTO antigravity_attempts (lineage_root_key,"
+                " native_conversation_id, response_id, conversation_key,"
+                " timestamp_utc, time_state, timestamp_provenance, model,"
+                " input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,"
+                " thinking_tokens, visible_output_tokens, lane_presence,"
+                " lane_conflict, vector_state, origin, conflict, first_seen_utc)"
+                " VALUES (?, ?, ?, ?, ?, 'resolved', 'generation_timestamp', ?,"
+                " ?, ?, ?, ?, ?, ?, ?, 0, 'supported', 'generation', 0, ?)",
+                ("fixture-lineage", f"00000000-0000-4000-8000-{index:012x}",
+                 attempt["response_id"], f"fixture-conversation-{index}",
+                 "2026-11-20T00:00:00.000000Z", attempt["model"],
+                 *(lanes[lane] for lane in _AG_LANES), attempt["lane_presence"],
+                 "2026-11-20T00:00:00.000000Z"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _write_json(path: pathlib.Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
@@ -220,6 +273,53 @@ def main() -> None:
             "input_cost_per_token": _DRIFT_CLAUDE_INPUT,
         },
     }))
+    _write_gitignore(d)
+
+    # antigravity_drift: one priced Neon call + a LiteLLM gemini/ entry that
+    # diverges on the Neon input rate (run on its own clock, 2026-12-06).
+    d = ROOT / "antigravity_drift"
+    _seed_antigravity_cache(d / "cache.db", [_ag_attempt("neon-1", "gemini-4-neon")])
+    _write_json(d / "litellm.json", _litellm_inject({
+        "gemini/gemini-4-neon": {
+            "litellm_provider": "gemini",
+            "input_cost_per_token": _AG_DRIFT_NEON_INPUT,
+            "output_cost_per_token": 1.5e-05,
+            "cache_read_input_token_cost": 1.5e-07,
+        },
+        # A Vertex entry with the same model is never compared.
+        "vertex_ai/gemini-4-neon": {
+            "litellm_provider": "vertex_ai-language-models",
+            "input_cost_per_token": 9e-06,
+        },
+    }))
+    _write_json(d / "models.json", {"data": []})
+    _write_gitignore(d)
+
+    # antigravity_unknown_model: a model with no card -> actionable gap.
+    d = ROOT / "antigravity_unknown_model"
+    _seed_antigravity_cache(d / "cache.db", [
+        _ag_attempt("neon-1", "gemini-4-neon"),
+        _ag_attempt("unknown-1", "gemini-fixture-unpriced-9000")])
+    _write_gitignore(d)
+
+    # antigravity_unnamed_model: a call with no model string -> informational.
+    d = ROOT / "antigravity_unnamed_model"
+    _seed_antigravity_cache(d / "cache.db", [_ag_attempt("unnamed-1", None)])
+    _write_gitignore(d)
+
+    # antigravity_corrupt_cache: an unreadable cache.db -> the Antigravity
+    # coverage leg is unavailable and the check degraded, not clean.
+    d = ROOT / "antigravity_corrupt_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cache.db").write_bytes(b"not a sqlite database\n" * 64)
+    _write_gitignore(d)
+
+    # antigravity_offline: priced and third-party calls, offline -> the
+    # third-party row is informational, drift is skipped, exit 0.
+    d = ROOT / "antigravity_offline"
+    _seed_antigravity_cache(d / "cache.db", [
+        _ag_attempt("neon-1", "gemini-4-neon"),
+        _ag_attempt("claude-1", "claude-sonnet-5-5")])
     _write_gitignore(d)
 
     print(f"pricing-check fixtures built under {ROOT}")

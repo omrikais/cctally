@@ -119,6 +119,10 @@ compute_fake_path () {
     printf '%s' "$scratch/.local/bin:$PY_CLEAN_BIN:/usr/bin:/bin"
 }
 
+# #1145 S2 §6.14: both doctor invocations empty the fixed `claude` probe list
+# (CCTALLY_DOCTOR_CLAUDE_PROBES=), so a runner's own Claude Code install can
+# never make a scenario Claude-present: only the stub `claude` setup.sh puts
+# on the scrubbed PATH can.
 compute_fake_codex_home () {
     local scratch="$1" dir="$2"
     local homes_file="$dir/.codex-homes"
@@ -238,6 +242,7 @@ run_mode () {
           CODEX_HOME="$fake_codex_home" \
           CCTALLY_DOCTOR_FIXTURE_PLATFORM=darwin \
           CCTALLY_AS_OF="$AS_OF" \
+          CCTALLY_DOCTOR_CLAUDE_PROBES='' \
           NO_COLOR=1 \
           "$PY_CLEAN_BIN/python3" "$BOOTSTRAP" "$CCTALLY" "$free" \
           doctor $flags 2>"$stderr_file")
@@ -311,7 +316,7 @@ run_exit_code () {
 
     HOME="$scratch" TZ=Etc/UTC PATH="$fake_path" CODEX_HOME="$fake_codex_home" \
         CCTALLY_DOCTOR_FIXTURE_PLATFORM=darwin \
-        CCTALLY_AS_OF="$AS_OF" NO_COLOR=1 \
+        CCTALLY_AS_OF="$AS_OF" CCTALLY_DOCTOR_CLAUDE_PROBES='' NO_COLOR=1 \
         "$PY_CLEAN_BIN/python3" "$BOOTSTRAP" "$CCTALLY" "$free" \
         doctor --json >/dev/null 2>"$stderr_file"
     actual_exit=$?

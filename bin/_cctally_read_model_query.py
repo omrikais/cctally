@@ -81,7 +81,16 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 import _lib_read_models as rm
 from _lib_exact_sum import ExactSum
 
-PROVIDERS = ("claude", "codex")
+#: The providers ``holding_cut`` and ``route_cut`` capture by default (the
+#: dashboard's and every legacy reader's; #1144 S1 §6.12, S3 serves
+#: Antigravity).
+DEFAULT_PROVIDERS = ("claude", "codex")
+#: The legacy name of ``DEFAULT_PROVIDERS``.
+PROVIDERS = DEFAULT_PROVIDERS
+#: Every provider ``capture_cut`` admits (#1144 S1 §6.12): Antigravity only
+#: through an explicit request.
+CUT_PROVIDERS = ("claude", "codex", "antigravity")
+ANTIGRAVITY = "antigravity"
 SYNTHETIC_MODEL = "<synthetic>"
 _EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 _ONE_US = dt.timedelta(microseconds=1)
@@ -327,7 +336,7 @@ def _feed_row(conn, provider: str) -> "tuple[str, int, int] | None":
 
 
 def capture_cut(session, providers: "Sequence[str]", *,
-                each: bool = False) -> "Cut | None":
+                each: bool = False, selection=None) -> "Cut | None":
     """The matching cut for ``providers`` in ``session``'s snapshot, or None.
 
     ``session`` is a #787 ``QuerySession`` (or, for the owner's capture, a
@@ -341,17 +350,28 @@ def capture_cut(session, providers: "Sequence[str]", *,
     #862 I5): the cut covers exactly the providers whose generation matches
     its head in this one snapshot, and is None only when none does. A
     provider it omits is never read from projections (``build_cut``
-    answers None for it), so it still never mixes states."""
+    answers None for it), so it still never mixes states.
+
+    Antigravity (#1144 S1 §6.12) is admitted only on a store that admits it
+    (``accounting_admits_antigravity``); with ``selection`` (an
+    ``_cctally_antigravity_ingest.Selection``) it is also withheld unless the
+    §6.0 admission rule certifies that selection at the cut's head, in this
+    same snapshot (a missing receipt, a newer selected population or a cut
+    behind the receipt's feed head is stale)."""
     conn = _conn_of(session)
     owner = _owner()
     if not _db().accounting_feed_armed(conn):
         return None
     items = []
     for provider in dict.fromkeys(providers):
-        if provider not in PROVIDERS:
+        if provider not in CUT_PROVIDERS:
             raise ValueError(f"unknown provider {provider!r}")
-        generation = owner.serving_generation(conn, provider)
-        feed = _feed_row(conn, provider)
+        if (provider == ANTIGRAVITY
+                and not _db().accounting_admits_antigravity(conn)):
+            generation = feed = None
+        else:
+            generation = owner.serving_generation(conn, provider)
+            feed = _feed_row(conn, provider)
         if generation is None or feed is None:
             if each:
                 continue
@@ -361,6 +381,13 @@ def capture_cut(session, providers: "Sequence[str]", *,
             if each:
                 continue
             return None
+        if provider == ANTIGRAVITY and selection is not None:
+            import _cctally_antigravity_ingest as ingest
+            if not ingest.admission(conn, selection,
+                                    cut_head=generation.applied_seq).certified:
+                if each:
+                    continue
+                return None
         items.append(ProviderCut(
             provider=provider, generation=generation.generation,
             applied_seq=generation.applied_seq, head_seq=head,
@@ -972,7 +999,7 @@ def using_cut(cut: "Cut | None"):
 
 
 @contextlib.contextmanager
-def holding_cut(providers: "Sequence[str]" = PROVIDERS):
+def holding_cut(providers: "Sequence[str]" = DEFAULT_PROVIDERS):
     """Open a cut handle for ``providers``, install its cut held for the
     block and release it on exit, as a build does; yields the handle (None
     when none could be opened)."""
@@ -986,7 +1013,7 @@ def holding_cut(providers: "Sequence[str]" = PROVIDERS):
 
 
 @contextlib.contextmanager
-def route_cut(providers: "Sequence[str]" = PROVIDERS, *, conn=None):
+def route_cut(providers: "Sequence[str]" = DEFAULT_PROVIDERS, *, conn=None):
     """A request route's matching cut for the block (§5.8): captured, each
     provider on its own, in one #787 query session on ``cache.db`` (or in
     ``conn``, a query session the route already holds for its read unit),
@@ -2753,7 +2780,7 @@ CODEX_OPERANDS = (
     "source_root_key", "source_path", "line_offset", "conversation_key",
     "session_id", "account_key", "timestamp_utc", "model", "input_tokens",
     "cached_input_tokens", "output_tokens", "reasoning_output_tokens",
-    "total_tokens")
+    "total_tokens", "service_tier")
 _CODEX_MEASURES_SQL = ("n, first_ts, first_id, last_ts, last_id, "
                        + ", ".join(CODEX_TOKEN_COLUMNS.values())
                        + ", fallback_priced, money")
@@ -2877,7 +2904,7 @@ def _codex_rollup_rows(conn, pc: ProviderCut, account: str, slots: range,
 def codex_intervals(cut: Cut, intervals: "Sequence[Interval]", *,
                     by_model: bool = True, account: "str | None" = None,
                     root_scope=None, text_hi_open: bool = False, conn=None,
-                    ) -> "dict[Any, WindowTotals]":
+                    speed: str = "auto") -> "dict[Any, WindowTotals]":
     """Per-key Codex totals (and per-model totals) over disjoint
     ``intervals``, under the root scope ``root_scope`` (§5.4).
 
@@ -2911,6 +2938,8 @@ def codex_intervals(cut: Cut, intervals: "Sequence[Interval]", *,
         return grouped
 
     with reading(cut, conn) as c:
+        from _cctally_cache import _require_codex_service_tier
+        _require_codex_service_tier(c, speed=speed)
         if spans:
             lo, hi = spans[0][0], spans[-1][1]
             for acct in _codex_accounts(c, pc, account, range(lo, hi)):
@@ -2938,13 +2967,14 @@ def codex_intervals(cut: Cut, intervals: "Sequence[Interval]", *,
 
 def codex_window(cut: Cut, window: Window, *, account: "str | None" = None,
                  root_scope=None, by_model: bool = False, conn=None,
-                 ) -> WindowTotals:
+                 speed: str = "auto") -> WindowTotals:
     """Codex totals over one window (``codex_intervals`` with one piece)."""
     piece = Interval(None, window.start_us, window.end_us, window.start_incl,
                      window.end_incl, window.text)
     found = codex_intervals(
         cut, (piece,), by_model=by_model, account=account,
-        root_scope=root_scope, text_hi_open=window.text_hi_open, conn=conn)
+        root_scope=root_scope, text_hi_open=window.text_hi_open, conn=conn,
+        speed=speed)
     return found.get(None, WindowTotals(Totals()))
 
 
@@ -3157,7 +3187,7 @@ def _codex_group_rows(c, pc: ProviderCut, key: Sequence[Any],
 def codex_population(cut: Cut, window: Window, *,
                      boundaries: "Iterable[dt.datetime]" = (),
                      root_scope=None, rollup: bool = False, conn=None,
-                     ) -> "tuple[CodexUnit, ...]":
+                     selector: str = "auto") -> "tuple[CodexUnit, ...]":
     """The Codex accounting population of ``window`` under ``root_scope``
     (§5.4), in the cold reader's encounter order ``(first ts, root,
     conversation, first id)``, as indivisible units wherever no consumer
@@ -3220,6 +3250,8 @@ def codex_population(cut: Cut, window: Window, *,
                 offset=6))
 
     with reading(cut, conn) as c:
+        from _cctally_cache import _require_codex_service_tier
+        _require_codex_service_tier(c, speed=selector)
         if complete:
             for acct in _codex_accounts(c, pc, None, complete):
                 for row in c.execute(
@@ -3789,7 +3821,7 @@ def codex_budget_spend(cut: Cut, start: dt.datetime, end: dt.datetime, *,
     if end <= start:
         return ExactSum()
     totals = codex_window(cut, Window.half_open(start, end), account=account,
-                          root_scope=root_scope, conn=conn).totals
+                          root_scope=root_scope, conn=conn, speed=speed).totals
     return totals.money.get(speed, ExactSum())
 
 # ── Codex quota crossings (§5.4 H9) ─────────────────────────────────────────
@@ -3928,7 +3960,7 @@ class CrossingRow:
 
 
 def codex_crossings(cut: Cut, block: "rm.CrossingBlock", partition: str, *,
-                    conn=None) -> "tuple[CrossingRow, ...] | None":
+                    conn=None, speed: str = "auto") -> "tuple[CrossingRow, ...] | None":
     """The marginals of ``block``'s crossings in ``partition`` at the cut
     (§5.4 H9), in the block's percent order, or None when the stored model
     cannot represent the ladder (``rm.crossing_representable``).
@@ -3945,6 +3977,8 @@ def codex_crossings(cut: Cut, block: "rm.CrossingBlock", partition: str, *,
         return None
     pc = _codex_cut(cut)
     with reading(cut, conn) as c:
+        from _cctally_cache import _require_codex_service_tier
+        _require_codex_service_tier(c, speed=speed)
         stored_end: "dict[str, tuple]" = {}
         stored_pred: "dict[str, tuple | None]" = {}
         stored_values: "dict[str, tuple]" = {}
@@ -4089,3 +4123,135 @@ __all__ = [
     "CROSSING_TOKEN_LANES", "CrossingRow", "codex_crossings",
     "crossing_interval",
 ]
+
+
+# ── Antigravity projected totals (#1144 S1 §6.12) ───────────────────────────
+
+ANTIGRAVITY_TOKEN_COLUMNS = {
+    "input": "input_tokens", "output": "output_tokens",
+    "cache_create": "cache_create_tokens", "cache_read": "cache_read_tokens",
+    "thinking": "reasoning_output_tokens",
+}
+_AG_MEASURES_SQL = ("n, first_ts, first_id, last_ts, last_id, "
+                    + ", ".join(ANTIGRAVITY_TOKEN_COLUMNS.values()) + ", money")
+_AG_CONTRIB_KEYS = ("root_key", "conversation_key", "slot", "account_key",
+                    "model", "speed")
+_AG_ROLLUP_KEYS = ("root_key", "slot", "account_key", "model", "speed")
+
+
+def _antigravity_cut(conn, cut: "Cut") -> "ProviderCut":
+    """The cut's Antigravity provider, verified in ``conn``'s snapshot and
+    priced by this binary's digest (a mismatch is a stale cut)."""
+    item = cut.of(ANTIGRAVITY) if cut is not None else None
+    if item is None:
+        raise CutMoved("the cut does not cover antigravity")
+    verify_cut(conn, cut.only(ANTIGRAVITY))
+    if item.pricing_digest != _owner().pricing_digest(ANTIGRAVITY):
+        raise CutMoved("antigravity pricing identity changed")
+    return item
+
+
+def _ag_totals(row: Sequence[Any], offset: int) -> Totals:
+    n = int(row[offset])
+    first = (int(row[offset + 1]), int(row[offset + 2]))
+    last = (int(row[offset + 3]), int(row[offset + 4]))
+    tokens = {lane: _load_token(row[offset + 5 + i])
+              for i, lane in enumerate(ANTIGRAVITY_TOKEN_COLUMNS)}
+    money = rm.decode_lanes(row[offset + 5 + len(ANTIGRAVITY_TOKEN_COLUMNS)])
+    return Totals(count=n, tokens=tokens, money=money, first=first,
+                  last=last)
+
+
+def _ag_projected(conn, table: str, keys: Sequence[str], cut: "Cut",
+                  root_keys: Sequence[str], slots: "range | None",
+                  ) -> "list[tuple[dict[str, Any], Totals]]":
+    item = _antigravity_cut(conn, cut)
+    out = []
+    roots = sorted(set(root_keys))
+    for start in range(0, len(roots), 400):
+        chunk = roots[start:start + 400]
+        marks = ", ".join("?" for _ in chunk)
+        sql = (f"SELECT {', '.join(keys)}, {_AG_MEASURES_SQL} FROM {table}"
+               " WHERE generation = ? AND provider = ?"
+               f" AND root_key IN ({marks})")
+        params: "list[Any]" = [item.generation, ANTIGRAVITY, *chunk]
+        if slots is not None:
+            sql += " AND slot >= ? AND slot < ?"
+            params += [slots.start, slots.stop]
+        sql += _VISIBLE
+        params += [item.applied_seq, item.applied_seq]
+        for row in conn.execute(sql, params):
+            out.append((dict(zip(keys, row)), _ag_totals(row, len(keys))))
+    return out
+
+
+def antigravity_contributions(conn, cut: "Cut", root_keys: Sequence[str], *,
+                              slots: "range | None" = None,
+                              ) -> "list[tuple[dict[str, Any], Totals]]":
+    """The projected Antigravity contribution rows of ``root_keys`` (the
+    selection's lineages) at ``cut``: one per conversation, slot and model,
+    with their exact measures (§6.12 project- and conversation-scoped
+    reads)."""
+    return _ag_projected(conn, "accounting_contrib", _AG_CONTRIB_KEYS, cut,
+                         root_keys, slots)
+
+
+def antigravity_rollups(conn, cut: "Cut", root_keys: Sequence[str], *,
+                        slots: "range | None" = None,
+                        ) -> "list[tuple[dict[str, Any], Totals]]":
+    """The projected Antigravity rollup rows of ``root_keys`` at ``cut``: one
+    per lineage, slot and model (§6.12 unscoped totals)."""
+    return _ag_projected(conn, "accounting_rollup", _AG_ROLLUP_KEYS, cut,
+                         root_keys, slots)
+
+
+def antigravity_edge_measures(conn, root_keys: Sequence[str],
+                              edge: rm.EdgeRange,
+                              ) -> "list[tuple[Any, rm.Measures]]":
+    """``(key, measures)`` of the ``antigravity_attempts`` rows of
+    ``root_keys`` whose instant lies in ``edge``, through the projector's own
+    contribution kernel (§6.12 edge slots)."""
+    import _cctally_read_model_apply as apply
+    operands = apply.ANTIGRAVITY_OPERANDS
+    lo, hi = edge.text_bounds()
+    pricing = apply._pricing()
+    out = []
+    roots = sorted(set(root_keys))
+    for start in range(0, len(roots), 400):
+        chunk = roots[start:start + 400]
+        marks = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+                f"SELECT id, {', '.join(operands)} FROM antigravity_attempts"
+                f" WHERE lineage_root_key IN ({marks})"
+                " AND timestamp_utc >= ? AND timestamp_utc <= ? ORDER BY id",
+                (*chunk, lo, hi)):
+            image = dict(zip(("id", *operands), row))
+            ts_us = rm.try_parse_ts_us(image["timestamp_utc"])
+            if ts_us is None or not edge.contains(ts_us):
+                continue
+            out.append(rm.antigravity_contrib(image, pricing))
+    return out
+
+
+def antigravity_window_totals(conn, cut: "Cut", root_keys: Sequence[str],
+                              start_us: int, end_us: int, *,
+                              start_incl: bool = True,
+                              end_incl: bool = False) -> WindowTotals:
+    """Antigravity totals of ``root_keys`` over ``[start_us, end_us]`` at
+    ``cut``, per model in first-seen order: complete slots from the rollup,
+    the partial edges from base rows (§6.12)."""
+    plan = rm.decompose_window(start_us, end_us, start_incl=start_incl,
+                               end_incl=end_incl)
+    grouped = _Grouped()
+    if len(plan.complete_slots):
+        for key, node in antigravity_rollups(conn, cut, root_keys,
+                                             slots=plan.complete_slots):
+            grouped.add(key["model"], node.count, node.tokens, node.money,
+                        node.first, node.last)
+    else:
+        _antigravity_cut(conn, cut)
+    for edge in plan.edges:
+        for key, m in antigravity_edge_measures(conn, root_keys, edge):
+            grouped.add(key.model, m.count, m.tokens, m.money, m.first,
+                        m.last)
+    return grouped.freeze(True)

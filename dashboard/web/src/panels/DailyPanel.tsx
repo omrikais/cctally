@@ -4,12 +4,18 @@ import { useIsMobile } from '../hooks/useIsMobile';
 import { useIsDesktopBento } from '../hooks/useIsDesktopBento';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailures } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { fmt } from '../lib/fmt';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
-import { presentationDailyRows, presentationProviders } from '../lib/dashboardPresentation';
+import {
+  failedSources,
+  panelReadState,
+  presentationDailyRows,
+  presentationProviders,
+} from '../lib/dashboardPresentation';
 import { warningForDomain } from '../lib/sourceGating';
 import { withheldMessage } from '../lib/withheldCopy';
 import { DegradedChip } from './sourcePanel';
@@ -139,7 +145,10 @@ export function DailyPanel() {
   // `rows_absent` for it — printed `withheld` over that skeleton. Panel-local
   // on purpose: `ProjectsPanel` demonstrates the same shape and no shared
   // helper is warranted for a two-line ordering rule.
-  const showSkeleton = hydrating && rows.length === 0;
+  const reads = panelReadState(env, activeSource, 'daily');
+  const failed = failedSources(reads);
+  const showSkeleton = failed.length === 0 && rows.length === 0
+    && (hydrating || reads.some((read) => read.status === 'loading'));
   const providerState = presentationProviders(env, activeSource);
   const warning = warningForDomain(providerState.warnings, 'daily');
 
@@ -224,6 +233,7 @@ export function DailyPanel() {
           ? 'loading'
           : withheld
             ? 'withheld'
+            : failed.length > 0 && rows.length === 0 ? 'unavailable'
             : `30 days${activeSource === 'all' ? ' · both providers' : ''}`}
       </div>
       <div className="panel-body" id="panel-daily-body">
@@ -233,13 +243,18 @@ export function DailyPanel() {
             `presentationDailyRows(null, 'all')` synthesizes `rows_absent` for
             it. Reaching the withheld branch there told the user their page was
             talking to the wrong server. */}
+        <PanelReadFailures
+          reads={reads}
+          noun="daily usage"
+          rows={rows.map(() => ({ source: activeSource }))}
+        />
         {showSkeleton ? (
           <PanelSkeleton />
         ) : withheld ? (
           <div className="panel-empty panel-withheld" data-withheld-code={withheld.code}>
             {withheldMessage(withheld, 'history')}
           </div>
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 ? failed.length > 0 ? null : (
           <div className="panel-empty">No usage history yet.</div>
         ) : (
           <>

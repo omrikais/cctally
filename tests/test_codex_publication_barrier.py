@@ -992,6 +992,29 @@ def _accounting_view(ns):
         conn.close()
 
 
+def _forget_quota_occurrences_without_rows(ns):
+    """Drop the #973 occurrences of every identity that holds no quota row,
+    the shape of a store an older binary's prune left behind. A tree without
+    the occurrence table (the RED trees) has nothing to drop."""
+    conn = ns["open_cache_db"]()
+    try:
+        # #973 A2-5: an identity's occurrences, placements included.
+        store = importlib.import_module("_lib_codex_quota_store")
+        for root, path in conn.execute(
+                "SELECT source_root_key, source_path "
+                "FROM codex_quota_identities i WHERE NOT EXISTS ("
+                "SELECT 1 FROM quota_window_snapshots q "
+                "WHERE q.source='codex' AND q.source_path=i.source_path "
+                "AND q.source_root_key IS i.source_root_key)").fetchall():
+            store.delete_path_occurrences(conn, path, root=root,
+                                          match_root=True)
+        conn.commit()
+    except sqlite3.OperationalError:
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def _unfixed_prune(ns, monkeypatch):
     """What v1.114.0 did to a compressed store, in both stores: plain-only
     discovery, then the eligible orphan prune of every compressed rollout."""
@@ -1019,7 +1042,18 @@ def _unfixed_prune(ns, monkeypatch):
     monkeypatch.setattr(leaf, "probe_containers", plain_only_probe)
     try:
         _sync(ns)
-        _cache().run_codex_prune_drain(wait_for_requests=False)
+        with monkeypatch.context() as m:
+            # #973 C15: today's absence drain keeps an identity's quota
+            # history. v1.114.0's deleted it with the rest, so the drain runs
+            # in main's destructive mode (C12: placement inactive) and the
+            # occurrences it then leaves behind go too, as no store of that
+            # version held them.
+            cc = _cache()
+            if hasattr(cc, "codex_quota_placement_active"):
+                m.setattr(cc, "codex_quota_placement_active",
+                          lambda _conn: False)
+            cc.run_codex_prune_drain(wait_for_requests=False)
+        _forget_quota_occurrences_without_rows(ns)
         conv = ns["open_conversations_db"]()
         try:
             ns["sync_codex_conversations"](conv)
@@ -2517,9 +2551,13 @@ def test_heal_fence_ends_with_unreadable_population_file(env, monkeypatch):
 
 def test_heal_same_size_replacement_reset_before_adoption(env, monkeypatch):
     """R3 (g): a cursored plain file replaced at the same size after the owed
-    pass, whose re-read claims P1's window for acct-b, is reset by a fenced
-    certification round before any adoption. Detects: settlement that runs
-    before the fenced rounds and stamps P1 from stale evidence."""
+    pass is reset by a fenced certification round before any adoption.
+    Detects: settlement that runs before the fenced rounds read the replaced
+    file. Since #973 (C1, C15) the reset keeps the file's quota rows and the
+    re-read of its same readings keeps their journaled owner (acct-a), so the
+    replacement no longer moves P1's window evidence to acct-b: adoption then
+    stamps P1's unattributed range from evidence that names acct-a alone,
+    exactly as a replay of the journal would."""
     ns, provider, day, _ = env
     cc = _cache()
     p1, _keeper = _seed_split_heal(ns, provider, day)
@@ -2549,8 +2587,9 @@ def test_heal_same_size_replacement_reset_before_adoption(env, monkeypatch):
     assert len(claims) == 1 and claims != set(acct_a), (
         "the fenced round did not reset the replaced file", claims)
     accounts = _entry_accounts(ns, p1)
-    assert accounts[:2] == [None, None], (
-        "adoption ran before the replaced file's evidence was read", accounts)
+    assert accounts == [acct_a[0]] * 3, (
+        "adoption did not settle P1 from the retained window evidence",
+        accounts)
 
 
 @pytest.mark.parametrize("kill", ["history-units", "history-transition",

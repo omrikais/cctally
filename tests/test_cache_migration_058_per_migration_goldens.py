@@ -79,6 +79,11 @@ def _fresh(tmp_path):
     load_script()
     import _cctally_db
     _cctally_db._apply_cache_schema(conn)
+    # Compare 058 against its own cursor layout, before 060 appends fields.
+    conn.execute("ALTER TABLE codex_session_files DROP COLUMN service_tier_state")
+    conn.execute("ALTER TABLE codex_session_files DROP COLUMN last_service_tier")
+    # ... and before 061 appends the Claude deferral marker.
+    conn.execute("ALTER TABLE session_files DROP COLUMN deferred_incarnation")
     conn.commit()
     return conn
 

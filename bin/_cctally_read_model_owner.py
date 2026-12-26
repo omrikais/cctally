@@ -113,19 +113,29 @@ import _lib_cpu_pacer
 from _lib_read_models import KERNEL_VERSION, PROJECTION_FORMAT
 
 
-PROVIDERS = ("claude", "codex")
+#: #1144 S1 §6.12: the provider work set of every legacy owner path (the
+#: dashboard owner phase and its scheduling, the projector rotation, the
+#: owed-prune rotation, lease maintenance and collection). Antigravity's
+#: projection is serviced only by ``antigravity_owner_step``; the store's
+#: admitted provider set (``admitted_providers``) is a separate input, never
+#: a work set.
+TICK_PROVIDERS = ("claude", "codex")
+#: The legacy name of ``TICK_PROVIDERS``.
+PROVIDERS = TICK_PROVIDERS
+ANTIGRAVITY = "antigravity"
 #: Projector consumer and generation leases (spec §5.1, §5.6): ten minutes,
 #: renewed when half expired.
 LEASE_SECONDS = 600
 #: Feed cutoff (spec §5.1): retained events or ``captured_at`` age.
 FEED_CUTOFF_EVENTS = 131_072
 FEED_CUTOFF_SECONDS = 7 * 24 * 3600
-SPEED_POLICY_VERSION = 1
+SPEED_POLICY_VERSION = 2
 #: Orders succession between producers of one store (§5.6).
 PRODUCER_VERSION = f"read-models/{PROJECTION_FORMAT}.{KERNEL_VERSION}"
 #: Each provider's entry relation, the default bootstrap relation.
 ENTRY_RELATIONS = {"claude": "session_entries",
-                   "codex": "codex_session_entries"}
+                   "codex": "codex_session_entries",
+                   "antigravity": "antigravity_attempts"}
 #: Base-row ids per bootstrap page and per scope-recomputation chunk; at most
 #: this many rows, so one page fits the D4 row budget.
 PAGE_IDS = 512
@@ -414,6 +424,10 @@ def pricing_digest(provider: str) -> str:
     import _lib_pricing
     if provider == "codex":
         return _lib_pricing.live_codex_pricing_identity()
+    if provider == "antigravity":
+        # #1144 S1 §6.9.1: Antigravity's own accounting identity, never a
+        # borrowed Claude digest.
+        return _lib_pricing.antigravity_accounting_identity()
     import _lib_quota_model
     snapshot = _lib_pricing.current_pricing_snapshot()
     payload = {
@@ -633,18 +647,41 @@ class ArmReport:
 
 
 def _completion_evidence(conn, provider: str) -> bool:
-    keys = (db.ACCOUNTING_CLAUDE_VERDICT_KEYS if provider == "claude"
-            else (db.ACCOUNTING_CODEX_COMPLETION_KEY,))
+    if provider == ANTIGRAVITY:
+        # #1144 S1 §6.12: the ledger reflects at least one complete inventory
+        # under the live incarnation (a selection's own coverage is the
+        # admission rule's, §6.0).
+        return conn.execute(
+            "SELECT 1 FROM antigravity_walks WHERE state = 'complete'"
+            " AND cache_incarnation = ? LIMIT 1",
+            (store_incarnation(conn) or "",)).fetchone() is not None
+    if provider == "claude":
+        keys = db.ACCOUNTING_CLAUDE_VERDICT_KEYS
+    elif provider == "codex":
+        keys = (db.ACCOUNTING_CODEX_COMPLETION_KEY,)
+    else:
+        raise ValueError(f"unknown read-model provider {provider!r}")
     marks = ", ".join("?" for _ in keys)
     return conn.execute(
         f"SELECT 1 FROM cache_meta WHERE key IN ({marks}) LIMIT 1",
         tuple(keys)).fetchone() is not None
 
 
-def _count_sources() -> "list[tuple[str, str, str]]":
+def admitted_providers(conn) -> "tuple[str, ...]":
+    """The providers the store admits (#1144 S1 §6.6.2): all three once
+    ``accounting_admits_antigravity``, else Claude and Codex. What is armed
+    and counted, never what an owner path works on."""
+    return (db.ACCOUNTING_ALL_PROVIDERS if db.accounting_admits_antigravity(conn)
+            else TICK_PROVIDERS)
+
+
+def _count_sources(providers: "Sequence[str]" = TICK_PROVIDERS,
+                   ) -> "list[tuple[str, str, str]]":
     out = []
     for table in db.ACCOUNTING_FED_TABLES:
-        if table.count_key is None:
+        # #1144 S1: the Antigravity count is seeded only once Antigravity is
+        # admitted; a legacy-shape store's two-provider CHECK refuses it.
+        if table.count_key is None or table.provider not in providers:
             continue
         where = ""
         if table.image_filter is not None:
@@ -770,8 +807,12 @@ def _seed_count(conn, count_key: str, provider: str, sql: str, *,
 
 def _missing_054_objects(conn) -> "set[str]":
     """054 tables, indexes and triggers absent from the store (one indexed
-    ``sqlite_master`` read)."""
-    names = [name for _kind, name in db.ACCOUNTING_READ_MODEL_OBJECTS]
+    ``sqlite_master`` read): the frozen 054 inventory plus the objects of the
+    store's recorded ``accounting_shape`` (#1144 S1 spec §6.6.2), so a later
+    provider's triggers never make a legacy store look incomplete."""
+    names = list(dict.fromkeys((
+        *db._054_OBJECT_NAMES,
+        *db.accounting_read_model_object_names(db.accounting_shape(conn)))))
     marks = ", ".join("?" for _ in names)
     present = {row[0] for row in conn.execute(
         f"SELECT name FROM sqlite_master WHERE name IN ({marks})", names)}
@@ -795,7 +836,73 @@ def _failure_current(conn, provider: str, digest: str) -> bool:
             and int(row[2]) == KERNEL_VERSION)
 
 
-def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
+def _arm_provider_rows(conn, provider: str, stamp: str) -> str:
+    """Insert (or reset) one provider's readiness and feed rows inside the
+    caller's write transaction; returns its readiness. The floor starts at
+    the shared feed's head, under a fresh epoch."""
+    ready = _completion_evidence(conn, provider)
+    state = "ready" if ready else "rebuilding"
+    conn.execute(
+        "INSERT INTO accounting_provider_state (provider, state,"
+        " rebuild_token, rebuild_origin, changed_at)"
+        " VALUES (?, ?, ?, ?, ?) ON CONFLICT(provider) DO UPDATE"
+        " SET state = excluded.state,"
+        " rebuild_token = excluded.rebuild_token,"
+        " rebuild_origin = excluded.rebuild_origin,"
+        " changed_at = excluded.changed_at",
+        (provider, state, uuid.uuid4().hex,
+         None if ready else "owner", stamp))
+    # Nothing fed before arming can be trusted: the floor
+    # starts at the head, under a fresh epoch.
+    head = int(conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence"
+        " WHERE name = 'accounting_change_feed'"
+    ).fetchone()[0])
+    conn.execute(
+        "INSERT INTO accounting_feed_state (provider, format,"
+        " feed_epoch, head_seq, floor_seq, retraction_seq)"
+        " VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(provider) DO"
+        " UPDATE SET format = excluded.format,"
+        " feed_epoch = excluded.feed_epoch,"
+        " head_seq = excluded.head_seq,"
+        " floor_seq = excluded.floor_seq",
+        (provider, db.ACCOUNTING_FEED_FORMAT,
+         uuid.uuid4().hex, head, head))
+    return state
+
+
+def _provider_armed(conn, provider: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM accounting_provider_state WHERE provider = ?",
+        (provider,)).fetchone() is not None
+
+
+def arm_provider(conn, provider: str, *, now: "float | None" = None) -> bool:
+    """Arm one admitted provider an armed store lacks (#1144 S1 §6.7,
+    §6.12): its readiness and feed rows in one transaction. False (no write)
+    when the store is disarmed, the provider is not admitted or it is
+    already armed. Takes no flock: the caller holds whatever its provider's
+    write order requires."""
+    if (not db.accounting_feed_armed(conn)
+            or provider not in admitted_providers(conn)
+            or _provider_armed(conn, provider)):
+        return False
+    _begin(conn)
+    try:
+        if (not db.accounting_feed_armed(conn)
+                or _provider_armed(conn, provider)):
+            _rollback(conn)
+            return False
+        _arm_provider_rows(conn, provider, _iso(_now(now)))
+        _commit(conn)
+    except BaseException:
+        _rollback(conn)
+        raise
+    return True
+
+
+def arm_owner_phase(conn, *, now: "float | None" = None,
+                    providers: "Sequence[str]" = TICK_PROVIDERS) -> ArmReport:
     """The 054 owner phase (§5.13): arm, readiness, epochs, count seeds,
     bootstrap scheduling, each in its own bounded transaction.
 
@@ -805,7 +912,12 @@ def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
     cannot slip between reading the evidence and arming. Idempotent: an armed
     store only reseeds unseeded counts and schedules missing bootstraps.
     Arms only a store holding every 054 object, redelivering missing ones
-    first; never schedules a key whose applier failure stands."""
+    first; never schedules a key whose applier failure stands.
+
+    #1144 S1 §6.12: arming, readiness and the count seeds cover every
+    provider the store admits (``admitted_providers``); scheduling covers
+    only ``providers``, the caller's work set, so no legacy path ever
+    schedules an Antigravity generation."""
     holds: "dict[str, float]" = {}
     wal: "dict[str, float]" = {}
     # D-TC1 Q2: armed before any write here, the objects' redelivery
@@ -818,8 +930,12 @@ def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
         # A crash between the dispatcher's stamp and its post-dispatch step
         # leaves a 054-stamped store without (part of) its objects: arming it
         # would leave the feed silent while projections looked servable.
-        # Redeliver them first (atomic; tables keep their rows).
-        db._apply_accounting_read_models(conn)
+        # Redeliver them first (atomic; tables keep their rows). #1144 S1
+        # §6.6.2: through the post-dispatch delivery, so the store's recorded
+        # shape is redelivered as it stands, and a fresh store stopped before
+        # that delivery (its shape still legacy while 059 is stamped) reaches
+        # the three-provider shape here, before anything is armed.
+        db.deliver_accounting_shape(conn)
         if _missing_054_objects(conn):
             return ArmReport(armed=False, reason="objects")
     newly = False
@@ -834,36 +950,9 @@ def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
                     and not db.accounting_feed_armed(conn)):
                 db._ensure_store_incarnation_id(conn, "cache.db")
                 stamp = _iso(_now(now))
-                for provider in PROVIDERS:
-                    ready = _completion_evidence(conn, provider)
-                    state = "ready" if ready else "rebuilding"
-                    readiness[provider] = state
-                    conn.execute(
-                        "INSERT INTO accounting_provider_state (provider, state,"
-                        " rebuild_token, rebuild_origin, changed_at)"
-                        " VALUES (?, ?, ?, ?, ?) ON CONFLICT(provider) DO UPDATE"
-                        " SET state = excluded.state,"
-                        " rebuild_token = excluded.rebuild_token,"
-                        " rebuild_origin = excluded.rebuild_origin,"
-                        " changed_at = excluded.changed_at",
-                        (provider, state, uuid.uuid4().hex,
-                         None if ready else "owner", stamp))
-                    # Nothing fed before arming can be trusted: the floor
-                    # starts at the head, under a fresh epoch.
-                    head = int(conn.execute(
-                        "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence"
-                        " WHERE name = 'accounting_change_feed'"
-                    ).fetchone()[0])
-                    conn.execute(
-                        "INSERT INTO accounting_feed_state (provider, format,"
-                        " feed_epoch, head_seq, floor_seq, retraction_seq)"
-                        " VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT(provider) DO"
-                        " UPDATE SET format = excluded.format,"
-                        " feed_epoch = excluded.feed_epoch,"
-                        " head_seq = excluded.head_seq,"
-                        " floor_seq = excluded.floor_seq",
-                        (provider, db.ACCOUNTING_FEED_FORMAT,
-                         uuid.uuid4().hex, head, head))
+                for provider in admitted_providers(conn):
+                    readiness[provider] = _arm_provider_rows(
+                        conn, provider, stamp)
                 _seed_alias_counts(conn)
                 conn.execute(
                     "INSERT INTO cache_meta(key, value) VALUES(?, ?)"
@@ -874,12 +963,18 @@ def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
         except BaseException:
             _rollback(conn)
             raise
-    if not readiness:
-        for provider in PROVIDERS:
+    admitted = admitted_providers(conn)
+    for provider in admitted:
+        # An armed store missing an admitted provider (armed before it was
+        # admitted): arm it in its own transaction.
+        if provider not in readiness:
+            arm_provider(conn, provider, now=now)
+    if not readiness or set(readiness) != set(admitted):
+        for provider in admitted:
             state = db.accounting_provider_readiness(conn, provider)
             readiness[provider] = state[0] if state else "disarmed"
     seeded = []
-    for count_key, provider, sql in _count_sources():
+    for count_key, provider, sql in _count_sources(admitted):
         row = conn.execute(
             "SELECT seeded FROM read_model_counts WHERE count_key = ?",
             (count_key,)).fetchone()
@@ -889,7 +984,7 @@ def arm_owner_phase(conn, *, now: "float | None" = None) -> ArmReport:
                        stamp=_iso(_now(now)), holds=holds, wal=wal):
             seeded.append(count_key)
     scheduled: "dict[str, int]" = {}
-    pending = [p for p in PROVIDERS if readiness.get(p) == "ready"
+    pending = [p for p in providers if readiness.get(p) == "ready"
                and _scheduled_generation(conn, p) is None
                and not _failure_current(conn, p, pricing_digest(p))]
     if pending:
@@ -1209,7 +1304,9 @@ def _advance(conn, f: ConsumerFence, *, ack: "int | None" = None,
 
 
 def enrol(conn, provider: str, digest: str, *, holder: "str | None" = None,
-          now: "float | None" = None) -> ConsumerFence:
+          now: "float | None" = None,
+          progress: "ProjectorProgress | None" = None,
+          budget: "TxBudget | None" = None) -> ConsumerFence:
     """Take the provider's projector lease for this binary's digest (§5.1).
 
     A valid consumer resumes from its durable positions under a new token; an
@@ -1222,9 +1319,24 @@ def enrol(conn, provider: str, digest: str, *, holder: "str | None" = None,
     failure stands (``failed``). Re-enrolment under a new rebuild token clears
     a recorded failure.
 
-    The holder's liveness probe (it may spawn ``ps``) runs before the write
-    transaction; inside it the lease columns must still be the probed ones,
-    else the enrolment raced a takeover."""
+    The holder's liveness probe (it may spawn ``ps``) runs before the writer
+    lock; at the write the lease columns must still be the probed ones, else
+    the enrolment raced a takeover.
+
+    #1181: the writer lock is held for one SQLite statement per attempt. The
+    decision is made in Python from one coherent snapshot, then one
+    result-free ``INSERT INTO temp."_cctally_rme_<mode>"`` dispatches it; the
+    view's TEMP trigger rechecks every decision input (a changed one aborts
+    ``:stale`` and the next attempt decides again, at most three) and writes
+    the resume or the replacement. A connection that cannot use the
+    statement (no statement walk, TEMP storage that is not memory, a journal
+    that is not WAL) takes the explicit route: today's transaction. Every
+    dispatch's hold is recorded in ``progress`` under ``budget``
+    (``_EnrolHold``). Raises ``_InstallerInvariant`` on an unsafe connection
+    (a transaction or live write statement on it, a TEMP shadow, a foreign
+    TEMP trigger) or an unproven release; the caller discards it."""
+    relations = _enrol_relations(provider)
+    _enrol_preconditions(conn, relations)
     holder = holder or process_holder()
     moment = _now(now)
     name = consumer_name(provider, digest)
@@ -1237,76 +1349,139 @@ def enrol(conn, provider: str, digest: str, *, holder: "str | None" = None,
         raise FenceRefused("leased")
     if _failure_current(conn, provider, digest):
         raise FenceRefused("failed")
-    _begin(conn)
+    route, why = _enrol_route(conn, relations)
+    hold = _EnrolHold(conn, provider, progress, budget)
+    if route == "explicit":
+        _note_explicit(conn, "read-model-enrol", f"why={why}",
+                       provider=provider)
+        return _enrol_explicit(conn, hold, provider, digest, name, holder,
+                               moment, seen,
+                               walk=why != "no-statement-walk")
+    return _enrol_statement(conn, hold, provider, digest, name, holder,
+                            moment, seen, relations)
+
+
+def _enrol_explicit(conn, hold: _EnrolHold, provider: str, digest: str,
+                    name: str, holder: str, moment: float, seen, *,
+                    walk: bool) -> ConsumerFence:
+    """The explicit route (#1181 §5.5): today's write transaction, with the
+    hold recorded from ``BEGIN IMMEDIATE`` to the return of its commit or
+    rollback and ``count_changes`` off for the call (today's resume reads
+    ``rowcount``). A commit error re-raises raw; a rollback that fails, or
+    leaves the transaction open (or, with the statement ``walk``, a live
+    write statement), records an unbounded hold and raises
+    ``_InstallerInvariant``. ``seen`` is the probed lease."""
+    _arm_wal_checkpoints(conn)
+    counting = int(conn.execute("PRAGMA count_changes").fetchone()[0])
+    if counting:
+        conn.execute("PRAGMA count_changes = 0")
+    error = None
     try:
-        reason = _servability(conn, provider)
-        if reason is not None:
-            raise FenceRefused(reason)
-        epoch, head, floor = _feed_state(conn, provider)
-        incarnation = store_incarnation(conn)
-        if incarnation is None:
-            raise FenceRefused("disarmed")
-        row = conn.execute(
-            "SELECT provider, format, kernel_version, store_incarnation,"
-            " feed_epoch, acknowledged_seq, staged_through_seq, page_seq,"
-            " lease_owner, lease_token, lease_until, state"
-            " FROM accounting_feed_consumers WHERE name = ?",
-            (name,)).fetchone()
-        if (row is not None and row[9] is not None and row[10] is not None
-                and row[10] > _iso(moment) and row[8] != holder
-                and (seen is None or tuple(row[8:11]) != tuple(seen))):
-            raise FenceRefused("raced")
-        if _failure_current(conn, provider, digest):
-            raise FenceRefused("failed")
-        token = uuid.uuid4().hex
-        until = _iso(moment + LEASE_SECONDS)
-        valid = (row is not None and row[11] == "live"
-                 and row[4] == epoch and row[3] == incarnation
-                 and int(row[2]) == KERNEL_VERSION
-                 and int(row[1]) == PROJECTION_FORMAT
-                 and int(row[5]) >= floor)
-        probe = ConsumerFence(name, provider, digest, token, holder,
-                              PROJECTION_FORMAT, KERNEL_VERSION, incarnation,
-                              epoch, 0, 0, 0, until)
-        target = target_generation(conn, probe) if valid else None
-        if valid and target is not None:
-            ack, staged, page = int(row[5]), int(row[6]), int(row[7])
-            cursor = conn.execute(
-                "UPDATE accounting_feed_consumers SET lease_owner = ?,"
-                " lease_token = ?, lease_until = ? WHERE name = ?"
-                " AND acknowledged_seq = ? AND staged_through_seq = ?"
-                " AND page_seq = ? AND lease_token IS ?",
-                (holder, token, until, name, ack, staged, page, row[9]))
-            if cursor.rowcount != 1:
+        t0 = time.monotonic()
+        try:
+            _begin(conn)
+            reason = _servability(conn, provider)
+            if reason is not None:
+                raise FenceRefused(reason)
+            epoch, head, floor = _feed_state(conn, provider)
+            incarnation = store_incarnation(conn)
+            if incarnation is None:
+                raise FenceRefused("disarmed")
+            row = conn.execute(
+                "SELECT provider, format, kernel_version, store_incarnation,"
+                " feed_epoch, acknowledged_seq, staged_through_seq, page_seq,"
+                " lease_owner, lease_token, lease_until, state"
+                " FROM accounting_feed_consumers WHERE name = ?",
+                (name,)).fetchone()
+            if (row is not None and row[9] is not None and row[10] is not None
+                    and row[10] > _iso(moment) and row[8] != holder
+                    and (seen is None or tuple(row[8:11]) != tuple(seen))):
                 raise FenceRefused("raced")
-        else:
-            ack = staged = head
-            page = 0 if row is None else int(row[7]) + 1
-            conn.execute(
-                "INSERT INTO accounting_feed_consumers (name, provider,"
-                " format, kernel_version, store_incarnation, feed_epoch,"
-                " acknowledged_seq, staged_through_seq, page_seq, lease_owner,"
-                " lease_token, lease_until, state)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live')"
-                " ON CONFLICT(name) DO UPDATE SET format = excluded.format,"
-                " kernel_version = excluded.kernel_version,"
-                " store_incarnation = excluded.store_incarnation,"
-                " feed_epoch = excluded.feed_epoch,"
-                " acknowledged_seq = excluded.acknowledged_seq,"
-                " staged_through_seq = excluded.staged_through_seq,"
-                " page_seq = excluded.page_seq,"
-                " lease_owner = excluded.lease_owner,"
-                " lease_token = excluded.lease_token,"
-                " lease_until = excluded.lease_until, state = 'live',"
-                " failed_token = NULL, failed_seq = NULL,"
-                " failed_reason = NULL",
-                (name, provider, PROJECTION_FORMAT, KERNEL_VERSION,
-                 incarnation, epoch, ack, staged, page, holder, token, until))
-            _start_shadow(conn, provider, digest, epoch, head, now=moment)
-        _commit(conn)
-    except BaseException:
-        _rollback(conn)
+            if _failure_current(conn, provider, digest):
+                raise FenceRefused("failed")
+            token = uuid.uuid4().hex
+            until = _iso(moment + LEASE_SECONDS)
+            valid = (row is not None and row[11] == "live"
+                     and row[4] == epoch and row[3] == incarnation
+                     and int(row[2]) == KERNEL_VERSION
+                     and int(row[1]) == PROJECTION_FORMAT
+                     and int(row[5]) >= floor)
+            probe = ConsumerFence(name, provider, digest, token, holder,
+                                  PROJECTION_FORMAT, KERNEL_VERSION, incarnation,
+                                  epoch, 0, 0, 0, until)
+            target = target_generation(conn, probe) if valid else None
+            if valid and target is not None:
+                ack, staged, page = int(row[5]), int(row[6]), int(row[7])
+                cursor = conn.execute(
+                    "UPDATE accounting_feed_consumers SET lease_owner = ?,"
+                    " lease_token = ?, lease_until = ? WHERE name = ?"
+                    " AND acknowledged_seq = ? AND staged_through_seq = ?"
+                    " AND page_seq = ? AND lease_token IS ?",
+                    (holder, token, until, name, ack, staged, page, row[9]))
+                if cursor.rowcount != 1:
+                    raise FenceRefused("raced")
+            else:
+                ack = staged = head
+                page = 0 if row is None else int(row[7]) + 1
+                conn.execute(
+                    "INSERT INTO accounting_feed_consumers (name, provider,"
+                    " format, kernel_version, store_incarnation, feed_epoch,"
+                    " acknowledged_seq, staged_through_seq, page_seq, lease_owner,"
+                    " lease_token, lease_until, state)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live')"
+                    " ON CONFLICT(name) DO UPDATE SET format = excluded.format,"
+                    " kernel_version = excluded.kernel_version,"
+                    " store_incarnation = excluded.store_incarnation,"
+                    " feed_epoch = excluded.feed_epoch,"
+                    " acknowledged_seq = excluded.acknowledged_seq,"
+                    " staged_through_seq = excluded.staged_through_seq,"
+                    " page_seq = excluded.page_seq,"
+                    " lease_owner = excluded.lease_owner,"
+                    " lease_token = excluded.lease_token,"
+                    " lease_until = excluded.lease_until, state = 'live',"
+                    " failed_token = NULL, failed_seq = NULL,"
+                    " failed_reason = NULL",
+                    (name, provider, PROJECTION_FORMAT, KERNEL_VERSION,
+                     incarnation, epoch, ack, staged, page, holder, token, until))
+                _start_shadow(conn, provider, digest, epoch, head, now=moment)
+            conn.commit()
+        except BaseException as exc:
+            failed = None
+            proven = False
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except Exception as rollback_error:
+                failed = rollback_error
+            finally:
+                t1 = time.monotonic()
+                proven = (failed is None and not conn.in_transaction
+                          and (not walk
+                               or _live_write_statement(conn) is False))
+                if proven:
+                    hold.record((t1 - t0) * 1000.0, committed=False)
+                else:
+                    hold.record_unbounded((t1 - t0) * 1000.0)
+            if not proven and isinstance(exc, Exception):
+                raise _InstallerInvariant(
+                    "the read-model enrolment could not release its "
+                    "connection") from (failed or exc)
+            raise
+        t1 = time.monotonic()
+        hold.record((t1 - t0) * 1000.0, committed=True)
+        _wal_after_commit(conn)
+    except BaseException as exc:
+        error = exc
         raise
+    finally:
+        if counting:
+            try:
+                conn.execute(f"PRAGMA count_changes = {counting}")
+            except Exception as restore:
+                if error is None or isinstance(error, Exception):
+                    raise _InstallerInvariant(
+                        "the read-model enrolment could not restore its "
+                        "connection") from restore
     return ConsumerFence(name, provider, digest, token, holder,
                          PROJECTION_FORMAT, KERNEL_VERSION, incarnation, epoch,
                          ack, staged, page, until)
@@ -1485,6 +1660,14 @@ class ProjectorProgress:
     max_lock_hold_ms: float = 0.0
     #: #1152 §5.8: whether the tail's prune slice made a productive write.
     prune_progressed: bool = False
+    #: #1181 §5.5: confirmed enrolment commits. ``transactions`` counts them
+    #: too (D4); the idle and cadence signals read ``transactions -
+    #: enrolments``, so an enrolment-only run stays idle there.
+    enrolments: int = 0
+    #: #1181 §5.5: enrolment holds whose release was never proven (the
+    #: caller discards the connection). Each also counts as an overrun, and
+    #: ``max_lock_hold_ms`` is then only a lower bound. Telemetry only.
+    unbounded_holds: int = 0
 
 
 @dataclass(frozen=True)
@@ -1675,6 +1858,37 @@ class _Tx:
                 # back still counts its hold, and its overrun.
                 self._record_hold(self.elapsed_ms(), committed=False)
         return False
+
+
+class _EnrolHold(_Tx):
+    """#1181 §5.5: an enrolment's hold recorder. Never enters a transaction
+    (the statement route opens none; the explicit route opens its own): each
+    dispatch records its one outcome through the inherited
+    ``_record_hold``, so D4's transaction, overrun and maximum-hold counters
+    keep one meaning. A confirmed commit also counts an enrolment; a hold
+    whose release was never proven is *unbounded*: an overrun whatever its
+    measured length, and ``unbounded_holds``."""
+
+    def __init__(self, conn, provider: str,
+                 progress: "ProjectorProgress | None",
+                 budget: "TxBudget | None" = None):
+        super().__init__(conn, progress if progress is not None
+                         else ProjectorProgress(provider), budget)
+
+    def __enter__(self):
+        raise RuntimeError("_EnrolHold records holds; it opens none")
+
+    def record(self, held: float, *, committed: bool) -> None:
+        self._record_hold(held, committed=committed)
+        if committed:
+            self.progress.enrolments += 1
+
+    def record_unbounded(self, held: float) -> None:
+        before = self.progress.overruns
+        self._record_hold(held, committed=False)
+        if self.progress.overruns == before:
+            self.progress.overruns += 1
+        self.progress.unbounded_holds += 1
 
 
 def _delivery_gate():
@@ -1960,21 +2174,26 @@ def _install_shapes(conn, tables) -> "dict[str, _TableShape]":
     return shapes
 
 
-def _ensure_install_objects(conn, wanted) -> None:
+def _ensure_install_objects(conn, wanted, prefix: "str | None" = None
+                            ) -> None:
     """P5: every reserved object as generated. ``wanted`` is ``(name,
     kind, ddl)`` in creation order. A missing or differing reserved object,
     and any other reserved object, is dropped and recreated; an object
-    outside the reserved prefix is never touched."""
+    outside the reserved prefix is never touched. ``prefix`` is the
+    reserved prefix: the page installer's ``_RMI_PREFIX`` by default (it is
+    defined below), the enrolment's ``_RME_PREFIX`` for #1181."""
+    if prefix is None:
+        prefix = _RMI_PREFIX
     want = {name: (kind, _stored_form(ddl)) for name, kind, ddl in wanted}
     reserved = ("SELECT type, name, sql FROM temp.sqlite_master"
                 " WHERE substr(name, 1, ?) = ?")
     order = {"trigger": 0, "index": 1, "view": 2, "table": 3}
-    rows = conn.execute(reserved, (len(_RMI_PREFIX), _RMI_PREFIX)).fetchall()
+    rows = conn.execute(reserved, (len(prefix), prefix)).fetchall()
     for kind, name, sql in sorted(rows, key=lambda r: order.get(r[0], 4)):
         if want.get(name) != (kind, sql) and kind in order:
             conn.execute(f"DROP {kind.upper()} IF EXISTS temp.{_quote(name)}")
     present = {row[1] for row in conn.execute(
-        reserved, (len(_RMI_PREFIX), _RMI_PREFIX))}
+        reserved, (len(prefix), prefix))}
     for name, _kind, ddl in wanted:
         if name not in present:
             conn.execute(ddl)
@@ -1993,8 +2212,10 @@ def _install_objects(shapes, ops, *, fence_record: bool) -> list:
     return wanted + indexes + [(trigger, "trigger", ddl)]
 
 
-def _note_explicit(conn, request: _InstallRequest, why: str) -> None:
-    """One ``read-model-page-install explicit`` line per connection.
+def _note_explicit(conn, op: str, detail: str, *,
+                   provider: "str | None" = None) -> None:
+    """One ``<op> explicit`` line per connection and operation (the page
+    installer's ``read-model-page-install``, #1181's ``read-model-enrol``).
     ``sqlite3.Connection`` takes no weak reference, so a connection is
     remembered by its object id together with its ``sqlite3 *`` handle (a
     reused pair only costs a missing line); the memory is bounded. The
@@ -2012,12 +2233,10 @@ def _note_explicit(conn, request: _InstallRequest, why: str) -> None:
     except Exception:
         identity = None
     marker = identity if identity is not None else 0
-    if _EXPLICIT_NOTED.get(id(conn)) == marker:
+    if _EXPLICIT_NOTED.get((op, id(conn))) == marker:
         return
-    _EXPLICIT_NOTED[id(conn)] = marker
-    provider = request.fence_params.get("provider")
-    _diagnostic("read-model-page-install", "explicit", provider=provider,
-                detail=f"kind={request.kind} why={why}")
+    _EXPLICIT_NOTED[(op, id(conn))] = marker
+    _diagnostic(op, "explicit", provider=provider, detail=detail)
 
 
 def _explicit_writes(conn, request: _InstallRequest) -> None:
@@ -2144,7 +2363,9 @@ def _install(conn, request: _InstallRequest, *, progress, budget,
             changed["count_changes"] = counting
             conn.execute("PRAGMA count_changes = 0")
         if route == "explicit":
-            _note_explicit(conn, request, why)
+            _note_explicit(conn, "read-model-page-install",
+                           f"kind={request.kind} why={why}",
+                           provider=request.fence_params.get("provider"))
             return _install_explicit(conn, request, progress=progress,
                                      budget=budget, tick=tick,
                                      gated=gate is not None)
@@ -3501,6 +3722,585 @@ _PAGE_ROWS: "contextvars.ContextVar[PageRows | None]" = contextvars.ContextVar(
     "read_model_page_rows", default=None)
 
 
+# ── #1181: enrolment as one bounded statement ────────────────────────────────
+
+#: The enrolment's reserved TEMP object prefix (§5.4), apart from the page
+#: installer's ``_RMI_PREFIX``.
+_RME_PREFIX = "_cctally_rme_"
+_RME_RESUME_VIEW = _RME_PREFIX + "resume"
+_RME_REPLACE_VIEW = _RME_PREFIX + "replace"
+#: The replacement's write-time cut: head, parent, pending and each
+#: relation's upper key, captured first (deliberately without a key).
+_RME_CUT = _RME_PREFIX + "cut"
+#: Changes every enrolment trigger name when a generated program changes.
+_RME_GENERATOR_VERSION = 1
+#: The designated trigger aborts (``SQLITE_CONSTRAINT_TRIGGER``, 1811).
+_RME_ABORT_STALE = "cctally-read-model-enrol:stale"
+_RME_ABORT_VALUE = "cctally-read-model-enrol:value"
+_RME_ABORT_SHADOW = "cctally-read-model-enrol:shadow"
+#: Dispatches per enrolment before a stale call is ``raced`` (Q3).
+_RME_ATTEMPTS = 3
+#: Tables an enrolment program writes or reads by an unqualified name: a
+#: TEMP trigger on any of them is refused, whatever its name (§5.1 step 1).
+_RME_GUARDED_TABLES = frozenset(
+    name.encode().lower() for name in (
+        "accounting_feed_consumers", "read_model_generations",
+        "read_model_fences", _RME_CUT))
+_RME_VIEWS = frozenset(
+    name.encode().lower() for name in (_RME_RESUME_VIEW, _RME_REPLACE_VIEW))
+#: The snapshot's twelve consumer columns (§5.2), as the guard's
+#: parameter names; replacement never compares ``staged_through_seq``.
+_RME_CONSUMER_COLUMNS = (
+    ("format", "s_format"), ("kernel_version", "s_kernel"),
+    ("store_incarnation", "s_cinc"), ("feed_epoch", "s_cepoch"),
+    ("acknowledged_seq", "s_ack"), ("staged_through_seq", "s_staged"),
+    ("page_seq", "s_page"), ("lease_owner", "s_owner"),
+    ("lease_token", "s_ltoken"), ("lease_until", "s_until"),
+    ("state", "s_cstate"), ("failed_token", "s_failed"))
+#: Every enrolment statement's guard parameters.
+_RME_GUARD_PARAMS = (
+    "provider", "name", "digest", "format", "kernel", "s_armed", "s_rstate",
+    "s_rtoken", "s_fn", "s_epoch", "s_inc", "s_cn",
+    *(param for _column, param in _RME_CONSUMER_COLUMNS),
+    "s_vbase", "s_acki", "s_valid")
+_RME_RESUME_PARAMS = _RME_GUARD_PARAMS + (
+    "holder", "token", "until", "old_token", "ack", "staged", "page")
+_RME_REPLACE_PARAMS = _RME_GUARD_PARAMS + (
+    "holder", "token", "until", "page", "stamp", "feed_format", "speed",
+    "identity", "producer")
+
+
+def _rme_literal(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _rme_armed_sql() -> str:
+    """``db._RM_ARMED`` with every table qualified ``main.``."""
+    return ("(EXISTS (SELECT 1 FROM main.schema_migrations WHERE name = "
+            f"{_rme_literal(db.ACCOUNTING_READ_MODELS_MIGRATION)})"
+            " AND EXISTS (SELECT 1 FROM main.cache_meta WHERE key = "
+            f"{_rme_literal(db.ACCOUNTING_FEED_ARMED_KEY)}))")
+
+
+_RME_INCARNATION = ("(SELECT value FROM main.cache_meta"
+                    " WHERE key = 'cache_incarnation_id')")
+
+
+def _rme_k5(prefix: str = "NEW.") -> str:
+    p = prefix
+    return (f"store_incarnation = {p}\"s_inc\" AND projection_format ="
+            f" {p}\"format\" AND kernel_version = {p}\"kernel\" AND provider ="
+            f" {p}\"provider\" AND pricing_digest = {p}\"digest\"")
+
+
+def _rme_k6_target(columns: str) -> str:
+    """The newest K6 ``building`` or ``active`` row (``target_generation``
+    under the snapshot's incarnation and epoch)."""
+    return (f"SELECT {columns} FROM main.read_model_generations WHERE "
+            + _rme_k5() + " AND feed_epoch = NEW.\"s_epoch\""
+            " AND state IN ('building', 'active')"
+            " ORDER BY generation DESC LIMIT 1")
+
+
+def _rme_cut(key: str) -> str:
+    # The cut is named literally (``_RME_CUT``), so the dynamic-read census
+    # sees a fixed target.
+    return ('(SELECT v FROM temp."_cctally_rme_cut"'
+            f" WHERE k = {_rme_literal(key)})")
+
+
+def _rme_guards(mode: str, relations: "tuple[str, ...]") -> "list[str]":
+    """The stale guard, then the presence-aware value guard (§5.4)."""
+    state = ("(SELECT {} FROM main.accounting_provider_state"
+             " WHERE provider = NEW.\"provider\")")
+    feed = ("(SELECT {} FROM main.accounting_feed_state"
+            " WHERE provider = NEW.\"provider\")")
+    consumer = ("(SELECT {} FROM main.accounting_feed_consumers"
+                " WHERE name = NEW.\"name\")")
+    equal = [
+        f"{_rme_armed_sql()} IS NEW.\"s_armed\"",
+        f"{state.format('state')} IS NEW.\"s_rstate\"",
+        f"{state.format('rebuild_token')} IS NEW.\"s_rtoken\"",
+        f"{feed.format('count(*)')} IS NEW.\"s_fn\"",
+        f"{feed.format('feed_epoch')} IS NEW.\"s_epoch\"",
+        f"{_RME_INCARNATION} IS NEW.\"s_inc\"",
+        f"{consumer.format('count(*)')} IS NEW.\"s_cn\""]
+    for column, param in _RME_CONSUMER_COLUMNS:
+        if mode == "replace" and column == "staged_through_seq":
+            continue
+        equal.append(f"{consumer.format(column)} IS NEW.\"{param}\"")
+    equal.append(
+        "(CASE WHEN NEW.\"s_vbase\" THEN NEW.\"s_acki\" >= "
+        f"{feed.format('floor_seq')} ELSE 0 END) IS NEW.\"s_valid\"")
+    equal.append(
+        "(CASE WHEN NEW.\"s_valid\" THEN EXISTS ("
+        + _rme_k6_target("1") + ") ELSE 0 END) = "
+        + ("1" if mode == "resume" else "0"))
+    integer = "typeof({}) = 'integer'"
+    values = [
+        feed.format(integer.format("head_seq") + " AND "
+                    + integer.format("floor_seq")),
+        "(NEW.\"s_cn\" = 0 OR " + consumer.format(" AND ".join(
+            integer.format(c) for c in (
+                "format", "kernel_version", "acknowledged_seq",
+                "staged_through_seq", "page_seq"))) + ")"]
+    if mode == "resume":
+        values.append("(" + _rme_k6_target(" AND ".join(
+            integer.format(c) for c in (
+                "generation", "projection_format", "kernel_version",
+                "target_seq", "applied_seq"))) + ")")
+    else:
+        values.extend(
+            f"(SELECT COALESCE(MAX(rowid), 0) FROM main.{_quote(r)})"
+            " < 9223372036854775807" for r in relations)
+    return [
+        f"SELECT RAISE(ABORT, {_rme_literal(_RME_ABORT_STALE)})"
+        f" WHERE NOT COALESCE(({' AND '.join(equal)}), 0)",
+        f"SELECT RAISE(ABORT, {_rme_literal(_RME_ABORT_VALUE)})"
+        f" WHERE NOT COALESCE(({' AND '.join(values)}), 0)"]
+
+
+def _rme_resume_statements() -> "list[str]":
+    return _rme_guards("resume", ()) + [
+        "UPDATE accounting_feed_consumers SET lease_owner = NEW.\"holder\","
+        " lease_token = NEW.\"token\", lease_until = NEW.\"until\""
+        " WHERE name = NEW.\"name\" AND acknowledged_seq = NEW.\"ack\""
+        " AND staged_through_seq = NEW.\"staged\" AND page_seq = NEW.\"page\""
+        " AND lease_token IS NEW.\"old_token\"",
+        f"SELECT RAISE(ABORT, {_rme_literal(_RME_ABORT_STALE)})"
+        " WHERE changes() <> 1"]
+
+
+def _rme_progress_sql(relations: "tuple[str, ...]") -> str:
+    """``json.dumps`` of ``_start_shadow``'s progress, by concatenation of
+    proven integers (whose SQL text is Python's ``str(int)``)."""
+    parts = [_rme_literal('{"phase": "pages", "start_seq": '), _rme_cut("head"),
+             _rme_literal(', "relations": {')]
+    for i, relation in enumerate(relations):
+        if i:
+            parts.append(_rme_literal(", "))
+        parts.extend([_rme_literal(json.dumps(relation) + ': {"upper": '),
+                      _rme_cut(f"u{i}"), _rme_literal(', "next": 1}')])
+    parts.append(_rme_literal('}, "scopes": [], "versioned": null}'))
+    return "(" + " || ".join(parts) + ")"
+
+
+def _rme_replace_statements(relations: "tuple[str, ...]") -> "list[str]":
+    head = _rme_cut("head")
+    generations = "SELECT generation FROM main.read_model_generations WHERE "
+    cut = [f"SELECT 'head', (SELECT head_seq FROM main.accounting_feed_state"
+           " WHERE provider = NEW.\"provider\")",
+           f"SELECT 'parent', ({generations}{_rme_k5()}"
+           " AND state = 'active')",
+           f"SELECT 'pending', ({generations}{_rme_k5()}"
+           " AND state = 'bootstrap_pending'"
+           " ORDER BY generation DESC LIMIT 1)"]
+    cut.extend(f"SELECT 'u{i}', (SELECT COALESCE(MAX(rowid), 0)"
+               f" FROM main.{_quote(r)})" for i, r in enumerate(relations))
+    progress = _rme_progress_sql(relations)
+    shadow = f"({generations}{_rme_k5()} AND state = 'building')"
+    statements = _rme_guards("replace", relations) + [
+        'DELETE FROM "_cctally_rme_cut"',
+        'INSERT INTO "_cctally_rme_cut" (k, v) ' + " UNION ALL ".join(cut),
+        "UPDATE accounting_feed_consumers SET format = NEW.\"format\","
+        " kernel_version = NEW.\"kernel\","
+        " store_incarnation = NEW.\"s_inc\", feed_epoch = NEW.\"s_epoch\","
+        f" acknowledged_seq = {head}, staged_through_seq = {head},"
+        " page_seq = NEW.\"page\", lease_owner = NEW.\"holder\","
+        " lease_token = NEW.\"token\", lease_until = NEW.\"until\","
+        " state = 'live', failed_token = NULL, failed_seq = NULL,"
+        " failed_reason = NULL WHERE name = NEW.\"name\""
+        " AND NEW.\"s_cn\" = 1",
+        "INSERT INTO accounting_feed_consumers (name, provider, format,"
+        " kernel_version, store_incarnation, feed_epoch, acknowledged_seq,"
+        " staged_through_seq, page_seq, lease_owner, lease_token,"
+        " lease_until, state) SELECT NEW.\"name\", NEW.\"provider\","
+        " NEW.\"format\", NEW.\"kernel\", NEW.\"s_inc\", NEW.\"s_epoch\","
+        f" {head}, {head}, NEW.\"page\", NEW.\"holder\", NEW.\"token\","
+        " NEW.\"until\", 'live' WHERE NEW.\"s_cn\" = 0",
+        "UPDATE read_model_generations SET state = 'failed',"
+        f" updated_at = NEW.\"stamp\" WHERE {_rme_k5()}"
+        " AND state = 'building'",
+        "UPDATE read_model_generations SET state = 'building',"
+        f" feed_epoch = NEW.\"s_epoch\", target_seq = {head},"
+        f" applied_seq = 0, page_progress = {progress},"
+        f" parent_generation = {_rme_cut('parent')},"
+        " updated_at = NEW.\"stamp\""
+        f" WHERE generation = {_rme_cut('pending')}",
+        "INSERT INTO read_model_generations (provider, projection_format,"
+        " feed_format, kernel_version, pricing_digest, speed_policy_version,"
+        " store_identity, store_incarnation, feed_epoch, producer_version,"
+        " parent_generation, target_seq, applied_seq, state, page_progress,"
+        " created_at, updated_at) SELECT NEW.\"provider\", NEW.\"format\","
+        " NEW.\"feed_format\", NEW.\"kernel\", NEW.\"digest\", NEW.\"speed\","
+        " NEW.\"identity\", NEW.\"s_inc\", NEW.\"s_epoch\","
+        f" NEW.\"producer\", {_rme_cut('parent')}, {head}, 0, 'building',"
+        f" {progress}, NEW.\"stamp\", NEW.\"stamp\""
+        f" WHERE {_rme_cut('pending')} IS NULL",
+        f"SELECT RAISE(ABORT, {_rme_literal(_RME_ABORT_SHADOW)})"
+        " WHERE (SELECT count(*) FROM main.read_model_generations"
+        f" WHERE {_rme_k5()} AND state = 'building') <> 1"]
+    for i, relation in enumerate(relations):
+        key = (f"generation = {shadow} AND provider = NEW.\"provider\""
+               f" AND kind = 'page' AND fence_key = {_rme_literal(relation)}"
+               f" AND lo_id = {_rme_cut(f'u{i}')} + 1")
+        statements += [
+            f"UPDATE read_model_fences SET hi_id = {_TAIL_HI},"
+            f" fence_seq = {head} WHERE {key}",
+            "INSERT INTO read_model_fences (generation, provider, kind,"
+            f" fence_key, lo_id, hi_id, fence_seq) SELECT {shadow},"
+            f" NEW.\"provider\", 'page', {_rme_literal(relation)},"
+            f" {_rme_cut(f'u{i}')} + 1, {_TAIL_HI}, {head} WHERE NOT EXISTS"
+            f" (SELECT 1 FROM main.read_model_fences WHERE {key})"]
+    return statements
+
+
+def _rme_view_ddl(view: str, params: "tuple[str, ...]") -> str:
+    return (f"CREATE TEMP VIEW {_quote(view)} AS SELECT "
+            + ", ".join(f"NULL AS {_quote(c)}" for c in params))
+
+
+def _rme_trigger(mode: str, relations: "tuple[str, ...]"
+                 ) -> "tuple[str, str]":
+    """An enrolment trigger's name and its ``CREATE TEMP TRIGGER``. The name
+    carries a digest of ``_RME_GENERATOR_VERSION``; the replace trigger's
+    also of the relation tuple its program embeds."""
+    if mode == "resume":
+        identity: list = [_RME_GENERATOR_VERSION, "resume"]
+        view, statements = _RME_RESUME_VIEW, _rme_resume_statements()
+    else:
+        identity = [_RME_GENERATOR_VERSION, "replace", list(relations)]
+        view = _RME_REPLACE_VIEW
+        statements = _rme_replace_statements(relations)
+    name = f"{_RME_PREFIX}t_{mode}_{_rmi_digest(identity)}"
+    body = "".join(statement + "; " for statement in statements)
+    return name, (f"CREATE TEMP TRIGGER {_quote(name)} INSTEAD OF INSERT"
+                  f" ON temp.{_quote(view)} BEGIN {body}END")
+
+
+def _rme_objects(relations: "tuple[str, ...]") -> list:
+    """P5's wanted set: the cut, both views and both triggers."""
+    resume, resume_ddl = _rme_trigger("resume", relations)
+    replace, replace_ddl = _rme_trigger("replace", relations)
+    return [
+        (_RME_CUT, "table",
+         f"CREATE TEMP TABLE {_quote(_RME_CUT)} (k TEXT, v INTEGER)"),
+        (_RME_RESUME_VIEW, "view",
+         _rme_view_ddl(_RME_RESUME_VIEW, _RME_RESUME_PARAMS)),
+        (_RME_REPLACE_VIEW, "view",
+         _rme_view_ddl(_RME_REPLACE_VIEW, _RME_REPLACE_PARAMS)),
+        (resume, "trigger", resume_ddl), (replace, "trigger", replace_ddl)]
+
+
+def _rme_insert_sql(view: str, params: "tuple[str, ...]") -> str:
+    """The one enrolment statement: result-free, no ``RETURNING``."""
+    return (f"INSERT INTO temp.{_quote(view)} ("
+            + ", ".join(_quote(c) for c in params) + ") VALUES ("
+            + ", ".join(f":{c}" for c in params) + ")")
+
+
+def _enrol_relations(provider: str) -> "tuple[str, ...]":
+    """``_relations(DEFAULT_APPLIER, provider)`` deduplicated in
+    first-occurrence order: the set and order ``_start_shadow``'s dict
+    emits."""
+    return tuple(dict.fromkeys(_relations(DEFAULT_APPLIER, provider)))
+
+
+def _enrol_preconditions(conn, relations: "tuple[str, ...]") -> None:
+    """§5.1 step 1, before any unqualified read: P1 (idle, legacy
+    transaction control, no live write statement), P4 (no TEMP shadow) and
+    the attachment check (no TEMP trigger on a table the enrolment programs
+    resolve unqualified; none on an enrolment view outside the reserved
+    prefix)."""
+    legacy = getattr(sqlite3, "LEGACY_TRANSACTION_CONTROL", None)
+    if conn.in_transaction or (
+            legacy is not None
+            and getattr(conn, "autocommit", legacy) != legacy):
+        raise _InstallerInvariant(
+            "read-model enrolment on a connection inside a transaction or "
+            "outside legacy transaction control")
+    if _live_write_statement(conn) is True:
+        raise _InstallerInvariant(
+            "read-model enrolment beside a live write statement")
+    _no_shadow(conn, relations)
+    for name, table in conn.execute(
+            "SELECT name, tbl_name FROM temp.sqlite_master"
+            " WHERE type = 'trigger'").fetchall():
+        target = str(table).encode().lower()
+        if target in _RME_GUARDED_TABLES or (
+                target in _RME_VIEWS
+                and not str(name).startswith(_RME_PREFIX)):
+            raise _InstallerInvariant(
+                f"a TEMP trigger {name} is attached to {table} on the owner "
+                "connection")
+
+
+def _enrol_route(conn, relations: "tuple[str, ...]") -> "tuple[str, str]":
+    """§5.6: ``("statement", "")`` with the reserved objects as generated
+    (P5), or ``("explicit", why)``."""
+    counting = int(conn.execute("PRAGMA count_changes").fetchone()[0])
+    walk = _live_write_statement(conn)
+    if walk is None and counting:
+        raise _InstallerInvariant(
+            "read-model enrolment cannot inspect its statements and "
+            "count_changes is on")
+    if walk is None:
+        return "explicit", "no-statement-walk"
+    if not _memory_temp(conn):
+        return "explicit", "temp-store"
+    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]
+           ).lower() != "wal":
+        return "explicit", "journal-mode"
+    _ensure_install_objects(conn, _rme_objects(relations), prefix=_RME_PREFIX)
+    return "statement", ""
+
+
+def _enrol_dispatch(conn, sql: str, params) -> "sqlite3.Cursor":
+    """The one statement execute of an enrolment attempt (a test seam)."""
+    return conn.execute(sql, params)
+
+
+def _rme_abort(exc: BaseException, message: str) -> bool:
+    return (isinstance(exc, sqlite3.IntegrityError)
+            and _sqlite_code(exc) == 1811 and str(exc) == message)
+
+
+def _enrol_snapshot(conn, provider: str, digest: str, name: str):
+    """§5.2: one autocommit ``SELECT``, fully fetched, of every decision
+    input, every table qualified ``main.``."""
+    gen = ", ".join(f"g.{c.strip()}" for c in _GEN_COLUMNS.split(","))
+    consumer = ", ".join(f"c.{column}" for column, _p in _RME_CONSUMER_COLUMNS)
+    rows = conn.execute(
+        f"SELECT {_rme_armed_sql()}, r.state, r.rebuild_token,"
+        " f.provider IS NOT NULL, f.feed_epoch, f.head_seq, f.floor_seq,"
+        f" {_RME_INCARNATION}, c.name IS NOT NULL, {consumer}, {gen}"
+        " FROM (SELECT 1) AS one"
+        " LEFT JOIN main.accounting_provider_state AS r"
+        " ON r.provider = :provider"
+        " LEFT JOIN main.accounting_feed_state AS f ON f.provider = :provider"
+        " LEFT JOIN main.accounting_feed_consumers AS c ON c.name = :name"
+        f" LEFT JOIN (SELECT {_GEN_COLUMNS} FROM main.read_model_generations"
+        f" WHERE store_incarnation = {_RME_INCARNATION}"
+        " AND projection_format = :format AND kernel_version = :kernel"
+        " AND provider = :provider AND pricing_digest = :digest"
+        " AND feed_epoch = (SELECT feed_epoch FROM main.accounting_feed_state"
+        " WHERE provider = :provider) AND state IN ('building', 'active')"
+        " ORDER BY generation DESC LIMIT 1) AS g ON 1",
+        {"provider": provider, "name": name, "digest": digest,
+         "format": PROJECTION_FORMAT, "kernel": KERNEL_VERSION}).fetchall()
+    if len(rows) != 1:
+        raise RuntimeError("the enrolment snapshot is not one row")
+    return rows[0]
+
+
+def _enrol_decide(row, *, provider: str, digest: str, name: str,
+                  holder: str, moment: float, seen):
+    """§5.3: today's decision over the snapshot, in today's order. Returns
+    ``(mode, guard params, decoded)``; ``decoded`` is ``(incarnation,
+    epoch, ack, staged, page)`` (resume) or ``(incarnation, epoch, None,
+    None, page)`` (replace). Raises today's refusals and decode errors."""
+    armed, r_state, r_token, f_present, f_epoch, f_head, f_floor = row[:7]
+    incarnation, c_present = row[7], row[8]
+    c = row[9:21]
+    gen = row[21:]
+    (c_format, c_kernel, c_inc, c_epoch, c_ack, c_staged, c_page, c_owner,
+     c_ltoken, c_until, c_state, c_failed) = c
+    if not armed or r_state is None:
+        raise FenceRefused("disarmed")
+    if r_state != "ready":
+        raise FenceRefused("rebuilding")
+    epoch, head, floor = None if not f_present else (
+        f_epoch, int(f_head), int(f_floor))
+    if incarnation is None:
+        raise FenceRefused("disarmed")
+    if (c_present and c_ltoken is not None and c_until is not None
+            and c_until > _iso(moment) and c_owner != holder
+            and (seen is None
+                 or (c_owner, c_ltoken, c_until) != tuple(seen))):
+        raise FenceRefused("raced")
+    if (c_present and c_failed is not None and c_failed == r_token
+            and int(c_format) == PROJECTION_FORMAT
+            and int(c_kernel) == KERNEL_VERSION):
+        raise FenceRefused("failed")
+    vbase = bool(c_present and c_state == "live" and c_epoch == epoch
+                 and c_inc == incarnation and int(c_kernel) == KERNEL_VERSION
+                 and int(c_format) == PROJECTION_FORMAT)
+    acki = int(c_ack) if vbase else None
+    valid = vbase and acki >= floor
+    target = _generation_from(gen) if valid and gen[0] is not None else None
+    params = {"provider": provider, "name": name, "digest": digest,
+              "format": PROJECTION_FORMAT, "kernel": KERNEL_VERSION,
+              "s_armed": 1, "s_rstate": r_state, "s_rtoken": r_token,
+              "s_fn": 1, "s_epoch": epoch, "s_inc": incarnation,
+              "s_cn": 1 if c_present else 0,
+              "s_vbase": int(vbase), "s_acki": acki, "s_valid": int(valid)}
+    for (_column, param), value in zip(_RME_CONSUMER_COLUMNS, c):
+        params[param] = value
+    if valid and target is not None:
+        ack, staged, page = int(c_ack), int(c_staged), int(c_page)
+        params.update(ack=ack, staged=staged, page=page, old_token=c_ltoken)
+        return "resume", params, (incarnation, epoch, ack, staged, page)
+    page = 0 if not c_present else int(c_page) + 1
+    params["page"] = page
+    return "replace", params, (incarnation, epoch, None, None, page)
+
+
+def _enrol_statement(conn, hold: "_EnrolHold", provider: str, digest: str,
+                     name: str, holder: str, moment: float, seen,
+                     relations: "tuple[str, ...]") -> ConsumerFence:
+    """The statement route (§5.1 step 4): up to ``_RME_ATTEMPTS`` attempts
+    of snapshot, decision and one dispatch, under one token and until."""
+    token = uuid.uuid4().hex
+    until = _iso(moment + LEASE_SECONDS)
+    common = {"holder": holder, "token": token, "until": until}
+    replace_extra = {"stamp": _iso(moment),
+                     "feed_format": db.ACCOUNTING_FEED_FORMAT,
+                     "speed": SPEED_POLICY_VERSION,
+                     "identity": _store_identity(conn),
+                     "producer": PRODUCER_VERSION}
+    for _attempt in range(_RME_ATTEMPTS):
+        row = _enrol_snapshot(conn, provider, digest, name)
+        mode, params, decoded = _enrol_decide(
+            row, provider=provider, digest=digest, name=name, holder=holder,
+            moment=moment, seen=seen)
+        params.update(common)
+        if mode == "resume":
+            sql = _rme_insert_sql(_RME_RESUME_VIEW, _RME_RESUME_PARAMS)
+        else:
+            params.update(replace_extra)
+            sql = _rme_insert_sql(_RME_REPLACE_VIEW, _RME_REPLACE_PARAMS)
+        if not _enrol_attempt(conn, hold, sql, params):
+            continue
+        incarnation, epoch, ack, staged, page = decoded
+        if mode == "replace":
+            receipt = conn.execute(
+                "SELECT acknowledged_seq, staged_through_seq, page_seq"
+                " FROM main.accounting_feed_consumers"
+                " WHERE name = ? AND lease_token = ?",
+                (name, token)).fetchall()
+            if not receipt:
+                raise FenceRefused("raced")
+            ack, staged, page = (int(v) for v in receipt[0])
+        return ConsumerFence(name, provider, digest, token, holder,
+                             PROJECTION_FORMAT, KERNEL_VERSION, incarnation,
+                             epoch, ack, staged, page, until)
+    raise FenceRefused("raced")
+
+
+def _enrol_settle(conn, hold: "_EnrolHold", t0: float, cursor=None) -> bool:
+    """Release a dispatch that did not prove release at its return: close
+    ``cursor``, roll back any open transaction and check release again. The
+    hold runs to the cleanup's end, recorded uncommitted, and unbounded when
+    release stays unproven (an interrupted cleanup re-raises after the
+    record). Returns whether release was proven."""
+    proven = False
+    try:
+        if cursor is not None:
+            cursor.close()
+        if conn.in_transaction:
+            conn.rollback()
+        proven = (not conn.in_transaction
+                  and _live_write_statement(conn) is False)
+    except Exception:
+        proven = False
+    finally:
+        held = (time.monotonic() - t0) * 1000.0
+        if proven:
+            hold.record(held, committed=False)
+        else:
+            hold.record_unbounded(held)
+    return proven
+
+
+def _enrol_attempt(conn, hold: "_EnrolHold", sql: str, params) -> bool:
+    """One dispatch (§5.5, statement route). Returns True on a confirmed
+    commit (counted, WAL notified, connection restored) and False on a
+    ``:stale`` abort; raises ``ValueError`` on ``:value``,
+    ``_InstallerInvariant`` on an unproven release, an unexpected exception
+    or a failed restoration, and re-raises any other SQLite error, and any
+    ``BaseException`` that is not an ``Exception``, unchanged."""
+    _arm_wal_checkpoints(conn)
+    changed: "dict[str, Any]" = {}
+    restored = False
+    error = None
+
+    def restore(raising: bool) -> None:
+        failures: list = []
+        if "count_changes" in changed:
+            try:
+                conn.execute(
+                    f"PRAGMA count_changes = {int(changed['count_changes'])}")
+            except Exception as exc:
+                failures.append(exc)
+        if "isolation_level" in changed:
+            try:
+                conn.isolation_level = changed["isolation_level"]
+            except Exception as exc:
+                failures.append(exc)
+        if failures and raising:
+            raise _InstallerInvariant(
+                "the read-model enrolment could not restore its "
+                "connection") from failures[0]
+
+    try:
+        if conn.isolation_level is not None:
+            changed["isolation_level"] = conn.isolation_level
+            conn.isolation_level = None
+        counting = int(conn.execute("PRAGMA count_changes").fetchone()[0])
+        if counting:
+            changed["count_changes"] = counting
+            conn.execute("PRAGMA count_changes = 0")
+        t0 = time.monotonic()
+        try:
+            cursor = _enrol_dispatch(conn, sql, params)
+        except sqlite3.Error as exc:
+            t1 = time.monotonic()
+            if not conn.in_transaction and _live_write_statement(conn) is False:
+                hold.record((t1 - t0) * 1000.0, committed=False)
+            elif not _enrol_settle(conn, hold, t0):
+                raise _InstallerInvariant(
+                    "the read-model enrolment left its connection holding "
+                    "a lock") from exc
+            if _rme_abort(exc, _RME_ABORT_STALE):
+                return False
+            if _rme_abort(exc, _RME_ABORT_VALUE):
+                raise ValueError(
+                    "the read-model enrolment met a non-integer store "
+                    "value") from exc
+            raise
+        except BaseException as exc:
+            t1 = time.monotonic()
+            if not conn.in_transaction and _live_write_statement(conn) is False:
+                hold.record((t1 - t0) * 1000.0, committed=False)
+            else:
+                _enrol_settle(conn, hold, t0)
+            if isinstance(exc, Exception):
+                raise _InstallerInvariant(
+                    "the read-model enrolment call raised") from exc
+            raise
+        # The hold ends at the call's return; the checks below never
+        # lengthen it.
+        t1 = time.monotonic()
+        if (cursor.description is None and not conn.in_transaction
+                and _live_write_statement(conn) is False):
+            hold.record((t1 - t0) * 1000.0, committed=True)
+            restored = True
+            try:
+                _wal_after_commit(conn)
+            finally:
+                restore(True)
+            return True
+        _enrol_settle(conn, hold, t0, cursor)
+        raise _InstallerInvariant(
+            "the read-model enrolment did not complete in one statement")
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if not restored:
+            restore(error is None or isinstance(error, Exception))
+
+
 def page_rows() -> "PageRows | None":
     """The pending map of the direct bootstrap page this applier call
     prepares (§1 F3.9 Q8), or None when the call writes its connection."""
@@ -4335,7 +5135,8 @@ def run_projector(conn, provider: str, *, budget: TxBudget = TxBudget(),
                     break
                 attempts += 1
                 try:
-                    f = enrol(conn, provider, digest, holder=holder, now=now)
+                    f = enrol(conn, provider, digest, holder=holder, now=now,
+                              progress=progress, budget=budget)
                 except FenceRefused as exc:
                     progress.state = exc.reason
                     break
@@ -4502,19 +5303,24 @@ def _owner_phase_due(conn, path: str) -> bool:
     seeded = conn.execute(
         "SELECT COUNT(*), COALESCE(MIN(seeded), 0) FROM read_model_counts"
         ).fetchone()
-    return int(seeded[0]) < len(_count_sources()) or int(seeded[1]) == 0
+    return (int(seeded[0]) < len(_count_sources(admitted_providers(conn)))
+            or int(seeded[1]) == 0)
 
 
 def maintain_generation_leases(conn, *, holder: "str | None" = None,
-                               now: "float | None" = None) -> None:
+                               now: "float | None" = None,
+                               providers: "Sequence[str]" = TICK_PROVIDERS,
+                               ) -> None:
     """The owner's own generation leases (§5.6): a ``builder`` lease on each
     provider's generation it maintains and the active one it serves; its
     leases on any other generation (a superseded or failed one) are released
     so collection is not held back by the owner itself; the kept ones are
-    renewed once half expired."""
+    renewed once half expired. ``providers`` is the caller's work set
+    (#1144 S1 §6.12): another provider's builder leases are neither taken
+    nor released here."""
     holder = holder or process_holder()
     keep: "set[int]" = set()
-    for provider in PROVIDERS:
+    for provider in providers:
         digest = pricing_digest(provider)
         f = _cached_fence(conn, provider, digest, holder)
         target = None if f is None else target_generation(conn, f)
@@ -4523,9 +5329,12 @@ def maintain_generation_leases(conn, *, holder: "str | None" = None,
         active = active_generation(conn, provider, digest)
         if active is not None:
             keep.add(active.generation)
+    marks = ", ".join("?" for _ in providers)
     held = {int(row[0]) for row in conn.execute(
-        "SELECT generation FROM read_model_generation_leases WHERE holder = ?",
-        (holder,))}
+        "SELECT l.generation FROM read_model_generation_leases AS l"
+        " JOIN read_model_generations AS g ON g.generation = l.generation"
+        f" WHERE l.holder = ? AND g.provider IN ({marks})",
+        (holder, *providers))}
     for generation_id in sorted(keep - held):
         acquire_generation_lease(conn, generation_id, "builder",
                                  holder=holder, now=now)
@@ -5072,16 +5881,19 @@ def owner_tick(*, now: "float | None" = None) -> None:
         # provider the fixed order skipped, get the slice's start.
         store = _store_identity(conn)
         advanced = _owed_prunes(conn, store, project_until, now)
-        for index, provider in enumerate(PROVIDERS):
+        for index, provider in enumerate(TICK_PROVIDERS):
             if time.monotonic() >= project_until:
                 pending = True
                 _PRUNE_OWED.update((store, skipped)
-                                   for skipped in PROVIDERS[index:])
+                                   for skipped in TICK_PROVIDERS[index:])
                 break
             progress = run_projector(conn, provider, budget=TxBudget(),
                                      tick_deadline=project_until, now=now)
             pending = pending or getattr(progress, "state", None) == "working"
-            advanced = (advanced or getattr(progress, "transactions", 0) > 0
+            # #1181 §5.5: an enrolment-only run is not projection progress.
+            advanced = (advanced
+                        or getattr(progress, "transactions", 0)
+                        - getattr(progress, "enrolments", 0) > 0
                         or getattr(progress, "prune_progressed", False))
         _CATCH_UP_PENDING[0] = pending or _prune_owed(store)
         _LAST_TICK_ADVANCED[0] = advanced
@@ -5353,12 +6165,267 @@ def drain_through(conn, provider: str, head_seq: int, *,
         active = active_generation(conn, provider)
         if active is not None and active.applied_seq >= head_seq:
             return
-        if progress.transactions == 0:
+        # #1181 §5.5: an enrolment-only run counts toward the idle exit.
+        if progress.transactions - progress.enrolments == 0:
             idle += 1
             if idle >= 3:
                 return
         else:
             idle = 0
+
+
+# ── the Antigravity owner step and drain (#1144 S1 §6.7, §6.12) ──────────────
+
+#: The drain's bound (§6.12), applied to every projector step.
+ANTIGRAVITY_DRAIN_SECONDS = 30.0
+#: One projector step's own tick inside the drain: a step holds the §6.7
+#: lock set for at most about this long.
+DRAIN_STEP_SECONDS = 0.25
+#: The drain's clock (``time.monotonic``); a test seam.
+_drain_clock = time.monotonic
+
+
+@dataclass(frozen=True)
+class DrainResult:
+    """``status`` is ``drained``, ``empty`` or ``incomplete``; ``reason``
+    names an incomplete drain's cause (``disarmed``, ``unavailable``,
+    ``rebuilding``, ``leased``, ``raced``, ``failed``, ``contended``,
+    ``stale`` or ``deadline``)."""
+
+    status: str
+    reason: "str | None" = None
+
+    @property
+    def label(self) -> str:
+        return self.status if self.reason is None else (
+            f"{self.status}:{self.reason}")
+
+
+def _incomplete(reason: str) -> DrainResult:
+    return DrainResult("incomplete", reason)
+
+
+def _antigravity_locks(phase: str, deadline: float):
+    """The §6.7 lock set for one owner-step or drain mutation, waited on no
+    longer than the drain has left (``AntigravityLockContended`` past it)."""
+    import _cctally_antigravity_ingest as ingest
+    remaining = max(0.0, deadline - _drain_clock())
+    return ingest.antigravity_locks(
+        phase, timeout=min(ingest.LOCK_TIMEOUT_S, remaining))
+
+
+def _default_selection(conn):
+    import _cctally_antigravity_ingest as ingest
+    return ingest.resolve_selection(conn, ingest.default_discovery())
+
+
+def _seed_antigravity_count(conn, *, now: "float | None") -> bool:
+    """Seed the Antigravity count when unseeded, in one write transaction
+    (the caller holds the §6.7 lock set, so no Antigravity writer moves the
+    table between the count and the upsert)."""
+    for count_key, provider, sql in _count_sources((ANTIGRAVITY,)):
+        if _count_seeded(conn, count_key):
+            continue
+        _begin(conn)
+        try:
+            if _count_seeded(conn, count_key):
+                _rollback(conn)
+                continue
+            n = int(conn.execute(sql).fetchone()[0])
+            conn.execute(_SEED_UPSERT, (count_key, provider, n,
+                                        _iso(_now(now))))
+            _commit(conn)
+        except BaseException:
+            _rollback(conn)
+            raise
+        return True
+    return False
+
+
+def _schedule_antigravity(conn, *, now: "float | None") -> "int | None":
+    """Schedule the Antigravity generation of this binary's digest when the
+    provider is ready and none is scheduled (one transaction)."""
+    state = db.accounting_provider_readiness(conn, ANTIGRAVITY)
+    digest = pricing_digest(ANTIGRAVITY)
+    if (state is None or state[0] != "ready"
+            or _scheduled_generation(conn, ANTIGRAVITY) is not None
+            or _failure_current(conn, ANTIGRAVITY, digest)):
+        return None
+    _begin(conn)
+    try:
+        if _scheduled_generation(conn, ANTIGRAVITY) is not None:
+            _rollback(conn)
+            return None
+        generation = _insert_generation(conn, ANTIGRAVITY, digest,
+                                        state="bootstrap_pending", now=now)
+        _commit(conn)
+    except BaseException:
+        _rollback(conn)
+        raise
+    return generation
+
+
+def antigravity_owner_step(conn, *, deadline: float, selection=None,
+                           applier: "ProjectionApplier | None" = None,
+                           now: "float | None" = None) -> DrainResult:
+    """Antigravity's projection work after an explicit sync (§6.7 step 5):
+    on an armed store, arm the provider if it is missing, seed its count,
+    schedule its generation, run ``drain_antigravity`` and one bounded
+    collection of its own generations; a disarmed store does nothing
+    (``incomplete:disarmed``). Works on Antigravity alone: no Claude or
+    Codex count, alias count, generation or lease is touched. Every mutation
+    holds the §6.7 lock set at its transaction boundary. ``deadline`` is on
+    ``time.monotonic()``; ``selection`` defaults to the default discovery's.
+    The result is logged through ``_diagnostic``; accounting never depends
+    on it."""
+    import _cctally_antigravity_ingest as ingest
+    result = _incomplete("disarmed")
+    try:
+        if not db.accounting_admits_antigravity(conn):
+            result = _incomplete("unavailable")
+            return result
+        if not db.accounting_feed_armed(conn):
+            return result
+        if applier is None:
+            if DEFAULT_APPLIER is None:
+                import _cctally_read_model_apply
+                _cctally_read_model_apply.register()
+            applier = DEFAULT_APPLIER
+        if selection is None:
+            selection = _default_selection(conn)
+        if _drain_clock() >= deadline:
+            result = _incomplete("deadline")
+            return result
+        try:
+            with _antigravity_locks("owner_step", deadline):
+                arm_provider(conn, ANTIGRAVITY, now=now)
+                _seed_antigravity_count(conn, now=now)
+                _schedule_antigravity(conn, now=now)
+        except ingest.AntigravityLockContended:
+            result = _incomplete("contended")
+            return result
+        result = drain_antigravity(conn, deadline=deadline,
+                                   selection=selection, applier=applier,
+                                   now=now)
+        if _drain_clock() < deadline:
+            try:
+                with _antigravity_locks("drain", deadline):
+                    collect_step(conn, applier=applier, deadline=deadline,
+                                 now=now, providers=(ANTIGRAVITY,))
+            except ingest.AntigravityLockContended:
+                pass
+        return result
+    finally:
+        _diagnostic("antigravity-drain", result.label, provider=ANTIGRAVITY)
+
+
+def _selection_attempts(conn, selection) -> int:
+    import _cctally_antigravity_ingest as ingest
+    keys = list(selection.lineage_keys)
+    total = 0
+    for chunk in ingest._chunks(keys):
+        marks = ", ".join("?" for _ in chunk)
+        total += int(conn.execute(
+            "SELECT COUNT(*) FROM antigravity_attempts"
+            f" WHERE lineage_root_key IN ({marks})", chunk).fetchone()[0])
+    return total
+
+
+def _antigravity_cut_result(conn, selection, head: int) -> DrainResult:
+    """§6.12 steps 4-5 in one read snapshot: a matching Antigravity cut that
+    passes ``verify_cut``, is at or beyond ``head`` and certifies the
+    selection (§6.0), then ``empty`` or ``drained`` by the selection's
+    attempt rows in that same snapshot."""
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_read_model_query as query
+    conn.execute("BEGIN")
+    try:
+        cut = query.capture_cut(conn, (ANTIGRAVITY,))
+        if cut is None:
+            return _incomplete("stale")
+        try:
+            query.verify_cut(conn, cut)
+        except query.CutMoved:
+            return _incomplete("stale")
+        item = cut.of(ANTIGRAVITY)
+        if item.applied_seq < head:
+            return _incomplete("stale")
+        if not ingest.admission(conn, selection,
+                                cut_head=item.applied_seq).certified:
+            return _incomplete("stale")
+        return DrainResult("empty" if _selection_attempts(conn, selection)
+                           == 0 else "drained")
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def drain_antigravity(conn, *, deadline: float, selection,
+                      applier: "ProjectionApplier | None" = None,
+                      budget: TxBudget = TxBudget(),
+                      now: "float | None" = None) -> DrainResult:
+    """Drain the Antigravity projector through the feed head after a walk
+    (§6.12). Disarmed: ``incomplete:disarmed``, no work. Armed: read the head
+    H, run projector steps until the active generation reflects H (a missing
+    generation bootstraps whatever H is, H = 0 included), keep its leases,
+    then capture and check the cut (``_antigravity_cut_result``).
+
+    ``deadline`` (``time.monotonic()``) bounds every step: none starts after
+    it, and a step that overruns it (its own transactions committed or
+    rolled back) ends the drain ``incomplete:deadline``. Each step and the
+    lease maintenance hold the §6.7 lock set. The projector's own prune runs
+    in each step, and a consumer the cutoff overtook re-enrols (re-bootstraps)
+    at the next step."""
+    import _cctally_antigravity_ingest as ingest
+    applier = applier or DEFAULT_APPLIER
+    if not db.accounting_feed_armed(conn):
+        return _incomplete("disarmed")
+    reason = _servability(conn, ANTIGRAVITY)
+    if reason is not None:
+        return _incomplete(reason)
+    if applier is None:
+        return _incomplete("failed")
+    head = feed_head(conn, ANTIGRAVITY)
+    digest = pricing_digest(ANTIGRAVITY)
+    idle = 0
+    while True:
+        active = active_generation(conn, ANTIGRAVITY, digest)
+        if active is not None and active.applied_seq >= head:
+            break
+        start = _drain_clock()
+        if start >= deadline:
+            return _incomplete("deadline")
+        try:
+            with _antigravity_locks("drain", deadline):
+                progress = run_projector(
+                    conn, ANTIGRAVITY, budget=budget,
+                    tick_deadline=time.monotonic() + min(
+                        DRAIN_STEP_SECONDS, max(0.0, deadline - start)),
+                    applier=applier, now=now)
+        except ingest.AntigravityLockContended:
+            return _incomplete("contended")
+        if progress.state in ("no_applier", "disarmed", "rebuilding",
+                              "leased", "raced", "failed", "contended"):
+            return _incomplete("failed" if progress.state == "no_applier"
+                               else progress.state)
+        if _drain_clock() > deadline:
+            return _incomplete("deadline")
+        # #1181 §5.5: an enrolment-only run counts toward the idle exit.
+        if progress.transactions - progress.enrolments == 0:
+            idle += 1
+            if idle >= 3:
+                return _incomplete("stale")
+        else:
+            idle = 0
+    if _drain_clock() >= deadline:
+        return _incomplete("deadline")
+    try:
+        with _antigravity_locks("drain", deadline):
+            maintain_generation_leases(conn, now=now,
+                                       providers=(ANTIGRAVITY,))
+    except ingest.AntigravityLockContended:
+        return _incomplete("contended")
+    return _antigravity_cut_result(conn, selection, head)
 
 
 # ── the owner-phase fallback capture (§5.5 step 2) ──────────────────────────
@@ -6131,13 +7198,13 @@ def _owed_prunes(conn, store: str, tick_deadline: float,
     """§5.8: the owner tick's owed turn, before its provider loop: one slice
     for each owed provider, the starting provider rotating each tick, under
     ``tick_deadline``. Returns whether any made a productive write."""
-    owed = [p for p in PROVIDERS if (store, p) in _PRUNE_OWED]
+    owed = [p for p in TICK_PROVIDERS if (store, p) in _PRUNE_OWED]
     if not owed:
         return False
-    turn = _PRUNE_TURN.get(store, 0) % len(PROVIDERS)
+    turn = _PRUNE_TURN.get(store, 0) % len(TICK_PROVIDERS)
     _PRUNE_TURN[store] = turn + 1
     advanced = False
-    for provider in PROVIDERS[turn:] + PROVIDERS[:turn]:
+    for provider in TICK_PROVIDERS[turn:] + TICK_PROVIDERS[:turn]:
         if (store, provider) not in _PRUNE_OWED:
             continue
         # ``tick_deadline`` is on ``time.monotonic()``, which ``_prune``
@@ -6349,7 +7416,8 @@ def _generation_tables(conn) -> "list[tuple[str, tuple[str, ...]]]":
 def collect_step(conn, *, budget: TxBudget = TxBudget(),
                  applier: "ProjectionApplier | None" = None,
                  deadline: "float | None" = None,
-                 now: "float | None" = None) -> int:
+                 now: "float | None" = None,
+                 providers: "Sequence[str]" = TICK_PROVIDERS) -> int:
     """One bounded collection step (§5.6). Retires every eligible generation,
     then, for one retiring generation with no live lease (rechecked inside
     the transaction), deletes up to ``budget.max_rows`` of its rows; a
@@ -6358,9 +7426,12 @@ def collect_step(conn, *, budget: TxBudget = TxBudget(),
     ``collect_versions``, superseded versions (opening that transaction only
     when its optional ``versions_collectable`` probe finds some). Stops
     between transactions once ``deadline`` (``time.monotonic()``) passes.
-    Returns the rows deleted."""
+    Returns the rows deleted. Only generations of ``providers`` (the
+    caller's work set, #1144 S1 §6.12) are retired or collected."""
     applier = applier or DEFAULT_APPLIER
     moment = _now(now)
+    work = tuple(providers)
+    in_work = "provider IN ({})".format(", ".join("?" for _ in work))
 
     def late() -> bool:
         return deadline is not None and time.monotonic() >= deadline
@@ -6368,7 +7439,8 @@ def collect_step(conn, *, budget: TxBudget = TxBudget(),
     for (generation_id,) in conn.execute(
             "SELECT generation FROM read_model_generations"
             " WHERE state IN ('superseded', 'failed', 'active',"
-            " 'bootstrap_pending', 'building')").fetchall():
+            f" 'bootstrap_pending', 'building') AND {in_work}",
+            work).fetchall():
         if late():
             return 0
         generation = load_generation(conn, int(generation_id))
@@ -6378,7 +7450,7 @@ def collect_step(conn, *, budget: TxBudget = TxBudget(),
     deleted = 0
     retiring = conn.execute(
         "SELECT generation FROM read_model_generations WHERE state = 'retiring'"
-        " ORDER BY generation").fetchall()
+        f" AND {in_work} ORDER BY generation", work).fetchall()
     tables = _generation_tables(conn) if retiring else []
     for (generation_id,) in retiring:
         generation_id = int(generation_id)
@@ -6423,7 +7495,8 @@ def collect_step(conn, *, budget: TxBudget = TxBudget(),
     for generation in [load_generation(conn, int(row[0])) for row in
                        conn.execute(
                            "SELECT generation FROM read_model_generations"
-                           " WHERE state IN ('active', 'building')")]:
+                           f" WHERE state IN ('active', 'building') AND {in_work}",
+                           work)]:
         if generation is None or late():
             continue
         passed = (generation.applied_seq if generation.state == "active"

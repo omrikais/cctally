@@ -3085,9 +3085,10 @@ class _DashboardUpdateCheckThread(threading.Thread):
                 # data; force the hydration latch clear so a republish that
                 # happens to carry a prior hydrating seed/partial doesn't
                 # freeze the client's loading skeletons. #932 §4.2: except
-                # over an explicit stats deferral, which is still loading.
+                # over a frame that still awaits stats.db (an explicit
+                # deferral, a refused read), which is still loading.
                 hydrating=(held.hydrating
-                           if tui._tui_snapshot_is_stats_deferral(held)
+                           if tui._tui_snapshot_awaits_stats(held)
                            else False),
             )
             self._hub.publish(fresh)

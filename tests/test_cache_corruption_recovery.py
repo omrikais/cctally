@@ -33,6 +33,8 @@ POST_OPEN_RECOVERY_ORIGINS = (
     "cache_sync.cli.claude",
     "cache_sync.cli.codex",
     "claude.entries.sync",
+    # #876: the sync a due five-hour close waits for before it counts.
+    "claude.five_hour_close.sync",
     "claude.session_entries.sync",
     "codex.entries.sync",
     "codex.quota.sync",
@@ -46,6 +48,8 @@ POST_OPEN_RECOVERY_ORIGINS = (
     # owner threads' to recover, so `dashboard.conversation.codex_sync` is
     # no longer a recovery origin.
     "dashboard.refresh.claude_sync",
+    # #1218: the early Codex walk, after the tick's own pass is committed.
+    "dashboard.refresh.codex_separation",
     "dashboard.refresh.codex_sync",
     "dashboard.refresh.frontier_commit",
     "hook.claude.sync",

@@ -188,6 +188,31 @@ def test_out_of_order_captures_use_capture_time_for_history_and_baseline_selecti
     assert quota.select_baseline(history[0].observations, AS_OF) == latest
 
 
+@pytest.mark.parametrize("minutes", (300, 10_080))
+def test_1241_retired_captures_cannot_reopen_or_refresh_a_window(minutes):
+    """The winning reset owns both the forecast and its physical freshness."""
+    identity = _identity(window_minutes=minutes)
+    def point(hour, minute, start, percent):
+        return _observation(
+            identity=identity, captured_at=AS_OF.replace(hour=hour, minute=minute),
+            resets_at=AS_OF.replace(hour=start, minute=0) + dt.timedelta(minutes=minutes),
+            used_percent=percent)
+    old = point(15, 50, 14, 78)
+    new = point(16, 10, 16, 8)
+    stale = point(17, 20, 14, 80)
+    climbed = point(17, 30, 16, 81)
+    rows = (old, new, stale)
+    assert quota.select_baseline(rows, old.captured_at) == old
+    assert quota.select_baseline(rows, stale.captured_at) == new
+    assert quota.quota_freshness(rows, stale.captured_at).captured_at == new.captured_at
+    forecast = quota.forecast_quota(rows, stale.captured_at)
+    assert (forecast.current_percent, forecast.resets_at, forecast.status) == (
+        8, new.resets_at, "stale")
+    assert quota.select_baseline(rows, old.resets_at) == new
+    assert quota.select_baseline((*rows, climbed), climbed.captured_at) == climbed
+    assert [block.observations for block in quota.build_blocks(rows)] == [
+        (old, stale), (new,)]
+
 def test_history_never_blends_same_looking_windows_across_roots_or_limits():
     shared_reset = AS_OF + dt.timedelta(minutes=45)
     observations = (
@@ -414,6 +439,37 @@ def test_repeated_value_at_end_remains_the_current_observation_after_a_decrease(
     assert forecast.sample_count == 2
     assert forecast.sample_span_seconds == 3600
     assert forecast.rate_percent_per_hour == pytest.approx(25.0)
+
+
+def test_1222_a_supplement_is_a_reading_and_never_a_forecast_sample():
+    """Detects a rate invented from isolated readings that a bounded read
+    added beside its cap, and a supplement of the same value as the ordinary
+    run it follows taking that run's place as a sample."""
+    early, middle, late = (
+        _observation(captured_at=AS_OF - dt.timedelta(minutes=minutes),
+                     used_percent=percent)
+        for minutes, percent in ((60, 10.0), (30, 20.0), (5, 30.0)))
+
+    def supplement(observation):
+        return dataclasses.replace(observation, supplement=True)
+
+    ordinary = quota.forecast_quota((early, middle, late), AS_OF)
+    assert ordinary.status == "ok" and ordinary.sample_count == 2
+
+    isolated = quota.forecast_quota(
+        tuple(map(supplement, (early, middle, late))), AS_OF)
+    assert isolated.status == "insufficient-history"
+    assert (isolated.current_percent, isolated.rate_percent_per_hour,
+            isolated.projected_percent, isolated.sample_count) == (
+        30, None, None, 0)
+    assert isolated.resets_at == ordinary.resets_at
+    assert quota.forecast_quota(
+        (supplement(middle),), AS_OF).status == "stale"
+
+    # An equal supplement ordered first in its run must not stand for it.
+    twin = supplement(dataclasses.replace(late, source_path="/a.jsonl"))
+    assert twin.source_path < late.source_path
+    assert quota.forecast_quota((early, middle, twin, late), AS_OF) == ordinary
 
 
 def test_forecast_future_and_stale_precedence_preserve_only_eligible_baselines():

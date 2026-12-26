@@ -1,6 +1,6 @@
 # `cctally budget`
 
-Track spend against a budget, **per vendor** (Claude and/or Codex) over a
+Track spend against a budget, **per vendor** (Claude, Codex and Antigravity) over a
 configurable **calendar period**. `cctally budget` shows spend, pace, projected
 end-of-period, and a verdict (`ok` / `warn` / `over`); `cctally budget set
 <amount>` and `cctally budget unset` manage the budget. When a budget is set and
@@ -13,11 +13,13 @@ spend passes it (see [Alert behavior](#alert-behavior)).
 
 The Claude budget defaults to the **subscription week** (the original v1
 behavior) but can run over a **calendar week** or **calendar month** instead. A
-separate **Codex (OpenAI) budget** tracks Codex's *actual API dollars* over a
+separate **Codex (OpenAI) budget** estimates Codex API cost over a
 calendar week or month — Codex has no Anthropic subscription week, so a Codex
-budget is calendar-period only. The two budgets are independent: configure
-either, both, or neither. There is **no combined cross-vendor cap** (Claude is
-equivalent-$, Codex is actual-$ — they are not summed).
+budget is calendar-period only. An [Antigravity budget](#antigravity-budget)
+tracks Antigravity's API-equivalent list price over a calendar period. The
+budgets are independent: configure any of them, or none. There is **no combined
+cross-vendor cap** (Claude is equivalent-$, Codex is actual-$, Antigravity is a
+priced lower bound — they are not summed).
 
 `budget` is a cctally-original command (not a `ccusage` drop-in), so there is
 no `claude budget` / `codex budget` subgroup form — the flat `cctally budget`
@@ -31,6 +33,7 @@ is the only surface.
 - `cctally budget set <amount> --period {calendar-week,calendar-month,subscription-week}` — set the Claude budget's period. Omitting `--period` preserves the stored period (or the per-vendor default on first create).
 - `cctally budget unset` — clear the **Claude** budget amount (period + alert thresholds are preserved for the next `set`).
 - `cctally budget unset --vendor codex` — remove the **Codex** budget entirely.
+- `cctally budget --vendor antigravity`, `cctally budget set <amount> --vendor antigravity` and `cctally budget unset --vendor antigravity` — the **Antigravity** budget (see [Antigravity budget](#antigravity-budget)). Plain `cctally budget` does not show it.
 
 ```bash
 cctally budget                              # status
@@ -81,7 +84,9 @@ Codex budget: $200.00   (calendar month 2026-06)   — actual API $
 - **Spent so far** — live cost over `[period_start, now]`, with consumption as a
   percent of the budget. Claude is **equivalent-$** (recomputed from Claude
   `session_entries`); Codex is **actual API $** (recomputed from Codex
-  `codex_session_entries`).
+  `codex_session_entries`). The “actual API $” label refers to the API rate
+  card used for the estimate. Provider billing adjustments are outside the
+  local rollout data.
 - **Remaining** — `budget − spent` (negative once you go over).
 - **Pace** — current period-average burn ($/day) and days elapsed in the period.
 - **Daily budget** — the $/day for the remaining days that keeps you under the budget.
@@ -115,9 +120,10 @@ When the week is very early (less than ~15% elapsed) or no spend has landed yet,
 - **Codex spend** is recomputed live from `codex_session_entries` over the
   resolved calendar window via `_sum_codex_cost_for_range(start, now)` (the same
   `get_codex_entries()` + `CODEX_MODEL_PRICING` primitives `codex-daily` /
-  `codex-weekly` use), at the effective `auto` speed. This is the **actual API
-  dollars** Codex charges — *not* an Anthropic-equivalent figure. Empty Codex
-  cache → `$0`. The Codex spend reconciles to the `codex-*` reports within
+  `codex-weekly` use), using the tier recorded for each request
+  in its session. This estimates API-equivalent cost at current rates.
+  Requests without usable tier evidence use Standard. An empty Codex
+  cache contributes `$0`. The Codex spend reconciles to the `codex-*` reports within
   `1e-9` USD over the same window (`bin/cctally-reconcile-test`).
 - **Window** depends on the period:
   - **subscription-week** (Claude only) — the reset-aware subscription week
@@ -150,6 +156,7 @@ set/unset` or directly via `cctally config`:
 - `budget.alert_thresholds` — comma-separated integer percents of the budget that fire an alert when crossed (default `90,100`; an empty list silences alerts while keeping the verdict).
 - `budget.projected_enabled` — opt-in projected-pace alerts (default `false`; any Claude period — requires `budget.alerts_enabled` to fire; see [Alert behavior](#alert-behavior)).
 - `budget.codex` — the **Codex** budget, a nested JSON object (or `null` for "no Codex budget"). See [Codex budget](#codex-budget).
+- `budget.antigravity` — the **Antigravity** budget, a nested object with `amount_usd`, `period`, `alerts_enabled` and `alert_thresholds`. See [Antigravity budget](#antigravity-budget).
 - `budget.projects` / `budget.project_alerts_enabled` — per-project budgets + their opt-in alert toggle. See [Per-project budgets](#per-project-budgets).
 
 ```bash
@@ -284,7 +291,7 @@ inert. Codex budgets fire projected-pace too; see [Codex budget](#codex-budget).
 
 ### Codex budget
 
-A Codex budget tracks Codex's **actual API dollars** over a calendar week or
+A Codex budget estimates Codex API cost over a calendar week or
 month. Set the **amount** (and period) via `budget set --vendor codex` (CLI-only)
 or directly (the `alerts_enabled` / `projected_enabled` toggles are also writable
 from the [dashboard](#dashboard-surfacing)):
@@ -354,6 +361,37 @@ become active on the next dashboard tick. Note the same dependency as the CLI:
 **Codex `projected_enabled` requires `alerts_enabled`** to actually fire (the two
 toggles are independent in the UI; the dependency is enforced server-side, not in
 the overlay).
+
+## Antigravity budget
+
+`--vendor antigravity` tracks one **vendor-wide** budget against the priced spend of every Antigravity call retained on this machine (App, CLI and IDE), over a calendar week or calendar month. The spend is the same [lower bound](../antigravity-cost-coverage.md) the `antigravity` reports show: a dated API-equivalent list price, not a subscription charge.
+
+```bash
+cctally budget set 50 --vendor antigravity                    # $50 per calendar month
+cctally budget set 20 --vendor antigravity --period calendar-week
+cctally budget --vendor antigravity
+cctally budget --vendor antigravity --json
+cctally budget unset --vendor antigravity
+```
+
+```
+Antigravity budget · calendar month 2026-12
+  Budget:       $50.00
+  Spent:        —
+  Consumption:  0.0%
+  Verdict:      ok
+  Pace, trailing 24h and projection: unsupported for Antigravity
+  Alerts:       90% 100%
+```
+
+- **Defaults once set:** `calendar-month`, alerts on, thresholds `90,100`. A subscription week is refused.
+- **Vendor-wide only.** Antigravity spend carries no account evidence, so `budget.antigravity.accounts` and `budget.antigravity.projected_enabled` are refused (exit 2) with `Antigravity budgets are vendor-wide: Antigravity spend has no account evidence.`, whether set through `config set`, a whole-block config or a hand-edited file.
+- **Spent.** `—` when no call in the period is priced; `≥ $X (partial: <reason>)` when some stores could not be read completely; `unknown — Antigravity spend could not be read completely: <reason>` when coverage is unproven.
+- **Verdict.** From the priced spend when coverage is complete. With partial coverage the lower bound decides only when it already proves the warn threshold; otherwise the verdict is `unknown`. Pace, trailing-24-hour spend and projection are `unsupported`.
+- **Alerts.** A detached worker started by the `agy` status-line callback checks the budget at most every 15 seconds and fires `Antigravity budget <n>%` once per threshold and period, with next command `cctally budget --vendor antigravity` (axis `antigravity_budget`). It needs [`setup --antigravity`](setup.md#antigravity-status-line---antigravity); without it no Antigravity budget alert fires. Setting a budget records every threshold the current spend already proves as reached without firing it. Because only priced calls count, a later, more complete read can still fire a threshold whose spend predates the `set`.
+- **Malformed block.** A broken `budget.antigravity` block fails only the Antigravity status (exit 2); the Claude and Codex budgets still work.
+
+`--json` (`schemaVersion: 1`, camelCase): `status` (`set` or `unset`), `vendor`, `amountUsd`, `period`, `periodStartAt`, `periodEndAt`, `pricedLowerBoundUsd` (`null` when no call is priced), `consumptionPct`, `coverage` (`state` of `complete`, `partial` or `unproven`, and `reason`), `verdict` (`ok`, `warn`, `over` or `unknown`), `alertsEnabled`, `alertThresholds`, `alertsLatched`, and `trailing24hUsd`, `pace` and `projection`, each `"unsupported"`. The Claude and Codex envelopes are unchanged.
 
 ## Per-project budgets
 
@@ -476,7 +514,7 @@ The alert is a fifth axis (`project_budget`) alongside `weekly` / `five_hour` /
 ## Exit codes
 
 - `0` — normal (status rendered, including the "no budget set" case; `set`/`unset` succeeded).
-- `2` — usage error: a non-positive or non-numeric amount on `set`; `--config` on `set`/`unset`; `--format` on `set`/`unset`; `--vendor codex --period subscription-week` (Codex has no subscription week); an invalid share-flag combination; a malformed `budget` config block (including a malformed `budget.codex` block, or a Codex period of `subscription-week`); or `--project` (bare) outside a git repo.
+- `2` — usage error: a non-positive or non-numeric amount on `set`; `--config` on `set`/`unset`; `--format` on `set`/`unset`; `--vendor codex --period subscription-week` or `--vendor antigravity --period subscription-week` (neither has a subscription week); an Antigravity account or projected option; an invalid share-flag combination; a malformed `budget` config block (including a malformed `budget.codex` or `budget.antigravity` block, or a Codex or Antigravity period of `subscription-week`); or `--project` (bare) outside a git repo.
 
 ## Related
 

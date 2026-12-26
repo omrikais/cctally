@@ -388,6 +388,143 @@ def test_the_exclusion_ring_is_bounded():
     assert len(wio.state_for_budget()[4]) == wio.EXCLUSION_CAPACITY
 
 
+@pytest.mark.parametrize("excluded, expected", [
+    (None, 50 * MiB), (80 * MiB, 50 * MiB), (50 * MiB, 50 * MiB),
+    (20 * MiB, 20 * MiB), (0, 0),
+])
+def test_a_deletion_mark_excludes_at_most_its_durable_charge(
+        excluded, expected):
+    """#1136 §13.4: a deletion whose durable charge is below its interval's
+    bytes excludes only that charge, keeping its start position; the rest
+    stays in the steady statistic, so a failed settlement never hides
+    uncharged bytes."""
+    _install(10 * MiB, 60 * MiB)
+    obs = wio.end_interval(wio.begin_interval("maintenance"))
+    assert obs.process_write_bytes == 50 * MiB
+    wio.mark_deletion(obs, rows=7, excluded_bytes=excluded)
+    ex = wio._STATE.ex
+    assert (list(ex[2]), list(ex[3]), list(ex[4])) == (
+        [10 * MiB], [10 * MiB + expected], [7])
+
+
+def test_exclusion_room_counts_recent_and_open_exclusions():
+    """#1136 §13.9: a deletion needs two free slots that no five-minute
+    window can still need, so the ring never evicts an exclusion a later
+    statistic would subtract."""
+    clock = _install(*range(0, 100 * MiB, MiB))
+    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY
+    for _ in range(3):
+        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
+                          rows=1)
+    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 3
+    clock.advance(wio._budget.WINDOW_SECONDS + 5)
+    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 3, "boundary"
+    clock.advance(1)
+    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY
+    running = wio.begin_interval("maintenance")
+    wio.open_index_maintenance(running)
+    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 1
+    assert wio.exclusion_room(now_ns=clock() + 10 ** 15) == (
+        wio.EXCLUSION_CAPACITY - 1), "an open exclusion never ages out"
+
+
+def test_capped_mark_prorates_time():
+    """#1136 §14.3: a mark capped at E < X keeps its start and ends at
+    start + E in bytes and at start + floor(duration x E / X) in time, so a
+    window whose baseline lies past the cap subtracts nothing, in bytes or
+    in excluded time. Detects a capped mark that keeps its whole time range:
+    the capped-out suffix would still count toward the 20 % excluded-time
+    limit and the excluded-operation count."""
+    clock = _install(10 * MiB, 60 * MiB)
+    interval = wio.begin_interval("maintenance")
+    started = clock()
+    clock.advance(10)
+    obs = wio.end_interval(interval)
+    assert obs.process_write_bytes == 50 * MiB
+    wio.mark_deletion(obs, rows=3, excluded_bytes=20 * MiB)
+    ex = wio._STATE.ex
+    assert (ex[0][0], ex[2][0], ex[3][0]) == (started, 10 * MiB, 30 * MiB)
+    assert ex[1][0] == started + (10 * S * 20 * MiB) // (50 * MiB)
+    # A baseline past the cap in bytes (40 MiB > 30 MiB) and in time
+    # (started + 6 s > started + 4 s), sampled every 5 s for 300 s.
+    base_ns = started + 6 * S
+    samples = [wio._budget.CounterSample(base_ns + k * 5 * S,
+                                         40 * MiB + k * MiB, k)
+               for k in range(61)]
+    now_ns = base_ns + 300 * S
+    with wio._LOCK:
+        deletions = wio._deletions_locked(now_ns)
+    stat = wio._budget.steady_statistic(samples, deletions, now_ns=now_ns,
+                                        warm_admitted_ns=0)
+    assert (stat.excluded_operations, stat.excluded_bytes,
+            stat.excluded_seconds) == (0, 0, 0.0), stat
+
+
+def test_eviction_across_age_boundary_with_locked_timestamp():
+    """#1136 §14.4: an evaluation without an explicit instant reads its
+    timestamp inside `_LOCK`, together with the ring snapshot, as does
+    `exclusion_room`. Detects the race in which a concurrent deletion's mark
+    evicts an exclusion between a stale timestamp and the snapshot, so an
+    exclusion still inside that timestamp's window is lost from it."""
+    clock = _install(*range(0, 400 * MiB, MiB))
+    wio.note_publication(cold=False)
+    for _ in range(wio.EXCLUSION_CAPACITY):
+        clock.advance(5)
+        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
+                          rows=1)
+        wio.note_publication(cold=False)
+    # The oldest exclusion sits exactly at the room's age boundary.
+    clock.advance(wio._budget.WINDOW_SECONDS + 5
+                  - 5 * (wio.EXCLUSION_CAPACITY - 1))
+    unlocked = []
+    ran = []
+    phase = [None]
+
+    def checked():
+        ran.append(phase[0])
+        if not wio._LOCK.locked():
+            unlocked.append(True)
+            # A concurrent deletion lands between this timestamp and the
+            # snapshot: its mark evicts the oldest exclusion.
+            wio.mark_deletion(
+                wio.end_interval(wio.begin_interval("maintenance")), rows=1)
+        return clock()
+
+    wio._STATE.clock_ns = checked
+    for name, function in (("evaluate", wio.evaluate),
+                           ("payload", wio.write_io_payload),
+                           ("room", wio.exclusion_room)):
+        phase[0] = name
+        function()
+    assert unlocked == [], "a timestamp was read outside the lock"
+    # Review F11: non-vacuous only if each function read the hooked clock.
+    assert {"evaluate", "payload", "room"} <= set(ran), ran
+
+
+def test_the_payload_counts_evictions_a_window_could_still_see():
+    """#1136 §13.13: `exclusionEvictions` counts each exclusion the 16-entry
+    ring drops while it ended within the last `WINDOW_SECONDS` + 5 s, and
+    no exclusion dropped after it aged out. Detects a soak that cannot see
+    an eviction, so a deletion's bytes silently return to a window."""
+    clock = _install(*range(0, 400 * MiB, MiB))
+    wio.note_publication(cold=False)
+
+    def mark():
+        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
+                          rows=1)
+
+    for _ in range(wio.EXCLUSION_CAPACITY):
+        clock.advance(5)
+        mark()
+    assert wio.write_io_payload()["exclusionEvictions"] == 0
+    clock.advance(5)
+    mark()                                   # the oldest ended 80 s ago
+    assert wio.write_io_payload()["exclusionEvictions"] == 1
+    clock.advance(wio._budget.WINDOW_SECONDS + 6)
+    mark()                                   # the oldest has aged out
+    assert wio.write_io_payload()["exclusionEvictions"] == 1
+
+
 def test_the_process_start_identity_is_stable_and_absent_for_a_dead_pid():
     identity = wio.process_start_identity(os.getpid())
     if sys.platform == "darwin" or sys.platform.startswith("linux"):

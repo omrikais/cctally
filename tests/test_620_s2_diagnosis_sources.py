@@ -717,6 +717,46 @@ def test_the_compiled_codex_pricer_is_exactly_the_canonical_cost(
     assert is_fallback is ns["_is_codex_fallback"](model)
 
 
+def test_diagnosis_uses_each_request_tier_for_one_model(tmp_path, monkeypatch):
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_codex(ns, rows=[("gpt-5", minute, "root-a") for minute in (1, 2, 3)])
+    cache = ns["open_cache_db"]()
+    try:
+        cache.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE line_offset=1")
+        cache.commit()
+    finally:
+        cache.close()
+    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
+    for speed, units in ((None, 4), ("standard", 3), ("fast", 6)):
+        bundle = _bundle(ns, _scope(source="codex", speed=speed))
+        try:
+            assert bundle.facts.total_usd == pytest.approx(units * 0.0061375)
+        finally:
+            bundle.close()
+
+
+def test_pending_tier_enrichment_withholds_only_codex_diagnosis(tmp_path, monkeypatch):
+    """A pre-enrichment cache cannot certify the diagnosis denominator."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _seed_claude(ns)
+    _seed_codex(ns, rows=[("gpt-5", 60, "root-a")])
+    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
+    cache = ns["open_cache_db"]()
+    try:
+        cache.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+        cache.commit()
+    finally:
+        cache.close()
+    sources = _sources()
+    with sources.command_query_phase():
+        report = sources.build_diagnosis(_scope(source="codex"), transcripts_visible=True)
+        assert kernel.unreadable_store_is_terminal(report)
+        report = sources.build_diagnosis(_scope(source="claude"), transcripts_visible=True)
+        assert not kernel.unreadable_store_is_terminal(report)
+
+
 def test_is_fallback_pricing_survives_into_the_subject(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)

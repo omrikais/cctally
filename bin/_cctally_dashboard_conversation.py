@@ -1066,9 +1066,7 @@ _BROWSE_CURSOR_RE = re.compile(r"\A[!-~]+\Z")
 
 
 def _resolve_effective_speed():
-    """§2.4: resolve ``auto`` → a concrete speed ONCE at the route I/O boundary,
-    via the SAME chokepoint the Codex reporting commands use. Search never prices;
-    detail/outline/export thread it down (Claude ignores it — cost is materialized)."""
+    """Carry the reporting selector to each priced Codex accounting row."""
     return sys.modules["cctally"]._resolve_codex_speed("auto")
 
 

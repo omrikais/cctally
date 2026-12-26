@@ -1,4 +1,5 @@
 import { useDisplayTz } from '../hooks/useDisplayTz';
+import { useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
 import { fmt, type FmtCtx } from '../lib/fmt';
 import {
   presentationBudgetComposition,
@@ -193,6 +194,7 @@ function BudgetExplain({
   status: Extract<BudgetPresentation, { state: 'configured' }>['status'];
   env: Envelope | null;
 }) {
+  const displayed = useDisplayedClaudeWeek(env);
   if (status.verdict !== 'warn' && status.verdict !== 'over') return null;
   const nav = alertNavigation(
     {
@@ -208,6 +210,7 @@ function BudgetExplain({
     },
     env,
     envelopeNow(env),
+    displayed,
   );
   if (!nav.available || nav.target == null) {
     // #620 S2 — the sentence stays; the diagnosis of this period's own window

@@ -77,6 +77,13 @@ AXIS_BY_ID: "dict[str, AlertAxisDescriptor]" = {d.id: d for d in AXIS_REGISTRY}
 # without expanding the complete Python↔TypeScript dashboard registry.
 BACKEND_ONLY_AXIS_REGISTRY: "tuple[AlertAxisDescriptor, ...]" = (
     AlertAxisDescriptor("quota", "QUOTA", "Quota", "quota_threshold_events"),
+    # #1145 S2 §6.12: the vendor-wide Antigravity budget ladder. Its rows
+    # share `budget_milestones` (vendor='antigravity', account_key='*') and
+    # never reach the dashboard envelope or the TUI.
+    AlertAxisDescriptor(
+        "antigravity_budget", "BUDGET", "Antigravity budget", "budget_milestones",
+        vendor="antigravity",
+    ),
 )
 
 BACKEND_ONLY_AXIS_BY_ID: "dict[str, AlertAxisDescriptor]" = {

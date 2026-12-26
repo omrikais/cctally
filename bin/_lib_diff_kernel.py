@@ -488,10 +488,14 @@ def _diff_iter_claude_entries(window: ParsedWindow, *, skip_sync: bool,
     entries; ``None`` = merged (byte-identical).
     """
     end_exclusive = window.end_utc - dt.timedelta(microseconds=1)
-    return get_claude_session_entries(
-        window.start_utc, end_exclusive, skip_sync=skip_sync,
-        account_key=account_key,
-    )
+    # #1195 6.9: both windows and the `--debug` sample read through here, so
+    # a cache.db busy refuses `diff` (exit 3) before the debug sample's own
+    # SQLite catch can swallow it.
+    with sys.modules["cctally"].claude_totals_boundary():
+        return get_claude_session_entries(
+            window.start_utc, end_exclusive, skip_sync=skip_sync,
+            account_key=account_key,
+        )
 
 
 def _diff_aggregate_overall(

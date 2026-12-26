@@ -204,10 +204,12 @@ _CODEX_REQUIRED = ("input_cost_per_token", "cache_read_input_token_cost",
 
 def check_table_shapes(claude_tbl, codex_tbl, zero_sentinels) -> list:
     """Provider-specific well-formedness. Claude entries need the 4 required
-    fields; Codex entries need the 3 base fields (NO cache_creation) and may
-    carry optional *_above_272k_tokens tiered fields. All present cost fields
-    must be >= 0. An all-zero Codex entry is allowed ONLY if its model is in
-    `zero_sentinels` (e.g. gpt-5.3-codex-spark mirroring upstream $0)."""
+    fields, and one that carries the whole-request marker or any `_above_`
+    field must be a complete, single-tier declaration (#929, #930). Codex
+    entries need the 3 base fields (NO cache_creation) and may carry optional
+    *_above_272k_tokens tiered fields. All present cost fields must be >= 0. An
+    all-zero Codex entry is allowed ONLY if its model is in `zero_sentinels`
+    (e.g. gpt-5.3-codex-spark mirroring upstream $0)."""
     problems: list = []
 
     def _check(model, body, required, allow_zero):

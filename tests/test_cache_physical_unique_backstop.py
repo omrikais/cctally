@@ -5,7 +5,10 @@ Under correct offset bookkeeping a physical-key collision is structurally
 impossible. The backstop exists so that an offset-bookkeeping REGRESSION can
 never SILENTLY double-count: the collision raises IntegrityError, which the
 per-file ingest handler converts into a loud rolled-back failure
-(files_failed += 1) instead of a silent doubled row.
+(files_failed += 1) instead of a silent doubled row. Since #1172 (spec 4.1) a
+Claude read from a cursor that lies at or below a stored row of its own file
+takes the band statement instead: the collision is still never a doubled row,
+but it is no longer a failure.
 """
 from __future__ import annotations
 
@@ -49,11 +52,13 @@ def test_null_keyed_physical_duplicate_raises(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_offset_regression_sync_fails_loud_not_double(tmp_path, monkeypatch):
+def test_offset_regression_sync_never_doubles(tmp_path, monkeypatch):
     """Sync-level: rewind session_files.last_byte_offset (and size_bytes) to 0
-    with a NULL-keyed row already present; the re-walk must NOT double the row —
-    it must fail that file loudly (files_failed == 1) and leave the count
-    unchanged."""
+    with a NULL-keyed row already present; the re-walk must NOT double the row
+    and must leave the count unchanged. A cursor below a stored row of its own
+    file is the band of #1172 spec 4.1 (a torn re-read leaves it), so the
+    append takes the band statement: the colliding record is not admitted and
+    the file is not rolled back on every later sync."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     sync_cache = ns["sync_cache"]
@@ -83,8 +88,8 @@ def test_offset_regression_sync_fails_loud_not_double(tmp_path, monkeypatch):
         conn.commit()
 
         stats = sync_cache(conn)
-        assert stats.files_failed == 1, (
-            "the physical-key collision must surface as a loud file failure"
+        assert stats.files_failed == 0, (
+            "a band collision must not roll the file back (#1172)"
         )
         after = conn.execute(
             "SELECT COUNT(*) FROM session_entries"

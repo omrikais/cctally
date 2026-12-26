@@ -24,6 +24,16 @@ export class ShareApiError extends Error {
   }
 }
 
+// #960 — a server that predates the scoped Current Week report ignores
+// `claude_account` and answers with the figures of the account that reported
+// last. Its body must never be shown or exported under the focused account's
+// name, so it is refused in the words a current server refuses with.
+export function claudeAccountNotHonored(): ShareApiError {
+  return new ShareApiError(
+    400, undefined, 'source capability unavailable', 'source_capability_unavailable',
+  );
+}
+
 async function jsonOrThrow<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
     let payload: { error?: string; field?: string; code?: string } = {};
@@ -62,14 +72,25 @@ export async function renderShare(
     // null/undefined is deliberately omitted from the JSON body so the
     // account-agnostic request remains byte-identical.
     account?: string | null;
+    // #960 — the focused Claude account, for the Current Week report only.
+    // Omitted when null for the same reason.
+    claude_account?: string | null;
   },
   init?: { signal?: AbortSignal },
 ): Promise<ShareRenderResponse> {
-  const { account, ...legacyArgs } = args;
-  return jsonOrThrow(await fetch('/api/share/render', {
+  const { account, claude_account, ...legacyArgs } = args;
+  const resp = await jsonOrThrow<ShareRenderResponse>(await fetch('/api/share/render', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(account == null ? legacyArgs : { ...legacyArgs, account }),
+    body: JSON.stringify({
+      ...legacyArgs,
+      ...(account == null ? {} : { account }),
+      ...(claude_account == null ? {} : { claude_account }),
+    }),
     signal: init?.signal,
   }));
+  if (claude_account != null && resp.snapshot?.claude_account !== claude_account) {
+    throw claudeAccountNotHonored();
+  }
+  return resp;
 }

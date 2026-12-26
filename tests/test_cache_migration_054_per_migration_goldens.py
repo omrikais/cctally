@@ -55,7 +55,9 @@ def _copy(path: Path, tmp_path: Path) -> Path:
 
 
 def _objects(conn, db):
-    names = [name for _kind, name in db.ACCOUNTING_READ_MODEL_OBJECTS]
+    # The frozen 054 inventory, never the live registry: a later provider's
+    # read-model objects (#1144 S1, migration 059) are not 054's.
+    names = list(db._054_OBJECT_NAMES)
     return {
         name: sql for name, sql in conn.execute(
             "SELECT name, sql FROM sqlite_master "
@@ -98,8 +100,9 @@ def test_post_fixture_matches_a_fresh_store_and_seeds_nothing(db, tmp_path):
         expected = _objects(fresh, db)
     finally:
         fresh.close()
-    assert set(expected) == {name for _k, name in
-                             db.ACCOUNTING_READ_MODEL_OBJECTS}
+    assert set(expected) == set(db._054_OBJECT_NAMES)
+    assert set(db._054_OBJECT_NAMES) == set(
+        db.accounting_read_model_object_names(db.ACCOUNTING_LEGACY_PROVIDERS))
     pre = sqlite3.connect(PRE_DB)
     post = sqlite3.connect(POST_DB)
     try:

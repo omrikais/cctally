@@ -220,7 +220,7 @@ context_pct    = context_tokens / window * 100
 
 A payload value counts only when it is a finite, whole, non-negative number (never a string or a boolean), and the window must be greater than zero; a missing or `null` usage field counts as zero as long as at least one of the three is present and non-null, but any other malformed usage field discards the payload's token count, and the two payload values are validated independently. When the payload supplies the token count, the transcript is not read; when it supplies the window, the model id is not consulted. Claude Code's pre-rounded `used_percentage` / `remaining_percentage` and its `total_input_tokens` are not used.
 
-The model fallback resolves the window from `model.id`, case-insensitively and in this order: any id ending in `[1m]` reads as 1,000,000; then, ignoring a trailing `-YYYYMMDD` snapshot date, the verified current-generation defaults `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-mythos-5-2` and `claude-mythos-5-1` read as 1,000,000; then any other id containing `sonnet`, `opus` or `haiku` reads as 200,000. That 200K default covers the prior generations (Opus 5 and 4.x, Sonnet 5 and 4.x, Haiku 4.5, Claude 3); where one of them offered a 1M window (Opus 5, Opus 4.8, Opus 4.7, Sonnet 4.5), it was an explicit `[1m]` opt-in that a bare id does not record. Any other id renders `🧠 N/A` plus a one-shot stderr warning per process (`cctally statusline: unknown model '<id>'; context % unavailable`).
+The model fallback resolves the window from `model.id`, case-insensitively and in this order: any id ending in `[1m]` reads as 1,000,000; then, ignoring a trailing `-YYYYMMDD` snapshot date, the verified current-generation defaults `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-mythos-5-2` and `claude-mythos-5-1` read as 1,000,000; then any other id containing `sonnet`, `opus` or `haiku` reads as 200,000. That 200K default covers the prior generations (Opus 5 and 4.x, Sonnet 5 and 4.x, Haiku 4.5, Claude 3); where one of them offered a 1M window (Opus 5, Opus 4.8, Opus 4.7, Sonnet 4.5), it was an explicit `[1m]` opt-in that a bare id does not record. Any other id renders `🧠 N/A` plus a one-shot stderr warning per process (`cctally statusline: unknown model '<id>'; context % unavailable`).
 
 No payload token count and no `transcript_path`, or no payload window and no model id, renders `🧠 N/A` silently, as does a transcript that cannot be read once the window has resolved. An unknown model id without a payload window warns (as above) before any transcript is read.
 
@@ -381,6 +381,28 @@ Model-scoped limits such as Fable's separate weekly quota are distinct fields
 and are never inferred from the active model ID.
 
 For the context segment, any id ending in `[1m]` reads as a 1,000,000-token window under the generic rule in [Context %](#context-), whether or not the model is otherwise known; a payload `context_window_size` takes precedence over it.
+
+## Antigravity status-line receipts
+
+`cctally statusline` is Claude Code's status line. The `agy` CLI has its own, which [`cctally setup --antigravity`](setup.md#antigravity-status-line---antigravity) points at a separate stdlib receiver, `_lib_antigravity_statusline.py`. On each callback the receiver prints the compact quota line, for example `Gemini 5h 8% ↺2h10m · wk 25% ↺2d4h │ Third-party 5h 59% ↺1h2m · wk 100% ↺2d4h` (or `cctally · Antigravity quota unavailable`), and, when the frame changed or 15 seconds have passed, publishes one receipt for a detached worker to record. It never opens a database and exits within 0.9 seconds (4 seconds when it runs your own command after it).
+
+A receipt (`v: 1`) contains exactly these fields, and nothing else from `agy`'s payload is ever read into it:
+
+| Field | Content |
+|---|---|
+| `receipt_id` | `agq1-` and the first 32 hex digits of the sha256 of the rest of the receipt |
+| `registration_id`, `nonce` | The setup registration, and 16 random bytes in hex |
+| `captured_at` | UTC capture instant, milliseconds |
+| `profile_key` | An opaque key for the `~/.gemini/antigravity-cli` root |
+| `account_key` | A one-way key of the trimmed, case-folded email (at most 320 characters, exactly one `@`), or `unattributed`; the email itself is never written |
+| `plan` | `free`, `plus`, `pro`, `other` or `unknown` |
+| `agy_version` | `agy`'s version when it is a plain version string, otherwise `null` |
+| `alert_gates`, `alert_rules` | Whether `alerts.enabled` and `alerts.quota.enabled` were both on, and the Antigravity part of `alerts.quota` (at most 4 KiB) when they were |
+| `frame_state` | `ok`, `no_quota` or `malformed` |
+| `buckets` | For each of `gemini-5h`, `gemini-weekly`, `3p-5h` and `3p-weekly`: `state`, and `reason`, `used_percent`, `reset_raw` and `reset_utc` where they apply |
+| `diagnostics` | `unknown_buckets`, a count |
+
+Receipts and their working files live in `<data dir>/antigravity-quota/` (mode `0700`, files `0600`) until they are recorded in the journal. `rejected.log` there keeps at most 200 structural lines (file name, size, reason, time), never receipt bytes. No session, workspace, model, conversation, rendered line or raw payload is kept.
 
 ## Examples
 

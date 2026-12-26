@@ -152,6 +152,9 @@ def test_a_reason_outside_the_closed_set_maps_to_other():
     assert dash.discovery_reason_code("covered") == "covered"
     assert dash.discovery_reason_code("source_truncated") == "source_truncated"
     assert dash.discovery_reason_code(None) == "none"
+    # #1218: an early walk is named, not folded into ``other``.
+    assert (dash.discovery_reason_code("certificate_separated")
+            == "certificate_separated")
     for reason in frontier.RESCAN_REASONS:
         code = f"discovery_rescan:{reason}"
         assert dash.discovery_reason_code(code) == code

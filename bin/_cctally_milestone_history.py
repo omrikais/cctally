@@ -25,6 +25,7 @@ host-local offset while boundaries are canonical UTC).
 from __future__ import annotations
 
 import bisect
+import collections
 import datetime as dt
 import hashlib
 import json
@@ -743,8 +744,21 @@ def _scoped_refs(conn, account_key, cycle_scope, now_utc=None):
     return refs, _scoped_current_ref(refs, scope), scope
 
 
+def _ref_end_epoch(ref) -> float:
+    """The instant ``ref``'s cycle has fully passed: its end, else the first
+    host-local midnight after its last date."""
+    end = _parse_optional_iso(ref.week_end_at)
+    if end is None:
+        last_day = ref.week_end or ref.week_start + dt.timedelta(days=6)
+        end = dt.datetime.combine(
+            last_day + dt.timedelta(days=1), dt.time()
+        ).astimezone()  # internal fallback: host-local intentional
+    return end.timestamp()
+
+
 def build_claude_week_index(conn: sqlite3.Connection, *, account_key=None,
-                            cycle_scope=None, now_utc=None) -> list:
+                            cycle_scope=None, now_utc=None,
+                            past_only: bool = False) -> list:
     """Newest-first navigable Claude week index (spec §1a, §3).
 
     One entry per effective reset-defined cycle. Multiple cycles may share one
@@ -756,6 +770,9 @@ def build_claude_week_index(conn: sqlite3.Connection, *, account_key=None,
     scope (the card's cycle), and its cohort is the scope's active reset.
     ``None`` keeps the merged contract byte-for-byte apart from the
     unavailable-join stamp component.
+
+    ``past_only`` (#960), for an account with no current reading, keeps only
+    the cycles that ended at or before ``now_utc`` and marks none current.
     """
     import _cctally_account
     decorated = _cctally_account.provider_is_decorated(conn, "claude")
@@ -782,6 +799,9 @@ def build_claude_week_index(conn: sqlite3.Connection, *, account_key=None,
     else:
         refs, current_ref, scope = _scoped_refs(
             conn, account_key, cycle_scope, now_utc)
+        if past_only:
+            refs = [r for r in refs if _ref_end_epoch(r) <= now_utc.timestamp()]
+            current_ref = None
         current_cycle_key = (
             _claude_cycle_key(current_ref) if current_ref else None)
         unavailable_rows = _unavailable_join_rows(
@@ -813,9 +833,13 @@ def build_claude_week_index(conn: sqlite3.Connection, *, account_key=None,
 # is also cut by its scope's as-of instant (reset events effective at or
 # before it), so its entry holds only while the as-of stays inside the
 # interval between the last admitted and the next eligible effective instant.
-# One entry: the dashboard publishes one index per build.
+# A past-cycles index (#960) also expires when a cycle it left out ends.
+# One entry per store and account, because a decorated dashboard build
+# publishes one index per account; the least recently read is evicted.
 
-_WEEK_INDEX_MEMO: "dict[str, tuple]" = {}
+_WEEK_INDEX_MEMO_MAX = 16
+_WEEK_INDEX_MEMO: "collections.OrderedDict[tuple, tuple]" = (
+    collections.OrderedDict())
 _WEEK_INDEX_LOCK = threading.Lock()
 
 
@@ -842,18 +866,36 @@ def _eligibility_interval(conn, as_of_epoch: float) -> "tuple[float, float]":
             float("inf") if hi is None else float(hi))
 
 
+def _past_only_interval(conn, account_key, now_utc) -> "tuple[float, float]":
+    """``[lo, hi)``: the instants at which the same cycles have ended as at
+    ``now_utc``, so a past-cycles index lists the same ones."""
+    now = now_utc.timestamp()
+    ends = [_ref_end_epoch(ref) for ref in _scoped_refs(
+        conn, account_key, None, now_utc)[0]]
+    return (max((e for e in ends if e <= now), default=float("-inf")),
+            min((e for e in ends if e > now), default=float("inf")))
+
+
 def memoized_claude_week_index(build, conn, *, legs, store, account_key=None,
-                               cycle_scope=None) -> list:
-    """``build(conn[, account_key=, cycle_scope=])`` reused while ``legs``
+                               cycle_scope=None, now_utc=None,
+                               past_only: bool = False) -> list:
+    """``build(conn[, account_key=, cycle_scope=, …])`` reused while ``legs``
     (the certifying signature legs, ``None``: never reuse), ``store``, the
     display zone, the scope and its eligibility interval are unchanged. A
-    copy is returned, so no caller can alter the retained value."""
+    copy is returned, so no caller can alter the retained value. An unscoped
+    account index takes its as-of from ``now_utc``."""
     import copy
 
     def call():
         if account_key is None and cycle_scope is None:
             return build(conn)
-        return build(conn, account_key=account_key, cycle_scope=cycle_scope)
+        extra = {}
+        if cycle_scope is None and now_utc is not None:
+            extra["now_utc"] = now_utc
+        if past_only:
+            extra["past_only"] = True
+        return build(conn, account_key=account_key, cycle_scope=cycle_scope,
+                     **extra)
 
     if legs is None:
         return call()
@@ -870,18 +912,28 @@ def memoized_claude_week_index(build, conn, *, legs, store, account_key=None,
         if as_of is None:
             return call()
         scope = tuple(sorted(fields.items()))
-    key = (id(build), store, legs, None if tz is None else str(tz),
-           account_key, scope)
+    elif account_key is not None and now_utc is not None:
+        as_of = now_utc.timestamp()
+    slot = (store, account_key)
+    key = (id(build), legs, None if tz is None else str(tz), scope, past_only)
     with _WEEK_INDEX_LOCK:
-        held = _WEEK_INDEX_MEMO.get("claude")
+        held = _WEEK_INDEX_MEMO.get(slot)
+        if held is not None:
+            _WEEK_INDEX_MEMO.move_to_end(slot)
     if held is not None and held[0] == key and (
             as_of is None or held[1][0] <= as_of < held[1][1]):
         return copy.deepcopy(held[2])
     interval = ((float("-inf"), float("inf")) if as_of is None
                 else _eligibility_interval(conn, as_of))
+    if past_only:
+        lo, hi = _past_only_interval(conn, account_key, now_utc)
+        interval = (max(interval[0], lo), min(interval[1], hi))
     value = call()
     with _WEEK_INDEX_LOCK:
-        _WEEK_INDEX_MEMO["claude"] = (key, interval, copy.deepcopy(value))
+        _WEEK_INDEX_MEMO[slot] = (key, interval, copy.deepcopy(value))
+        _WEEK_INDEX_MEMO.move_to_end(slot)
+        while len(_WEEK_INDEX_MEMO) > _WEEK_INDEX_MEMO_MAX:
+            _WEEK_INDEX_MEMO.popitem(last=False)
     return value
 
 
@@ -1496,6 +1548,11 @@ def _codex_five_hour_rows(stats_conn, cyc, *, include_orphaned=False) -> list:
     caller's row factory. ``list.sort`` is stable over the same scan SQLite's
     in-memory sorter consumed, so rows tied on one start second keep their
     order. The WHERE clause admits no NULL start.
+
+    #1074: a model pool's window is not account usage, so it is dropped here,
+    before anything counts, stamps, clusters or renders the rows. The cluster
+    representative is the hottest member, so an admitted pool stood in for the
+    account's own block.
     """
     orphan_clause = "" if include_orphaned else "AND orphaned_at IS NULL "
     assert_projection_readable(stats_conn)
@@ -1513,6 +1570,8 @@ def _codex_five_hour_rows(stats_conn, cyc, *, include_orphaned=False) -> list:
          cyc.end.astimezone(UTC).isoformat(),
          cyc.start.astimezone(UTC).isoformat()),
     ).fetchall()
+    rows = [row for row in rows
+            if not is_model_scoped_codex_quota(row[1], row[5])]
     epochs: dict = {}
 
     def start_epoch(row):
@@ -1565,7 +1624,7 @@ def _codex_five_hour_clusters(stats_conn, cyc, *, include_orphaned=False,
 # The Codex cycle detail publishes block `current_percent`, the cycle ladder
 # and every included block's ladder (crossings, high-water percent, physical
 # boundaries), and per-milestone dollars and tokens priced at read time from
-# `codex_session_entries` at the resolved speed. Its stamp named none of those
+# `codex_session_entries` using the pricing selector. Its stamp named none of those
 # values, so a cached detail survived every in-place rewrite of them. One
 # helper reads all of them, and both the index entry (the stamp) and the
 # detail route consume it.
@@ -1598,7 +1657,7 @@ class CodexCycleInputs(NamedTuple):
       ``"absent"`` when it has none, ``"unread"`` when the member has no ladder.
     * ``selection_aggregates`` — per priced member with a boundary, the
       aggregate twin of its accounting read.
-    * ``accounting_seq``, ``speed`` (resolved), ``pricing_identity``.
+    * ``accounting_seq``, ``speed`` (selector), ``pricing_identity``.
     * ``block_clusters`` — derived from the block rows in their read order, the
       clusters the detail renders; excluded from the content hash.
     """
@@ -2146,6 +2205,9 @@ def _codex_entry_dict(cyc, tz, milestone_count, block_count, max_captured,
         "block_count": block_count,
         "detail_stamp": _mh.compute_detail_stamp(
             key, milestone_count, block_count, max_captured, component,
+            # #1222: another window becoming the winner moves both over
+            # unchanged rows.
+            _iso_z(cyc.end), bool(cyc.is_current),
         ),
     }
 

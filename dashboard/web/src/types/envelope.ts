@@ -47,6 +47,23 @@ export interface SyncActivity {
   settled_warnings: Array<{ code: string }>;
 }
 
+export type PanelReadId =
+  | 'alerts' | 'blocks' | 'cache-report' | 'current-week' | 'daily'
+  | 'five-hour-milestones' | 'forecast' | 'meter-rate-changes' | 'milestones'
+  | 'monthly' | 'projects' | 'sessions' | 'trend' | 'trend-history'
+  | 'week-index' | 'weekly';
+
+export type PanelReadFailures = Partial<Record<SourceName, {
+  // The server will try again by itself.
+  retrying: boolean;
+  // Top-level envelope inputs. Claude only.
+  legacy?: PanelReadId[];
+  // The provider's own published projection.
+  source?: PanelReadId[];
+  // Codex accounts whose own read failed, keyed as in `account_scopes`.
+  accounts?: Record<string, PanelReadId[]>;
+}>>;
+
 export interface Envelope {
   envelope_version: number;
   generated_at: string | null;
@@ -74,8 +91,17 @@ export interface Envelope {
   // server's periodic publisher without a data change. Absent otherwise,
   // including every `--no-sync` frame and every older server.
   projects_retry_pending?: boolean;
+  // #1179: the panel reads that failed, so a panel without rows can say which
+  // of "empty" and "could not be read" it is. Absent on a healthy envelope and
+  // on every older server. Read it only through `panelReadState`.
+  panel_read_failures?: PanelReadFailures;
   header: HeaderEnvelope;
   current_week: CurrentWeekEnvelope | null;
+  // #960 — one current cycle per Claude account, keyed by account key, in the
+  // order of the Claude source's `accounts[]`. Published only on a decorated
+  // store (two or more real accounts), so its presence also proves decoration.
+  // Read it through `store/claudeWeek.ts`, never directly.
+  claude_current_weeks?: Record<string, ClaudeAccountWeekEnvelope>;
   forecast: ForecastEnvelope | null;
   trend: TrendEnvelope | null;
   // Per spec §2.7: empty state is `rows === []`, not the parent === null.
@@ -265,6 +291,8 @@ export interface DoctorEnvelope {
   generated_at: string;
   fingerprint: string;
   _error?: string;
+  // The `db.rebuild_worker` check when it is not ok, else null (#997 D10).
+  rebuild_worker?: { severity: 'ok' | 'warn' | 'fail'; summary: string } | null;
 }
 
 export interface UpdateEnvelope {
@@ -614,6 +642,17 @@ export interface CurrentWeekEnvelope {
   // `account_label` beside the cycle pill (U2).
   account_key?: string;
   account_label?: string;
+}
+
+// #960 — one account's entry in `claude_current_weeks`. `current_week` is
+// non-null exactly when `state` is `available`; `week_index` is published at
+// this level only for `no_current_reading`, and then lists finished cycles only.
+export interface ClaudeAccountWeekEnvelope {
+  state: 'available' | 'no_current_reading' | 'build_failed' | 'unattributed';
+  account_label: string;
+  week_label: string | null;
+  current_week: CurrentWeekEnvelope | null;
+  week_index?: WeekIndexEntry[];
 }
 
 // ── Hero-modal historical milestones (spec §1a/§1c/§2/§3) ──────────────
@@ -1100,7 +1139,15 @@ export interface MonthlyEnvelope {
 export type BlockAnchor = 'recorded' | 'heuristic';
 export type BlockFactsSource = 'computed' | 'retained';
 
-export interface BlocksPanelRow {
+// #876 — how much of its window a RETAINED block's cost covers: every request
+// through the window's end, or only those up to the last usage reading.
+// Null on a computed block; absent on a server that predates it.
+export interface BlockCostCoverage {
+  cost_basis?: 'windowEnd' | 'lastObservation' | null;
+  last_observed_at?: string | null;   // ISO-8601, the block's last usage reading
+}
+
+export interface BlocksPanelRow extends BlockCostCoverage {
   start_at: string;            // ISO-8601 UTC
   end_at:   string;            // ISO-8601 UTC, start_at + 5h
   anchor:   BlockAnchor;       // 'recorded' = real reset; 'heuristic' = floor-to-hour
@@ -1138,7 +1185,7 @@ export interface BlockDetailProjection {
   remaining_minutes: number;
 }
 
-export interface BlockDetail {
+export interface BlockDetail extends BlockCostCoverage {
   start_at:      string;
   end_at:        string;
   actual_end_at: string | null;
@@ -1396,6 +1443,8 @@ export interface CodexQuotaActiveRow {
    * install stays byte-identical. Consumers must treat it as optional.
    */
   account_key?: string;
+  /** #1222 — copied from the winner's `quota.histories` row; see there. */
+  current_weekly?: true;
 }
 
 export interface CodexQuotaSummary {
@@ -1420,6 +1469,11 @@ export interface CodexQuotaHistoryRow {
    * as omitted-when-not-applicable rather than assuming it is present.
    */
   account_key?: string;
+  /**
+   * #1222 — marks the row of the resolved weekly cycle when another history row
+   * of the scope, live or closed, shares its `key`. Omitted otherwise.
+   */
+  current_weekly?: true;
   label: string;
   observed_slot: number;
   window_minutes: number | null;
@@ -1457,7 +1511,26 @@ export interface CodexQuotaMilestoneRow {
 
 // A durable quota-window block (`data.quota.blocks`, from _quota_wire). Distinct
 // `block:` key namespace — the §6.1 quota-history join does NOT apply here.
-export interface CodexQuotaBlockRow {
+/** #1074 — a model's separate limit over the same 5-hour window. */
+export interface CodexBlockModelPool {
+  model_pool: string;
+  current_percent: number | null;
+}
+
+/**
+ * #1074 — what a Codex block row and its detail say about the limits holding
+ * the window. Each field is omitted where it does not apply, and by a server
+ * older than v14.
+ */
+export interface CodexBlockPoolFields {
+  /** The window is `model_pool`'s limit only: its percentage is not account usage. */
+  model_scoped?: true;
+  model_pool?: string;
+  /** The other model limits that share the window, sorted by name. */
+  model_pools?: CodexBlockModelPool[];
+}
+
+export interface CodexQuotaBlockRow extends CodexBlockPoolFields {
   key: string;
   source: 'codex';
   /** #416 — the owning account; decoration-only, so treat as optional. */
@@ -1483,6 +1556,13 @@ export interface CodexQuotaDomain {
   // per-cycle entries the Codex week chip steps through; additive/optional.
   // Detail rows fetched via GET /api/milestones/codex/week/<key>.
   cycle_index?: WeekIndexEntry[];
+  /**
+   * #1222 — the history `key` of the weekly window the server resolved for this
+   * scope, or `null` when it resolved none of the live ones. Omitted when no
+   * weekly window is live or the only live one resolved, on a decorated parent,
+   * and by older servers. Read it through `codexCurrentWeekly` only.
+   */
+  current_weekly_key?: string | null;
 }
 
 export interface CodexBudgetPace {
@@ -2046,7 +2126,7 @@ export interface ClaudeProjectsDomain {
 
 // A Claude 5h-block source row = the legacy BlocksPanelRow with the opaque
 // `key` + `source` added (no raw identity removed beyond `key`).
-export interface ClaudeBlockSourceRow {
+export interface ClaudeBlockSourceRow extends BlockCostCoverage {
   key: string;
   source: 'claude';
   start_at: string;
@@ -2356,7 +2436,7 @@ export interface ClaudeProjectDetailBody {
   models_total: number;
   sessions_total: number;
 }
-export interface ClaudeBlockDetailBody {
+export interface ClaudeBlockDetailBody extends BlockCostCoverage {
   detail_kind: 'claude_block';
   key: string;
   start_at: string;
@@ -2439,7 +2519,7 @@ export interface CodexProjectDetailBody extends CodexTokenTotals {
   metadata_availability?: 'partial' | null;
   metadata_reason?: string | null;
 }
-export interface CodexBlockDetailBody {
+export interface CodexBlockDetailBody extends CodexBlockPoolFields {
   detail_kind: 'codex_block';
   key: string;
   label: string;
@@ -2458,6 +2538,8 @@ export interface CodexBlockDetailBody {
   //   detail_kind, key, label, start_at, end_at, resets_at, current_percent,
   //   orphaned, is_active, cost_usd, model_breakdowns, window_minutes,
   //   metadata_availability, metadata_reason
+  //
+  // plus the #1074 pool fields when the row carries them.
   //
   // `forecast` was declared required, so the view read it unguarded and React
   // threw before any element mounted.

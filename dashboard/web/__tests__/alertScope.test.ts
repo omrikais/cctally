@@ -5,6 +5,7 @@ import {
   LIVE_WEEK_MISMATCH_REASON,
   NO_BLOCK_IDENTITY_REASON,
   NO_CALENDAR_WEEK_SURFACE_REASON,
+  OTHER_ACCOUNT_REASON,
   VENDOR_WIDE_PROJECT_REASON,
   alertNavigation,
   deriveScope,
@@ -12,6 +13,7 @@ import {
   isWindowLive,
   parseInstantMs,
   periodWindowEndMs,
+  type DisplayedClaudeWeek,
 } from '../src/lib/alertScope';
 import type { AlertEntry, Envelope } from '../src/types/envelope';
 
@@ -363,5 +365,60 @@ describe('#620 S1 D12 — alertNavigation', () => {
       expect(nav.available).toBe(nav.target != null);
       expect(nav.available).toBe(nav.withheldReason == null);
     }
+  });
+});
+
+// #960 — a Claude week link lands on the Claude tab, whose modal shows the
+// account focused THERE. Each case is a link that would otherwise open another
+// account's cycle, or be refused although it leads to the right one.
+describe('#960 — a week link is judged against the week its destination shows', () => {
+  const A = 'a'.repeat(32);
+  const B = 'b'.repeat(32);
+  const OTHER_END = '2026-04-21T14:00:00Z';
+  const shows = (over: Partial<DisplayedClaudeWeek>): DisplayedClaudeWeek => ({
+    available: true, endAtUtc: WEEK_END, accountKey: A, ...over,
+  });
+  const weekly = (accountKey?: string) => entry({
+    axis: 'weekly',
+    context: { week_start_at: WEEK_START },
+    ...(accountKey == null ? {} : { accountKey, accountLabel: 'x' }),
+  });
+
+  it.each([
+    ['the alert\u2019s own account and week', weekly(A), shows({}), LIVE_ENV, null],
+    ['another account whose week ends at the same instant', weekly(B), shows({}), LIVE_ENV,
+      OTHER_ACCOUNT_REASON],
+    ['another account that has no cycle either', weekly(B),
+      shows({ available: false, endAtUtc: null }), LIVE_ENV, OTHER_ACCOUNT_REASON],
+    ['the focused week although the envelope\u2019s own card ends elsewhere', weekly(B),
+      shows({ accountKey: B }), envAt(OTHER_END), null],
+    ['another week although the envelope\u2019s own card matches', weekly(B),
+      shows({ accountKey: B, endAtUtc: OTHER_END }), LIVE_ENV, LIVE_WEEK_MISMATCH_REASON],
+    ['no cycle at all', weekly(A), shows({ available: false, endAtUtc: null }), LIVE_ENV,
+      LIVE_WEEK_MISMATCH_REASON],
+    ['a vendor-wide alert\u2019s week under a focus', weekly('*'), shows({}), LIVE_ENV, null],
+    ['the week of an alert that names no account', weekly(), shows({}), LIVE_ENV, null],
+    ['another account than a budget alert names', entry({
+      axis: 'budget', accountKey: B, accountLabel: 'x', context: { week_start_at: WEEK_START },
+    }), shows({}), LIVE_ENV, OTHER_ACCOUNT_REASON],
+  ] as const)('the destination shows %s', (_name, alert, displayed, env, reason) => {
+    const nav = alertNavigation(alert, env, INSIDE_WEEK, displayed);
+    expect(nav.withheldReason).toBe(reason);
+    expect(nav.target?.modal ?? null).toBe(reason == null ? 'current-week' : null);
+    // A refused link still offers the diagnosis of the alert's own window.
+    expect(nav.explainTarget != null).toBe(reason != null);
+  });
+
+  it('leaves a Codex cycle link alone', () => {
+    const nav = alertNavigation(
+      entry({
+        axis: 'codex_budget',
+        accountKey: B,
+        accountLabel: 'x',
+        context: { period: 'subscription-week', period_start_at: WEEK_START },
+      } as never),
+      LIVE_ENV, INSIDE_WEEK, shows({ available: false, endAtUtc: null }),
+    );
+    expect(nav.target).toMatchObject({ source: 'codex', modal: 'current-week' });
   });
 });

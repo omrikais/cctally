@@ -73,6 +73,12 @@ SELECT_ALLOWLIST = {
     ('"WHERE cache_create_tokens > 0 AND cache_create_1h_tokens IS NULL"'):
         "_validate_cache_rows completeness probe — counts unknown TTL splits; "
         "it never computes cost",
+    ('_CLAUDE_TOKEN_SUM = (\n    "COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+"'):
+        "#1216 §5.4: `_cctally_pricing_check`'s windowed pricing-coverage "
+        "scan (`_WINDOWED_CLAUDE_MODELS_SQL`) sums raw TOKEN COUNTS per "
+        "observed model to report which models lack pricing; it never "
+        "computes USD (the replaced `GROUP BY model` read the same sum "
+        "through an interpolated table name the scan could not see)",
     ('" cache_create_tokens, cache_create_1h_tokens, cache_read_tokens"'):
         "the #661 quota token projection, in bin/_cctally_quota_model.py and "
         "bin/build-quota-evidence-corpus.py and nowhere else today. It sums "

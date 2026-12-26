@@ -258,6 +258,9 @@ def test_rooted_cached_accounting_reader_uses_only_the_supplied_connection(monke
     """The dashboard fallback must never discover or read rollout files."""
     cache = _metadata_health_cache()
     try:
+        cache.execute("PRAGMA user_version=60")
+        cache.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
+        cache.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
         _seed_metadata_health_entry(
             cache, key=None, root="root-a", at=START + dt.timedelta(hours=1), offset=1,
         )
@@ -294,6 +297,30 @@ def db(tmp_path, monkeypatch):
         yield conn
     finally:
         conn.close()
+
+
+def test_rooted_and_qualified_costs_retain_tier_through_session_views(db):
+    """Two roots use the same model, and only the first paid the Fast rate."""
+    import _cctally_dashboard_sources as sources
+    import _lib_view_models as views
+
+    db.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE source_root_key='root-a'")
+    db.commit()
+    for speed, units in (("standard", 2), ("auto", 3), ("fast", 4)):
+        rooted = source_commands.load_cached_rooted_codex_accounting_entries(
+            START, END, speed=speed, cache_conn=db)
+        qualified = load_qualified_codex_entries(START, END, speed=speed, sync=False, cache_conn=db)
+        for entries in (rooted, qualified):
+            assert [entry.service_tier for entry in entries] == ["fast", None]
+            expected = pytest.approx(0.0004025 * units)
+            assert sum(entry.cost_usd for entry in entries) == expected
+            # The selected cost survives conversion, including overrides.
+            converted = sources._codex_entries_from_accounting(entries)
+            assert [entry.service_tier for entry in converted] == ["fast", None]
+            assert views.build_codex_daily_view(
+                converted, now_utc=END, speed=speed).total_cost_usd == expected
+            assert views.build_rooted_codex_session_view(
+                entries, now_utc=END, speed=speed).total_cost_usd == expected
 
 
 def test_qualified_codex_entries_do_not_merge_equal_labels_across_roots(db):
@@ -602,7 +629,10 @@ def test_qualified_scale_query_uses_composite_index_and_bounded_resolution(
     # thread and file tables. The retired inherited statement was one of the
     # three, and it joined files to threads quadratically; the inventory reads
     # each table once and joins them in Python.
-    assert len([statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]) <= 4
+    # The additional 060 marker lookup is constant for this entire range.
+    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert sum("060_codex_service_tier" in sql for sql in selects) == 1
+    assert len(selects) <= 4 + 1
 
     plan = [row[-1] for row in traced.execute(
         "EXPLAIN QUERY PLAN " + _QUALIFIED_CODEX_ENTRIES_SQL,

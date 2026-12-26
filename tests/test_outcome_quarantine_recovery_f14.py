@@ -187,6 +187,45 @@ def test_a_recovery_mints_exactly_what_the_reference_mints(app, monkeypatch, tmp
     assert result["live"]["transitions"]
 
 
+def test_876_a_paused_five_hour_axis_holds_its_closes_until_the_release(
+        app, monkeypatch):
+    """Detects a five-hour block closed for good while its account's
+    five-hour axis is paused, and one that never closes because a released
+    trigger is still on record: the reading that witnesses the recovery still
+    runs closed, and the next one through the real record path closes the
+    block with the usage after its last reading."""
+    import argparse
+    T.identity("A")
+    T.retain_session_input(app, "A")
+    cache = app.open_cache_db()
+    cache.execute("UPDATE session_entries SET timestamp_utc = ?",
+                  ("2026-10-09T12:00:00Z",))
+    cache.commit()
+    cache.close()
+
+    def block():
+        conn = app.open_db()
+        try:
+            return conn.execute(
+                "SELECT is_closed, total_output_tokens, "
+                "       json_extract(pricing_provenance_json, '$.costBasis') "
+                "  FROM five_hour_blocks WHERE account_key = ? "
+                "   AND five_hour_window_key = ?",
+                (T.account_key_of("A"), T.epoch(F0))).fetchone()
+        finally:
+            conn.close()
+
+    _recovered(app, monkeypatch)
+    assert tuple(block()) == (0, 0, None)
+    T.set_clock(monkeypatch, "2026-10-12T13:10:00Z")
+    assert app.cmd_record_usage(argparse.Namespace(
+        percent=21, resets_at=str(T.epoch(W_END)), five_hour_percent=71,
+        five_hour_resets_at=str(T.epoch(W_FIVE)), source="statusline"),
+        nudge_dashboard=False) == 0
+    assert T.quarantine_report(app)["accounts"], "non-vacuity: still on record"
+    assert tuple(block()) == (1, 10, "windowEnd")
+
+
 def test_a_the_excluded_only_schedule_opens_outcomes_and_drops_together(
         app, monkeypatch):
     """T6 (A1): the shipped excluded-only recovery let a released outcome gate

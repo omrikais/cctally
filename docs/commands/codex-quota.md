@@ -32,9 +32,17 @@ local evidence without that sync. Either path reconciles the durable quota
 projection before rendering, so a previously interrupted cache/stats update can
 heal without mutating the physical observations.
 
+After a cache upgrade, `breakdown --no-sync` can report that tier history
+is pending. Run `cctally cache-sync --source codex` once to complete the
+[upgrade](cache-sync.md#codex-tier-history-after-an-upgrade).
+
 `freshnessSource` is always `"local-rollout"`. It is not a provider-live API
-call and Codex has no OAuth refresh counterpart. Freshness uses the latest
-physical local capture for an identity:
+call and Codex has no OAuth refresh counterpart. If an early reset leaves two windows open for
+the same identity, the one that started later wins. The latest reading for
+that window supplies its percentage and freshness. A late report for the old
+window stays in history and cannot refresh the new one.
+
+The freshness states also account for clock skew.
 
 - `fresh` — capture age is within
   `max(900, min(windowMinutes * 6, 3600))` seconds.
@@ -83,6 +91,16 @@ Shows root-qualified physical quota observations, including captured time,
 used percent, reset time, an opaque source-path fingerprint, and line offset.
 History preserves observed decreases and out-of-order physical evidence; it
 does not manufacture a zero when a rollout has no quota window.
+
+When a rollout verifiably corrects a recorded reading (same capture time and
+reset, a different percent, read completely), history shows the corrected
+value once. A reading recorded at two positions of one rollout counts once.
+A rollout that contradicts a recorded reading any other way (a different
+capture time or reset at the same position) leaves the recorded reading in
+place: the contradicting reading is kept as evidence, never counted in
+history, blocks, forecasts, milestones or alerts, and is reported as
+`conflictCount` on the window whose reading it disputes (`--json` only, and
+only when non-zero) and by `cctally doctor`.
 
 ```bash
 cctally codex quota history --root-key <full-root-key>
@@ -138,10 +156,10 @@ milestone. Later upward jumps add the crossed integers; decreases and recovery
 below the high water do not remove or recreate them.
 
 Token and cost totals are correlated to the selected source root and physical
-observation tuple at query time. `--speed {auto,standard,fast}` uses the
-shipped Codex pricing-tier behavior, so current pricing applies to historical
-breakdowns. `auto` resolves across the complete configured Codex root set, as
-the existing accounting commands do.
+observation tuple at query time. `--speed auto` uses the recorded tier for each
+request in its session, falling back to Standard when evidence is missing or
+unrecognized. `--speed standard` and `--speed fast` apply one tier throughout.
+All three modes use the current price card.
 
 ```bash
 cctally codex quota breakdown \
@@ -153,8 +171,11 @@ cctally codex quota breakdown \
 
 ## JSON contract
 
-Every leaf emits a stamped-first camelCase envelope with `schemaVersion: 1`,
-`source: "codex"`, `generatedAt`, and `freshnessSource: "local-rollout"`.
+Each response starts with `schemaVersion` and includes `source: "codex"`,
+`generatedAt` and `freshnessSource: "local-rollout"`. The `breakdown` leaf
+uses version 2. Its `speed` now records the requested mode (`auto`, `standard`
+or `fast`). An `auto` breakdown can include both tiers. The other leaves
+remain at version 1.
 Consumers must tolerate additive fields.
 
 Shared nested shapes are:
@@ -172,7 +193,7 @@ path. The top-level leaf-specific fields are:
 
 | Command | JSON fields after the shared top level |
 | --- | --- |
-| `history` | `windows: [{identity, freshness, orphaned, observations}]` |
+| `history` | `windows: [{identity, freshness, orphaned, observations}]`, plus `conflictCount` on a window only when readings it shows are disputed: the number of distinct contradicting readings attributed to them, across cycles, within `--since`/`--until` |
 | `statusline` | `windows: [{identity, freshness, status, current, label}]`, where `current` is `{usedPercent, resetsAt}` or `null` |
 | `forecast` | `forecasts: [{identity, freshness, status, currentPercent, ratePercentPerHour, projectedPercent, resetsAt, remainingSeconds, sampleCount, sampleSpanSeconds, confidence}]` |
 | `blocks` | `blocks: [{identity, resetAt, nominalStartAt, firstObservedAt, lastObservedAt, firstPercent, currentPercent, orphaned}]` |
@@ -181,6 +202,20 @@ path. The top-level leaf-specific fields are:
 Empty history/block results retain their top-level arrays. `statusline` emits
 each selected active identity; `forecast` retains its explicit null/zero field
 shape for unavailable or only-future evidence rather than inventing values.
+
+A read the cache cannot answer completely yet is withheld, not empty. Its
+response adds the top-level `withheldReason` after `freshnessSource`:
+`quotaRecoveryPending` while a quota history recovery is pending (after an
+upgrade or a cache rebuild, until it finishes or parks), or
+`quotaPlacementPending` while quota placement is unfinished.
+`history`, `statusline`, `forecast` and `blocks` keep their version and
+return their array empty; `breakdown` returns a version-2 unavailable
+response, `{source, generatedAt, freshnessSource, withheldReason, speed,
+milestones: []}` without `identity` or `block`, and exits 3. Selectors are not
+matched against a withheld read, so a selector that names no identity is not
+an error then; options that need no data, such as `--reset-at`, are still
+validated. The human output says the quota is withheld and why. The field is
+absent from every available read, including `--no-sync` reads.
 
 ## Alerts and lifecycle
 
@@ -206,6 +241,11 @@ backfill. Later qualifying crossings claim one durable terminal event per
 identity/reset/threshold. An actual and projected qualification share that
 claim, so a later kind cannot send a duplicate alert. Cache rebuild/recovery
 retains alerted and suppressed claims.
+
+After an early reset, reports for the old window stop qualifying as soon as
+the new window has started and Codex has reported it. An actual crossing
+recorded before that switch still counts, even if the hook processes it later.
+Projected alerts require fresh readings from the current window.
 
 Trusted setup-managed Codex `Stop`/`SubagentStop` hooks run the local tick
 automatically. See [setup](setup.md#codex-quota-lifecycle-hooks) for the

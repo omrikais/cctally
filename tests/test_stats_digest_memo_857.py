@@ -1118,17 +1118,19 @@ def test_a_recently_written_file_is_not_memoized_until_it_settles(
 ):
     """A coarse file timestamp cannot tell two commits in one tick apart.
 
-    So nothing is memoized until the file's newest timestamp is at least the
-    settle window old: a later commit then necessarily carries a newer one.
-    The window is the timestamps' resolution bound (#862): whole-second
-    stamps (HFS+, FAT, ext3) wait the full window; stamps with sub-second
-    digits come from a filesystem no coarser than a kernel tick, so they wait
-    only the fine bound. Detects: the dashboard's activity tick, whose own
-    stats ingest writes the file just before the build, rescanning the Codex
-    digest three times per build (~0.9 s at full size), or a coarse stamp
-    memoized inside its resolution. The Codex digest's content key (#862
-    Task B), exact at any file age and pinned by the content-key tests, is
-    switched off here so the file-stat memo is what is read.
+    Stamps with sub-second digits come from a filesystem no coarser than a
+    kernel tick (#862), so nothing is memoized until the file's newest stamp
+    is at least that fine bound old: a later commit then necessarily carries
+    a newer one. Whole-second stamps (HFS+, FAT, ext3) are never memoized
+    under the file key at any age (#888 S2 §5.7): a wall-clock step back can
+    land a same-size commit inside the memoized second, so no settle window
+    makes them safe. Detects: the dashboard's activity tick, whose own stats
+    ingest writes the file just before the build, rescanning the Codex digest
+    three times per build (~0.9 s at full size); a fine stamp memoized inside
+    its resolution; or a whole-second stamp memoized at all. The Codex
+    digest's content key (#862 Task B), exact at any file age and pinned by
+    the content-key tests, is switched off here so the file-stat memo is what
+    is read.
     """
     import types
     monkeypatch.setattr(kernel, "_STATS_CONTENT_MEMO_NAMESPACES", frozenset())
@@ -1167,7 +1169,182 @@ def test_a_recently_written_file_is_not_memoized_until_it_settles(
                             lambda: newest + settle)
         kernel.codex_stats_digest(conn)
         kernel.codex_stats_digest(conn)
-        assert _reads(statements, _CODEX_MARKER) == 3
+        if stamps == "coarse":
+            # §5.7: a whole-second key is refused before lookup and storage,
+            # however long the file has settled.
+            assert _reads(statements, _CODEX_MARKER) == 4
+            assert kernel._STATS_RELATIONS_DIGEST_MEMO == {}
+        else:
+            assert _reads(statements, _CODEX_MARKER) == 3
+    finally:
+        conn.close()
+
+
+def test_888_a_same_second_commit_after_a_clock_step_back_moves_the_digest(
+    tmp_path, kernel, monkeypatch,
+):
+    """#888 S2 item 6: the file-stat memo key is only as fine as the stamps.
+    On a whole-second filesystem a settled digest used to be memoized under
+    the file key; if the wall clock then stepped back, a same-size commit
+    could land in the very whole second of the memoized stamps, so the key
+    was unchanged and the memo hit — which returns before the content key is
+    consulted — served the digest of the old rows. §5.7 refuses whole-second
+    keys outright. Detects that stale digest: the dispatch signature would not
+    move and idle ticks would keep serving stale Codex stats. Production
+    config: the content key stays enabled."""
+    import types
+
+    path = tmp_path / "stats.db"
+    conn = _file_store(path)
+    first_stat = os.stat(path)
+    # Both commits land in this whole second (the second after the step back).
+    second = max(first_stat.st_mtime_ns, first_stat.st_ctime_ns) // 10 ** 9
+
+    def whole_second_stat(_path):
+        st = os.stat(_path)
+        return types.SimpleNamespace(
+            st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
+            st_mtime_ns=second * 10 ** 9, st_ctime_ns=second * 10 ** 9)
+
+    def file_keys():
+        return [
+            key for key in kernel._STATS_RELATIONS_DIGEST_MEMO
+            if isinstance(key, tuple) and len(key) > 1 and key[0] == "codex"
+        ]
+
+    monkeypatch.setattr(kernel, "_stats_file_stat", whole_second_stat,
+                        raising=False)
+    try:
+        monkeypatch.setattr(
+            kernel, "_stats_memo_now",
+            lambda: second + kernel._STATS_DIGEST_MEMO_SETTLE_SECONDS)
+        before = kernel.codex_stats_digest(conn)
+        assert file_keys() == [], (
+            "precondition: the settled whole-second digest bypassed the file "
+            "key")
+
+        # The clock steps back; the commit lands inside the same second.
+        monkeypatch.setattr(kernel, "_stats_memo_now", lambda: second + 0.5)
+        _write_elsewhere(
+            path, "UPDATE quota_projection_state "
+            "SET physical_signature='physical-b' WHERE id=1")
+        assert os.stat(path).st_size == first_stat.st_size, (
+            "precondition: a same-size commit")
+        expected = _cold_codex_digest(kernel, path)
+        assert expected != before, "precondition: the commit moved the rows"
+
+        assert kernel.codex_stats_digest(conn) == expected, (
+            "a commit inside the memoized whole second was served the "
+            "pre-commit digest")
+
+        # The clock settles again past the same unchanged stamps: still the
+        # post-commit digest, and still no file key.
+        monkeypatch.setattr(
+            kernel, "_stats_memo_now",
+            lambda: second + 2 * kernel._STATS_DIGEST_MEMO_SETTLE_SECONDS)
+        assert kernel.codex_stats_digest(conn) == expected
+        assert file_keys() == []
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("namespace", ["claude", "codex"])
+def test_888_whole_second_stamps_bypass_the_file_key_in_every_namespace(
+    tmp_path, kernel, monkeypatch, namespace,
+):
+    """#888 S2 §5.7 (L7): a key whose mtime and ctime both fall on a whole
+    second is refused before lookup and before storage, in a namespace with
+    no content key (``claude``) as in ``codex``, which keeps its page-content
+    reuse. Detects: a stale stats digest after a clock step on a coarse-stamp
+    filesystem in any namespace, or the Codex content key lost with it."""
+    import types
+
+    if namespace == "codex" and not _has_dbstat():
+        pytest.skip("this SQLite build has no dbstat")
+    path = tmp_path / "stats.db"
+    if namespace == "codex":
+        conn = _content_store(path, kernel)
+
+        def digest():
+            return kernel.codex_stats_digest(conn)
+        marker = _CODEX_MARKER
+    else:
+        conn = _file_store(path)
+        relations = (
+            ("quota_projection_state",
+             "SELECT source_root_key, physical_signature "
+             "FROM quota_projection_state ORDER BY id"),
+        )
+
+        def digest():
+            return kernel._stats_relations_digest(
+                conn, relations, memo_namespace=namespace)
+        marker = _CODEX_MARKER
+    statements = _traced(conn)
+
+    def whole_second_stat(_path):
+        st = os.stat(_path)
+        return types.SimpleNamespace(
+            st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns // 10 ** 9 * 10 ** 9,
+            st_ctime_ns=st.st_ctime_ns // 10 ** 9 * 10 ** 9)
+
+    monkeypatch.setattr(kernel, "_stats_file_stat", whole_second_stat,
+                        raising=False)
+    try:
+        first = digest()
+        assert digest() == first
+        assert digest() == first
+        assert [
+            key for key in kernel._STATS_RELATIONS_DIGEST_MEMO
+            if isinstance(key, tuple) and len(key) > 1 and key[0] == namespace
+        ] == [], "a whole-second key was stored under the file memo"
+        if namespace == "codex":
+            # The page-content key still serves the unchanged relations.
+            assert (f"{namespace}:content",) in \
+                kernel._STATS_RELATIONS_DIGEST_MEMO
+            assert _reads(statements, marker) == 1
+        else:
+            assert _reads(statements, marker) == 3
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("namespace", ["claude", "codex"])
+def test_888_fine_stamps_keep_the_file_key(
+    tmp_path, kernel, monkeypatch, namespace,
+):
+    """#888 S2 §5.7 (L7): a key with sub-second digits keeps its file memo in
+    every namespace. Detects the coarse-stamp refusal widening to fine stamps,
+    which would cost every idle dispatch its relation reads again."""
+    import types
+
+    monkeypatch.setattr(kernel, "_STATS_CONTENT_MEMO_NAMESPACES", frozenset())
+    path = tmp_path / "stats.db"
+    conn = _file_store(path)
+    statements = _traced(conn)
+
+    def fine_stat(_path):
+        st = os.stat(_path)
+        return types.SimpleNamespace(
+            st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns // 10 ** 9 * 10 ** 9 + 1,
+            st_ctime_ns=st.st_ctime_ns // 10 ** 9 * 10 ** 9)
+
+    monkeypatch.setattr(kernel, "_stats_file_stat", fine_stat, raising=False)
+    relations = (
+        ("quota_projection_state",
+         "SELECT source_root_key, physical_signature "
+         "FROM quota_projection_state ORDER BY id"),
+    )
+    try:
+        for _ in range(3):
+            kernel._stats_relations_digest(
+                conn, relations, memo_namespace=namespace)
+        assert _reads(statements, _CODEX_MARKER) == 1
+        assert any(
+            key[0] == namespace for key in kernel._STATS_RELATIONS_DIGEST_MEMO
+            if isinstance(key, tuple) and len(key) > 1)
     finally:
         conn.close()
 

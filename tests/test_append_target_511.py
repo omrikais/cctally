@@ -396,35 +396,27 @@ def test_rollover_dir_fsync_precedes_index_key(jr, monkeypatch):
 
 
 def test_the_quota_caller_reraises_the_refusal_instead_of_swallowing(
-    jr, tmp_path, monkeypatch
+    jr, monkeypatch,
 ):
-    """`_append_codex_quota_obs` is best-effort for genuine errors only.
-
-    This one is retryable: swallowing it advances the file offset past bytes
-    whose observation was never journaled, and the rollout JSONL those bytes
-    came from evaporates. Re-raising leaves the offset where it was, so the
-    next sync re-reads and re-appends.
-    """
+    """A stalled walk cannot advance past an observation it did not retain."""
     cache = importlib.import_module("_cctally_cache")
-
-    def refuse(*_args, **_kwargs):
-        raise jr.JournalAppendTargetStale("stale target")
-
-    monkeypatch.setattr(jr, "append_record", refuse)
+    jr.append_record(_obs(1.0), now_utc=FEBRUARY)
+    _pin_clock(jr, monkeypatch, JANUARY)
     with pytest.raises(jr.JournalAppendTargetStale):
         cache._append_codex_quota_obs([_quota_row()])
+    assert not (jr._cctally_core.JOURNAL_DIR / JAN_SEGMENT).exists()
 
 
-def test_the_quota_caller_still_swallows_a_genuine_error(jr, monkeypatch, capsys):
-    """Best-effort behaviour is withdrawn for ONE retryable condition only."""
+def test_the_quota_caller_propagates_write_errors(jr, monkeypatch):
+    """A failed append must not be placed as a durable reading."""
     cache = importlib.import_module("_cctally_cache")
 
     def blow_up(*_args, **_kwargs):
         raise RuntimeError("disk on fire")
 
-    monkeypatch.setattr(jr, "append_record", blow_up)
-    cache._append_codex_quota_obs([_quota_row()])
-    assert "quota obs journal append failed" in capsys.readouterr().err
+    monkeypatch.setattr(jr, "append_codex_quota_batch", blow_up)
+    with pytest.raises(RuntimeError, match="disk on fire"):
+        cache._append_codex_quota_obs([_quota_row()])
 
 
 def _quota_row():

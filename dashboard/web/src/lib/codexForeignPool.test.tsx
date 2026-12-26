@@ -184,4 +184,41 @@ describe('client 5h selectors ignore foreign quota pools', () => {
     expect(nav).toHaveTextContent('13:00');
     expect(nav).toHaveTextContent('18:00');
   });
+
+  // #1074 — without a live account 5-hour history nothing pins the reset, so
+  // the first active row was previewed as the account's current window.
+  it('CurrentWeekModal previews the account block behind an active model-only one', () => {
+    const env = codexEnv((b) => {
+      const quota = b.sources.codex.data!.quota;
+      quota.histories = quota.histories.filter((row) => row.window_minutes !== 300) as never;
+      const account = quota.blocks[0];
+      const pool = {
+        ...account, key: 'block:pool', model_scoped: true as const,
+        model_pool: 'gpt-5.3-codex-spark',
+        start_at: '2026-04-24T11:30:00Z',
+        end_at: '2026-04-24T16:30:00Z', resets_at: '2026-04-24T16:30:00Z',
+      };
+      quota.blocks = [pool, account];
+      quota.cycle_index = [{
+        key: 'milestone_cycle:current',
+        start_at_utc: '2026-04-23T00:00:00Z',
+        end_at_utc: '2026-04-30T00:00:00Z',
+        resets_at_utc: '2026-04-30T00:00:00Z',
+        label: 'Apr 23–Apr 30',
+        is_current: true,
+        milestone_count: 1,
+        block_count: 1,
+        detail_stamp: 'stamp-1',
+      }];
+    });
+    act(() => {
+      updateSnapshot(env);
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' as DashboardSelection });
+      dispatch({ type: 'OPEN_MODAL', kind: 'current-week' });
+    });
+    const { container } = render(<CurrentWeekModal />);
+    const nav = container.querySelector('.mcw-blocknav');
+    expect(nav).toHaveTextContent('13:00');
+    expect(nav).not.toHaveTextContent('11:30');
+  });
 });

@@ -190,7 +190,8 @@ def _limit_key(slot: str, minutes: int) -> str:
 
 def _seed_store(ns, tmp_path, monkeypatch, *, decoy_observations=1_200,
                 requested_observations=40, distractor_entries=3_000,
-                metadata_incomplete=False, malformed_rows=False):
+                metadata_incomplete=False, malformed_rows=False,
+                spark_resets=()):
     """A single-root Codex store carrying substantial IN-RANGE distractors.
 
     The existing route regression's hundred thousand distractor rows are two
@@ -356,6 +357,27 @@ def _seed_store(ns, tmp_path, monkeypatch, *, decoy_observations=1_200,
                     round(index * 0.05, 2), _iso(_DECOY_RESET),
                 )
                 for index in range(decoy_observations)
+            ),
+        )
+
+        # #1074: one reading of the Spark 5-hour limit per given reset, under
+        # the pool key that sorts before the account's own.
+        import _lib_jsonl
+        cache.executemany(
+            "INSERT INTO quota_window_snapshots "
+            "(source, source_root_key, source_path, line_offset, "
+            "captured_at_utc, observed_slot, logical_limit_key, limit_id, "
+            "window_minutes, used_percent, resets_at_utc, observed_model) "
+            "VALUES ('codex',?,?,?,?,'primary',?,'codex',300,36.0,?,?)",
+            tuple(
+                (
+                    str(root_key), f"{root_path}/spark-5h.jsonl", index,
+                    _iso(NOW - dt.timedelta(minutes=20)),
+                    _lib_jsonl._codex_logical_limit_key(
+                        str(root_key), "codex", "primary", 300, _SPARK_MODEL),
+                    _iso(reset), _SPARK_MODEL,
+                )
+                for index, reset in enumerate(spark_resets)
             ),
         )
 
@@ -1120,6 +1142,563 @@ def test_a_spark_block_detail_loads_its_complete_population(
         f"not loaded")
     assert detail["current_percent"] == expected[-1][1]
     assert detail["milestones"][-1]["percent"] == int(expected[-1][1])
+
+
+_SPARK_LABEL = "GPT-5.3-Codex-Spark"
+
+#: How a 5-hour limit is spelled in the store: native limit id, stored pool,
+#: observed model. ``pool`` is the spelling that sorts BEFORE the account's
+#: own key, so it is the one that can displace it; ``bengalfox`` names its
+#: pool only through the provider's label.
+_LIMIT_SPELLINGS = {
+    "account": ("codex", None, "gpt-5"),
+    "account-2": ("codex_second", None, "gpt-5"),
+    "pool": ("codex", _SPARK_MODEL, _SPARK_MODEL),
+    "bengalfox": ("codex_bengalfox", None, None),
+}
+
+
+def _seed_limits(ns, limits, *, now=NOW):
+    """Store ``limits`` and project them. Each is ``(spelling, reset, account,
+    readings)`` with readings ``(captured_at, percent[, provider label])``."""
+    import _fixture_builders
+    import _lib_jsonl
+
+    cache = ns["open_cache_db"]()
+    try:
+        if not cache.execute("SELECT 1 FROM codex_source_roots").fetchone():
+            _fixture_builders.seed_codex_source_root(
+                cache, source_root_key=_SPARK_ROOT,
+                canonical_root_path=f"/codex/{_SPARK_ROOT}")
+        offset = cache.execute(
+            "SELECT COUNT(*) FROM quota_window_snapshots").fetchone()[0]
+        for spelling, reset, account, readings in limits:
+            limit_id, pool, model = _LIMIT_SPELLINGS[spelling]
+            for captured_at, percent, *label in readings:
+                offset += 1
+                _fixture_builders.seed_codex_quota_snapshot(
+                    cache, source_root_key=_SPARK_ROOT,
+                    source_path=f"/codex/{_SPARK_ROOT}/{spelling}.jsonl",
+                    line_offset=offset, captured_at_utc=_iso(captured_at),
+                    observed_slot=_SPARK_SLOT,
+                    logical_limit_key=_lib_jsonl._codex_logical_limit_key(
+                        _SPARK_ROOT, limit_id, _SPARK_SLOT, 300, pool),
+                    limit_id=limit_id, limit_name=label[0] if label else None,
+                    window_minutes=300, used_percent=percent,
+                    resets_at_utc=_iso(reset), observed_model=model,
+                    account_key=account)
+        _fixture_builders.bump_codex_physical_mutation_seq(cache)
+        cache.commit()
+    finally:
+        cache.close()
+    ns["reconcile_codex_quota_projection"](now=now)
+
+
+def _read_limits(ns, entries, *, now=NOW, max_rows=1_000):
+    """The 5h activity list, the quota summary and the account card's 5h
+    percentage over one store, as one build reads them."""
+    import types
+
+    import _cctally_dashboard_sources as sources
+
+    cache = ns["open_cache_db"]()
+    stats = ns["open_db"]()
+    try:
+        observations = sources.load_codex_quota_observations(
+            source_root_keys={_SPARK_ROOT}, cache_conn=cache,
+            captured_at_or_after=now - dt.timedelta(days=35), active_at=now,
+            max_rows=max_rows)
+        # The weekly cycle the 5h list is read inside (the hero's boundary).
+        cycle = types.SimpleNamespace(
+            source_root_keys=(_SPARK_ROOT,), start_at=now - dt.timedelta(days=6),
+            resets_at=now + dt.timedelta(days=1))
+        wire = sources._quota_wire(
+            stats, accounting_entries=entries, cycle=cycle, now_utc=now,
+            display_tz_name="UTC", observations=observations)
+        quota = sources._quota_read_model(
+            sources.DashboardReadContext(
+                cache_conn=cache, stats_conn=stats,
+                range_start=now - dt.timedelta(days=35), now_utc=now,
+                display_tz_name="UTC"),
+            observations, decorated=False)
+        card = sources._codex_account_five_hour_percent(observations, now)
+    finally:
+        cache.close()
+        stats.close()
+    five_hour = {row["key"] for row in quota["histories"]
+                 if row["window_minutes"] == 300}
+    return types.SimpleNamespace(
+        wire=wire, summary=quota["summary"], card=card,
+        active=[row["current_percent"] for row in quota["summary"]["active"]
+                if row["key"] in five_hour])
+
+
+def _limit_entry(when, model, cost, *, tokens=11, account=None):
+    """One accounting entry with an explicit price: the Spark model is priced
+    at zero by design, so a stored row could not show who owns a dollar."""
+    import types
+
+    return types.SimpleNamespace(
+        timestamp=when, source_root_key=_SPARK_ROOT, model=model,
+        cost_usd=cost, input_tokens=tokens - 1, cached_input_tokens=0,
+        output_tokens=1, reasoning_output_tokens=0, total_tokens=tokens,
+        account_key=account)
+
+
+def _published_detail(key, row=None, *, now=NOW, current_roots=()):
+    """The block route's answer for ``key``, opened from published ``row``."""
+    import types
+
+    dashboard = sys.modules["_cctally_dashboard"]
+    roots = frozenset(current_roots)
+    snapshot = types.SimpleNamespace(
+        generated_at=now,
+        codex_root_scope=sys.modules["_cctally_cache"]._CodexPruneScope(
+            configured_root_keys=roots, recognized_root_keys=roots)
+        if roots else None,
+        source_bundle=types.SimpleNamespace(
+            sources={"codex": types.SimpleNamespace(data={})}))
+    for context in dashboard._codex_detail_context(snapshot):
+        return dashboard._build_codex_block_detail(context, key=key, row=row)
+
+
+def _pair_surfaces(ns, *, pair, antigravity):
+    """One Codex store holding an account-level and a Spark 5h block (equal
+    or distinct boundaries), optionally beside an Antigravity population;
+    returns what the 5h activity list, the quota summary and every block's
+    detail render (#1145 S2 §8, #1074's held path)."""
+    from _lib_dashboard_sources import dashboard_resource_key
+
+    if antigravity:
+        import test_antigravity_accounting as acc
+        stats = ns["open_db"]()
+        try:
+            assert acc.plant_antigravity_population(stats) > 0
+        finally:
+            stats.close()
+    spark_reset = _SPARK_RESET + dt.timedelta(
+        minutes=0 if pair == "equal" else 25)
+    _seed_limits(ns, [
+        (spelling, reset, _SPARK_ACCOUNT,
+         [(_SPARK_START + dt.timedelta(minutes=minutes), percent)
+          for _path, minutes, percent, _pooled, _model in rows])
+        for spelling, reset, rows in (
+            ("pool", spark_reset, [row for row in _SPARK_ROWS if row[3]]),
+            ("account", _SPARK_RESET, _STANDARD_ROWS))])
+    stats = ns["open_db"]()
+    try:
+        blocks = [tuple(r) for r in stats.execute(
+            "SELECT source_root_key, logical_limit_key, observed_slot, "
+            "window_minutes, resets_at_utc FROM quota_window_blocks "
+            "WHERE source='codex' AND orphaned_at IS NULL "
+            "ORDER BY logical_limit_key")]
+    finally:
+        stats.close()
+    read = _read_limits(ns, tuple(
+        _limit_entry(_SPARK_START + dt.timedelta(minutes=minutes), model, 1.0)
+        for minutes, model in ((15, "gpt-5"), (45, _SPARK_MODEL))))
+    details = []
+    for block in blocks:
+        detail = _published_detail(
+            dashboard_resource_key("block", "codex", *block))
+        details.append((block, [(o["captured_at"], o["used_percent"])
+                                for o in detail["observations"]],
+                        detail["current_percent"]))
+    return {"blocks": blocks, "wire": read.wire, "summary": read.summary,
+            "details": details}
+
+
+@pytest.mark.parametrize("pair", ["equal", "distinct"])
+def test_1145_account_and_spark_5h_pairs_are_unchanged_beside_antigravity(
+    tmp_path, monkeypatch, pair,
+):
+    """#1145 S2 §8 (#1074 control). Detects an Antigravity population that
+    changes what the Codex 5h activity list, the quota summary or a block's
+    detail shows for an account-level and a Spark 5h block sharing (or not
+    sharing) one window. #1074's held list behaviour itself is compared, not
+    pinned."""
+    results = {}
+    for planted in (False, True):
+        ns = load_script()
+        redirect_paths(ns, monkeypatch, tmp_path / f"data-{planted}")
+        results[planted] = _pair_surfaces(ns, pair=pair, antigravity=planted)
+    alone = results[False]
+    # Positive preconditions: both pools have a live block and a detail.
+    assert len(alone["blocks"]) == 2, alone["blocks"]
+    assert any("modelPool" in b[1] for b in alone["blocks"])
+    assert all(obs for _b, obs, _p in alone["details"])
+    assert alone["wire"]
+    assert results[True] == alone
+
+
+# ── #1074: the list, the summary and the detail agree beside a model pool ──
+
+_POOLS_36 = [{"model_pool": _SPARK_MODEL, "current_percent": 36.0}]
+
+
+@pytest.fixture
+def limits_ns(tmp_path, monkeypatch):
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    return ns
+
+
+def _at(minutes):
+    """An instant ``minutes`` into the shared window; `NOW` is minute 240."""
+    return _SPARK_START + dt.timedelta(minutes=minutes)
+
+
+def _limit_of(spelling, *readings, reset=_SPARK_RESET, account=_SPARK_ACCOUNT):
+    return (spelling, reset, account,
+            [(_at(minutes), *rest) for minutes, *rest in readings])
+
+
+def _wire_facts(row):
+    """What one list row says it measures, without its cost."""
+    return {name: (list(row[name]) if name == "model_pools" else row[name])
+            for name in ("current_percent", "model_scoped", "model_pool",
+                         "model_pools") if name in row}
+
+
+def _assert_spend_counted_once(rows, entries, *, account=None):
+    """The rows' dollars equal an independent sum over the entries inside at
+    least one of ``rows``' intervals."""
+    spans = [(dt.datetime.fromisoformat(row["start_at"]),
+              dt.datetime.fromisoformat(row["end_at"])) for row in rows]
+    expected = sum(
+        entry.cost_usd for entry in entries
+        if (account is None or entry.account_key == account)
+        and any(start <= entry.timestamp < end for start, end in spans))
+    assert sum(row["cost_usd"] for row in rows) == pytest.approx(
+        expected, abs=1e-9)
+
+
+_ACCOUNT_9 = _limit_of("account", (20, 2.0), (90, 9.0))
+_POOL_36 = _limit_of("pool", (30, 14.0), (100, 36.0))
+
+
+@pytest.mark.parametrize("limits, percent, pools", [
+    pytest.param((_ACCOUNT_9, _POOL_36), 9.0, _POOLS_36, id="account_first"),
+    pytest.param((_POOL_36, _ACCOUNT_9), 9.0, _POOLS_36, id="pool_first"),
+    # One pool under both of its spellings: a limit can fall inside a window,
+    # so the newer reading speaks for the pool, not the higher one.
+    pytest.param(
+        (_ACCOUNT_9, _limit_of("pool", (60, 50.0)),
+         _limit_of("bengalfox", (120, 40.0, _SPARK_LABEL))), 9.0,
+        [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}],
+        id="labelled_spelling_newer"),
+    pytest.param(
+        (_limit_of("bengalfox", (60, 50.0, _SPARK_LABEL)),
+         _limit_of("pool", (120, 40.0)), _ACCOUNT_9), 9.0,
+        [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}],
+        id="keyed_spelling_newer"),
+    # Two account-level limits at once: the card shows the highest.
+    pytest.param(
+        (_ACCOUNT_9, _limit_of("account-2", (30, 18.0)), _POOL_36), 18.0,
+        _POOLS_36, id="two_account_limits"),
+])
+def test_1074_a_shared_window_is_one_account_row_and_opens_it(
+    limits_ns, limits, percent, pools,
+):
+    """Detects a model pool's block shown, and opened, as account usage: the
+    list keeps one block per window, and the pool's key can sort first."""
+    _seed_limits(limits_ns, limits)
+    read = _read_limits(limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),))
+
+    (row,) = read.wire
+    assert _wire_facts(row) == {
+        "current_percent": percent, "model_pools": pools}
+    assert max(read.active) == read.card[_SPARK_ACCOUNT] == percent
+
+    detail = _published_detail(row["key"], row)
+    assert detail["current_percent"] == percent
+    assert detail["observations"][-1]["used_percent"] == percent
+    assert detail["forecast"]["current_percent"] == percent
+
+
+@pytest.mark.parametrize("max_rows", [1_000, 2],
+                         ids=["whole_history", "first_reading_past_the_cap"])
+def test_1074_a_repeated_pool_value_is_not_its_newest_reading(
+    limits_ns, max_rows,
+):
+    """Detects a pool's older percentage shown again because a session that has
+    not refreshed repeats it under the pool's other spelling, also when the
+    bounded read no longer holds the value's first reading."""
+    _seed_limits(limits_ns, (
+        _ACCOUNT_9, _limit_of("pool", (100, 50.0), (200, 50.0)),
+        _limit_of("bengalfox", (120, 40.0, _SPARK_LABEL))))
+    (row,) = _read_limits(
+        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),),
+        max_rows=max_rows).wire
+
+    assert _wire_facts(row) == {
+        "current_percent": 9.0,
+        "model_pools": [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}]}
+
+
+@pytest.mark.parametrize("ordinary_in_overlap", [2.5, None])
+def test_1074_overlapping_windows_count_each_entry_in_one_row(
+    limits_ns, ordinary_in_overlap,
+):
+    """Detects spend counted once per overlapping window, spend filed under
+    the wrong limit, spend lost with the rule that removes the double count,
+    and a listed window that vanishes because it owns none of its activity."""
+    account_reset = NOW - dt.timedelta(hours=1)
+    pool_reset = NOW + dt.timedelta(hours=1, minutes=30)
+    _seed_limits(limits_ns, (
+        ("account", account_reset, _SPARK_ACCOUNT,
+         [(NOW - dt.timedelta(hours=5), 22.0)]),
+        ("pool", pool_reset, _SPARK_ACCOUNT,
+         [(NOW - dt.timedelta(hours=1), 41.0)])))
+
+    def ago(minutes):
+        return NOW - dt.timedelta(minutes=minutes)
+
+    # Account window: 360..60 minutes ago. Spark window: from 210 minutes ago.
+    entries = [
+        _limit_entry(ago(300), "gpt-5", 1.25, tokens=100),
+        # Only the account window covers this Spark entry.
+        _limit_entry(ago(290), _SPARK_MODEL, 0.5, tokens=50),
+        _limit_entry(ago(120), "gpt-5.5", ordinary_in_overlap or 4.0, tokens=200),
+    ]
+    if ordinary_in_overlap is not None:
+        entries += [
+            _limit_entry(ago(110), _SPARK_MODEL, 0.75, tokens=70),
+            # Only the Spark window covers this ordinary entry.
+            _limit_entry(ago(30), "gpt-5", 3.0, tokens=300),
+        ]
+    read = _read_limits(limits_ns, tuple(entries))
+
+    _assert_spend_counted_once(read.wire, entries)
+    pool_row, account_row = read.wire
+    assert _wire_facts(account_row) == {"current_percent": 22.0}
+    assert _wire_facts(pool_row) == {
+        "current_percent": 41.0, "model_scoped": True,
+        "model_pool": _SPARK_MODEL}
+
+    def owned(row):
+        return row["cost_usd"], {
+            item["modelName"]: (item["cost"], item["totalTokens"])
+            for item in row["model_breakdowns"]}
+
+    if ordinary_in_overlap is None:
+        assert owned(account_row) == (5.75, {
+            "gpt-5": (1.25, 100), "gpt-5.5": (4.0, 200),
+            _SPARK_MODEL: (0.5, 50)})
+        assert owned(pool_row) == (0.0, {})
+    else:
+        assert owned(account_row) == (4.25, {
+            "gpt-5": (1.25, 100), "gpt-5.5": (2.5, 200),
+            _SPARK_MODEL: (0.5, 50)})
+        assert owned(pool_row) == (3.75, {
+            "gpt-5": (3.0, 300), _SPARK_MODEL: (0.75, 70)})
+
+    detail = _published_detail(pool_row["key"], pool_row)
+    assert (detail["current_percent"],
+            [item["used_percent"] for item in detail["observations"]]) == (
+        41.0, [41.0])
+
+
+@pytest.mark.parametrize("spelling, model", [
+    ("account", "gpt-5"), ("pool", _SPARK_MODEL)])
+def test_1074_an_early_reset_moves_later_spend_to_the_new_window(
+    limits_ns, spelling, model,
+):
+    """Detects spend after an early provider reset filed under the window that
+    reset ended: the superseded window keeps its original end in the store."""
+    _seed_limits(limits_ns, (
+        _limit_of(spelling, (110, 80.0)),
+        _limit_of(spelling, (130, 8.0),
+                  reset=_SPARK_RESET + dt.timedelta(minutes=120))))
+    entries = (_limit_entry(_at(30), model, 1.0),
+               _limit_entry(_at(120), model, 2.0),
+               _limit_entry(_at(150), model, 3.0))
+    read = _read_limits(limits_ns, entries)
+
+    assert [(row["start_at"], row["current_percent"], row["cost_usd"])
+            for row in read.wire] == [
+        (_at(120).isoformat(), 8.0, 5.0), (_at(0).isoformat(), 80.0, 1.0)]
+
+
+@pytest.mark.parametrize("limits, facts", [
+    pytest.param(
+        (_limit_of("account", (90, 9.0), (250, 20.0)),),
+        {"current_percent": 9.0}, id="percentage"),
+    pytest.param(
+        (_limit_of("bengalfox", (90, 12.0), (250, 13.0, _SPARK_LABEL)),),
+        {"current_percent": 12.0}, id="pool_name_arrives"),
+    pytest.param(
+        (_limit_of("bengalfox", (90, 30.0, _SPARK_LABEL), (250, 31.0)),),
+        {"current_percent": 30.0, "model_scoped": True,
+         "model_pool": _SPARK_MODEL}, id="pool_name_goes"),
+    pytest.param(
+        (_ACCOUNT_9, _limit_of("pool", (250, 36.0))),
+        {"current_percent": 9.0}, id="member_not_yet_seen"),
+])
+def test_1074_the_list_reads_an_open_window_at_the_builds_clock(
+    limits_ns, limits, facts,
+):
+    """Detects a list row that already shows a reading the build's clock has
+    not reached, so it disagrees with the summary beside it, and an eligible
+    model reading published as account usage once its later name is gone."""
+    _seed_limits(limits_ns, limits, now=NOW + dt.timedelta(minutes=30))
+    read = _read_limits(limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),))
+
+    (row,) = read.wire
+    assert _wire_facts(row) == facts
+    assert read.active == (
+        [] if "model_scoped" in facts else [facts["current_percent"]])
+
+
+@pytest.mark.parametrize("captured", [230, 250], ids=[
+    "captured_before_the_page", "captured_after_the_page"])
+def test_1074_a_reading_after_publication_changes_nothing_that_was_clicked(
+    limits_ns, captured,
+):
+    """Detects a detail whose headline or series belongs to a newer store
+    than the page the reader clicked on. A reading can be stored after the
+    page was built and still have been captured before it."""
+    _seed_limits(limits_ns, (_ACCOUNT_9, _POOL_36))
+    (row,) = _read_limits(
+        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
+    before = _published_detail(row["key"], row)
+    _seed_limits(limits_ns, (_limit_of("account", (captured, 20.0)),),
+                 now=NOW + dt.timedelta(minutes=30))
+
+    assert _published_detail(row["key"], row) == before
+    assert before["current_percent"] == 9.0
+
+
+def test_1074_one_key_under_two_accounts_opens_the_account_member(limits_ns):
+    """Detects the first stored member of a shared key opened instead of the
+    listed one: here it is Spark by its label alone, and nothing on an
+    undecorated row names the account that was elected. Also detects another
+    account's series shown under the row's percentage."""
+    _seed_limits(limits_ns, (
+        _limit_of("account-2", (100, 36.0, _SPARK_LABEL), account="acct-a"),
+        _limit_of("account-2", (90, 9.0), account="acct-b")))
+    (row,) = _read_limits(
+        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
+    assert _wire_facts(row) == {
+        "current_percent": 9.0, "model_pools": _POOLS_36}
+
+    detail = _published_detail(row["key"], row)
+    assert (detail["current_percent"],
+            [item["used_percent"] for item in detail["observations"]]) == (
+        9.0, [9.0])
+
+    # A third account's higher reading, stored after the page was built, now
+    # wins the election behind the same key. Its series is not the row's.
+    _seed_limits(limits_ns, (
+        _limit_of("account-2", (95, 12.0), account="acct-c"),))
+    detail = _published_detail(row["key"], row)
+    assert (detail["current_percent"], detail["observations"],
+            detail["milestones"], detail["freshness"], detail["forecast"]) == (
+        9.0, [], [], "unavailable", None)
+
+
+def _seed_block_rows(ns, rows):
+    """Projected 5-hour rows with no retained observation behind them:
+    ``(root, limit key, slot, reset, percent, label)``."""
+    stats = ns["open_db"]()
+    try:
+        stats.executemany(
+            "INSERT INTO quota_window_blocks (source, source_root_key, "
+            "logical_limit_key, observed_slot, window_minutes, limit_id, "
+            "limit_name, resets_at_utc, nominal_start_at_utc, "
+            "first_observed_at_utc, last_observed_at_utc, first_percent, "
+            "current_percent, last_source_path, last_line_offset, generation, "
+            "account_key) VALUES ('codex',?,?,?,300,'codex',?,?,?,?,?,1.0,?,"
+            "'/rows.jsonl',1,'g-rows','unattributed')",
+            [(root, key, slot, label, _iso(reset),
+              _iso(reset - dt.timedelta(hours=5)),
+              _iso(reset - dt.timedelta(hours=5)),
+              _iso(reset - dt.timedelta(hours=3)), percent)
+             for root, key, slot, reset, percent, label in rows])
+        stats.commit()
+    finally:
+        stats.close()
+
+
+def test_1074_a_row_without_retained_readings_still_opens(
+    limits_ns, monkeypatch,
+):
+    """Detects a listed row whose click answers "not found" because its
+    readings were pruned, and that fallback hiding a read that was withheld
+    while the store recovers."""
+    _seed_limits(limits_ns, (_limit_of(
+        "account", (90, 9.0), reset=_SPARK_RESET - dt.timedelta(days=1)),))
+    _seed_block_rows(limits_ns, [
+        (_SPARK_ROOT, _limit_key("pruned", 300), "pruned", _SPARK_RESET, 17.0,
+         None)])
+    (row,) = _read_limits(
+        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
+
+    detail = _published_detail(row["key"], row)
+    assert {name: detail[name] for name in (
+        "current_percent", "observations", "milestones", "freshness",
+        "forecast")} == {
+            "current_percent": 17.0, "observations": [], "milestones": [],
+            "freshness": "unavailable", "forecast": None}
+
+    quota = sys.modules["_cctally_quota"]
+    monkeypatch.setattr(
+        quota, "codex_quota_withheld_reason", lambda *_a, **_k: "recovering")
+    from _cctally_dashboard_sources import SourceResourceNotFound
+    with pytest.raises(SourceResourceNotFound):
+        _published_detail(row["key"], row)
+
+
+@pytest.mark.parametrize("current_roots", [(), ("a-root", _SPARK_ROOT)],
+                         ids=["every_root", "current_roots_first"])
+def test_1074_candidates_at_the_same_reset_never_hide_the_clicked_row(
+    limits_ns, current_roots,
+):
+    """Detects a click answered "not found" because other roots hold a full
+    page of candidates at the row's own reset, in the pass over every root and
+    in the one over the current roots that runs first."""
+    _seed_limits(limits_ns, (_ACCOUNT_9, _POOL_36))
+    (row,) = _read_limits(
+        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
+    _seed_block_rows(limits_ns, [
+        ("a-root", _limit_key(f"crowd-{index:03d}", 300), f"crowd-{index:03d}",
+         _SPARK_RESET, 5.0, None) for index in range(260)])
+
+    assert _published_detail(
+        row["key"], row, current_roots=current_roots)["current_percent"] == 9.0
+
+
+@pytest.mark.parametrize("metadata_incomplete", [False, True])
+def test_1074_both_detail_paths_name_the_rows_pools(
+    tmp_path, monkeypatch, metadata_incomplete,
+):
+    """Detects a detail that lost the pool facts its row carries, so a model
+    limit opens looking like account usage: on the healthy path, and on the
+    degraded one, which copies an allowlist."""
+    ns = load_script()
+    dashboard = sys.modules["_cctally_dashboard"]
+    _root_key, codex = _seed_store(
+        ns, tmp_path, monkeypatch, metadata_incomplete=metadata_incomplete,
+        spark_resets=(_DECOY_RESET, _DECOY_RESET + dt.timedelta(minutes=30)))
+    snap = _snapshot(ns, codex)
+    scoped = {"model_scoped": True, "model_pool": _SPARK_MODEL}
+    expected = {
+        _DECOY_RESET: {"model_pools": _POOLS_36},
+        _DECOY_RESET + dt.timedelta(minutes=30): scoped,
+        _REQUESTED_RESET: {},
+    }
+    for reset, pools in expected.items():
+        row = _block_row(codex, reset)
+        detail = dashboard.build_source_detail(
+            snapshot=snap, source="codex", resource="block",
+            key=str(row["key"]))
+        assert detail["metadata_availability"] == (
+            "partial" if metadata_incomplete else None)
+        for value in (row, detail):
+            facts = _wire_facts(value)
+            facts.pop("current_percent")
+            assert facts == pools
+        assert detail["current_percent"] == row["current_percent"]
 
 
 # ── the project route's key resolution ─────────────────────────────────────

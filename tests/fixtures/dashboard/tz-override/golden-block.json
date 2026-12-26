@@ -8,6 +8,7 @@
   "cache_creation_tokens": 250000,
   "cache_hit_pct": 35.55555555555556,
   "cache_read_tokens": 4000000,
+  "cost_basis": "lastObservation",
   "cost_usd": 41.5,
   "end_at": "2026-04-20T15:00:00+00:00",
   "entries_count": 7,
@@ -15,6 +16,7 @@
   "input_tokens": 7000000,
   "is_active": true,
   "label": "10:00 Apr 20 UTC",
+  "last_observed_at": "2026-04-20T15:00:00Z",
   "models": [
     {
       "chip": "opus",

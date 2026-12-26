@@ -1,7 +1,7 @@
 // Doctor aggregate-status chip in the header (spec §6.1).
 //
-// Reads the SSE-mirrored `doctor` slice (sse.ts dispatches
-// SET_DOCTOR_AGGREGATE on every tick that carries snap.doctor). Renders
+// Reads the `doctor` slice, the newest report from either an update frame
+// or the Doctor modal's own fetch (store/doctor.ts, #1221). Renders
 // a small OK/WARN/FAIL pill colored by `--accent-green` / `--accent-amber`
 // / `--accent-red` to match the existing pill-warn / badge-update palette.
 //
@@ -20,6 +20,7 @@
 // (matches the UpdateBadge "absent until known" posture; avoids a
 // "Doctor · …loading" flash on cold boot).
 import { useSyncExternalStore } from 'react';
+import { doctorRebuildWorker } from '../store/doctor';
 import { dispatch, getState, subscribeStore } from '../store/store';
 
 const SEVERITY_LABEL: Record<'ok' | 'warn' | 'fail', string> = {
@@ -30,9 +31,13 @@ const SEVERITY_LABEL: Record<'ok' | 'warn' | 'fail', string> = {
 
 export function DoctorChip(): JSX.Element | null {
   const doctor = useSyncExternalStore(subscribeStore, () => getState().doctor);
+  const rebuildWorker = useSyncExternalStore(
+    subscribeStore,
+    () => doctorRebuildWorker(getState().doctor, getState().snapshot),
+  );
   if (!doctor) return null;
 
-  const { severity, counts, generated_at, rebuild_worker } = doctor;
+  const { severity, counts, generated_at } = doctor;
   // #293 S4 (§4c): split the label into a "Doctor" WORD + an ALWAYS-present
   // compact status token (OK / warn-count / fail-count — never a bare dot), so
   // the ≤360px topbar can hide the word and keep the color-coded status even in
@@ -58,8 +63,8 @@ export function DoctorChip(): JSX.Element | null {
   // leads the tooltip and the accessible name with its doctor sentence:
   // `<summary> · Doctor · <SEV> · checked <T> (click for report)`. Only the
   // title/aria-label carry it, so the visible label and layout never change.
-  if (rebuild_worker?.summary) {
-    tooltip = `${rebuild_worker.summary} · ${tooltip}`;
+  if (rebuildWorker?.summary) {
+    tooltip = `${rebuildWorker.summary} · ${tooltip}`;
     aria = tooltip;
   }
 

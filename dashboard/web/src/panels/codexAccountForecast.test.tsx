@@ -23,6 +23,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { BlocksPanel } from './BlocksPanel';
 import { ForecastPanel } from './ForecastPanel';
+import { HeroStrip } from '../components/HeroStrip';
+import { CurrentWeekModal } from '../modals/CurrentWeekModal';
 import { ForecastModal } from '../modals/ForecastModal';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import {
@@ -30,6 +32,7 @@ import {
   ACCOUNT_B,
   ACCOUNT_EMPTY,
   FALLBACK_SPEND_WINDOW,
+  accountCard,
   makeAllSourceEntry,
   makeClaudeSourceEntry,
   makeCodexSourceEntry,
@@ -40,9 +43,16 @@ import {
   withAccountScopedQuotaHistories,
   withScopedCodexBudget,
   withSharedRootWeeklyWindows,
+  withTwoLiveWeeklyWindows,
 } from '../test-utils/sourceEnvelope';
-import { presentationCodexAccountForecasts } from '../lib/dashboardPresentation';
-import type { CodexSourceData, Envelope, SourcesMap } from '../types/envelope';
+import {
+  codexDollarsPerPercent,
+  presentationCodexAccountForecasts,
+  presentationForecastComposition,
+} from '../lib/dashboardPresentation';
+import type {
+  CodexSourceData, Envelope, ForecastEnvelope, ForecastQuotaEnvelope, SourcesMap,
+} from '../types/envelope';
 
 const NOW = '2026-04-24T13:07:00Z';
 
@@ -358,6 +368,7 @@ describe('An expired Codex quota window is not a current quota', () => {
         ...base.quota.summary.active,
         {
           key: unattributedWeekly.key,
+          account_key: 'unattributed',
           current_percent: 19.5,
           captured_at: '2026-04-24T13:00:00Z',
           resets_at: '2026-04-30T00:00:00Z',
@@ -670,5 +681,195 @@ describe('#556 S5 — the Codex budget block under an account focus', () => {
     expect(block.textContent).toContain(ACCOUNT_B);
     expect(block.textContent).toContain('77');
     expect(block.textContent).not.toContain('cctally budget set <amount> --vendor codex');
+  });
+});
+
+// #1222 — an account can hold two live weekly windows, and the server says which
+// one it resolved. The failure detected: a forecast surface that picks for
+// itself prints the losing window's 80% beside a card that reads 25%.
+describe('#1222 — the forecast follows the weekly window the server resolved', () => {
+  const pair = (resolved = true) => withTwoLiveWeeklyWindows(
+    makeDecoratedCodexSourceData(), { account: ACCOUNT_A, resolved });
+
+  it('focused panel: the resolved window, and no window when none resolved', () => {
+    const foot = (data: CodexSourceData) => (renderPanel(data, ACCOUNT_A)
+      .container.querySelector('.fc-budget-foot') as HTMLElement).textContent;
+    expect(foot(pair())).toContain('25.0%');
+    cleanup();
+    expect(foot(pair(false))).toBe('Current quota—Confidenceunavailable');
+  });
+
+  it('per-account rows: each account reads its own child', () => {
+    const rowOf = (data: CodexSourceData) =>
+      presentationCodexAccountForecasts(envWith(data))!
+        .find((row) => row.accountKey === ACCOUNT_A)!;
+    expect(rowOf(pair())).toMatchObject({ current: 25, projected: 40, status: 'ok' });
+    expect(rowOf(pair(false))).toMatchObject({
+      current: null, projected: null, confidence: null, status: null,
+    });
+  });
+
+  it('All composition: a stale losing window does not degrade the section', () => {
+    const codexSection = (data: CodexSourceData) =>
+      presentationForecastComposition(envWith(data), 'codex').sections[0];
+    const undecorated = (resolved: boolean) =>
+      withTwoLiveWeeklyWindows(makeCodexSourceData(), { resolved });
+    expect(codexSection(undecorated(true)).reason).toBeNull();
+    expect(codexSection(undecorated(false)).reason).toBe('Codex forecast is unavailable.');
+  });
+
+  it('modal: $ / 1% and both budgets are the hero spend over the resolved percent', () => {
+    // A later weekly period that belongs to the losing window. Read by label, it
+    // would price the resolved window at $9.
+    const withLaterPeriod = (data: CodexSourceData): CodexSourceData => {
+      const child = data.account_scopes![ACCOUNT_A];
+      const weekly = child.periods.weekly;
+      return {
+        ...data,
+        account_scopes: {
+          ...data.account_scopes,
+          [ACCOUNT_A]: {
+            ...child,
+            periods: {
+              ...child.periods,
+              weekly: {
+                ...weekly,
+                rows: [{ ...weekly.rows[0], label: 'Z-later', dollar_per_pct: 9 }, ...weekly.rows],
+              },
+            },
+          },
+        },
+      };
+    };
+    const figures = (data: CodexSourceData) => {
+      const { container } = renderModal(withLaterPeriod(data), ACCOUNT_A);
+      return ['#mfc-r24-pct', '#mfc-dpp', '#mfc-bud100', '#mfc-bud90']
+        .map((id) => container.querySelector(id)!.textContent);
+    };
+    // $8.00 over 25%, with 2.5 days left.
+    expect(figures(pair())).toEqual(['25.0%', '$0.320', '$9.60 / day', '$8.32 / day']);
+    cleanup();
+    expect(figures(pair(false))).toEqual(['—', '—', '—', '—']);
+  });
+});
+
+// #1222 — an account with no resolved cycle (the Unattributed bucket) publishes
+// the spend of the trailing seven days. The failure detected: that spend divided
+// by the percent of a live window it does not cover, $70 over 10% for a window
+// that holds $2.
+describe('#1222 — a live window with no resolved cycle is priced by its own spend', () => {
+  const RESET = '2026-04-30T00:00:00+00:00';
+  const data = (): CodexSourceData => {
+    const base = makeDecoratedCodexSourceData();
+    const child = base.account_scopes![ACCOUNT_A];
+    const key = 'quota:codex-weekly-unattributed';
+    const template = child.quota.histories[0];
+    const week = child.periods.weekly;
+    const period = (end: string, cost: number, rate: number) => ({
+      ...week.rows[0], end_at: end, cost_usd: cost, dollar_per_pct: rate,
+    });
+    return {
+      ...base,
+      accounts: [...base.accounts!, accountCard({
+        accountKey: 'unattributed', label: 'Unattributed', unattributed: true,
+        spendUsd: 70, spendWindow: FALLBACK_SPEND_WINDOW,
+      })],
+      account_scopes: {
+        ...base.account_scopes,
+        unattributed: {
+          ...child,
+          periods: {
+            ...child.periods,
+            weekly: {
+              ...week,
+              rows: [period('2026-04-23T00:00:00+00:00', 68, 0.9), period(RESET, 2, 0.2)],
+            },
+          },
+          quota: {
+            ...child.quota,
+            histories: [{
+              ...template, key, account_key: 'unattributed', current_percent: 10,
+              forecast: { ...template.forecast, current_percent: 10, resets_at: RESET },
+            }],
+            summary: {
+              ...child.quota.summary,
+              active: [{
+                ...child.quota.summary.active[0], key, account_key: 'unattributed',
+                current_percent: 10, resets_at: RESET,
+              }],
+            },
+          },
+        },
+      },
+    };
+  };
+  const focused = (view: JSX.Element) => {
+    updateSnapshot(envWith(data()));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    dispatch({
+      type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account: 'unattributed',
+    });
+    return render(view).container.textContent;
+  };
+
+  it.each([
+    ['hero', <HeroStrip />, '$0.20 / 1% used', '$7.00'],
+    ['current-cycle modal', <CurrentWeekModal />, '$ / 1%$0.200', '$7.000'],
+    ['forecast modal', <ForecastModal />, '$0.200', '$7.000'],
+  ])('%s', (_name, view, own, trailing) => {
+    const text = focused(view);
+    expect(text).toContain(own);
+    expect(text).not.toContain(trailing);
+  });
+
+  // A pending hero withholds its spend and its cycle together.
+  it('states no rate beside a withheld spend', () => {
+    const child = data().account_scopes!.unattributed;
+    const rate = (cost_usd: number | null) => codexDollarsPerPercent(
+      { hero: { ...data().hero, cycle: null, cost_usd }, periods: child.periods },
+      10, { resets_at: RESET });
+    expect(rate(70)).toBe(0.2);
+    expect(rate(null)).toBeNull();
+  });
+});
+
+// `env.forecast` is Claude's on every source, so a Codex view that reads its
+// quota model shows another provider's meter range and rate-change notice.
+describe("#1222 — Claude's quota model stays off the Codex forecast", () => {
+  const quota: ForecastQuotaEnvelope = {
+    basis: 'corrected-meter',
+    basis_presentation: { code: 'corrected-meter', short: 'meter', long: 'corrected meter' },
+    projection_pct: 88,
+    right_censored: false,
+    code: null,
+    code_presentation: null,
+    calibration_code: null,
+    calibration_code_presentation: null,
+    corrected_interval: { lo: 33, hi: 34 },
+    calibrated_consumption_pct: null,
+    calibrated_consumption_interval: null,
+    calibrated_headroom_pct: null,
+    rate_change: {
+      active: true, severity: 'warn', effective_from: '2026-04-20T00:00:00Z',
+      previous_units_per_point: 3, new_units_per_point: 4,
+    } as ForecastQuotaEnvelope['rate_change'],
+    observed_minus_modelled_pct: null,
+  };
+  const shown = (source: 'claude' | 'codex', view: JSX.Element) => {
+    const env = envWith(makeCodexSourceData());
+    updateSnapshot({ ...env, forecast: { ...env.forecast, quota } as ForecastEnvelope });
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    const { container } = render(view);
+    const found = ['[data-testid="fc-basis-line"]', '.fc-rate-chip', '[data-testid="mfc-quota"]']
+      .filter((selector) => container.querySelector(selector) != null);
+    cleanup();
+    return found;
+  };
+
+  it('panel and modal show it for Claude and never for Codex', () => {
+    expect(shown('claude', <ForecastPanel />)).toHaveLength(2);
+    expect(shown('claude', <ForecastModal />)).toHaveLength(1);
+    expect(shown('codex', <ForecastPanel />)).toEqual([]);
+    expect(shown('codex', <ForecastModal />)).toEqual([]);
   });
 });

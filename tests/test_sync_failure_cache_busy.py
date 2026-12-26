@@ -106,16 +106,84 @@ def test_stats_or_cache_busy_stays_generic(mods):
     assert out["kind"] == "server_sync"
 
 
-def test_typed_stats_ownership_still_wins_a_mixed_failure(mods):
-    """The new branch sits after the typed stats, quota-projection and
-    conversations branches."""
+_SERVER_ERROR = (
+    "server_sync", "⚠ server sync error",
+    "The server could not complete its background sync.", None)
+
+#: #1199 §4.4, in classification order: the attribution, and the (kind,
+#: label, detail, action) it reads as.
+_CLASSIFICATION = {
+    "stats_corruption": (
+        dict(database="stats", corruption=True),
+        ("stats_corruption", "⚠ stats recovery needed",
+         "The dashboard statistics database could not be read safely.",
+         "cctally db repair --db stats --yes")),
+    "deferral_not_admitted": (
+        dict(leg="stats-open", database="stats", deferred=True,
+             deferral_outcome="failed"), _SERVER_ERROR),
+    "stats_deferral": (
+        dict(leg="stats-open", database="stats", deferred=True,
+             deferral_outcome="spawned"),
+        ("maintenance_active", "stats index rebuilding",
+         "The dashboard statistics index is rebuilding in the background.",
+         None)),
+    "stats_maintenance": (
+        dict(leg="stats-open", database="stats", refusal="maintenance",
+             refusal_source="lock"),
+        ("maintenance_active", "stats maintenance in progress",
+         "Another cctally command is maintaining the statistics database.",
+         None)),
+    "stats_busy": (
+        dict(leg="stats-read", database="stats", refusal="busy"),
+        ("server_sync", "⚠ stats database busy",
+         "Another cctally process kept the statistics database locked. The "
+         "next refresh tries again.", None)),
+    "stats_rollback": (
+        dict(leg="stats-read", database="stats", refusal="unavailable",
+             refusal_source="rollback_required"),
+        ("server_sync", "⚠ stats recovery pending",
+         "An interrupted write to the statistics database has to be rolled "
+         "back. The next refresh does it.", None)),
+    "stats_other": (dict(database="stats", leg="trend"), _SERVER_ERROR),
+    "cache_busy": (
+        dict(database="cache", sqlite_busy=True),
+        ("cache_busy", "⚠ cache database busy",
+         "The dashboard could not complete sync because cache.db stayed "
+         "locked.", "cctally db checkpoint")),
+}
+
+
+@pytest.mark.parametrize("first, second", [
+    (a, b) for i, a in enumerate(_CLASSIFICATION)
+    for b in list(_CLASSIFICATION)[i:]])
+def test_a_stats_failure_is_named_by_its_cause(mods, first, second):
+    """#1199 §4.4. Detects a dashboard that announces an index rebuild, or
+    advises a repair of the healthy cache.db, because stats.db was only busy
+    or could not be read; and a tick whose status depends on the order its
+    failures were recorded in. The text names the cache's own maintenance,
+    which no stats.db failure may be read as."""
+    _ns, tui, env_mod = mods
+    pair = [_attr(tui, **_CLASSIFICATION[name][0]) for name in (first, second)]
+    expected = _CLASSIFICATION[first][1]
+    text = ("stats.db maintenance is in progress" if first != "cache_busy"
+            else "database is locked")
+    for attributions in (pair, pair[::-1]):
+        out = env_mod._sync_failure_envelope(text, tuple(attributions))
+        assert (out["kind"], out["label"], out["detail"],
+                out["action"]) == expected
+
+
+@pytest.mark.parametrize("unproven", [
+    dict(refusal="maintenance"), dict(refusal="unavailable")])
+def test_a_stats_refusal_without_proof_claims_no_maintenance(mods, unproven):
+    """#1199 §4.4. Detects a repair marker, a pending quarantine or a failed
+    lock call reported as another command at work, or as a cache repair."""
     _ns, tui, env_mod = mods
     out = env_mod._sync_failure_envelope(
-        "database is locked",
-        (_attr(tui, database="stats", leg="trend"),
-         _attr(tui, database="cache", sqlite_busy=True)),
-    )
-    assert out["kind"] == "maintenance_active"
+        "stats.db maintenance is in progress",
+        (_attr(tui, leg="stats-open", database="stats", **unproven),))
+    assert (out["kind"], out["label"], out["detail"],
+            out["action"]) == _SERVER_ERROR
 
 
 def test_every_existing_classification_is_unchanged(mods):
@@ -123,7 +191,7 @@ def test_every_existing_classification_is_unchanged(mods):
     _ns, tui, env_mod = mods
     cases = [
         (("stats", True, False), "stats_corruption"),
-        (("stats", False, False), "maintenance_active"),
+        (("stats", False, False), "server_sync"),
         (("conversations", False, False), "server_sync"),
         (("cache", True, False), "cache_corruption"),
     ]

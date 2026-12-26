@@ -180,13 +180,15 @@ def _regular_stat(path: PathLike):
     return st if _stat.S_ISREG(st.st_mode) else None
 
 
-def fingerprint_of(path: PathLike, kind: str) -> "ContainerFingerprint | None":
-    st = _regular_stat(path)
-    if st is None:
-        return None
+def _fingerprint(path: PathLike, kind: str, st) -> ContainerFingerprint:
     return ContainerFingerprint(kind, os.fspath(path), int(st.st_size),
                                 int(st.st_mtime_ns), int(st.st_dev),
                                 int(st.st_ino))
+
+
+def fingerprint_of(path: PathLike, kind: str) -> "ContainerFingerprint | None":
+    st = _regular_stat(path)
+    return None if st is None else _fingerprint(path, kind, st)
 
 
 class SelectedContainer(NamedTuple):
@@ -353,6 +355,8 @@ def container_candidates(
 
 def select_container(logical: PathLike, *,
                      archive_dir: "PathLike | None" = None,
+                     start: int = 0,
+                     ctimes: "list | None" = None,
                      ) -> "SelectedContainer | None":
     """The first regular container in selection order, else None.
 
@@ -360,12 +364,24 @@ def select_container(logical: PathLike, *,
     explicit ``archive_dir``, then ``archive_dir/<name>.jsonl`` and
     ``archive_dir/<name>.jsonl.zst`` (#970 5.2). Lenient: a stat error reads as
     absent. Destructive callers use ``probe_containers`` instead.
+
+    ``start`` skips the first ``start`` candidates of that order: a caller
+    that has already stat'ed the dated plain candidate itself and found no
+    regular file continues the same selection from the second (#1216 §5.5).
+
+    ``ctimes`` receives the selected container's ``st_ctime_ns`` from the stat
+    that selected it (#1218). It is no field of the result, because two
+    selections of one container stay equal across a metadata-only change.
     """
     lp = pathlib.Path(logical_path(os.fspath(logical)))
-    for kind, location, path in container_candidates(lp, archive_dir=archive_dir):
-        fp = fingerprint_of(path, kind)
-        if fp is not None:
-            return SelectedContainer(lp, kind, path, fp, location)
+    for kind, location, path in container_candidates(
+            lp, archive_dir=archive_dir)[start:]:
+        st = _regular_stat(path)
+        if st is not None:
+            if ctimes is not None:
+                ctimes.append(int(st.st_ctime_ns))
+            return SelectedContainer(lp, kind, path,
+                                     _fingerprint(path, kind, st), location)
     return None
 
 

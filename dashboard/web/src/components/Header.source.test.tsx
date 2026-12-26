@@ -1,9 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { Header } from './Header';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import fixture from '../../__tests__/fixtures/envelope.json';
-import type { Envelope } from '../types/envelope';
+import {
+  ACCOUNT_A,
+  ACCOUNT_B,
+  makeCodexSourceData,
+  makeCodexSourceEntry,
+  makeDecoratedCodexSourceData,
+  makeSourceEnvelope,
+  withTwoLiveWeeklyWindows,
+} from '../test-utils/sourceEnvelope';
+import type { CodexSourceData, Envelope } from '../types/envelope';
 
 beforeEach(() => {
   localStorage.clear();
@@ -49,5 +58,47 @@ describe('Header — provider-native condensed readout (§5.4)', () => {
     dispatch({ type: 'SET_HERO_SCROLLED', scrolled: true });
     render(<Header />);
     expect(screen.queryByTestId('topbar-condensed')).toBeNull();
+  });
+});
+
+// #1222 — the failure detected: the phone header shows one account's window
+// under another account's chip, or a window the card does not show.
+describe('Header — the condensed Codex readout follows the account (#1222)', () => {
+  function readout(data: CodexSourceData, focus?: string): string | null {
+    const slice = makeSourceEnvelope();
+    slice.sources.codex = makeCodexSourceEntry({ data });
+    updateSnapshot(slice as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    if (focus != null) {
+      dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account: focus });
+    }
+    dispatch({ type: 'SET_HERO_SCROLLED', scrolled: true });
+    render(<Header />);
+    const text = screen.queryByTestId('topbar-condensed')?.textContent ?? null;
+    cleanup();
+    return text;
+  }
+
+  it('shows the focused account, and nothing while no account is focused', () => {
+    const data = makeDecoratedCodexSourceData();
+    expect(readout(data)).toBeNull();
+    expect(readout(data, ACCOUNT_B)).toContain('12.0% · 7-day limit');
+    const pair = withTwoLiveWeeklyWindows(data, { account: ACCOUNT_A });
+    expect(readout(pair, ACCOUNT_A)).toContain('25.0%');
+    const none = withTwoLiveWeeklyWindows(data, { account: ACCOUNT_A, resolved: false });
+    expect(readout(none, ACCOUNT_A)).toBeNull();
+  });
+
+  it('with one account, changes only when the server published a choice', () => {
+    const data = makeCodexSourceData();
+    expect(readout(data)).toContain('42.0% · 5-hour limit');
+    expect(readout(withTwoLiveWeeklyWindows(data))).toContain('25.0% · Weekly limit');
+    expect(readout(withTwoLiveWeeklyWindows(data, { resolved: false }))).toBeNull();
+    // The mark can arrive without the field, on an install's only live window.
+    const marked = makeCodexSourceData();
+    const weekly = marked.quota.histories.find((row) => row.window_minutes === 10_080)!;
+    weekly.current_weekly = true;
+    marked.quota.summary.active.find((row) => row.key === weekly.key)!.current_weekly = true;
+    expect(readout(marked)).toContain('61.0% · Weekly limit');
   });
 });

@@ -14,6 +14,7 @@ from conftest import load_isolated_cctally_module
 
 UNKNOWN = "claude-opus-5-5"
 KNOWN = "claude-3-5-sonnet-20241022"
+WHOLE_REQUEST_200K = "claude-sonnet-4-5-20250929"
 CODEX_LATER_CARD = "gpt-6-sol"
 HISTORICAL_BASIS = "historical-zero-cost-inference"
 AT = (
@@ -537,6 +538,79 @@ def test_genuinely_priced_close_freezes_its_milestones_875(
     ] == [(1, pytest.approx(3.0), None), (2, pytest.approx(6.0), pytest.approx(3.0))]
 
 
+def test_sonnet_whole_request_rule_keeps_frozen_money_930(
+    tmp_path, monkeypatch, capsys,
+):
+    """#930 A9: correcting the Sonnet 200K rule never rewrites frozen money.
+
+    Detects a stats rebuild or a `db rederive` preview that reprices a closed
+    five-hour block, its children or its crossings at the whole-request card.
+    The block closed under a revision whose Sonnet card had only its four base
+    fields, so each 150K input + 100K read + 10K output entry was $0.63; the
+    live table prices it at $1.185. The open successor's crossing has no
+    frozen close and does follow the live table, which proves the corrected
+    rule reached the plan.
+    """
+    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
+    import _lib_pricing as pricing
+
+    present = pricing.current_pricing_snapshot()
+    base_only = {
+        "input_cost_per_token": 3e-06, "output_cost_per_token": 1.5e-05,
+        "cache_creation_input_token_cost": 3.75e-06,
+        "cache_read_input_token_cost": 3e-07,
+    }
+    historical = _pricing_revision(
+        pricing, date="2026-12-20",
+        claude_prices={**present.claude_pricing,
+                       WHOLE_REQUEST_200K: base_only})
+    monkeypatch.setattr(
+        pricing, "current_pricing_snapshot", lambda: historical)
+    _insert_entries(mod, [
+        (offset, stamp, WHOLE_REQUEST_200K, 150000, 10000, 0, 0, 100000,
+         "acct-869", None)
+        for offset, stamp in (
+            (0, "2026-07-25T11:55:00+00:00"),
+            (100, "2026-07-25T12:30:00+00:00"),
+            (200, "2026-07-25T16:00:00+00:00"),
+        )
+    ])
+    _observe_points(mod, [
+        (AT[0], RESETS[0], 1.0, 1.0),
+        ("2026-07-25T12:45:00Z", RESETS[0], 2.0, 2.0),
+        (AT[1], RESETS[1], 3.0, 1.0),
+    ])
+    capsys.readouterr()
+    [(closed_key, _total, close_id)] = _closed_costs(mod)
+    [open_key] = _open_block_keys(mod)
+    frozen = _block_rows(mod, closed_key)
+    block, models, projects, milestones = frozen
+    assert block[0] == pytest.approx(1.26)
+    assert [row[1] for row in models] == [pytest.approx(1.26)]
+    assert [row[1] for row in projects] == [pytest.approx(1.26)]
+    assert milestones == [
+        (1, pytest.approx(0.63), None),
+        (2, pytest.approx(1.26), pytest.approx(0.63)),
+    ]
+    selected = _1040_selected(mod)
+    frozen_ids = set(_1040_block_records(selected, closed_key))
+    assert close_id in frozen_ids and len(frozen_ids) == 3, sorted(frozen_ids)
+    [open_crossing] = _1040_block_records(selected, open_key)
+
+    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: present)
+    _1040_rebuild(mod, capsys)
+    assert _block_rows(mod, closed_key) == frozen
+
+    journal_before = _journal_bytes(mod)
+    actions = {action.event_id: action for action
+               in mod.preview_db_rederive("claude-usage").plan.actions}
+    assert not frozen_ids & set(actions), sorted(actions)
+    assert actions[open_crossing].disposition == "supersede"
+    assert actions[open_crossing].payload["block_cost_usd"] == (
+        pytest.approx(1.185))
+    assert _journal_bytes(mod) == journal_before
+
+
 _O2_LINE = (
     "Milestone repair withheld for 1 five-hour block(s) with ambiguous "
     "history; rerun with --json and see withheldMilestoneRepairs."
@@ -964,18 +1038,19 @@ def test_zero_dollar_direct_card_is_not_mistaken_for_missing_pricing(
     assert len(present.claude_pricing) > 10
     assert provenance.claude_card_rate_violations(present) == []
 
-    for field in (
-        "input_cost_per_token", "output_cost_per_token",
-        "cache_creation_input_token_cost", "cache_read_input_token_cost",
-        "input_cost_per_token_above_200k_tokens",
-        "cache_read_input_token_cost_above_200k_tokens",
+    for model, field in (
+        (KNOWN, "input_cost_per_token"), (KNOWN, "output_cost_per_token"),
+        (KNOWN, "cache_creation_input_token_cost"),
+        (KNOWN, "cache_read_input_token_cost"),
+        (WHOLE_REQUEST_200K, "input_cost_per_token_above_200k_tokens"),
+        (WHOLE_REQUEST_200K, "cache_read_input_token_cost_above_200k_tokens"),
     ):
         cards = dict(present.claude_pricing)
-        cards[KNOWN] = {**cards[KNOWN], field: 0.0}
+        cards[model] = {**cards[model], field: 0.0}
         simulated = _pricing_revision(
             pricing, claude_prices=cards, date="2026-09-22",
         )
-        assert (KNOWN, field) in provenance.claude_card_rate_violations(
+        assert (model, field) in provenance.claude_card_rate_violations(
             simulated), field
     no_1h = pricing.PricingSnapshot(
         snapshot_date="2026-09-22",
@@ -1001,10 +1076,18 @@ def test_zero_dollar_direct_card_is_not_mistaken_for_missing_pricing(
                   "cache_creation_input_token_cost", "input_cost_per_token"):
         assert not provenance.claude_entry_rates_positive(
             {**card, field: 0.0}, entry, present), field
-    tiered = {**card, "cache_read_input_token_cost_above_200k_tokens": 0.0}
-    assert not provenance.claude_entry_rates_positive(tiered, entry, present)
-    below_tier = SimpleNamespace(**{**vars(entry), "cache_read_tokens": 1000})
-    assert provenance.claude_entry_rates_positive(tiered, below_tier, present)
+    # A long-context tier is one declaration: a zero premium rate refuses the
+    # card for every entry, the genuinely short one included (#930).
+    declared = present.claude_pricing[WHOLE_REQUEST_200K]
+    tiered = {**declared, "cache_read_input_token_cost_above_200k_tokens": 0.0}
+    long = SimpleNamespace(**{**vars(entry), "model": WHOLE_REQUEST_200K})
+    short = SimpleNamespace(**{
+        **vars(long), "cache_creation_tokens": 0, "cache_1h_tokens": 0,
+        "cache_read_tokens": 1000})
+    for sized in (long, short):
+        assert provenance.claude_entry_rates_positive(declared, sized, present)
+        assert not provenance.claude_entry_rates_positive(
+            tiered, sized, present)
     assert not provenance.claude_entry_rates_positive(card, entry, no_1h)
 
 
@@ -1157,16 +1240,15 @@ def test_codex_fallback_budget_fact_is_durable_and_reprices_after_card(
     conn.commit()
     conn.close()
 
-    def retained_entries(start, end, *, skip_sync=False, account_key=None):
+    def retained_entries(start, end, *, skip_sync=False, account_key=None, speed="auto"):
         db = mod.open_cache_db()
         try:
             return cache.iter_codex_entries(db, start, end,
-                                            account_key=account_key)
+                                            account_key=account_key, speed=speed)
         finally:
             db.close()
 
     monkeypatch.setattr(mod, "get_codex_entries", retained_entries)
-    monkeypatch.setattr(mod, "_resolve_codex_speed", lambda _speed: "standard")
     mod.CONFIG_PATH.write_text(json.dumps({
         "display": {"tz": "Etc/UTC"},
         "budget": {"codex": {
@@ -1338,8 +1420,9 @@ def test_legacy_codex_cost_facts_report_uncertainty_without_fabricated_reprice(
     assert _journal_bytes(mod) == before
 
 
+@pytest.mark.parametrize("speed", ["standard", "auto"])
 def test_codex_reprice_preserves_direct_card_contribution(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, speed,
 ):
     """A simultaneous edit to a genuine card cannot inflate a closed budget."""
     mod = load_isolated_cctally_module(tmp_path, monkeypatch)
@@ -1374,13 +1457,16 @@ def test_codex_reprice_preserves_direct_card_contribution(
             ("/tmp/codex/mixed-869.jsonl", offset,
              "2026-07-25T11:55:00+00:00", "mixed-869", model),
         )
+    db.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE line_offset=0")
     db.commit()
     start = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
     end = dt.datetime.fromisoformat(AT[0].replace("Z", "+00:00"))
     entries = cache.iter_codex_entries(db, start, end)
     old_total, marker = provenance.codex_cost_with_provenance(
-        entries, end=end, speed="standard",
+        entries, end=end, speed=speed,
     )
+    assert marker["version"] == (2 if speed == "auto" else 1)
+    assert old_total == pytest.approx(0.375 if speed == "auto" else 0.25)
     assert marker["fallbackModels"] == [CODEX_LATER_CARD]
     event = journal.make_evt(
         kind="budget", id="bm:mixed-869", at=AT[0], payload={
@@ -1409,7 +1495,7 @@ def test_codex_reprice_preserves_direct_card_contribution(
         )}), db,
     )
     current_total, current_marker = provenance.codex_cost_with_provenance(
-        entries, end=end, speed="standard",
+        entries, end=end, speed=speed,
     )
     expected = marker["directCostUsd"] + current_marker["modelCostsUsd"][
         CODEX_LATER_CARD]
@@ -1424,6 +1510,23 @@ def test_codex_reprice_preserves_direct_card_contribution(
     assert sum(revised_marker["modelCostsUsd"].values()) == pytest.approx(
         desired[0]["payload"]["spent_usd"]
     )
+    # Only auto uses the retained tier as a cost operand. A tier-only
+    # correction must withhold automatic repricing of that changed population.
+    db.execute("UPDATE codex_session_entries SET service_tier='standard'")
+    retained = rederive._desired_codex_budget_costs(
+        SimpleNamespace(by_id={event["id"]: SimpleNamespace(
+            status="active", record=event,
+        )}), db,
+    )
+    assert retained == ([event] if speed == "auto" else desired)
+    db.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+    selection = SimpleNamespace(by_id={event["id"]: SimpleNamespace(
+        status="active", record=event)})
+    if speed == "auto":
+        with pytest.raises(cache.CodexHistoryUnavailable):
+            rederive._desired_codex_budget_costs(selection, db)
+    else:
+        assert rederive._desired_codex_budget_costs(selection, db) == desired
     db.close()
 
 
@@ -1768,11 +1871,11 @@ def _seed_codex(mod, monkeypatch, rows):
     finally:
         conn.close()
 
-    def retained_entries(start, end, *, skip_sync=False, account_key=None):
+    def retained_entries(start, end, *, skip_sync=False, account_key=None, speed="auto"):
         db = mod.open_cache_db()
         try:
             return cache.iter_codex_entries(db, start, end,
-                                            account_key=account_key)
+                                            account_key=account_key, speed=speed)
         finally:
             db.close()
 

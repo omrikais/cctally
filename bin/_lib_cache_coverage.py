@@ -88,7 +88,11 @@ COVERAGE_VERSION = 2
 #: rule between them. A certificate written under different semantics describes a
 #: cache this binary would not have produced, so it is rejected rather than
 #: compared.
-INTERPRETATION_VERSION = 1
+#:
+#: 2 (#973): placement. Quota rows are the kernel's counted readings over the
+#: retained occurrences, so a version-1 certificate describes a cache whose
+#: rows came from first-arrival INSERT OR IGNORE and is rejected (C16).
+INTERPRETATION_VERSION = 2
 
 #: The reason strings `certificate_is_valid` returns. They are stable, because
 #: the rebuild record reports them (spec §6.3, "recorded, not silent").
@@ -393,15 +397,21 @@ YIELD = "yield"
 
 
 def make_progress(*, pass_id, started_at, chunks, identity_root,
-                  physical_seq, source_roots_digest, covered) -> dict:
+                  physical_seq, source_roots_digest, covered,
+                  obligation=None) -> dict:
     """One pass's progress record, in the canonical field order.
 
     There is no applied-record count. An earlier shape carried one and nothing
     ever read it, and a durable field nobody consumes is a field a later reader
     will mistake for state the mechanism depends on.
+
+    ``obligation`` (#973 A2-2) is the recovery obligation's resumable state,
+    merged in while one is held: what lets a later process adopt this pass
+    instead of replaying from zero (`_cctally_journal._quota_recovery_
+    prologue`).
     """
     segment, offset = covered
-    return {
+    record = {
         "passId": str(pass_id),
         "startedAt": int(started_at),
         "chunks": int(chunks),
@@ -410,6 +420,9 @@ def make_progress(*, pass_id, started_at, chunks, identity_root,
         "sourceRootsDigest": str(source_roots_digest),
         "coveredHighWater": [str(segment), int(offset)],
     }
+    if obligation:
+        record.update(obligation)
+    return record
 
 
 def source_roots_digest(root_keys) -> str:

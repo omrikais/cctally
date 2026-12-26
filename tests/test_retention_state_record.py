@@ -190,6 +190,83 @@ def test_a_bounded_record_never_exceeds_the_computed_maximum():
         retention.max_record_length()
 
 
+def test_the_settling_marker_round_trips_and_from_record_drops_it(
+        tmp_path, monkeypatch):
+    """#1136 §13.1: T1's record carries `"settling": true`; a reader treats
+    it as non-quiescent, `from_record` ignores it, and every writer other
+    than T1 stores the record without it, so a stale marker never outlives
+    the next writer."""
+    retention = importlib.import_module("_lib_conversation_retention")
+    state = retention.PacingState.from_record(None, NOW).charge(4096, NOW)
+    assert "settling" not in state.to_record()
+    marked = retention.serialize_reclaim_record(state.to_record(settling=True))
+    plain = retention.serialize_reclaim_record(state.to_record())
+    assert len(marked.encode()) == len(plain.encode()) == \
+        retention.RECLAIM_RECORD_LENGTH
+    assert json.loads(marked)["settling"] is True
+    assert retention.settling_marker(marked) is True
+    for text in (plain, None, "", "not json", '{"settling": "yes"}'):
+        assert retention.settling_marker(text) is False, text
+    reread = retention.PacingState.from_record(json.loads(marked), NOW)
+    assert reread == retention.PacingState.from_record(json.loads(plain), NOW)
+    assert "settling" not in reread.to_record()
+    assert retention.max_record_length() <= 3174
+    # Every non-T1 writer drops a marker it was handed.
+    _ns, conn, retention, _db = _env(tmp_path, monkeypatch)
+    retention._write_reclaim_pending(conn, state.to_record(settling=True))
+    conn.commit()
+    assert "settling" not in json.loads(_stored(conn)[1])
+    conn.close()
+
+
+def _delete_op(**overrides):
+    op = {"phase": "delete", "reservation_version": 3, "rows": 10,
+          "page_count": 1000, "usable_size": 4096, "page_size": 4096,
+          "frames_written": 5, "interval_write_bytes": 1000,
+          "settlement": "settled", "charge_basis": "measured"}
+    op.update(overrides)
+    return op
+
+
+def test_recompute_charge_follows_every_settlement_and_version():
+    """#1136 §13.7: a receipt's charge is recomputable from its own fields
+    for every settlement; a recompute that charged an unknown settlement, or
+    rejected a version-2 receipt, would misreport the ledger."""
+    retention = importlib.import_module("_lib_conversation_retention")
+    R = retention.deletion_reservation(10, page_count=1000, usable_size=4096,
+                                       page_size=4096)
+    L = 5 * (2 * 4096 + 48) + 32
+    assert retention.settled_charge_bound(5, 4096) == L
+    big = R + L + 1
+    cases = [
+        (_delete_op(), L),
+        (_delete_op(interval_write_bytes=big), big),
+        (_delete_op(settlement="unchanged", charge_basis="reserved",
+                    interval_write_bytes=None), R),
+        (_delete_op(charge_basis="bounded"), R),
+        (_delete_op(charge_basis="bounded", interval_write_bytes=big), big),
+        (_delete_op(settlement="settle_failed",
+                    interval_write_bytes=big), R),
+        (_delete_op(settlement="record_changed"), None),
+        (_delete_op(settlement="unresolved"), None),
+        (_delete_op(settlement="mystery"), None),
+        (_delete_op(frames_written=None), None),
+        (_delete_op(charge_basis="measured", interval_write_bytes=None), None),
+        ({"phase": "delete", "reservation_version": 2, "rows": 10,
+          "page_count": 1000, "usable_size": 4096, "page_size": 4096}, R),
+        (_delete_op(reservation_version=1), None),
+    ]
+    for op, expected in cases:
+        assert retention.recompute_charge(op) == expected, op
+    for version in (2, 3):
+        reclaim = {"phase": "reclaim", "reservation_version": version,
+                   "identified_pages": 3, "unidentified_pages": 1,
+                   "page_size": 4096, "fixed_bytes": 64 * 1024}
+        assert retention.recompute_charge(reclaim) == \
+            retention.reclaim_reservation(3, 1, page_size=4096,
+                                          fixed_bytes=64 * 1024)
+
+
 def _pinned_reader(db_path):
     reader = sqlite3.connect(db_path)
     reader.execute("BEGIN")

@@ -32,6 +32,7 @@ import errno
 import fcntl
 import hashlib
 import importlib
+import math
 import os
 import pathlib
 import sqlite3
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Mapping
 
 import _cctally_core
@@ -92,12 +94,142 @@ _WRITE_ACTIONS = frozenset({
 #: connection refuses them outright so a TEMP-only form is not run either.
 _REFUSED_LEADING_KEYWORDS = ("VACUUM", "REINDEX")
 
+#: The read forms of the PRAGMAs readers query (#1216 §5.6: the one shared
+#: read classification). An argument-free PRAGMA reads only without an
+#: argument, which would set it; a table-valued PRAGMA's argument names a
+#: table, so it reads with any argument.
+_READ_PRAGMAS = frozenset({
+    "database_list", "journal_mode", "user_version", "schema_version",
+    "page_count", "page_size", "freelist_count", "data_version",
+    "application_id", "encoding", "compile_options", "temp_store"})
+_READ_TABLE_PRAGMAS = frozenset({
+    "table_info", "table_xinfo", "index_list", "index_info",
+    "index_xinfo", "foreign_key_list", "table_list"})
+
+
+def pragma_reads_only(name, argument) -> bool:
+    """Whether ``PRAGMA name`` with ``argument`` (``None``: no argument) only
+    reads: `StatementReader`'s reuse rule and the query authorizer's taint
+    rule, by PRAGMA name and argument (#1216 §5.6, review R5)."""
+    name = str(name or "").lower().rsplit(".", 1)[-1]
+    if name in _READ_TABLE_PRAGMAS:
+        return True
+    return name in _READ_PRAGMAS and argument is None
+
+
+#: One kept doctor connection per gather (#1216 §5.6): published by
+#: `_cctally_doctor._doctor_gather_state_admitted` for its own diagnostic
+#: sessions only. The cache keep exists only while the gather holds the
+#: shared cache maintenance lock, and both are closed before it releases it.
+DIAGNOSTIC_CACHE_KEEP: "contextvars.ContextVar[_KeptConnection | None]" = (
+    contextvars.ContextVar("cctally_diagnostic_cache_keep", default=None))
+DIAGNOSTIC_STATS_KEEP: "contextvars.ContextVar[_KeptConnection | None]" = (
+    contextvars.ContextVar("cctally_diagnostic_stats_keep", default=None))
+
+_CURSOR_EXECUTE = sqlite3.Cursor.execute
+_CURSOR_EXECUTEMANY = sqlite3.Cursor.executemany
+_CURSOR_FETCHONE = sqlite3.Cursor.fetchone
+_CURSOR_FETCHMANY = sqlite3.Cursor.fetchmany
+_CURSOR_FETCHALL = sqlite3.Cursor.fetchall
+_CURSOR_NEXT = sqlite3.Cursor.__next__
+
+
+class _QueryCursor(sqlite3.Cursor):
+    """Every cursor of a query connection (#1216 §5.6, review N3).
+
+    A statement that raises marks the read unit that created the cursor
+    failed, so its connection is never kept for another unit, even when the
+    borrower caught the error. The C fetch methods do not call ``__next__``,
+    so each is overridden on its own. Normal exhaustion (``StopIteration``)
+    is a clean end, never a failure."""
+
+    #: The `_AuthorizerState` of the unit that created this cursor.
+    _unit = None
+
+    def _mark_failed(self) -> None:
+        unit = self._unit
+        if unit is not None:
+            unit.failed = True
+
+    def execute(self, sql, *args, **kwargs):
+        try:
+            return _CURSOR_EXECUTE(self, sql, *args, **kwargs)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+    def executemany(self, sql, *args, **kwargs):
+        try:
+            return _CURSOR_EXECUTEMANY(self, sql, *args, **kwargs)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+    def fetchone(self):
+        try:
+            return _CURSOR_FETCHONE(self)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+    def fetchmany(self, *args, **kwargs):
+        try:
+            return _CURSOR_FETCHMANY(self, *args, **kwargs)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+    def fetchall(self):
+        try:
+            return _CURSOR_FETCHALL(self)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+    def __next__(self):
+        try:
+            return _CURSOR_NEXT(self)
+        except sqlite3.Error:
+            self._mark_failed()
+            raise
+
+
+#: A cursor factory that is not a `_QueryCursor` -> its composition over
+#: `_QueryCursor` (the factory's overrides first, the tracking beneath).
+_COMPOSED_CURSORS: "dict[type, type]" = {}
+
+
+def _query_cursor_class(factory) -> "type | None":
+    """The cursor class `_QueryConnection.cursor` creates for ``factory``;
+    None for a factory that is not a cursor class (it is used as given)."""
+    if factory is None or factory is sqlite3.Cursor:
+        return _QueryCursor
+    if not (isinstance(factory, type) and issubclass(factory, sqlite3.Cursor)):
+        return None
+    if issubclass(factory, _QueryCursor):
+        return factory
+    composed = _COMPOSED_CURSORS.get(factory)
+    if composed is None:
+        composed = type(f"_Query{factory.__name__}", (factory, _QueryCursor),
+                        {})
+        _COMPOSED_CURSORS[factory] = composed
+    return composed
+
 
 class _QueryConnection(sqlite3.Connection):
     """Every connection a query session creates (plan D2).
 
     The Task C recorder checks ``isinstance(conn, _QueryConnection)``; the
-    ``session_tag`` names the session in latch records."""
+    ``session_tag`` names the session in latch records.
+
+    #1216 §5.6: the connection knows its current read unit
+    (``_unit_state``). Its cursors are `_QueryCursor`s recorded in that
+    unit, so every unit exit closes them and a statement that raised marks
+    the unit failed. A call that changes the connection itself during the
+    unit's body (a function, aggregate, window function or collation
+    registration, an authorizer, a progress handler, extension loading, a
+    limit or a configuration flag) taints the unit, so its connection is
+    never kept for another unit."""
 
     session_tag: str = ""
     #: The session's transaction is its read snapshot (5.13 step 5): the
@@ -106,6 +238,7 @@ class _QueryConnection(sqlite3.Connection):
     #: tell a read snapshot from a write) may borrow this one, and must leave
     #: its end to the session.
     query_session_snapshot: bool = True
+    _unit_state: "_AuthorizerState | None" = None
 
     def _refuse_if_maintenance(self, sql) -> None:
         head = str(sql).lstrip().upper()
@@ -116,13 +249,79 @@ class _QueryConnection(sqlite3.Connection):
                 raise sqlite3.DatabaseError(
                     f"not authorized: {keyword} in a query session")
 
+    def cursor(self, factory=None):
+        cls = _query_cursor_class(factory)
+        if cls is None:
+            # #1216 review finding 5: a factory that is not a cursor class
+            # makes a cursor this unit cannot track (a statement error it
+            # raises never marks the unit failed), so its connection is
+            # never kept for another unit.
+            self._taint_unit()
+        cur = super().cursor(cls if cls is not None else factory)
+        unit = self._unit_state
+        if unit is not None:
+            if isinstance(cur, _QueryCursor):
+                cur._unit = unit
+            unit.cursors.add(cur)
+        return cur
+
+    # `sqlite3.Connection.execute` creates its cursor in C, past a Python
+    # `cursor` override (review N3): the shortcuts run on `self.cursor()`,
+    # through `_QueryCursor`'s own method, so a composed cursor factory's
+    # recorder sees a shortcut's statement once, from the connection's side
+    # (review R1).
     def execute(self, sql, *args, **kwargs):
         self._refuse_if_maintenance(sql)
-        return super().execute(sql, *args, **kwargs)
+        return _QueryCursor.execute(self.cursor(), sql, *args, **kwargs)
 
     def executemany(self, sql, *args, **kwargs):
         self._refuse_if_maintenance(sql)
-        return super().executemany(sql, *args, **kwargs)
+        return _QueryCursor.executemany(self.cursor(), sql, *args, **kwargs)
+
+    def _taint_unit(self) -> None:
+        unit = self._unit_state
+        if unit is not None and unit.body:
+            unit.tainted = True
+
+    def create_function(self, *args, **kwargs):
+        self._taint_unit()
+        return super().create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._taint_unit()
+        return super().create_aggregate(*args, **kwargs)
+
+    def create_window_function(self, *args, **kwargs):
+        self._taint_unit()
+        return super().create_window_function(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._taint_unit()
+        return super().create_collation(*args, **kwargs)
+
+    def set_authorizer(self, *args, **kwargs):
+        self._taint_unit()
+        return super().set_authorizer(*args, **kwargs)
+
+    def set_progress_handler(self, *args, **kwargs):
+        self._taint_unit()
+        return super().set_progress_handler(*args, **kwargs)
+
+    def enable_load_extension(self, *args, **kwargs):
+        self._taint_unit()
+        return super().enable_load_extension(*args, **kwargs)
+
+    def load_extension(self, *args, **kwargs):
+        self._taint_unit()
+        return super().load_extension(*args, **kwargs)
+
+    def setlimit(self, *args, **kwargs):
+        self._taint_unit()
+        return super().setlimit(*args, **kwargs)
+
+    def setconfig(self, *args, **kwargs):
+        self._taint_unit()
+        return super().setconfig(*args, **kwargs)
 
     def executescript(self, sql_script):
         # `executescript` COMMITs first, which would end the session's one
@@ -307,6 +506,7 @@ def _admit(store: str, policy: str) -> _Admission:
     started = time.monotonic()
     attempts = 0
     admitted = False
+    contended = False
     try:
         while True:
             attempts += 1
@@ -314,9 +514,12 @@ def _admit(store: str, policy: str) -> _Admission:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 admitted = True
                 return _Admission(store, fd)
-            except (BlockingIOError, InterruptedError):
-                # Contention, or a signal: retried within the deadline, as
-                # `admission_flock` retries them.
+            except BlockingIOError:
+                # Contention: retried within the deadline, as
+                # `admission_flock` retries it.
+                contended = True
+            except InterruptedError:
+                # A signal: retried the same way, but it proves no holder.
                 pass
             except OSError as exc:
                 # Any other OS error on the lock (EIO, ENOLCK, ...) is no
@@ -332,8 +535,14 @@ def _admit(store: str, policy: str) -> _Admission:
             if remaining is None or remaining <= 0:
                 break
             time.sleep(min(_POLL_S, remaining))
-        raise _unavailable(store, "maintenance",
-                           f"{store}.db maintenance is in progress")
+        refusal = _unavailable(store, "maintenance",
+                               f"{store}.db maintenance is in progress")
+        if store == "stats" and contended:
+            # #1053 §6.1: at least one attempt met a holder, so the lock is
+            # the evidence Doctor reports; a signal-only expiry names none.
+            refusal.maintenance_source = "lock"
+            refusal.maintenance_identity = None
+        raise refusal
     finally:
         if not admitted:
             try:
@@ -415,7 +624,11 @@ _PIN_STAMP: "contextvars.ContextVar[list | None]" = (
 
 def _record_admission_overrun(what: str, seconds: float) -> None:
     """Record that `what` held the shared admission `seconds` past its
-    deadline (AD19: a child that survived SIGKILL is waited for to exit)."""
+    deadline. The header probe bounds the waits it requests, each computed
+    from its one deadline, but not process creation, a timed wait's wake-up
+    or a killed child's exit, which a loaded machine can push past that
+    deadline; so any probe exit past it is recorded here, once (AD19 as
+    amended by #1130)."""
     sink = _ADMISSION_OVERRUNS.get()
     if sink is not None:
         sink.append((what, seconds))
@@ -439,8 +652,10 @@ def _reap_header_probe(proc, deadline: float) -> None:
     """Kill `proc` and wait for it within the actual remaining deadline, never
     a fresh allowance. The probe never returns with a live child (AD19,
     revision 14): a child that survives SIGKILL past the deadline is waited
-    for until it exits, still under the caller's shared admission, and the
-    overrun is recorded on the session."""
+    for until it exits, still under the caller's shared admission. The wait
+    it requests is bounded; the killed child's exit and the wait's wake-up
+    are not, so this may return past the deadline. It records nothing: the
+    caller's exit accounting records any late exit once (#1130)."""
     try:
         proc.kill()
     except OSError:
@@ -449,8 +664,6 @@ def _reap_header_probe(proc, deadline: float) -> None:
         proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.wait()
-        _record_admission_overrun("stats_header_probe",
-                                  max(0.0, time.monotonic() - deadline))
     finally:
         if proc.stdout is not None:
             try:
@@ -461,35 +674,52 @@ def _reap_header_probe(proc, deadline: float) -> None:
 
 def _run_header_probe(path, length: int = 20) -> "bytes | None":
     """The first LENGTH header bytes from the AD19 child, or None (fail
-    closed)."""
+    closed).
+
+    The probe bounds what it requests: the communication allowance and the
+    post-kill wait are both computed from its one deadline. It does not
+    bound process creation, a timed wait's wake-up or a killed child's
+    exit, which a loaded machine can push past that deadline. So after the
+    refusal check every exit (a value, None, a spawn error or a raised
+    exception) reads the clock once, after every wait and the stdout close,
+    and records an exit past the deadline as an admission overrun, once
+    (AD19 as amended by #1130). A refusal spawns nothing and records
+    nothing."""
     deadline = _header_probe_deadline()
     reserve = _HEADER_PROBE_CLEANUP_RESERVE_S
     if deadline - time.monotonic() < reserve:
         return None                 # refuse without spawning
-    # The 20-byte call keeps its one-argument shape (#1100): only the
-    # user-version fallback passes a length.
-    argv = (_header_probe_argv(path) if length == 20
-            else _header_probe_argv(path, length))
     try:
-        proc = subprocess.Popen(
-            argv, shell=False, env={},
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, close_fds=True)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    try:
-        # Recomputed after launch, so process creation is charged.
-        out, _err = proc.communicate(
-            timeout=max(0.0, deadline - reserve - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        _reap_header_probe(proc, deadline)
-        return None
-    except BaseException:
-        _reap_header_probe(proc, deadline)
-        raise
-    if proc.returncode != 0:
-        return None
-    return out or b""
+        # The 20-byte call keeps its one-argument shape (#1100): only the
+        # user-version fallback passes a length.
+        argv = (_header_probe_argv(path) if length == 20
+                else _header_probe_argv(path, length))
+        try:
+            proc = subprocess.Popen(
+                argv, shell=False, env={},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, close_fds=True)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        try:
+            # Recomputed after launch, so process creation is charged.
+            out, _err = proc.communicate(
+                timeout=max(0.0, deadline - reserve - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _reap_header_probe(proc, deadline)
+            return None
+        except BaseException:
+            _reap_header_probe(proc, deadline)
+            raise
+        if proc.returncode != 0:
+            return None
+        return out or b""
+    finally:
+        # The exit read: the call's last, after every wait and the close.
+        ended = time.monotonic()
+        if ended > deadline:
+            _record_admission_overrun("stats_header_probe",
+                                      ended - deadline)
 
 
 #: The verdicts `_stats_header_kind` caches (None is never cached).
@@ -639,6 +869,151 @@ def _stats_header_kind(path: pathlib.Path, *,
     return result
 
 
+# ── stats.db beside a live writer (#1199) ────────────────────────────────
+
+#: How long one snapshot build may wait, in all, for ordinary stats.db
+#: writers. A build reads stats.db many times, so beside a writer that keeps
+#: taking its exclusive lock the short waits add up: up to 3.1 s was measured
+#: beside one that held it 0.3 s of every 0.5 s.
+STATS_BUILD_ALLOWANCE_S = 5.0
+
+
+class _BesideWriter:
+    """One `stats_beside_writer` scope. ``allowance_s`` is None for a
+    dashboard request, else what a build may still wait: only contended
+    attempts, their retry sleeps and slow admissions are charged to it, and
+    nothing replenishes it. It belongs to the thread and process that opened
+    it, like `AdmissionBudget`."""
+
+    __slots__ = ("allowance_s", "_attempt_started", "_owner", "_pid")
+
+    def __init__(self, allowance_s: "float | None"):
+        self.allowance_s = allowance_s
+        self._attempt_started: "float | None" = None
+        self._owner = threading.current_thread()
+        self._pid = os.getpid()
+
+    def owned(self) -> bool:
+        return (self._pid == os.getpid()
+                and self._owner is threading.current_thread())
+
+    @property
+    def attempting(self) -> bool:
+        return self._attempt_started is not None
+
+    def wait_left_s(self) -> float:
+        """What the build may still wait for a writer: the rest of its
+        allowance, the running attempt included, and never past a tighter
+        limit of its caller or of the cut it holds."""
+        left = self.allowance_s
+        if self._attempt_started is not None:
+            left -= time.monotonic() - self._attempt_started
+        return max(0.0, min(left, _tighter_limit_s()))
+
+    @contextlib.contextmanager
+    def attempt(self, policy: str):
+        """One admission of a build, on its own budget and outside any
+        enclosing read unit's (a stats read inside the held cache cut would
+        otherwise draw on what the cut's admission left); a caller deadline
+        still clips it. Its time is charged when it ended in contention or
+        was slow."""
+        active = _cctally_core._ADMISSION_ACTIVE.set(None)
+        budget = _cctally_core._ADMISSION_BUDGET.set(None)
+        self._attempt_started = started = time.monotonic()
+        contended = False
+        try:
+            with _cctally_core.operation_budget(policy):
+                yield
+        except _cctally_core.StoreUnavailable as exc:
+            contended = _writer_contention(exc)
+            raise
+        finally:
+            self._attempt_started = None
+            elapsed = time.monotonic() - started
+            if contended or elapsed > _POLL_S:
+                self.allowance_s -= elapsed
+            _cctally_core._reset_scope_var(_cctally_core._ADMISSION_BUDGET,
+                                           budget)
+            _cctally_core._reset_scope_var(_cctally_core._ADMISSION_ACTIVE,
+                                           active)
+
+    def pause(self, seconds: float) -> None:
+        """A retry sleep, charged. No stats.db lock is held here."""
+        started = time.monotonic()
+        time.sleep(seconds)
+        self.allowance_s -= time.monotonic() - started
+
+
+_BESIDE_WRITER: "contextvars.ContextVar[_BesideWriter | None]" = (
+    contextvars.ContextVar("cctally_stats_beside_writer", default=None))
+
+
+def _beside_writer() -> "_BesideWriter | None":
+    """This thread's open scope; one a copied context carried from another
+    thread, or a fork from its parent, counts as none."""
+    scope = _BESIDE_WRITER.get()
+    return scope if scope is not None and scope.owned() else None
+
+
+def _tighter_limit_s() -> float:
+    """Seconds to the earlier of the caller's absolute deadline and the pin
+    ceiling of the cut handle the current build holds; ``inf`` without
+    either."""
+    limits = [_cctally_core._STORE_DEADLINE.get()]
+    query = sys.modules.get("_cctally_read_model_query")
+    handle = query.build_handle() if query is not None else None
+    if handle is not None:
+        limits.append(handle.deadline)
+    limits = [limit for limit in limits if limit is not None]
+    return min(limits) - time.monotonic() if limits else math.inf
+
+
+def _writer_contention(exc: "_cctally_core.StoreUnavailable") -> bool:
+    """Whether a stats.db refusal is another connection's lock: SQLite's own
+    busy, or a hot journal, which a committing writer can show for an
+    instant. A file replaced during the open is `busy` too, but no writer
+    to wait for."""
+    return exc.rollback_required or (
+        exc.reason == "busy" and getattr(exc, "sqlite_text", False))
+
+
+def _ends_the_build(exc: "_cctally_core.StoreUnavailable") -> bool:
+    """Whether a refusal raises `StatsReadInterrupted` in a build. The
+    reasons an owner resolves (5.11) and corruption keep their typed
+    refusal, as does an attached cache.db's."""
+    return exc.store == "stats" and (
+        exc.reason in ("busy", "maintenance") or exc.rollback_required
+        or getattr(exc, "header_unread", False))
+
+
+@contextlib.contextmanager
+def stats_beside_writer(allowance_s: "float | None" = None):
+    """Let SQLite's own locks decide whether an ``interactive`` stats.db read
+    may proceed beside a writer's `-journal` (#1199).
+
+    stats.db is `journal_mode=DELETE`, so a journal exists for a writer's
+    whole transaction although a reader is excluded only while it commits.
+    Outside a scope, and for the other policies, a journal that outlives
+    `_stats_journal_cleared` still refuses the read.
+
+    With ``allowance_s`` (a snapshot build) a contended read is retried until
+    that many seconds of waiting are spent over the whole scope, and one
+    still refused then raises `_cctally_core.StatsReadInterrupted`. Without
+    (a dashboard request) it is retried once inside the read unit's own
+    budget and keeps its typed refusal. A scope opened inside another of the
+    same thread is that one, so an allowance is opened once."""
+    outer = _beside_writer()
+    if outer is not None:
+        yield outer
+        return
+    scope = _BesideWriter(None if allowance_s is None else float(allowance_s))
+    token = _BESIDE_WRITER.set(scope)
+    try:
+        yield scope
+    finally:
+        _cctally_core._reset_scope_var(_BESIDE_WRITER, token)
+
+
 # ── pre-connect checks per store ─────────────────────────────────────────
 
 
@@ -677,7 +1052,11 @@ def _stats_journal_cleared(path: pathlib.Path, policy: str) -> bool:
     writer's, gone within milliseconds. Only one that outlives the wait is
     refused (5.4). A journal that appears after this check is the writer's
     concern and SQLite's: the `mode=ro` connection waits on its lock, and
-    a hot one left by a crash is never rolled back by a read-only handle."""
+    a hot one left by a crash is never rolled back by a read-only handle.
+    Inside `stats_beside_writer` an ``interactive`` read leaves all of it to
+    SQLite and does not wait here (#1199)."""
+    if policy == "interactive" and _beside_writer() is not None:
+        return True
     journal = pathlib.Path(f"{path}-journal")
     started = time.monotonic()
     attempts = 0
@@ -712,6 +1091,16 @@ def _cache_repair_owner_alive(db, marker: pathlib.Path) -> bool:
     return db._pid_is_alive(int(owner["pid"]))
 
 
+def _evidence_identity(path: pathlib.Path) -> "tuple[int, int, int] | None":
+    """``(st_dev, st_ino, st_mtime_ns)`` of ``path`` by ``lstat``, or None
+    when it cannot be read (#1053 §6.1). No process is spawned."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
 def _precheck(store: str, policy: str) -> "str | None":
     """Facts checked under the shared hold BEFORE any connection exists.
 
@@ -722,7 +1111,8 @@ def _precheck(store: str, policy: str) -> "str | None":
     marker = (_store_mod()._stats_repair_marker(path) if store == "stats"
               else db._repair_marker_path(path))
     pending = db._quarantine_pending_path(path)
-    if marker.exists() or pending.exists():
+    marker_present = marker.exists()
+    if marker_present or pending.exists():
         # A destructive recovery that claimed its marker must see no new
         # connection, read-only or not (spec 5.12, N2). A query reports the
         # cache's pending recovery as recovery_pending (5.5); conversations
@@ -736,8 +1126,22 @@ def _precheck(store: str, policy: str) -> "str | None":
                                    "cache.db maintenance is in progress")
             raise _unavailable(store, "recovery_pending",
                                "cache.db recovery is pending")
-        raise _unavailable(store, "maintenance",
-                           f"{store}.db maintenance is in progress")
+        refusal = _unavailable(store, "maintenance",
+                               f"{store}.db maintenance is in progress")
+        if store == "stats":
+            # #1053 §6.1: which artifact refused, and its identity at this
+            # moment, so Doctor can tell a running repair or a pending
+            # recovery from stranded or replaced evidence. A marker
+            # outranks a pending record; its identity is the owner-record
+            # file's in either #1020 form, never a directory's own mtime.
+            if marker_present:
+                refusal.maintenance_source = "repair_marker"
+                evidence = db._owner_record_file(marker)
+            else:
+                refusal.maintenance_source = "pending_quarantine"
+                evidence = pending
+            refusal.maintenance_identity = _evidence_identity(evidence)
+        raise refusal
     if store == "conversations":
         if _cache_mod()._conversation_recovery_state_path().exists():
             raise _unavailable(store, "maintenance",
@@ -765,7 +1169,10 @@ def _precheck(store: str, policy: str) -> "str | None":
         # The probe could not read the header (a spawn error, a timeout
         # under load, a non-zero exit, short output): fail closed, without
         # claiming a header it never read (AD19).
-        raise _unavailable(store, "unavailable", "stats.db could not be read")
+        refusal = _unavailable(store, "unavailable",
+                               "stats.db could not be read")
+        refusal.header_unread = True
+        raise refusal
     if kind != "rollback":
         raise _unavailable(store, "unavailable",
                            "stats.db header is not a rollback-journal index")
@@ -781,11 +1188,46 @@ def _precheck(store: str, policy: str) -> "str | None":
 
 
 class _AuthorizerState:
+    """One read unit of a query connection: its authorizer's state and, for
+    a kept connection, what decides whether it may be kept (#1216 §5.6).
+
+    ``body`` is set once the session's own setup (connect, readiness,
+    ``BEGIN``) is done and cleared when the unit ends; only the body
+    ``taint``s. ``failed`` is set by any statement of the unit that raised.
+    ``cursors`` are the unit's cursors, closed at every exit."""
+
     def __init__(self, tag: str):
         self.tag = tag
         self.attach_allowed: "set[str]" = set()
         self.attaching = False
         self.teardown = False
+        self.body = False
+        self.tainted = False
+        self.failed = False
+        self.cursors: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def _close_unit_cursors(state: "_AuthorizerState | None") -> None:
+    """Close every cursor ``state``'s unit created, before its rollback or
+    close: a cursor a caller or a traceback still holds then keeps neither a
+    read snapshot into the next unit nor the handle past ``close()``
+    (``sqlite3_close_v2`` defers the release while a statement is live)."""
+    if state is None:
+        return
+    for cur in list(state.cursors):
+        try:
+            cur.close()
+        except (sqlite3.Error, ReferenceError):
+            pass
+    state.cursors.clear()
+
+
+def _discard_unit(conn) -> None:
+    """Mark ``conn``'s current read unit as never to be kept (a borrower that
+    ends it without an outcome, `_DiagnosticStatsConnection.close`)."""
+    unit = getattr(conn, "_unit_state", None)
+    if unit is not None:
+        unit.tainted = True
 
 
 def _make_authorizer(state: _AuthorizerState) -> Callable[..., int]:
@@ -799,6 +1241,10 @@ def _make_authorizer(state: _AuthorizerState) -> Callable[..., int]:
     def authorizer(action, arg1, arg2, dbname, _source):
         if action in _WRITE_ACTIONS:
             if dbname in (None, "temp"):
+                # #1216 §5.6: an allowed TEMP write in the unit's body
+                # leaves an object the next unit must not see.
+                if state.body:
+                    state.tainted = True
                 return ok
             return _denied(f"write {arg1} in {dbname}")
         if action == sqlite3.SQLITE_PRAGMA:
@@ -807,6 +1253,10 @@ def _make_authorizer(state: _AuthorizerState) -> Callable[..., int]:
                 return _denied(f"PRAGMA {name}")
             if name in _DENIED_PRAGMA_SETTERS and arg2 is not None:
                 return _denied(f"PRAGMA {name}={arg2}")
+            # #1216 §5.6 (review N4, R5): a PRAGMA the shared read
+            # classification does not admit may change the connection.
+            if state.body and not pragma_reads_only(name, arg2):
+                state.tainted = True
             return ok
         if action == sqlite3.SQLITE_ATTACH:
             if state.attaching and str(arg1) in state.attach_allowed:
@@ -1047,6 +1497,9 @@ def _busy_timeout_seconds(policy: str) -> float:
         remaining = _cctally_core._QUERY_ADMISSION_BUDGET_S[policy]
     busy = (min(_INTERACTIVE_BUSY_CAP_S, remaining)
             if policy == "interactive" else remaining)
+    scope = _beside_writer()
+    if scope is not None and scope.attempting:
+        busy = min(busy, scope.wait_left_s())   # #1199: the build's allowance
     return max(0.0, busy)
 
 
@@ -1070,13 +1523,61 @@ def _connect_ro(store: str, path: pathlib.Path, policy: str, tag: str, *,
     # authority (the build's query phase). Only in a process that armed the
     # pacer (the dashboard): a CLI or test connection keeps SQLite's single
     # progress-handler slot free and pays nothing.
+    progress = (None, 0)
     if getattr(_lib_cpu_pacer.PACER, "armed", False):
-        conn.set_progress_handler(_lib_cpu_pacer.progress_handler,
-                                  _lib_cpu_pacer.PROGRESS_HANDLER_STEPS)
+        progress = (_lib_cpu_pacer.progress_handler,
+                    _lib_cpu_pacer.PROGRESS_HANDLER_STEPS)
+        conn.set_progress_handler(*progress)
     trace = getattr(_store_mod(), "_TRACE_HOOK", None)
     if trace is not None:
         conn.set_trace_callback(trace)
+    # #1216 §5.6: what the opener set, which a kept connection restores for
+    # each borrower (`_restore_opener_state`).
+    conn._opener_state = _OpenerState(
+        row_factory=conn.row_factory, text_factory=conn.text_factory,
+        isolation_level=conn.isolation_level,
+        autocommit=getattr(conn, "autocommit", _NO_ATTRIBUTE),
+        trace=trace, progress=progress)
     return conn
+
+
+_NO_ATTRIBUTE = object()
+
+
+@dataclasses.dataclass(frozen=True)
+class _OpenerState:
+    """A query connection's settings as `_connect_ro` left them: its
+    factories, its transaction control (``autocommit`` where the runtime has
+    it), and the trace callback and pacer progress handler it installed."""
+
+    row_factory: Any
+    text_factory: Any
+    isolation_level: "str | None"
+    autocommit: Any
+    trace: Any
+    progress: "tuple[Any, int]"
+
+
+def _restore_opener_state(conn) -> None:
+    """Put a kept connection back as its opener left it (#1216 §5.6, review
+    F5, N4), so no borrower's factories, transaction control, trace or
+    progress handler reach the next. Called between units, outside any
+    transaction (setting the transaction control inside one would end it),
+    through the base methods, so the restoration never taints a unit."""
+    saved = getattr(conn, "_opener_state", None)
+    if saved is None:
+        return
+    if conn.row_factory is not saved.row_factory:
+        conn.row_factory = saved.row_factory
+    if conn.text_factory is not saved.text_factory:
+        conn.text_factory = saved.text_factory
+    if conn.isolation_level != saved.isolation_level:
+        conn.isolation_level = saved.isolation_level
+    if (saved.autocommit is not _NO_ATTRIBUTE
+            and conn.autocommit != saved.autocommit):
+        conn.autocommit = saved.autocommit
+    sqlite3.Connection.set_trace_callback(conn, saved.trace)
+    sqlite3.Connection.set_progress_handler(conn, *saved.progress)
 
 
 def _rw_uri(path: pathlib.Path) -> str:
@@ -1153,17 +1654,24 @@ class _KeptConnection:
     the path still names the file it was bound to (``claim``), so a replaced
     stats.db is opened anew, and any refusal closes it, so a refused reader
     holds no handle on the family. It belongs to the thread that kept it (a
-    query connection is ``check_same_thread``)."""
+    query connection is ``check_same_thread``).
+
+    #1216 §5.6 adds a doctor gather's cache.db and stats.db keeps
+    (`DIAGNOSTIC_CACHE_KEEP`, `DIAGNOSTIC_STATS_KEEP`), lent to several
+    borrowers in turn. Nothing one unit leaves crosses to the next: a unit
+    whose body tainted the connection (`_AuthorizerState.tainted`: a TEMP
+    write, a PRAGMA off the read classification, a connection-level
+    registration or handler) or ran a statement that raised
+    (`_AuthorizerState.failed`) is torn down; every exit closes the unit's
+    cursors; and `claim` and `park` restore the opener's settings
+    (`_restore_opener_state`), so one borrower's factories and trace never
+    reach another."""
 
     def __init__(self):
         self.conn = None
         self.file = None
         self.busy_ms = None
         self.thread = None
-        self.tainted = False
-
-    def taint(self, tainted: bool = True) -> None:
-        self.tainted = self.tainted or tainted
 
     def claim(self, observed):
         """The kept connection for a unit whose pre-open observation of the
@@ -1175,6 +1683,11 @@ class _KeptConnection:
             self.conn = conn        # only its own thread may use or close it
             return None
         if self.file == observed:
+            try:
+                _restore_opener_state(conn)
+            except Exception:
+                self._close(conn)
+                return None
             return conn
         self._close(conn)
         return None
@@ -1182,17 +1695,30 @@ class _KeptConnection:
     def park(self, conn, state, file) -> bool:
         """Keep ``conn`` after its unit; False when the caller must tear it
         down instead."""
-        if (self.tainted or file is None or self.conn is not None
+        state.body = False
+        if (state.tainted or state.failed or file is None
+                or self.conn is not None
                 or (self.thread is not None
                     and self.thread != threading.get_ident())):
             return False
         try:
+            _close_unit_cursors(state)
+            # The unit is over: a statement the next claim runs before its
+            # own unit is installed (its busy timeout) belongs to no unit
+            # (#1216 review finding 3).
+            conn._unit_state = None
             conn.rollback()
             import _lib_codex_metadata
             _lib_codex_metadata.invalidate_codex_threads_table_resolution(conn)
+            if conn.in_transaction:
+                return False
+            _restore_opener_state(conn)
+            # Restoring the transaction control can begin a transaction
+            # (``autocommit`` False); a kept connection never holds one
+            # (#1216 review finding 6).
+            if conn.in_transaction:
+                return False
         except Exception:
-            return False
-        if conn.in_transaction:
             return False
         state.teardown = True
         self.conn, self.file = conn, file
@@ -1230,6 +1756,9 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
         (_ATTACH_ALIAS[a], a) for a in attach]
     admissions: "list[_Admission]" = []
     conn = None
+    # The store whose file the running step reads (#1199): a lock on an
+    # attached cache.db is not contention on a stats.db primary.
+    reading = primary
     try:
         # 1. Admit each store in the established order (conversations, then
         # cache; spec 5.8): each holds its shared maintenance lock through the
@@ -1273,14 +1802,24 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
             keep.busy_ms = busy_ms
         state = _AuthorizerState(tag)
         conn.set_authorizer(_make_authorizer(state))
+        if not writer:
+            # #1216 §5.6: this unit owns the connection's cursors and taint.
+            conn._unit_state = state
         if fresh:
             conn.execute(f"PRAGMA temp_store={QUERY_TEMP_STORE}")
+        if primary == "stats" and len(roles) > 1:
+            # ATTACH loads the main schema first when nothing has read it, so
+            # a stats.db writer's lock would be met there and taken for the
+            # attached store's (#1199). Loaded here, ATTACH does not reread it.
+            conn.execute(
+                "SELECT 1 FROM main.sqlite_master LIMIT 1").fetchone()
         # 4. ATTACH read-only URIs (outside any transaction); a writer's
         # attachments are read-write, as its entries write them.
         for role, store in roles[1:]:
             uri = (_rw_uri if writer else _ro_uri)(_store_db_path(store))
             state.attach_allowed.add(uri)
             state.attaching = True
+            reading = store
             try:
                 # A literal, not a bound parameter: the authorizer sees a
                 # bound ATTACH argument only as its placeholder at prepare.
@@ -1288,6 +1827,7 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
                 conn.execute(f"ATTACH DATABASE '{quoted}' AS {role}")
             finally:
                 state.attaching = False
+        reading = primary
         for adm in admissions:
             adm.release()
         # 5. BEGIN (deferred).
@@ -1304,6 +1844,7 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
         ordered = [roles[0]] + sorted(roles[1:])
         for role, store in ordered:
             schema = "main" if role == "primary" else role
+            reading = store
             r, ident = _read_store(conn, store, schema, attached=attached)
             if store in diag_reasons and r.readable:
                 r = _cctally_core.Readiness(store, False, diag_reasons[store],
@@ -1327,13 +1868,19 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
     except sqlite3.DatabaseError as exc:
         _cleanup_build(admissions, conn)
         if _hot_journal_refusal(primary, exc):
-            raise _unavailable(primary, "unavailable",
-                               _STATS_JOURNAL_REFUSAL) from exc
+            text = _STATS_JOURNAL_REFUSAL
+            if (_beside_writer() is not None and not pathlib.Path(
+                    f"{_store_db_path('stats')}-journal").exists()):
+                text = "stats.db could not be read"
+            refusal = _unavailable(primary, "unavailable", text)
+            refusal.rollback_required = True
+            raise refusal from exc
         text = str(exc).lower()
         if "not authorized" in text:
             raise
         if "locked" in text or "busy" in text:
-            raise _unavailable(primary, "busy", str(exc),
+            raise _unavailable(reading if primary == "stats" else primary,
+                               "busy", str(exc),
                                sqlite_text=True) from exc
         if "not a database" in text or "malformed" in text:
             raise _unavailable(primary, "corrupt", str(exc),
@@ -1343,6 +1890,7 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
         for adm in admissions:
             adm.release()
         if conn is not None:
+            _close_unit_cursors(getattr(conn, "_unit_state", None))
             try:
                 conn.rollback()
             except sqlite3.Error:
@@ -1358,6 +1906,7 @@ def _cleanup_build(admissions, conn) -> None:
     for adm in admissions:
         adm.release()
     if conn is not None:
+        _close_unit_cursors(getattr(conn, "_unit_state", None))
         try:
             conn.rollback()
         except sqlite3.Error:
@@ -1391,6 +1940,8 @@ def _check_admissible(readiness: Mapping, policy: str, primary: str,
 
 
 def _teardown(conn, state) -> None:
+    state.body = False
+    _close_unit_cursors(state)
     try:
         conn.rollback()
     except sqlite3.Error:
@@ -1416,16 +1967,82 @@ def _teardown(conn, state) -> None:
 def _build_admitted(primary: str, attach, account, policy: str,
                     keep: "_KeptConnection | None" = None, *,
                     writer: bool = False):
-    """`_build_session` inside the read unit's admission, retried once on a
-    failed binding. Returns (built, overruns)."""
+    """The read unit's admission (`_admit_once`). Inside
+    `stats_beside_writer` an ``interactive`` stats.db unit that met a
+    writer is admitted again (#1199). Only the admission is: a statement of
+    an open unit is never replayed. Returns (built, overruns)."""
     overruns: "list[tuple[str, float]]" = []
+
+    def admit():
+        return (_admit_once(primary, attach, account, policy, keep, overruns,
+                            writer=writer), overruns)
+
+    scope = (_beside_writer() if primary == "stats"
+             and policy == "interactive" else None)
+    if scope is None:
+        return admit()
+    if scope.allowance_s is None:
+        return _admit_beside_writer_once_more(admit, policy)
+    return _admit_within_allowance(admit, policy, scope)
+
+
+def _admit_beside_writer_once_more(admit, policy: str):
+    """A dashboard request's stats.db admission: a contended one is tried
+    once more, `_POLL_S` later, with what is left of the read unit's own
+    budget (SQLite's busy cap is half of it). The sleep is an admission of
+    its own, so the budget pays for it."""
+    try:
+        return admit()
+    except _cctally_core.StoreUnavailable as exc:
+        if not _writer_contention(exc):
+            raise
+        with _cctally_core.admission_scope(policy):
+            remaining = _cctally_core.remaining_deadline()
+            if remaining is not None and remaining <= _POLL_S:
+                raise
+            time.sleep(_POLL_S)
+    return admit()
+
+
+def _admit_within_allowance(admit, policy: str, scope: _BesideWriter):
+    """A build's stats.db admission: contended attempts are repeated,
+    `_POLL_S` apart and holding nothing between them, while the scope's
+    allowance lasts. A hot journal is rechecked once whatever is left of the
+    allowance, then refused. With the allowance spent, an admission still
+    runs once, without a busy wait. A refusal that ends the build is raised
+    as `StatsReadInterrupted`."""
+    hot_journal_seen = False
+    while True:
+        try:
+            with scope.attempt(policy):
+                return admit()
+        except _cctally_core.StoreUnavailable as exc:
+            if not _ends_the_build(exc):
+                raise
+            if exc.rollback_required:
+                again = not hot_journal_seen and _tighter_limit_s() > _POLL_S
+                hot_journal_seen = True
+                pause = _POLL_S
+            else:
+                pause = min(_POLL_S, scope.wait_left_s())
+                again = _writer_contention(exc) and pause > 0
+            if not again:
+                raise _cctally_core.StatsReadInterrupted(exc) from exc
+        scope.pause(pause)
+
+
+def _admit_once(primary: str, attach, account, policy: str,
+                keep: "_KeptConnection | None",
+                overruns: "list[tuple[str, float]]", *, writer: bool):
+    """`_build_session` inside one admission, retried once on a failed
+    binding."""
     sink = _ADMISSION_OVERRUNS.set(overruns)
     try:
         with _cctally_core.admission_scope(policy):
             for attempt in range(2):
                 try:
-                    return (_build_session(primary, attach, account, policy,
-                                           keep, writer=writer), overruns)
+                    return _build_session(primary, attach, account, policy,
+                                          keep, writer=writer)
                 except _BindingFailed:
                     if attempt == 1:
                         raise _unavailable(
@@ -1513,9 +2130,14 @@ def _session(primary: str, *, attach=(), account=None, source=None,
         raise ValueError(f"unknown query policy {policy!r}")
     if account is not None and primary != "conversations":
         raise ValueError("account scope applies to conversations sessions")
-    if keep is not None and (primary != "stats" or attach
-                             or account is not None):
-        raise ValueError("only an unattached stats session keeps its "
+    if keep is not None and (attach or account is not None or not (
+            primary == "stats"
+            # #1216 §5.6: a doctor gather's published cache keep, for its
+            # own unattached, unscoped diagnostic sessions only.
+            or (primary == "cache" and policy == "diagnostic"
+                and keep is DIAGNOSTIC_CACHE_KEEP.get()))):
+        raise ValueError("only an unattached stats session, or a doctor "
+                         "gather's diagnostic cache session, keeps its "
                          "connection")
     if account is not None:
         # Inputs are validated before any lock, attach or sidecar (5.8).
@@ -1556,11 +2178,15 @@ def _session(primary: str, *, attach=(), account=None, source=None,
                     session = QuerySession(conn, identity, readiness, scope,
                                            roles)
                     session.admission_overruns = tuple(overruns)
+                    # #1216 §5.6: the session's own setup is done; what
+                    # the caller runs from here is the unit's body.
+                    state.body = True
                     yield session
                 except BaseException as exc:
                     failure = exc
                     raise
                 finally:
+                    state.body = False
                     # #862 Task B: a clean unit of a keeping reader leaves
                     # its connection, rolled back, for the reader's next.
                     if not (keep is not None and failure is None
@@ -1771,7 +2397,7 @@ class QueryService:
 
     @staticmethod
     def codex_entries(range_start, range_end, *,
-                      account_key: "str | None" = None,
+                      account_key: "str | None" = None, speed: str = "auto",
                       policy: str = "interactive"):
         cache = importlib.import_module("_cctally_cache")
         # The hook's pinned-snapshot policy (#981 A4, #1076) keeps its own
@@ -1779,10 +2405,10 @@ class QueryService:
         read_policy = cache._active_codex_read_policy()
         if read_policy is not None:
             return read_policy.read_entries(
-                range_start, range_end, account_key=account_key)
+                range_start, range_end, account_key=account_key, speed=speed)
         with _session("cache", policy=policy) as s:
             return cache.iter_codex_entries(
-                s.conn, range_start, range_end, account_key=account_key,
+                s.conn, range_start, range_end, account_key=account_key, speed=speed,
                 current_roots_only=True)
 
     @staticmethod
@@ -1835,6 +2461,7 @@ class QueryService:
                                                "diagnostic", tag)
                             state = _AuthorizerState(tag)
                             conn.set_authorizer(_make_authorizer(state))
+                            conn._unit_state = state
                             conn.execute(
                                 f"PRAGMA temp_store={QUERY_TEMP_STORE}")
                             conn.admission_overruns = tuple(overruns)
@@ -2015,12 +2642,39 @@ def _command_unavailable(exc: "_cctally_core.StoreUnavailable"):
     """A query-phase race to unavailability keeps the store's existing CLI
     message and class (spec 5.5): stats maintenance is today's
     `StatsDbMaintenanceError` (exit 3); cache and conversations already
-    carry `<store>.db maintenance is in progress`."""
+    carry `<store>.db maintenance is in progress`. A refusal by a stranded
+    or unreadable control names `db unblock` instead of a wait (#1220)."""
     if exc.store == "stats" and exc.reason == "maintenance":
-        store_mod = _store_mod()
-        return _db().StatsDbMaintenanceError(
-            store_mod._stats_open_maintenance_timeout_message())
+        source = getattr(exc, "maintenance_source", None)
+        return _db().stats_control_error(
+            _store_mod()._stats_open_maintenance_timeout_message(),
+            kinds=((source,) if source in (
+                "repair_marker", "pending_quarantine") else ()))
     return None
+
+
+def query_refusal(exc: BaseException
+                  ) -> "_cctally_core.StoreUnavailable | None":
+    """The query layer's refusal ``exc`` is, or that a command session mapped
+    to ``exc`` (`_command_unavailable`), when the store may answer later;
+    None for corruption and for any other error (#1199)."""
+    for candidate in (exc, exc.__cause__):
+        if (isinstance(candidate, _cctally_core.StoreUnavailable)
+                and getattr(candidate, "query_refusal", False)):
+            return None if candidate.reason == "corrupt" else candidate
+    return None
+
+
+def raise_if_unread(exc: BaseException) -> None:
+    """Raise the refusal behind ``exc`` (`query_refusal`) for a reader that
+    would otherwise answer "nothing recorded" (#1199). A store that was never
+    created does hold nothing, so its absence is that answer; a missing lock
+    beside an existing store is a refusal."""
+    refusal = query_refusal(exc)
+    if refusal is not None and not (
+            refusal.reason == "absent"
+            and not _store_db_path(refusal.store).is_file()):
+        raise refusal
 
 
 def open_command_session(primary: str, **kwargs):
@@ -2350,15 +3004,12 @@ class StatementReader:
     #: The statements a unit may run and still leave its connection kept:
     #: plain reads, and the read forms of the PRAGMAs readers query (no
     #: ``=`` and, for an argument-free PRAGMA, no ``(value)`` either, which
-    #: would set it; a table-valued PRAGMA's argument names a table).
+    #: would set it; a table-valued PRAGMA's argument names a table). The
+    #: PRAGMA classification is the module's one shared policy
+    #: (`pragma_reads_only`), which the query authorizer also applies.
     _REUSABLE_VERBS = frozenset({"SELECT", "WITH"})
-    _READ_PRAGMAS = frozenset({
-        "database_list", "journal_mode", "user_version", "schema_version",
-        "page_count", "page_size", "freelist_count", "data_version",
-        "application_id", "encoding", "compile_options"})
-    _READ_TABLE_PRAGMAS = frozenset({
-        "table_info", "table_xinfo", "index_list", "index_info",
-        "index_xinfo", "foreign_key_list", "table_list"})
+    _READ_PRAGMAS = _READ_PRAGMAS
+    _READ_TABLE_PRAGMAS = _READ_TABLE_PRAGMAS
 
     @classmethod
     def _reusable(cls, sql: str, verb: str) -> bool:
@@ -2369,11 +3020,8 @@ class StatementReader:
         body = sql.lstrip()[len("PRAGMA"):].strip().rstrip(";").strip()
         if "=" in body:
             return False
-        name = body.split("(", 1)[0].strip().lower()
-        name = name.rsplit(".", 1)[-1]
-        if name in cls._READ_TABLE_PRAGMAS:
-            return True
-        return name in cls._READ_PRAGMAS and "(" not in body
+        name = body.split("(", 1)[0].strip()
+        return pragma_reads_only(name, body if "(" in body else None)
 
     def __init__(self, primary: str, *, attach: "tuple[str, ...]" = (),
                  row_factory: Any = None, startup: bool = True,
@@ -2387,10 +3035,26 @@ class StatementReader:
         self._keep = (_KeptConnection() if reuse_connection
                       and primary == "stats" and not self._attach
                       and on_session is None else None)
+        #: #1216 §5.6: a diagnostic cache reader inside a doctor gather
+        #: (no attachment, no startup, no ``on_session``) borrows the
+        #: gather's kept connection, which only the gather closes.
+        self._borrowed_keep = False
+        if (self._keep is None and primary == "cache"
+                and policy == "diagnostic" and not self._attach
+                and not startup and on_session is None):
+            shared = DIAGNOSTIC_CACHE_KEEP.get()
+            if shared is not None:
+                self._keep = shared
+                self._borrowed_keep = True
         self.row_factory = (row_factory if row_factory is not None
                             else (sqlite3.Row if primary == "stats"
                                   else None))
         self._unit: "tuple[Any, contextlib.ExitStack] | None" = None
+        #: #1218: the `read_group` around the caller's statements, if any:
+        #: ``declared`` until its first statement asks for the unit, then
+        #: ``open``, or ``alone`` once that unit was refused or has ended.
+        self._group: "str | None" = None
+        self._group_error: "sqlite3.Error | None" = None
         self._trace = None
         if startup:
             with command_session(primary, attach=self._attach,
@@ -2399,16 +3063,32 @@ class StatementReader:
 
     @property
     def in_transaction(self) -> bool:
-        return self._unit is not None
+        return self._unit is not None or self._group == "declared"
+
+    def unit_in_transaction(self) -> bool:
+        """Whether the open unit's SQLite transaction is still live
+        (``Connection.in_transaction``), unlike `in_transaction`, the
+        reader's logical flag: SQLite may end the transaction on an error
+        (an I/O error) while the unit stays open (#1216 §5.4, review N5)."""
+        return self._unit is not None and self._unit[0].conn.in_transaction
+
+    def unit_identity(self) -> "StoreIdentity | None":
+        """The primary store's identity, read in the open unit's own snapshot
+        (spec 5.13), or ``None`` without a unit whose transaction is live."""
+        if not self.unit_in_transaction():
+            return None
+        return self._unit[0].identity.stores["primary"]
 
     def _session(self, stack: contextlib.ExitStack, reusable: bool = False):
-        if self._keep is not None:
-            self._keep.tainted = False
-            self._keep.taint(not reusable)
+        keep = self._keep
+        if self._borrowed_keep and keep is not DIAGNOSTIC_CACHE_KEEP.get():
+            keep = None     # the gather that lent it has ended
         session = stack.enter_context(command_session(
             self._primary, attach=self._attach, startup=False,
             row_factory=self.row_factory, policy=self._policy,
-            keep=self._keep))
+            keep=keep))
+        if not reusable:
+            _discard_unit(session.conn)
         if self.row_factory is None:
             session.conn.row_factory = None
         if self._trace is not None:
@@ -2431,30 +3111,29 @@ class StatementReader:
     def execute(self, sql, parameters=()):
         verb = self._verb(sql)
         if verb == "BEGIN":
-            if self._unit is not None:
+            if self.in_transaction:
                 raise sqlite3.OperationalError(
                     "cannot start a transaction within a transaction")
-            stack = contextlib.ExitStack()
-            try:
-                session = self._session(stack, reusable=True)
-            except BaseException:
-                stack.close()
-                raise
-            self._unit = (session, stack)
+            self._open_unit()
             return _MaterializedCursor([], None)
         if verb in ("ROLLBACK", "COMMIT", "END"):
-            if self._unit is None:
+            if not self.in_transaction:
                 raise sqlite3.OperationalError(
                     "cannot %s - no transaction is active" % verb.lower())
             self._end_unit()
             return _MaterializedCursor([], None)
+        self._admit_group()
         if self._unit is not None:
-            if self._keep is not None:
-                self._keep.taint(not self._reusable(sql, verb))
             conn = self._unit[0].conn
+            if not self._reusable(sql, verb):
+                _discard_unit(conn)
             conn.row_factory = self.row_factory
-            cur = conn.execute(sql, parameters)
-            return _MaterializedCursor(cur.fetchall(), cur.description)
+            try:
+                cur = conn.execute(sql, parameters)
+                return _MaterializedCursor(cur.fetchall(), cur.description)
+            except sqlite3.Error as exc:
+                self._note_lost_group(conn, exc)
+                raise
         with contextlib.ExitStack() as stack:
             cur = self._session(
                 stack, reusable=self._reusable(sql, verb),
@@ -2462,6 +3141,43 @@ class StatementReader:
             rows = cur.fetchall()
             description = cur.description
         return _MaterializedCursor(rows, description)
+
+    def _open_unit(self) -> None:
+        stack = contextlib.ExitStack()
+        try:
+            session = self._session(stack, reusable=True)
+        except BaseException:
+            stack.close()
+            raise
+        self._unit = (session, stack)
+
+    def declare_group(self) -> bool:
+        """`read_group`'s start. False inside an open unit or another group:
+        the statements join that one, which its own caller ends."""
+        if self._unit is not None or self._group is not None:
+            return False
+        self._group = "declared"
+        return True
+
+    def end_group(self) -> None:
+        self._end_unit()
+        self._group = self._group_error = None
+
+    def _admit_group(self) -> None:
+        """Before a statement: open the declared group's unit, or refuse a
+        group whose snapshot is gone."""
+        if self._group_error is not None:
+            raise self._group_error
+        if self._group == "declared":
+            # A refusal is this statement's, once: the next ones run alone.
+            self._group = "alone"
+            self._open_unit()
+            self._group = "open"
+
+    def _note_lost_group(self, conn, exc: sqlite3.Error) -> None:
+        """An error that ended the group's transaction ended its snapshot."""
+        if self._group == "open" and not conn.in_transaction:
+            self._group_error = exc
 
     #: #862 §1 F2.4: the most rows `stream` holds at once unless told.
     STREAM_PAGE_ROWS = 512
@@ -2484,18 +3200,25 @@ class StatementReader:
         if not self._reusable(sql, verb):
             raise sqlite3.OperationalError(
                 "stream reads only: %s" % (verb or "<empty>"))
+        self._admit_group()
         if self._unit is None:
             raise sqlite3.OperationalError("stream needs an open read unit")
-        if self._keep is not None:
-            self._keep.taint(False)
         size = max(1, int(page_rows or self.STREAM_PAGE_ROWS))
         observer = _ROWS_HELD_OBSERVER
         conn = self._unit[0].conn
         conn.row_factory = self.row_factory
-        cur = conn.execute(sql, parameters)
+        try:
+            cur = conn.execute(sql, parameters)
+        except sqlite3.Error as exc:
+            self._note_lost_group(conn, exc)
+            raise
         try:
             while True:
-                page = cur.fetchmany(size)
+                try:
+                    page = cur.fetchmany(size)
+                except sqlite3.Error as exc:
+                    self._note_lost_group(conn, exc)
+                    raise
                 if not page:
                     return
                 if observer is not None:
@@ -2507,6 +3230,8 @@ class StatementReader:
 
     def _end_unit(self) -> None:
         unit, self._unit = self._unit, None
+        if self._group is not None:
+            self._group = "alone"
         if unit is not None:
             unit[1].close()
 
@@ -2520,7 +3245,7 @@ class StatementReader:
 
     def close(self) -> None:
         self._end_unit()
-        if self._keep is not None:
+        if self._keep is not None and not self._borrowed_keep:
             self._keep.close()
 
     def __enter__(self):
@@ -2529,6 +3254,36 @@ class StatementReader:
     def __exit__(self, *exc) -> bool:
         self.close()
         return False
+
+
+@contextlib.contextmanager
+def read_group(conn):
+    """Consecutive statements of one caller as one read unit (#1218).
+
+    Every statement a `StatementReader` runs by itself is admitted,
+    prechecked, bound and ended on its own, which costs a dashboard build
+    more CPU than the small statements it runs. A caller whose statements
+    follow each other brackets them here: they read one snapshot, and the
+    unit ends with the block. The unit holds stats.db's SHARED lock, which a
+    `record-usage` commit waits for (AD21), and the CPU pacer may pause
+    inside it, so keep the block to short statements: no work over a history,
+    no read of a source or configuration file and no `_perf.phase`.
+
+    The block's first statement opens the unit, inside its caller's own
+    handler. A refusal is that statement's, once, and the later ones run
+    alone. A statement that fails while SQLite keeps the transaction leaves
+    the group as it is; one that loses it (an I/O error) ends the snapshot,
+    so every later statement of the block raises that error too.
+
+    Any other connection, and a reader already in a unit or a group, is left
+    as it is."""
+    declare = getattr(type(conn), "declare_group", None)
+    declared = declare is not None and declare(conn)
+    try:
+        yield conn
+    finally:
+        if declared:
+            conn.end_group()
 
 
 #: Refusals a reader's base opener (`stats_open_guarded`, recovering, then

@@ -250,6 +250,92 @@
     },
     "window_days": 14
   },
+  "claude_current_weeks": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "account_label": "work",
+      "current_week": {
+        "account_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "account_label": "work",
+        "dollar_per_pct": 0.058272727272727275,
+        "five_hour_block": null,
+        "five_hour_milestones": [],
+        "five_hour_pct": null,
+        "five_hour_resets_in_sec": null,
+        "freshness": null,
+        "last_snapshot_age_sec": 600,
+        "milestones": [],
+        "reset_at_utc": "2026-04-20T14:00:00Z",
+        "reset_in_sec": 345600,
+        "spent_usd": 0.9615,
+        "total_tokens": 268000,
+        "used_pct": 17.0,
+        "week_index": [
+          {
+            "block_count": 0,
+            "detail_stamp": "2ad6dcbb745e9741",
+            "end_at_utc": "2026-04-20T14:00:00Z",
+            "has_observation_gap": false,
+            "is_current": true,
+            "key": "milestone_cycle:Zc1ylvwKaIGcW_AdgkGd6JXX7QUUhY-nufvRJeRy9Xk",
+            "label": "Apr 13\u2013Apr 20",
+            "milestone_count": 0,
+            "segment_count": 0,
+            "start_at_utc": "2026-04-13T14:00:00Z"
+          }
+        ],
+        "week_start_at": "2026-04-13T14:00:00Z"
+      },
+      "state": "available",
+      "week_label": "Apr 13\u2013Apr 20"
+    },
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "account_label": "home",
+      "current_week": {
+        "account_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "account_label": "home",
+        "dollar_per_pct": 0.04133333333333333,
+        "five_hour_block": null,
+        "five_hour_milestones": [],
+        "five_hour_pct": null,
+        "five_hour_resets_in_sec": null,
+        "freshness": {
+          "age_seconds": 600,
+          "captured_at": "2026-04-16T13:50:00Z",
+          "label": "stale"
+        },
+        "last_snapshot_age_sec": 600,
+        "milestones": [],
+        "reset_at_utc": "2026-04-20T14:00:00Z",
+        "reset_in_sec": 345600,
+        "spent_usd": 0.93,
+        "total_tokens": 206000,
+        "used_pct": 23.0,
+        "week_index": [
+          {
+            "block_count": 0,
+            "detail_stamp": "406bee080003db95",
+            "end_at_utc": "2026-04-20T14:00:00Z",
+            "has_observation_gap": false,
+            "is_current": true,
+            "key": "milestone_cycle:Zc1ylvwKaIGcW_AdgkGd6JXX7QUUhY-nufvRJeRy9Xk",
+            "label": "Apr 13\u2013Apr 20",
+            "milestone_count": 0,
+            "segment_count": 0,
+            "start_at_utc": "2026-04-13T14:00:00Z"
+          }
+        ],
+        "week_start_at": "2026-04-13T14:00:00Z"
+      },
+      "state": "available",
+      "week_label": "Apr 13\u2013Apr 20"
+    },
+    "unattributed": {
+      "account_label": "Unattributed",
+      "current_week": null,
+      "state": "unattributed",
+      "week_label": null
+    }
+  },
   "current_week": {
     "account_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "account_label": "home",
@@ -1476,7 +1562,7 @@
     "codex",
     "all"
   ],
-  "source_schema_version": 13,
+  "source_schema_version": 14,
   "sources": {
     "all": {
       "availability": "ok",
@@ -4118,7 +4204,7 @@
               "cycle_index": [
                 {
                   "block_count": 0,
-                  "detail_stamp": "a8c8b64035fddff4",
+                  "detail_stamp": "f45fdae9bebe5f6c",
                   "end_at_utc": "2026-04-20T16:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:496pTClWE6Q5AmIGuRhDqNdEldGBYRgVudFj9pPt8w8",
@@ -4463,7 +4549,7 @@
               "cycle_index": [
                 {
                   "block_count": 0,
-                  "detail_stamp": "b908ff77d7e24359",
+                  "detail_stamp": "5be3ff79e29c8f5f",
                   "end_at_utc": "2026-04-18T19:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:_3tuPRGbLRluJr3xVsu879diMMEq4wOoiO9Am2Y6d7Q",

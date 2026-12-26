@@ -379,6 +379,32 @@ def test_the_cohort_is_dropped_when_any_validity_element_changes(
         stats.close()
 
 
+def test_1222_a_change_of_winning_root_drops_the_retained_spend(
+    tmp_path, monkeypatch,
+):
+    """#1222: two roots can hold one account's window with the same bounds.
+    Detects the losing root's spend kept on the hero, as this week's, while a
+    reconciliation gap hides the new winner's own."""
+    _ns, cache, stats = _seeded_context(tmp_path, monkeypatch)
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    root = _root_key(cache)
+    try:
+        _install_live_cycle(monkeypatch, source_module, root=root)
+        coherent = _build(source_module, cache, stats, version="coherent-v1")
+        _open_real_gap(_ns, cache, stats, tmp_path)
+        for winner, expected in ((root, "updating"),
+                                 ("another-root", "pending")):
+            _install_live_cycle(monkeypatch, source_module, root=winner)
+            hero = _build(
+                source_module, cache, stats, version=f"gap-{expected}",
+                prior=coherent.hero_cohort).data["hero"]
+            assert hero["update_state"] == expected
+            assert (hero["cost_usd"] is None) is (expected == "pending")
+    finally:
+        cache.close()
+        stats.close()
+
+
 def test_an_unresolvable_accounts_digest_fails_closed_to_pending(
     tmp_path, monkeypatch,
 ):
@@ -391,11 +417,11 @@ def test_an_unresolvable_accounts_digest_fails_closed_to_pending(
         assert coherent.hero_cohort is not None
 
         _open_real_gap(_ns, cache, stats, tmp_path)
-        def refusing_digest(_stats_conn):
+        def refusing_registry(_stats_conn):
             raise sqlite3.OperationalError("no such table: accounts")
 
         monkeypatch.setattr(
-            source_module, "accounts_identity_digest", refusing_digest)
+            source_module, "_accounts_registry_parts", refusing_registry)
         gapped = _build(
             source_module, cache, stats, version="gap-v2",
             prior=coherent.hero_cohort,

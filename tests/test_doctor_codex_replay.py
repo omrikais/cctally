@@ -6,8 +6,9 @@ marker, so while that marker stands no Codex transcript is ingested. The
 deferral is protective (running ahead of the replayed thread rows stamps a
 materialized `"(unassigned)"` project the read path then prefers permanently),
 so it stays — but a whole-tree sync that runs and still cannot consume the
-marker holds the deferral open indefinitely while `cache-sync` exits 0, the
-dashboard discards the stats, and nothing else says a word.
+marker holds the deferral open indefinitely without itself changing
+`cache-sync`'s exit status, the dashboard discards the stats, and nothing else
+says a word.
 
 Covers the pure check, the cache-side write that feeds it, and the gather that
 carries it across.
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import pathlib
 import shutil
 import sys
@@ -78,6 +80,66 @@ def test_warns_once_a_completed_walk_could_not_consume_the_marker(D):
     assert "transcript ingest is deferred" in r.summary
     assert r.remediation and "cache-sync --source codex" in r.remediation
     assert r.details["files_deferred_torn"] == 4
+
+
+_MISSING = object()
+_FAILED = ("could not be read or stored", "cache-sync --source codex")
+_TORN = ("auth.json", "codex login")
+# Text only a counted cause produces; a cause-neutral remedy has neither.
+_COUNTED = ("file(s)", "were deferred")
+
+
+@pytest.mark.parametrize("files_failed, files_deferred_torn, present, absent", [
+    # failed only: the user has an unreadable rollout, never a torn auth.json.
+    (1, 0, ("1 Codex rollout file(s) could not be read or stored",
+            *_FAILED), _TORN),
+    # torn only: the auth.json remedy stands.
+    (0, 4, _TORN, ("could not be read or stored",)),
+    # both causes, both counts.
+    (2, 3, ("2 Codex rollout file(s) could not be read or stored",
+            "3 were deferred", *_TORN), ()),
+    # neither counter positive (an old or damaged record): name both.
+    (0, 0, (*_FAILED, *_TORN), _COUNTED),
+    (_MISSING, _MISSING, (*_FAILED, *_TORN), _COUNTED),
+    (None, None, (*_FAILED, *_TORN), _COUNTED),
+    ("1", "1", (*_FAILED, *_TORN), _COUNTED),
+    (True, True, (*_FAILED, *_TORN), _COUNTED),
+    (-1, -1, (*_FAILED, *_TORN), _COUNTED),
+    # one valid positive counter beside an invalid one: use the valid cause.
+    (1, "x", ("1 Codex rollout file(s) could not be read or stored",
+              *_FAILED), _TORN),
+    (None, 2, _TORN, ("could not be read or stored",)),
+], ids=["failed-only", "torn-only", "both", "zero-zero", "missing", "none",
+        "string", "bool", "negative", "failed-beside-invalid",
+        "torn-beside-invalid"])
+def test_the_blocked_remediation_follows_the_recorded_cause(
+    D, files_failed, files_deferred_torn, present, absent,
+):
+    """Detects a user whose replay is blocked by a rollout that could not be
+    read or stored being sent to `codex login` for a torn auth.json they do
+    not have (#1058), and a damaged record's counters being trusted."""
+    at = "2026-07-31T00:00:00Z"
+    blocked = {"at": at}
+    if files_failed is not _MISSING:
+        blocked["files_failed"] = files_failed
+    if files_deferred_torn is not _MISSING:
+        blocked["files_deferred_torn"] = files_deferred_torn
+    r = D._check_data_codex_replay(_s(pending=True, blocked=blocked))
+    assert r.severity == "warn"
+    assert at in r.summary
+    assert "transcript ingest is deferred" in r.summary
+    for text in present:
+        assert text in r.remediation, (text, r.remediation)
+    for text in absent:
+        assert text not in r.remediation, (text, r.remediation)
+    assert r.details == {
+        "pending": True,
+        "blocked_at": at,
+        "files_failed": blocked.get("files_failed"),
+        "files_deferred_torn": blocked.get("files_deferred_torn"),
+        "deferred_since": None,
+        "deferred_at": None,
+    }
 
 
 def test_a_stale_blocked_record_without_the_marker_stays_ok(D):
@@ -220,6 +282,59 @@ def test_a_torn_auth_json_records_the_stall_and_doctor_reports_it(
 
     # Fix the root cause: the next clean walk consumes both records.
     (provider_root / "auth.json").unlink()
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+        assert _meta(conn, pending_key) is None
+        assert _meta(conn, blocked_key) is None
+    finally:
+        conn.close()
+
+    state = _cctally_doctor.doctor_gather_state()
+    assert _lib_doctor._check_data_codex_replay(state).severity == "ok"
+
+
+def test_an_unreadable_rollout_records_the_stall_and_doctor_names_it(
+    tmp_path, monkeypatch,
+):
+    """Detects the failed-rollout count not reaching Doctor's remediation
+    through the real write and gather path, so a user with an unreadable
+    rollout is sent to `codex login` (#1058)."""
+    import _cctally_cache
+    import _cctally_doctor
+    import _lib_doctor
+
+    ns, _provider_root, rollout = _stage(tmp_path, monkeypatch)
+    blocked_key = _cctally_cache.CODEX_REPLAY_BLOCKED_KEY
+    pending_key = _cctally_cache.CODEX_REPLAY_FROM_ZERO_KEY
+
+    rollout.chmod(0)
+    try:
+        if os.access(rollout, os.R_OK):
+            pytest.skip("this OS reads a mode-000 file (root)")
+        conn = ns["open_cache_db"]()
+        try:
+            _cctally_cache._set_cache_meta(conn, pending_key, "1")
+            conn.commit()
+            stats = ns["sync_codex_cache"](conn)
+            assert stats.files_failed == 1, (
+                "precondition: the unreadable rollout must fail")
+            assert _meta(conn, pending_key) == "1"
+            record = json.loads(_meta(conn, blocked_key))
+            assert record["files_failed"] == 1
+            assert record["files_deferred_torn"] == 0
+        finally:
+            conn.close()
+
+        state = _cctally_doctor.doctor_gather_state()
+        result = _lib_doctor._check_data_codex_replay(state)
+        assert result.severity == "warn"
+        assert ("1 Codex rollout file(s) could not be read or stored"
+                in result.remediation)
+        assert "codex login" not in result.remediation
+    finally:
+        rollout.chmod(0o644)
+
     conn = ns["open_cache_db"]()
     try:
         ns["sync_codex_cache"](conn)

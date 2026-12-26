@@ -586,6 +586,12 @@ def _blocks_period_bounds(panel_data) -> tuple:
     return start, end
 
 
+def _blocks_notes(panel_data) -> tuple:
+    """What the included blocks' costs leave out, when they do (#876)."""
+    note = panel_data.get("cost_note")
+    return (note,) if note else ()
+
+
 def _civil_now_bucket(options) -> _dt.datetime:
     """Today's calendar date in the labelled zone, as a bucket sentinel.
 
@@ -670,6 +676,20 @@ def _build_weekly_recap(*, panel_data, options):
     )
 
 
+def _current_week_period(panel_data, options):
+    """The seven nominal days from ``week_start_date``, or, for one account's
+    week (#960), the exact ``period_start_at`` and ``period_end_at`` its
+    panel data states: a credit starts a cycle inside the nominal week."""
+    display_tz = _display_tz(options)
+    start = panel_data.get("period_start_at")
+    if start is not None:
+        return _period(start, panel_data["period_end_at"],
+                       label="This week", display_tz=display_tz)
+    start = _parse_iso_utc(panel_data["week_start_date"])
+    return _civil_period(start, start + _dt.timedelta(days=6),
+                         label="This week", display_tz=display_tz)
+
+
 def _build_current_week_recap(*, panel_data, options):
     """Current-week recap — week-to-date KPI strip + daily line + top-3 projects.
 
@@ -687,18 +707,18 @@ def _build_current_week_recap(*, panel_data, options):
             "top_projects":       [(path, cost), ...],
             "week_start_date":    "YYYY-MM-DD",
             "display_tz":         "Etc/UTC" | "...",
+            # one account's week only (#960), both or neither:
+            "period_start_at":    datetime,
+            "period_end_at":      datetime,
         }
     """
     progression = panel_data.get("daily_progression") or []
-    start = _parse_iso_utc(panel_data["week_start_date"])
-    end = start + _dt.timedelta(days=6)
     today_label = progression[-1]["date"] if progression else panel_data["week_start_date"]
     return _LS.ShareSnapshot(
         cmd="current-week",
         title=f"Current week — through {today_label}",
         subtitle=None,
-        period=_civil_period(start, end, label="This week",
-                              display_tz=_display_tz(options)),
+        period=_current_week_period(panel_data, options),
         columns=_PROJECT_COLUMNS,
         rows=_top_projects_rows(panel_data.get("top_projects") or [],
                                 options.get("top_n", 3)),
@@ -904,6 +924,7 @@ def _build_blocks_recap(*, panel_data, options):
                                "tokens_total": int},
             "recent_blocks": [{"start_at": "ISO", "cost_usd": float}, ...],  # ≤8
             "top_projects":  [(path, cost), ...],
+            "cost_note":     str | None,   # what the costs leave out (#876)
         }
     """
     cb = panel_data.get("current_block") or {}
@@ -932,7 +953,7 @@ def _build_blocks_recap(*, panel_data, options):
             ("% used",       f"{float(cb.get('pct_used') or 0.0)*100:.1f}%"),
             ("Tokens",       f"{int(cb.get('tokens_total') or 0):,}"),
         ),
-        notes=(),
+        notes=_blocks_notes(panel_data),
         generated_at=_utc_now(),
         version=_release_version(),
     )
@@ -1189,15 +1210,12 @@ def _build_weekly_detail(*, panel_data, options):
 def _build_current_week_visual(*, panel_data, options):
     """Current-week visual — week-to-date line, rows=() (spec §9.5)."""
     progression = panel_data.get("daily_progression") or []
-    start = _parse_iso_utc(panel_data["week_start_date"])
-    end = start + _dt.timedelta(days=6)
     today_label = progression[-1]["date"] if progression else panel_data["week_start_date"]
     return _LS.ShareSnapshot(
         cmd="current-week",
         title=f"Current week visual — through {today_label}",
         subtitle=None,
-        period=_civil_period(start, end, label="This week",
-                              display_tz=_display_tz(options)),
+        period=_current_week_period(panel_data, options),
         columns=(),
         rows=(),
         chart=_LS.LineChart(
@@ -1222,16 +1240,13 @@ def _build_current_week_visual(*, panel_data, options):
 def _build_current_week_detail(*, panel_data, options):
     """Current-week detail — per-project full table + chart (spec §9.5)."""
     progression = panel_data.get("daily_progression") or []
-    start = _parse_iso_utc(panel_data["week_start_date"])
-    end = start + _dt.timedelta(days=6)
     today_label = progression[-1]["date"] if progression else panel_data["week_start_date"]
     top_n = max(int(options.get("top_n", 50)), 1)
     return _LS.ShareSnapshot(
         cmd="current-week",
         title=f"Current week detail — through {today_label}",
         subtitle=None,
-        period=_civil_period(start, end, label="This week",
-                              display_tz=_display_tz(options)),
+        period=_current_week_period(panel_data, options),
         columns=_PROJECT_COLUMNS,
         rows=_top_projects_rows(panel_data.get("top_projects") or [], top_n),
         chart=_LS.LineChart(
@@ -1567,7 +1582,7 @@ def _build_blocks_visual(*, panel_data, options):
             ("$ this block", f"${float(cb.get('cost_usd') or 0.0):.2f}"),
             ("% used",       f"{float(cb.get('pct_used') or 0.0)*100:.1f}%"),
         ),
-        notes=(),
+        notes=_blocks_notes(panel_data),
         generated_at=_utc_now(),
         version=_release_version(),
     )
@@ -1627,7 +1642,7 @@ def _build_blocks_detail(*, panel_data, options):
             ("% used",       f"{float(cb.get('pct_used') or 0.0)*100:.1f}%"),
             ("Tokens",       f"{int(cb.get('tokens_total') or 0):,}"),
         ),
-        notes=(),
+        notes=_blocks_notes(panel_data),
         generated_at=_utc_now(),
         version=_release_version(),
     )

@@ -1041,7 +1041,7 @@ def test_codex_budget_renders_without_weekly_snapshot(cxns, capsys):
     assert codex["period"] == "calendar-month"
     calc = ns["_calculate_codex_entry_cost"]
     expected = calc("gpt-5", 100_000, 0, 50_000, 0, speed="standard")
-    # speed=auto resolves to standard with no config.toml fast tier present.
+    # No request tier was recorded, so automatic pricing uses the base rate.
     assert abs(codex["spent_usd"] - expected) < 1e-9
 
 

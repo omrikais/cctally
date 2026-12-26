@@ -11,8 +11,9 @@ project.
 
 `cctally report` and `cctally report --source claude` preserve the existing
 Claude subscription-week trend. The flat command also accepts `--source
-{claude,codex,all}` (default `claude`); `cctally claude report` and `cctally
-codex report` are fixed-source forms and do not accept `--source`.
+{claude,codex,antigravity,all}` (default `claude`); `cctally claude report` and `cctally
+codex report` are fixed-source forms and do not accept `--source`. There is no
+`cctally antigravity report`; use `--source antigravity`.
 
 Codex report is quota-window-native, not a calendar or Claude subscription
 week report. It emits one source/root/logical-limit series, using each selected
@@ -44,6 +45,23 @@ quota-series section can be `ok`, `empty`, or `unavailable`. An all-source JSON
 envelope still orders `sources` as Claude then Codex but deliberately omits
 `combined`.
 
+### Antigravity
+
+`report --source antigravity` lists one row per profile, account, pool, window and quota cycle recorded from the `agy` status line (see [`antigravity quota`](antigravity-quota.md)): the cycle's nominal start, the latest used percent and when it was read, and its state and freshness. `--weeks N` keeps the newest N cycles of each bucket.
+
+`$ / 1%` is always `—` for Antigravity, with the reasons that apply:
+
+- `spend not attributed to an account` — Antigravity spend carries no account evidence, so it cannot be divided by one account's quota (always);
+- `credit overage unknown` — spend beyond the plan's quota may be billed as credits that cctally cannot see (always);
+- `third-party pricing unverified` — for the Third-party pool;
+- `quota unavailable` — no usable reading for the window.
+
+The spend is shown once, at its real scope, under the rows: `All Antigravity spend (App, CLI and IDE; not attributed to an account)` with its coverage, over the interval from the earliest cycle shown to now. It is never repeated per row and never used as a numerator. With no cycle it reads `spend context unavailable (no quota cycle)`. A machine without the status-line registration, or with only the App or IDE, gets one row stating that.
+
+`--detail` and `--sync-current` are refused with `--source antigravity` (`--detail and --sync-current do not apply to --source antigravity.`, exit 2). `--account` takes an Antigravity account reference, and is refused with `--source all`. Under `--source all` an Antigravity section follows Claude and Codex only when Antigravity quota or stores exist, so the output of a machine without Antigravity is unchanged. Default shares replace profile and account keys with `profile 1`, `account 1`.
+
+JSON uses `schemaVersion, source, status, data, warnings`; `data` carries `asOf`, `weeks`, `freshnessSource` (`status-line`), `installationState`, `rows` (each with `dollarPerPercent: null` and `dollarPerPercentReasons`), `spendContext` and `reasonText`.
+
 As of v1.12.0, historical `weekly_cost_snapshots` rows are recomputed
 under the corrected dedup logic (per stats migration
 `008_recompute_weekly_cost_snapshots_dedup_fix`). `report` and `weekly`
@@ -61,7 +79,7 @@ cctally report
     [--week-start-name {monday,…,sunday}]
     [--mode {auto,calculate,display}]
     [--offline] [--project PROJECT]
-    [--source {claude,codex,all}] [--speed {auto,standard,fast}]
+    [--source {claude,codex,antigravity,all}] [--speed {auto,standard,fast}]
     [--json] [--detail]
 
 cctally codex report
@@ -89,7 +107,7 @@ So `$ / 1%` is a trend line, not a detector. [`cctally quota`](quota.md) is the 
 | `--mode {auto,calculate,display}` | Claude-only mode passed to `sync-week`; not accepted by fixed Codex. |
 | `--offline` | Claude-only forwarding to `sync-week`; not accepted by fixed Codex. |
 | `--project PROJECT` | Claude-only forwarding to `sync-week`; not accepted by fixed Codex. |
-| `--source {claude,codex,all}` | Analytics provider; default `claude`. The `cctally claude report` and `cctally codex report` subgroup forms fix the source and omit this flag. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `antigravity` is described under [Antigravity](#antigravity). The `cctally claude report` and `cctally codex report` subgroup forms fix the source and omit this flag. |
 | `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to the Codex leg of a Codex or all-source request; non-`auto` is rejected for Claude-only. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 | `--json` | Machine-readable JSON output. |

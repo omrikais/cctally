@@ -175,6 +175,89 @@ def test_incremental_matches_whole_history(tmp_path, monkeypatch):
     assert incremental == whole_history
 
 
+RETIRED_ROOT = "root-retired"
+
+
+def _retired_blocks(ns, root_key=RETIRED_ROOT):
+    stats = ns["open_db"]()
+    try:
+        return [tuple(row) for row in stats.execute(
+            "SELECT resets_at_utc, current_percent, last_line_offset, "
+            "orphaned_at IS NOT NULL FROM quota_window_blocks "
+            "WHERE source = 'codex' AND source_root_key = ? "
+            "ORDER BY resets_at_utc", (root_key,))]
+    finally:
+        stats.close()
+
+
+def test_973_a_retired_root_s_dirty_group_is_projected_not_swept(
+    tmp_path, monkeypatch,
+):
+    """#973 C16 (spec 5.9 "Projection roots"). Detects (stored data): a
+    root that holds counted quota rows but no `codex_source_roots` record
+    (a destructive clear deleted the record and recovery restored the rows
+    from the journal; prune now keeps retired roots' quota) having a dirty
+    group swept unloaded. The ledger names the group, the load is limited
+    to registered roots, so its blocks and milestones were orphaned on the
+    first incremental pass. Every projection writer reads the configured
+    roots plus the roots holding counted rows; alert eligibility stays the
+    caller's configured set, so the retired root's crossing alerts nothing."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    build_codex_quota_store(ns, closed_windows=3, observations_per_window=4)
+    build_codex_quota_store(ns, closed_windows=3, observations_per_window=4,
+                            root_key=RETIRED_ROOT)
+    enable_quota_alerts(ns, actual=(2,))
+    now = store_as_of(ns, before_reset=dt.timedelta(minutes=10))
+    eligible = {ROOT_KEY}
+    quota.reconcile_codex_quota_projection(
+        now=now, alert_eligible_root_keys=eligible)
+    primed = _retired_blocks(ns)
+    assert len(primed) == 4 and not any(row[3] for row in primed), primed
+
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute("DELETE FROM codex_source_roots WHERE source_root_key = ?",
+                     (RETIRED_ROOT,))
+        live = conn.execute(
+            "SELECT resets_at_utc, MAX(captured_at_utc), MAX(line_offset), "
+            "logical_limit_key FROM quota_window_snapshots "
+            "WHERE source_root_key = ? GROUP BY resets_at_utc ORDER BY resets_at_utc DESC LIMIT 1",
+            (RETIRED_ROOT,)).fetchone()
+        captured = (dt.datetime.fromisoformat(live[1].replace("Z", "+00:00"))
+                    + dt.timedelta(minutes=1))
+        _fixture_builders.seed_codex_quota_snapshot(
+            conn, source_root_key=RETIRED_ROOT,
+            source_path=f"/codex/{RETIRED_ROOT}/rollout.jsonl",
+            line_offset=int(live[2]) + 1,
+            captured_at_utc=captured.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            observed_slot="primary",
+            logical_limit_key=live[3],
+            window_minutes=300, used_percent=9.5, resets_at_utc=live[0],
+            canonical_resets_at_utc=live[0], plan_type="pro")
+        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    quota.reconcile_codex_quota_projection(
+        now=now, alert_eligible_root_keys=eligible)
+    after = _retired_blocks(ns)
+    assert not any(row[3] for row in after), (
+        f"the retired root's blocks were swept unloaded: {after}")
+    assert after[:-1] == primed[:-1]
+    assert after[-1][:3] == (primed[-1][0], 9.5, int(live[2]) + 1), after[-1]
+    stats = ns["open_db"]()
+    try:
+        assert stats.execute(
+            "SELECT COUNT(*) FROM quota_threshold_events "
+            "WHERE source_root_key = ?", (RETIRED_ROOT,)).fetchone()[0] == 0
+        assert stats.execute(
+            "SELECT COUNT(*) FROM quota_threshold_events "
+            "WHERE source_root_key = ?", (ROOT_KEY,)).fetchone()[0] > 0, (
+            "non-vacuity: the configured root's crossing alerts")
+    finally:
+        stats.close()
+
+
 def test_canonical_dump_detects_a_projection_difference(tmp_path, monkeypatch):
     """The oracle must fail when the projection genuinely differs.
 
@@ -1095,11 +1178,20 @@ def _publish_quota_index():
 
 def prune_settlement_victim(ns, path):
     """Delete one rollout and commit its prune through the executor (no
-    settlement), leaving the post-drain state the settlement starts from."""
+    settlement), leaving the post-drain state the settlement starts from.
+
+    #973 C15: with placement active an absence prune keeps the identity's
+    quota rows, so it leaves no projection change to settle. The settlement
+    exists for the quota deletions the pre-placement path still makes (062
+    pending, failed or skipped), so the victim is pruned on that path."""
     import sys
     path.unlink()
     conn = ns["open_cache_db"]()
     try:
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations_skipped "
+            "(name, skipped_at_utc, reason) VALUES "
+            "('062_codex_quota_occurrences', '2026-07-20T00:00:00Z', 'test')")
         conn.execute(
             "INSERT INTO codex_prune_debt (source_path, source_root_key, "
             "recorded_at_utc) SELECT path, COALESCE(source_root_key, ''), "

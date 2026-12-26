@@ -63,7 +63,7 @@ NEW_CATEGORY = {
                 "window_start": "2026-05-12T14:00:00Z",
                 "window_end": "2026-05-13T14:22:31Z",
                 "window_minutes": 1462,
-                "allowance_bytes": 6136266752,
+                "allowance_bytes": 6138433809,
                 "verdict": "ok",
             },
         },
@@ -252,6 +252,37 @@ def _split_claude_cost_attribution(categories):
     return out, chk
 
 
+#: #1145 S2 (spec 6.14) appends `hooks.antigravity_statusline` to `hooks` and
+#: `data.antigravity_quota` + `data.antigravity_store_revision` to `data`. No
+#: baseline fixture holds an Antigravity home, so each is OK "not applicable"
+#: on every one, which adds exactly three OKs.
+ANTIGRAVITY_LEGS = {
+    "hooks": (("hooks.antigravity_statusline", "Antigravity status line",
+               "not applicable (no Antigravity)"),),
+    "data": (("data.antigravity_quota", "Antigravity quota",
+              "not applicable (status line not installed)"),
+             ("data.antigravity_store_revision", "Antigravity store formats",
+              "not applicable (no Antigravity)")),
+}
+
+
+def _split_antigravity_legs(categories):
+    """``categories`` without the #1145 S2 legs, and those legs by category."""
+    out, found = [], {}
+    for cat in categories:
+        legs = ANTIGRAVITY_LEGS.get(cat["id"], ())
+        n = len(legs)
+        checks = cat["checks"][:-n] if n else cat["checks"]
+        tail = cat["checks"][-n:] if n else []
+        assert [(c["id"], c["title"], c["summary"]) for c in tail] == list(legs)
+        assert all(c["severity"] == "ok" for c in tail)
+        if n:
+            found[cat["id"]] = tail
+        out.append(dict(cat, checks=checks))
+    assert set(found) == set(ANTIGRAVITY_LEGS)
+    return out, found
+
+
 BASE_CACHE_REGISTRY_SIZE = 47
 ADDED_CACHE_MIGRATIONS = (
     "048_codex_quota_physical_group_order",
@@ -265,6 +296,10 @@ ADDED_CACHE_MIGRATIONS = (
     "056_codex_quota_recent_read_indexes",
     "057_codex_quota_anchor_capture_index",
     "058_discovery_source_evidence",
+    "059_antigravity_accounting",
+    "060_codex_service_tier",
+    "061_claude_deferred_incarnation",
+    "062_codex_quota_occurrences",
 )
 
 
@@ -369,6 +404,11 @@ def _report(doc):
 POST_BASELINE_SCENARIOS = (
     "40-account-bound-clear",
     "43-retained-artifacts-below-free-floor",
+    # #1145 S2 (spec 6.14, F21/F18): machines without Claude Code, and a
+    # Claude install without credentials.
+    "44-codex-only-healthy",
+    "45-antigravity-only-healthy",
+    "46-claude-present-missing-credentials",
 )
 
 
@@ -384,8 +424,10 @@ def test_only_the_authorized_doctor_differences(scenario):
     base = _load(BASELINE / f"{scenario}.json")
     cur_full = _load(CURRENT / scenario / "expected.json")
     cur = dict(cur_full)
-    without_claude_cost, claude_cost = _split_claude_cost_attribution(
+    without_antigravity, antigravity = _split_antigravity_legs(
         cur_full["categories"])
+    without_claude_cost, claude_cost = _split_claude_cost_attribution(
+        without_antigravity)
     cur["categories"], legacy_writer = _split_legacy_writer(
         _split_quarantine_category(_split_compressed_rollouts(
             _split_rebuild_worker(without_claude_cost))))
@@ -422,7 +464,7 @@ def test_only_the_authorized_doctor_differences(scenario):
 
     # Counts, severity and the identity slice follow from those verdicts alone.
     expected_counts = dict(base["overall"]["counts"])
-    expected_counts["ok"] = expected_counts.get("ok", 0) + 5
+    expected_counts["ok"] = expected_counts.get("ok", 0) + 5 + 3
     expected_counts["warn"] = expected_counts.get("warn", 0) + 1
     assert cur["overall"]["counts"] == expected_counts
     # Every fixture already carries a WARN or FAIL, so the roll-up holds.
@@ -441,6 +483,7 @@ def test_only_the_authorized_doctor_differences(scenario):
                 checks.append(REBUILD_WORKER_CHECK)
             if chk["id"] == CLAUDE_COST_AFTER:
                 checks.append(claude_cost)
+        checks.extend(antigravity.get(cat["id"], ()))
         expected_categories.append(dict(cat, checks=checks))
         if cat["id"] == QUARANTINE_AFTER:
             expected_categories.append(QUARANTINE_CATEGORY)

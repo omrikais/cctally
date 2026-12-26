@@ -16,6 +16,7 @@ file is deliberately separate rather than an extension of it.
 """
 import argparse
 import importlib
+import pathlib
 import sqlite3
 import sys
 import threading
@@ -776,6 +777,65 @@ def test_production_thread_target_is_the_extracted_loop(monkeypatch, tmp_path):
     assert seen["stop"] is not None
     # #1094 D6: production runs the automatic FTS verification step.
     assert isinstance(seen["fts_step"], dash._ConversationFtsStep)
+
+
+def test_shutdown_ends_the_wait_of_both_owner_loops(monkeypatch, tmp_path):
+    """#1218. Detects a dashboard that is slow to exit: each loop sleeps on its
+    own wake event, so the real `cmd_dashboard` sets that event after the
+    loop's stop, and the refresh thread has ended before the shutdown moves on
+    from it."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    dash = _dash()
+    asleep = {"refresh": threading.Event(), "conversation": threading.Event()}
+    refresh_ended, both_ended = threading.Event(), threading.Event()
+    seen = {}
+
+    def refresh_loop(**kw):
+        asleep["refresh"].set()
+        while not kw["stop"].is_set():
+            kw["wait_for_wake"](False, 1000.0)
+        refresh_ended.set()
+
+    def conversation_loop(**kw):
+        asleep["conversation"].set()
+        assert kw["stop"].wait(timeout=PRESENCE_BACKSTOP_SECONDS)
+        seen["refresh ended first"] = refresh_ended.is_set()
+        seen["woken"] = kw["wake"].wait(timeout=PRESENCE_BACKSTOP_SECONDS)
+        both_ended.set()
+
+    monkeypatch.setattr(dash, "_dashboard_sync_loop", refresh_loop)
+    monkeypatch.setattr(dash, "_conversation_sync_loop", conversation_loop)
+    # A wait that is not ended early lasts until the join gives up.
+    monkeypatch.setattr(dash, "_LOOP_WAIT_CAP_SECONDS",
+                        2 * PRESENCE_BACKSTOP_SECONDS)
+    monkeypatch.setattr(dash, "_DashboardUpdateCheckThread", _NoopThread)
+    inert_startup_heap_freeze(monkeypatch, dash)
+    servers = []
+    real_server_cls = dash._QuietThreadingHTTPServer
+
+    class _RecordingServer(real_server_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            servers.append(self)
+
+    monkeypatch.setattr(dash, "_QuietThreadingHTTPServer", _RecordingServer)
+
+    def until_both_sleep(*_args):
+        for event in asleep.values():
+            assert event.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
+
+    monkeypatch.setattr(dash, "_dashboard_wait_for_signal", until_both_sleep)
+    args = argparse.Namespace(
+        host="127.0.0.1", port=0, no_browser=True, no_sync=False,
+        sync_interval=PRESENCE_BACKSTOP_SECONDS, tz=None)
+    try:
+        assert dash.cmd_dashboard(args) == 0
+    finally:
+        for server in servers:
+            server.server_close()
+    assert both_ended.wait(timeout=2 * PRESENCE_BACKSTOP_SECONDS)
+    assert seen == {"refresh ended first": True, "woken": True}
 
 
 def test_no_sync_never_starts_the_conversation_thread(monkeypatch):
@@ -1817,7 +1877,12 @@ def test_each_provider_sync_runs_inside_the_locked_pause_bound(monkeypatch):
     0.5 s bound on a writer flock other processes wait on, or (no bound
     open) never pause at all. And (I8y, Codex Q2): a full pass taking each
     provider's writer flock without first queueing its expected CPU in the
-    owner class (only the targeted branch reserved)."""
+    owner class (only the targeted branch reserved).
+
+    #1218: a whole-tree Codex walk opens its own bound, split between its
+    discovery and what follows
+    (`test_a_codex_walk_paces_discovery_and_what_follows_it`). One opened
+    here as well would leave discovery to use up the allowance of both."""
     dash = _dash()
     pacer = dash._lib_cpu_pacer      # the module the pass itself calls
     clock = _VirtualClock()
@@ -1841,7 +1906,7 @@ def test_each_provider_sync_runs_inside_the_locked_pause_bound(monkeypatch):
                         lambda *a, **k: None)
     dash._conversation_sync_pass()
     assert seen == {"claude": pacer.LOCKED_PAUSE_BUDGET_SECONDS,
-                    "codex": pacer.LOCKED_PAUSE_BUDGET_SECONDS}
+                    "codex": None}
     assert pacer.PACER._cap_left() is None
     assert [kind for kind, _x in order] == [
         "reserve", "sync", "reserve", "sync"], order
@@ -1900,3 +1965,320 @@ def test_an_unmeasured_provider_sync_books_its_mode_cold_cost(
     dash._conversation_sync_pass()
     assert booked == measured
     assert all(s < pacer.COLD_BURST_CPU_SECONDS for s in booked), booked
+
+
+# ── #1218 §5.3: both halves of a whole-tree Codex walk pause ───────────────
+
+
+class _PacedCodex:
+    """The two real Codex walks over a small synced store, under an enrolled
+    owner that always reads over its target, on a virtual clock. ``events``
+    records each pause ``(phase, seconds)`` and every wrapped step."""
+
+    def __init__(self, tmp_path, monkeypatch, *, max_pause=0.1):
+        from _codex_zstd_fixtures import conversation_records, write_rollout
+        from test_codex_bounded_ingest import _auth_json
+
+        self.ns = load_script()
+        redirect_paths(self.ns, monkeypatch, tmp_path / "data")
+        home = tmp_path / "codex"
+        day = home / "sessions" / "2026" / "07" / "20"
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        self.rollouts = []
+        for index in range(8):
+            native = f"0199aaaa-bbbb-7ccc-8ddd-eeeeffff000{index}"
+            path = day / f"rollout-2026-07-20T11-00-0{index}-{native}.jsonl"
+            write_rollout(path, conversation_records(
+                1, session_id=native, label=f"p{index}"))
+            self.rollouts.append(str(path))
+        (home / "auth.json").write_text(_auth_json("acct-a", "a@example.com"))
+        self.cache = sys.modules["_cctally_cache"]
+        self.quota = importlib.import_module("_cctally_quota")
+        self.core = self.cache._cctally_core
+        self.pacer = self.cache._lib_cpu_pacer
+        self.monkeypatch = monkeypatch
+        for walk in ("accounting", "conversation"):
+            conn = self.open(walk)
+            self.sync(walk, conn)
+            conn.close()
+        self.conn, self.phase, self.events = None, "before", []
+        #: Seconds discovery may find itself over the target for.
+        self.discovery_hot_for = float("inf")
+        clock = _VirtualClock()
+
+        def sleep(seconds):
+            assert self.conn is None or not self.conn.in_transaction
+            clock.advance(seconds)
+            self.events.append((self.phase, seconds))
+
+        def reading():
+            hot = (self.phase != "discovery"
+                   or self.paused("discovery") < self.discovery_hot_for - 1e-9)
+            return 1.0 if hot else 0.0
+
+        process = self.pacer.CpuPacer(
+            monotonic=clock.monotonic, cpu_clock=lambda: 0.0, sleep=sleep,
+            reading=reading, max_pause=max_pause, unit_budget=100.0,
+            quantum=1.0, check_interval=0.0)
+        process.armed = True
+        self.process = process
+        monkeypatch.setattr(self.pacer, "PACER", process)
+        monkeypatch.setattr(self.pacer, "_SAFE_PREDICATE", lambda: False)
+        monkeypatch.setattr(self.cache, "_DISCOVERY_PACE_DIRECTORIES", 1)
+        real = self.cache._discover_codex_files_with_roots
+
+        def discover(*args, **kwargs):
+            self.phase = "discovery"
+            try:
+                return real(*args, **kwargs)
+            finally:
+                self.phase = "walk"
+
+        monkeypatch.setattr(
+            self.cache, "_discover_codex_files_with_roots", discover)
+
+    def open(self, walk):
+        return self.ns["open_cache_db" if walk == "accounting"
+                       else "open_conversations_db"]()
+
+    def sync(self, walk, conn, **kwargs):
+        run = (self.cache.sync_codex_cache if walk == "accounting"
+               else self.cache.sync_codex_conversations)
+        return run(conn, maintenance="caller", **kwargs)
+
+    def locks(self, walk):
+        return ([self.core.CACHE_LOCK_PATH, self.core.CACHE_LOCK_CODEX_PATH]
+                if walk == "accounting"
+                else [self.core.CONVERSATIONS_LOCK_CODEX_PATH])
+
+    def step(self, name, module, attribute):
+        """Record ``module.attribute`` as ``name`` when it starts and ends."""
+        real = getattr(module, attribute)
+
+        def recorded(*args, **kwargs):
+            self.events.append((name, "start"))
+            try:
+                return real(*args, **kwargs)
+            finally:
+                self.events.append((name, "end"))
+
+        self.monkeypatch.setattr(module, attribute, recorded)
+
+    def on_release(self, walk, observe):
+        """Call ``observe`` as each of the walk's writer flocks is released."""
+        import fcntl
+        import os
+
+        wanted = {os.stat(path).st_ino for path in self.locks(walk)}
+        real = fcntl.flock
+
+        def flock(fd, operation):
+            if operation == fcntl.LOCK_UN and os.fstat(
+                    fd if isinstance(fd, int) else fd.fileno()
+                    ).st_ino in wanted:
+                observe()
+            return real(fd, operation)
+
+        self.monkeypatch.setattr(fcntl, "flock", flock)
+
+    def run(self, walk, **kwargs):
+        """One walk in an owner unit. Returns its stats."""
+        self.conn = self.open(walk)
+        try:
+            with self.pacer.owner_unit():
+                return self.sync(walk, self.conn, **kwargs)
+        finally:
+            conn, self.conn = self.conn, None
+            conn.close()
+
+    def paused(self, *phases):
+        return sum(seconds for phase, seconds in self.events
+                   if phase in phases and not isinstance(seconds, str))
+
+
+@pytest.mark.parametrize("walk", ["accounting", "conversation"])
+@pytest.mark.parametrize("discovery", [0.0, 0.1, 0.25])
+def test_a_codex_walk_paces_discovery_and_what_follows_it(
+        tmp_path, monkeypatch, walk, discovery):
+    """#1218. Detects the unpaced burst after discovery returning (0.25-0.3 s
+    of CPU in the prune plan, the file loop and the rollup reconcile, because
+    discovery had used the one bound, or because accounting had none), and
+    the two halves together holding the writer flock for more than the locked
+    budget. What discovery leaves goes to the walk after it."""
+    env = _PacedCodex(tmp_path, monkeypatch)
+    monkeypatch.setattr(env.cache, "_LOCKED_WALK_PACE_EVERY", 1)
+    env.discovery_hot_for = discovery
+    env.on_release(walk, lambda: setattr(env, "phase", "released"))
+    env.run(walk)
+    assert env.paused("before") == 0
+    assert env.paused("discovery") == pytest.approx(discovery)
+    assert env.paused("walk") == pytest.approx(
+        env.pacer.LOCKED_PAUSE_BUDGET_SECONDS - discovery)
+    assert env.process._cap_left() is None
+
+
+def test_the_accounting_walk_pauses_before_each_unpausable_step(
+        tmp_path, monkeypatch):
+    """#1218. Detects a missing checkpoint: the quota-only statement and the
+    file loop then each extend the burst that comes before them, though the
+    allowance is there."""
+    env = _PacedCodex(tmp_path, monkeypatch, max_pause=0.02)
+    env.discovery_hot_for = 0.0
+    env.step("quota-only", env.cache, "_codex_without_quota_only_identities")
+    env.step("plan", env.cache, "_plan_ordinary_codex_prune")
+    env.step("file", env.cache, "_select_codex_container")
+    env.run("accounting")
+    events = env.events
+    for before, after in ((("plan", "start"), ("quota-only", "start")),
+                          (("plan", "end"), ("file", "start"))):
+        start = events.index(before)
+        between = events[start:events.index(after, start)]
+        assert any(phase == "walk" for phase, _s in between), events
+
+
+@pytest.mark.parametrize("budgeted", [False, True])
+def test_the_projection_starts_paced_once_the_flocks_are_free(
+        tmp_path, monkeypatch, budgeted):
+    """#1218. Detects the quota projection extending the walk's burst (75-85
+    ms at full size), a pause for it while the writer flocks are still held,
+    and a budgeted hook that pauses at all."""
+    from _codex_zstd_fixtures import conversation_records, write_rollout
+
+    env = _PacedCodex(tmp_path, monkeypatch)
+    env.on_release("accounting", lambda: setattr(env, "phase", "released"))
+    # One more turn, so the walk changes the store and owes a projection.
+    write_rollout(pathlib.Path(env.rollouts[0]), conversation_records(
+        2, session_id="0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000", label="p0"))
+    env.step("projection", env.quota, "reconcile_codex_quota_projection")
+    env.run("accounting", **({"budget_seconds": 600.0} if budgeted else {}))
+    start = env.events.index(("projection", "start"))
+    released = [e for e in env.events[:start] if e[0] == "released"]
+    assert bool(released) is not budgeted, env.events
+    if budgeted:
+        # Nor after discovery: a checkpoint there would spend its budget.
+        assert env.paused("walk") == 0
+
+
+@pytest.mark.parametrize("walk", ["accounting", "conversation"])
+def test_a_targeted_codex_pass_keeps_its_callers_bound(
+        tmp_path, monkeypatch, walk):
+    """#1218. Guards an equality with the replaced code: a targeted transcript
+    pass still paces its files within the caller's one bound, and a targeted
+    accounting pass, which the refresh tick waits for, still never pauses."""
+    env = _PacedCodex(tmp_path, monkeypatch)
+    env.phase = "walk"
+    with env.pacer.bounded(0.3):
+        env.run(walk, only_paths=set(env.rollouts),
+                **({"quota_reconcile": "defer"} if walk == "accounting"
+                   else {}))
+        left = env.process._cap_left()
+    if walk == "accounting":
+        assert env.events == []
+    else:
+        assert env.paused("walk") > 0
+    assert left == pytest.approx(0.3 - env.paused("walk"))
+
+
+@pytest.mark.parametrize("state", ["open", "unknown"])
+def test_a_codex_walk_in_a_transaction_never_pauses(state):
+    """#1218. Detects a pause that holds a writer transaction open, although
+    the caller's caller declared a safe region, and a bound left open for
+    the locked checkpoints that follow."""
+    import contextlib
+
+    _dash()
+    cache = importlib.import_module("_cctally_cache")
+    pacer = cache._lib_cpu_pacer
+    conn = _FakeConn(_VirtualClock(), 0.0)
+    if state == "open":
+        conn.in_transaction = True
+    process = pacer.CpuPacer(
+        monotonic=_VirtualClock().monotonic, cpu_clock=lambda: 0.0,
+        sleep=lambda _s: pytest.fail("paused"), reading=lambda: 1.0,
+        check_interval=0.0)
+    process.armed = True
+    with pytest.MonkeyPatch.context() as patch, \
+            contextlib.ExitStack() as pauses:
+        patch.setattr(pacer, "PACER", process)
+        patch.setattr(pacer, "_SAFE_PREDICATE", lambda: False)
+        with pacer.owner_unit(), pacer.safe_region():
+            with cache._paced_codex_walk(conn, pauses):
+                pacer.auto_pace()
+            assert not process.in_bounded()
+            pacer.locked_checkpoint(conn)
+
+
+@pytest.mark.parametrize("walk", ["accounting", "conversation"])
+@pytest.mark.parametrize("ending", ["return", "walk error", "cleanup error"])
+def test_no_pause_bound_outlives_the_writer_flock(
+        tmp_path, monkeypatch, walk, ending):
+    """#1218. Guards an equality with the replaced code, whose bound the
+    caller closed. Detects one left open on the owner thread when the walk
+    ends: every later checkpoint of that thread would count as a locked one
+    and stop pausing once it is spent. Whatever the ending, the caller's own
+    bound is the one it had before the flock is released, less what the walk
+    used of it, and the flock is released."""
+    import fcntl
+    import gc
+
+    class _Boom(Exception):
+        pass
+
+    env = _PacedCodex(tmp_path, monkeypatch)
+    boundaries, releases, reached = [], [], []
+
+    def bound():
+        return getattr(env.process._tls, "cap", None)
+
+    real_select = env.cache._select_codex_container
+    real_boundary = env.cache._wal_checkpoint.at_boundary
+
+    def select(*args, **kwargs):
+        reached.append("file")
+        if ending == "walk error":
+            raise _Boom
+        return real_select(*args, **kwargs)
+
+    def boundary(conn):
+        if reached:
+            boundaries.append(bound())
+            if ending == "cleanup error":
+                raise _Boom
+        return real_boundary(conn)
+
+    monkeypatch.setattr(env.cache, "_select_codex_container", select)
+    monkeypatch.setattr(env.cache._wal_checkpoint, "at_boundary", boundary)
+    env.on_release(walk, lambda: releases.append(bound()))
+
+    def at_the_end():
+        # The walk's last boundary is its cleanup's. The conversation walk's
+        # failed cleanup leaves its lock to the file object (as before).
+        assert boundaries and (releases or ending == "cleanup error")
+        return [boundaries[-1], *releases]
+
+    def one_walk():
+        del boundaries[:], releases[:], reached[:], env.events[:]
+        env.phase = "before"
+        try:
+            env.run(walk)
+        except _Boom:
+            assert ending != "return"
+        else:
+            assert ending == "return"
+        gc.collect()        # the conversation walk's lock file object
+        for path in env.locks(walk):
+            with open(path, "w") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    one_walk()
+    assert all(cap is None for cap in at_the_end())
+    assert bound() is None
+    with env.pacer.bounded(0.3):
+        caller = bound()
+        one_walk()
+        assert all(cap is caller for cap in at_the_end())
+        assert bound() is caller
+        # Shared, not added to: the caller's bound covers the whole walk.
+        assert caller[0] == pytest.approx(
+            0.3 - env.paused("discovery", "walk"))
+        assert env.paused("discovery", "walk") > 0

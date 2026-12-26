@@ -334,6 +334,12 @@ def test_a_marker_armed_mid_walk_is_not_swallowed_by_the_cache_walk(
                 other.close()
             armed.append(True)
 
+        # #1187: a rebuild inherits its own `full` debt, so the writer hold
+        # would run it in split mode, whose prefix publishes before the
+        # walk-end exactly as a non-final batch does today. The single-batch
+        # shape this pins needs split mode off.
+        monkeypatch.setattr(sys.modules["_cctally_cache"],
+                            "_CODEX_HOLD_SPLIT_ENABLED", False)
         ns["sync_codex_cache"](
             cache, rebuild=True, _on_file_committed=arm_from_another_process)
         assert armed, "the mid-walk arming hook never fired"

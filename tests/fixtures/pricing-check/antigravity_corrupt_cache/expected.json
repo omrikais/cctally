@@ -1,0 +1,29 @@
+{
+    "antigravity": {
+        "coverage": [],
+        "coverageComplete": false,
+        "drift": [],
+        "shape": [],
+        "snapshotDate": "2026-12-06",
+        "status": "unavailable"
+    },
+    "coverage": [],
+    "degraded_components": [
+        "cache"
+    ],
+    "drift": {
+        "ahead_of_litellm": [],
+        "missing_from_us": [],
+        "value_drift": []
+    },
+    "existence": {
+        "status": "skipped",
+        "unpriced_vendor_models": []
+    },
+    "expiredSuppressions": [],
+    "litellmSource": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "schemaVersion": 1,
+    "snapshotDate": "2026-12-26",
+    "staleSuppressions": [],
+    "status": "degraded"
+}

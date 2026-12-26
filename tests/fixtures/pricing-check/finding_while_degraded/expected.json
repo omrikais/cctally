@@ -1,4 +1,12 @@
 {
+    "antigravity": {
+        "coverage": [],
+        "coverageComplete": false,
+        "drift": [],
+        "shape": [],
+        "snapshotDate": "2026-12-06",
+        "status": "ok"
+    },
     "coverage": [],
     "degraded_components": [
         "models_api"
@@ -24,7 +32,7 @@
     "expiredSuppressions": [],
     "litellmSource": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
     "schemaVersion": 1,
-    "snapshotDate": "2026-11-17",
+    "snapshotDate": "2026-12-26",
     "staleSuppressions": [],
     "status": "degraded"
 }

@@ -37,7 +37,7 @@ cctally codex-daily
 | `-u, --until YYYY-MM-DD` | Filter until date (inclusive). |
 | `-b, --breakdown` | Show per-model cost breakdown sub-rows. |
 | `-o, --order {asc,desc}` | Sort direction (default `asc`). |
-| `--speed {auto,standard,fast}` | Codex pricing tier. `auto` (default) reads `service_tier` from `~/.codex/config.toml`; `fast`\|`priority` there selects fast-tier pricing. `fast`/`standard` force the tier. |
+| `--speed {auto,standard,fast}` | `auto` (default) uses each request’s recorded session tier. `standard` or `fast` applies one tier to the whole report. |
 | `--json` | Output JSON matching `ccusage-codex daily` format. |
 | `-z, --timezone TZ` | IANA timezone for date bucketing and Date / Last Activity cells. |
 | `-l, --locale LOCALE` | No-op; accepted for drop-in compat. |
@@ -58,16 +58,20 @@ cctally codex-daily --order desc
 
 ## Pricing tier (`--speed`)
 
-`--speed` selects the Codex cost tier, matching `ccusage codex --speed`:
+With `--speed auto` (the default), cctally uses the tier recorded in the
+session when each request ran. If you turn Fast on for one request and then
+turn it off, only that request gets the Fast multiplier. Other sessions and
+earlier requests keep their own prices.
 
-- `auto` (default) — scans `~/.codex/config.toml`; if any `service_tier = "fast"` or `service_tier = "priority"` line is present, fast-tier pricing applies, otherwise standard.
-- `fast` — force fast-tier pricing.
-- `standard` — force base pricing.
+Codex records tier changes in `thread_settings_applied` events. cctally uses
+the most recent matching event **before** each usage record. Older rollouts
+can lack this evidence. Missing or unrecognized tiers use the Standard rate.
+Current settings never fill gaps in history. These are estimates based on
+recorded settings and the current price card.
 
-Fast-tier multiplies the per-model cost by a fixed factor: `gpt-5.5` ×2.5, all
-other Codex models ×2.0. Detection is a line-scan (a `service_tier` line in any
-table counts). `--json` gains no new field — only the `costUSD` figures reflect
-the tier.
+Use `--speed standard` or `--speed fast` to compare the same usage at one
+tier throughout. Fast multiplies each request’s cost by 2.5 for `gpt-5.5`
+and its aliases, or 2 for other models. Token counts stay the same.
 
 > `--speed` is a cctally extension on the flat `codex-*` form — the standalone
 > `ccusage-codex` binary has no `--speed`. The canonical `cctally codex <cmd>`
@@ -122,9 +126,24 @@ rendered table's Input column shows non-cached (`input - cached`).
 
 `gpt-6.1-sol` uses its own [OpenAI Standard rate card](https://developers.openai.com/api/docs/models/gpt-6.1-sol): $2 input, $0.10 cached input and $10 output per million tokens. Prompts above 272,000 cache-inclusive input tokens use $4 / $0.20 / $15 for the full request; `--speed fast` doubles the applicable rates. `gpt-6-sol` retains its separate $0.20 cached-input rate.
 
-`gpt-6.1-terra`, `gpt-6-rosalind` and `gpt-6-astra-law` use their own rate cards from [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing): $1 / $0.05 / $5, $15 / $1.50 / $75 and $10 / $1 / $50 per million input / cached input / output tokens. Above 272,000 cache-inclusive input tokens, Terra uses $2 / $0.10 / $7.50, Rosalind $30 / $3 / $112.50 and Astra for Law $20 / $2 / $75 for the full request. `gpt-5.5-cyber-preview` prices through the `gpt-5.5-cyber` card.
+`gpt-6.1-terra` costs $1 / $0.05 / $5 per million input / cached input / output tokens, or $2 / $0.10 / $7.50 above 272,000 cache-inclusive input tokens. `gpt-6-rosalind` and `gpt-6-astra-law` each cost $10 / $1 / $50, or $20 / $2 / $75 above that threshold. `gpt-5.5-cyber-preview` prices through the `gpt-5.5-cyber` card.
 
 `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.2-astra-law` and `gpt-6-cyber` use their own rate cards from OpenAI's model and [pricing](https://developers.openai.com/api/docs/pricing) pages: $8 / $0.40 / $40, $2 / $0.10 / $10, $8 / $0.40 / $40 and $20 / $2 / $100 per million input / cached input / output tokens. Above 272,000 cache-inclusive input tokens they use $16 / $0.80 / $60, $4 / $0.20 / $15, $16 / $0.80 / $60 and $40 / $4 / $150 for the full request. `--speed fast` doubles the applicable rates; OpenAI publishes that 2x Fast rate for GPT-6.2 Astra and Sol; cctally applies the same 2x to Astra for Law and Cyber only for compatibility, since OpenAI publishes no Fast tier for them. Ultrafast, background-window and Batch rates are not priced.
+
+`gpt-6.3-astra` uses its own rate card from OpenAI's [model](https://developers.openai.com/api/docs/models/gpt-6.3-astra) and [pricing](https://developers.openai.com/api/docs/pricing) pages, the same as `gpt-6.2-astra`'s: $8 / $0.40 / $40 per million input / cached input / output tokens, and $16 / $0.80 / $60 for the full request above 272,000 cache-inclusive input tokens. `--speed fast` doubles the applicable rates, as OpenAI publishes. Audio input is billed at the text input rate, and Codex rollouts do not separate it.
+
+The following [specialized Standard rates](https://developers.openai.com/api/docs/pricing) are in dollars per million input / cached input / output tokens. A prompt above 272,000 tokens uses the long rates for the entire request.
+
+| Model | Standard | Long |
+| --- | --- | --- |
+| `gpt-6.2-cyber` | 40 / 2 / 200 | 80 / 4 / 300 |
+| `gpt-6.3-astra-law`, `gpt-6.3-astra-healthcare`, `gpt-6.2-astra-healthcare` | 8 / 0.40 / 40 | 16 / 0.80 / 60 |
+| `gpt-6.2-sol-healthcare`, `gpt-6.1-sol-healthcare` | 2 / 0.10 / 10 | 4 / 0.20 / 15 |
+| `gpt-6-astra-healthcare` | 10 / 1 / 50 | 20 / 2 / 75 |
+| `gpt-6.1-terra-healthcare` | 1 / 0.05 / 5 | 2 / 0.10 / 7.50 |
+| `gpt-6-luna-healthcare` | 0.10 / 0.01 / 0.50 | 0.20 / 0.02 / 0.75 |
+
+OpenAI lists Fast at twice the applicable Healthcare rate. For Cyber, Law and Rosalind, forcing `--speed fast` applies the same multiplier for compatibility. OpenAI lists only Standard rates for these models. Reports recalculate earlier requests at the current embedded rates, including promotional rates.
 
 Unknown Codex model names fall back to
 `CODEX_LEGACY_FALLBACK_MODEL = "gpt-5"` pricing with `isFallback: true`
@@ -163,7 +182,7 @@ line.
 
 ### `$CODEX_HOME`
 
-Codex commands read session JSONL and `config.toml` from `$CODEX_HOME` — a single directory or a **comma-separated** list (default `~/.codex`). Each entry with a `sessions/` or `archived_sessions/` subdirectory is treated as a Codex home (sessions under `<entry>/sessions`, archived threads under `<entry>/archived_sessions`, config at `<entry>/config.toml`); an entry with neither is read directly as a JSONL directory. Archived threads count like any other session. `--speed auto` resolves to fast pricing if **any** root's `config.toml` sets `service_tier = "fast"` or `"priority"`.
+Codex commands read session JSONL from `$CODEX_HOME` — a single directory or a **comma-separated** list (default `~/.codex`). Each entry with a `sessions/` or `archived_sessions/` subdirectory is treated as a Codex home (sessions under `<entry>/sessions`, archived threads under `<entry>/archived_sessions`); an entry with neither is read directly as a JSONL directory. Archived threads count like any other session. `--speed auto` keeps each session’s pricing independent across all roots.
 
 ## See also
 

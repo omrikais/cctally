@@ -1211,6 +1211,8 @@ _R8_DERIVED_COLUMN_SITES = {
     ("_cctally_five_hour.py", "_materialize_open_candidate"): "writer",
     ("_cctally_db.py", "_migration_merge_5h_block_duplicates_v1"): "writer",
     ("_cctally_journal.py", "freeze_five_hour_block_close"): "writer",
+    # #876: the window-end close's entry to the one above.
+    ("_cctally_journal.py", "freeze_window_end_close"): "writer",
     # #956 class 2: the opening fact stores the creating upsert's opening
     # weekly value (`_insert_five_hour_block_opening`), its fold materializes
     # the open block with both axes from it (`_materialize_opened_block`), and
@@ -1503,3 +1505,59 @@ def test_835_r8_the_two_routes_the_review_named_select_neither_axis():
             f"{fn.__name__} now takes a whole row — a literal, quoted, "
             "qualified, interpolated or concatenated table name, or a subquery "
             "— so both axes can reach it unfiltered")
+
+
+# ---- #876: what a block's cost covers ----
+
+
+@pytest.mark.parametrize("milestones", [True, False])
+@pytest.mark.parametrize("state,line", [
+    ("pending", "Final cost not settled yet; last usage reading 13:42."),
+    ("cutoff", "Cost counted only up to the last usage reading, 13:42."),
+    ("window-end", None), ("unknown", None)])
+def test_876_breakdown_names_the_last_reading_a_cost_stops_at(
+        home, monkeypatch, capsys, state, line, milestones):
+    """Detects a breakdown whose cost stops at the last reading, or is not
+    final yet, and does not say so, also for a block that crossed nothing."""
+    from test_five_hour_blocks_json import COST_STATES, set_cost_basis
+    closed, provenance, basis, _status, _marked = COST_STATES[state]
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home)
+    set_cost_basis(ns, "2026-04-30T10:30:00+00:00", closed=closed,
+                   last_reading="2026-04-30T13:42:00Z", provenance=provenance)
+    if not milestones:
+        conn = ns["open_db"]()
+        conn.execute("DELETE FROM five_hour_milestones")
+        conn.commit()
+        conn.close()
+    block = _run_json(home, "--ago", "0")["block"]
+    assert (block["costBasis"], block["status"]) == (basis, "closed")
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-05-02T00:00:00Z")
+    args = ns["build_parser"]().parse_args(["five-hour-breakdown", "--ago", "0"])
+    assert args.func(args) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert ("No milestones recorded" in "".join(out)) is not milestones
+    if line is None:
+        assert not [text for text in out if "last usage reading" in text]
+    else:
+        assert out[1] == line
+    assert (f"({'pending' if state == 'pending' else 'closed'}, ended 15:30)"
+            in out[0]), out[0]
+
+
+def test_876_breakdown_of_a_window_replaced_before_its_reset_is_pending(
+        home, monkeypatch, capsys):
+    """Detects a block that is still open, but no longer current, presented
+    as closed with an end in the future."""
+    from test_five_hour_blocks_json import make_current, set_cost_basis
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home)
+    set_cost_basis(ns, "2026-04-30T10:30:00+00:00", closed=False,
+                   last_reading="2026-04-30T13:42:00Z")
+    make_current(ns, "2026-04-30T18:50:00+00:00", "2026-04-30T13:50:00Z")
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-04-30T14:00:00Z")
+    args = ns["build_parser"]().parse_args(["five-hour-breakdown", "--ago", "0"])
+    assert args.func(args) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "(pending, ends 15:30)" in out[0], out[0]
+    assert out[1] == "Final cost not settled yet; last usage reading 13:42."

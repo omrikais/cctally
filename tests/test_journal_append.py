@@ -293,3 +293,103 @@ def test_event_content_hash_ignores_the_writer_generation():
     assert len(selection.active) == 1
     selection = J.resolve_effective_events([evt, legacy])
     assert selection.conflicts == ()
+
+
+# --------------------------------------------------------------------------
+# #1145 S2 §5.1: the conflict-checked claim append
+# --------------------------------------------------------------------------
+
+def _ag_terminal_event(evt_id, at="2026-08-03T12:00:00.000Z"):
+    return J.make_evt(kind="quota_threshold_event", id=evt_id, at=at, payload={
+        "source": "antigravity", "provider": "antigravity",
+        "source_root_key": "p", "account_key": "unattributed",
+        "logical_limit_key": "gemini-weekly", "observed_slot": "gemini",
+        "window_minutes": 10080, "resets_at_utc": "2026-08-06T00:00:00.000Z",
+        "threshold": 90, "disposition": "alerted", "alerted_at": at,
+        "created_at_utc": at})
+
+
+def _is_ag_quota_event(record):
+    payload = record.get("payload") or {}
+    return (record.get("t") == "evt"
+            and payload.get("kind") == "quota_threshold_event"
+            and payload.get("source") == "antigravity")
+
+
+def test_append_records_if_clear_holds_one_lock_across_check_and_append(
+        journal_env, monkeypatch):
+    """#1145 S2 §5.1 (the claim of §6.12/§6.13). Detects: a claim appended
+    although a conflicting record landed after its pinned frontier (two
+    processes would both alert), an unbounded suffix decode, a frontier
+    taken after a torn tail that the check cannot resume from, and a check
+    that releases the journal lock before the append (the race the claim
+    exists to close) or re-acquires it (a self-deadlock risk)."""
+    import fcntl
+
+    probe = J.make_obs(at="t0", src="statusline", provider="claude",
+                       payload={"i": 0})
+    journal.append_record(probe, now_utc=FIXED_AUG)
+    frontier = journal.journal_safe_high_water()
+    acquired = []
+    real_acquire = journal._acquire_leaf_lock
+
+    def _counting_acquire():
+        acquired.append(1)
+        return real_acquire()
+
+    monkeypatch.setattr(journal, "_acquire_leaf_lock", _counting_acquire)
+    seen = []
+
+    def _conflict(record):
+        # Still inside the one hold: a non-blocking attempt must fail.
+        fd = os.open(str(_cctally_core.JOURNAL_LOCK_PATH), os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        seen.append(record)
+        return _is_ag_quota_event(record)
+
+    # A non-conflicting suffix record, then the claim: appended, returns E.
+    journal.append_record(J.make_obs(at="t1", src="statusline",
+                                     provider="claude", payload={"i": 1}),
+                          now_utc=FIXED_AUG)
+    acquired.clear()
+    claim = [_ag_terminal_event("qte-claim-1")]
+    result = journal.append_records_if_clear(
+        claim, frontier=frontier, conflict=_conflict, now_utc=FIXED_AUG)
+    assert acquired == [1], "exactly one journal.lock acquisition"
+    assert len(seen) == 1 and seen[0]["payload"]["i"] == 1
+    segment, end = result
+    assert (segment, end) == journal.journal_safe_high_water()
+    assert _decoded_lines(journal_env / "journal" / segment)[-1]["id"] == (
+        "qte-claim-1")
+
+    # The same frontier now has a conflicting record after it: refused.
+    size = (journal_env / "journal" / segment).stat().st_size
+    assert journal.append_records_if_clear(
+        [_ag_terminal_event("qte-claim-2")], frontier=frontier,
+        conflict=_conflict, now_utc=FIXED_AUG) is None
+    assert (journal_env / "journal" / segment).stat().st_size == size
+
+    # A suffix over the bound is refused without consulting the callback.
+    seen.clear()
+    assert journal.append_records_if_clear(
+        [_ag_terminal_event("qte-claim-3")], frontier=frontier,
+        conflict=_conflict, now_utc=FIXED_AUG, max_suffix_bytes=8) is None
+    assert seen == []
+
+    # A frontier taken over a torn tail: the torn bytes are not a record,
+    # and the repaired append still lands.
+    with open(journal_env / "journal" / segment, "ab") as handle:
+        handle.write(b'{"t":"obs","torn')
+    torn_frontier = journal.journal_safe_high_water()
+    assert torn_frontier == (segment, size)
+    seen.clear()
+    result = journal.append_records_if_clear(
+        [_ag_terminal_event("qte-claim-4")], frontier=torn_frontier,
+        conflict=_conflict, now_utc=FIXED_AUG)
+    assert result is not None and seen == []
+    assert _decoded_lines(journal_env / "journal" / segment)[-1]["id"] == (
+        "qte-claim-4")

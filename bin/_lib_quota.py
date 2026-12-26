@@ -466,6 +466,11 @@ class QuotaObservation:
     # failing. That default is what makes "route every consumer through the
     # anchor" a safe blanket rule instead of a per-call-site judgement.
     canonical_resets_at: dt.datetime | None = None
+    # #1222: a bounded read added this row beside its cap as the identity's
+    # newest reading. It proves that reading, not the sequence before it, so
+    # nothing that compares consecutive samples may use it. It is compared, so
+    # a row that changes role changes the observation tuple built from it.
+    supplement: bool = False
 
     def __post_init__(self) -> None:
         _require_aware(self.captured_at, "captured_at")
@@ -762,14 +767,34 @@ def _single_identity_observations(
 def select_baseline(
     observations: Iterable[QuotaObservation], as_of: dt.datetime,
 ) -> QuotaObservation | None:
-    """Return the last ordered observation that was already captured at ``as_of``."""
+    """Select the latest eligible reading of the current native window.
+
+    A Codex session may keep reporting a retired window after an early reset.
+    Within one identity the duration is fixed, so the latest *started* live
+    canonical reset also has the latest start. Keep the old last-reading
+    fallback when none is live, for readers that report expired evidence.
+    """
     _require_aware(as_of, "as_of")
     values = _single_identity_observations(observations)
-    eligible = [
-        observation for observation in values
-        if observation.captured_at <= as_of
-    ]
-    return max(eligible, key=physical_order_key) if eligible else None
+    eligible = [row for row in values if row.captured_at <= as_of]
+    latest = max(eligible, key=physical_order_key, default=None)
+    if latest is None or latest.identity.source != "codex":
+        return latest
+    window = dt.timedelta(minutes=latest.identity.window_minutes)
+    anchor = max((row.canonical_resets_at for row in eligible
+                  if row.canonical_resets_at > as_of
+                  and row.canonical_resets_at - as_of <= window), default=None)
+    if anchor is None or latest.canonical_resets_at == anchor:
+        return latest
+    # Preserve the expiry of unrelated history (#888). A reading captured
+    # before a disjoint later window even began cannot revive that window
+    # over the last expired capture. Overlapping resets stay eligible after
+    # the old reset passes, as do later windows observed since their start.
+    if (anchor - latest.canonical_resets_at >= window
+            and anchor - latest.captured_at > window):
+        return latest
+    return max((row for row in eligible if row.canonical_resets_at == anchor),
+               key=physical_order_key)
 
 
 def build_blocks(observations: Iterable[QuotaObservation]) -> tuple[QuotaBlock, ...]:
@@ -849,9 +874,12 @@ def stale_after_seconds(window_minutes: int) -> int:
 def quota_freshness(
     observations: Iterable[QuotaObservation], as_of: dt.datetime,
 ) -> QuotaFreshness:
-    """Classify latest physical local-rollout evidence independently of baseline use."""
+    """Use physical repeats of the winning window, preserving clock-skew diagnostics."""
     _require_aware(as_of, "as_of")
-    latest = latest_physical_observation(_single_identity_observations(observations))
+    values = _single_identity_observations(observations)
+    latest = latest_physical_observation(values)
+    if latest is not None and latest.captured_at <= as_of:
+        latest = select_baseline(values, as_of)
     if latest is None:
         return QuotaFreshness(
             state="unavailable", captured_at=None, age_seconds=None,
@@ -913,8 +941,16 @@ def forecast_quota(
     # Same-cycle selection on the CANONICAL anchor (#416 §4.1). With the raw
     # value, a jittered cycle's evidence splits and the forecast silently runs
     # on a fraction of the samples it should have.
+    # #1222: a supplement is an isolated reading, so it is no sample. It is
+    # dropped BEFORE equal runs collapse: it could be the row that stands for
+    # a run of ordinary ones.
+    sampled = history.observations
+    if any(row.supplement for row in history.physical_observations):
+        ordinary = _single_identity_history(
+            row for row in history.physical_observations if not row.supplement)
+        sampled = () if ordinary is None else ordinary.observations
     points = tuple(
-        observation for observation in history.observations
+        observation for observation in sampled
         if observation.canonical_resets_at == baseline.canonical_resets_at
         and observation.captured_at <= as_of
     )

@@ -1022,10 +1022,22 @@ def test_dirty_path_metadata_query_uses_indexed_file_identities(source_env):
 
 
 def test_codex_period_and_session_aggregates_reuse_loaded_cost(monkeypatch):
-    """The coordinated accounting read prices each row exactly once."""
+    """The coordinated accounting read prices each row exactly once.
+
+    The session aggregation derives each row's identity through
+    ``_cctally()._codex_session_roots()``, which reads
+    ``sys.modules["cctally"]``, so the node loads the script itself rather
+    than relying on an earlier test in the worker having done it (#1182).
+    The load evicts the ``_cctally_*`` siblings, so the sources module is
+    taken only after it.
+    """
     import datetime as dt
+    import importlib
     import _lib_aggregators
-    module = sys.modules["_cctally_dashboard_sources"]
+    from _script_loader import load_script_module
+
+    load_script_module()
+    module = importlib.import_module("_cctally_dashboard_sources")
 
     qualified = SimpleNamespace(
         timestamp=NOW - dt.timedelta(hours=1),
@@ -2157,6 +2169,10 @@ QUOTA_LOADER_VALUE_PAIRS = {
         [("root-a", "primary", "limit", 300, "2026-08-02T00:00:00+00:00")],
     ),
     "latest_per_identity": (False, True),
+    "withhold_during_recovery": (False, True),
+    # #888 S2 item 3: an accumulator is filled by the read itself, so a call
+    # carrying one bypasses the memo instead of keying on it.
+    "selection_deadline": (None, SimpleNamespace(consider=lambda _at: None)),
 }
 
 
@@ -2186,6 +2202,11 @@ def test_the_quota_memo_key_covers_every_loader_parameter(
     # `cache_conn` is the memo's own connection input rather than a query
     # parameter: the key carries the connection's `main` database path.
     parameters.discard("cache_conn")
+    # `withheld_reason_out` (#973 A3-3) is an output channel, not a query
+    # parameter: it changes nothing the loader returns, and the memo never
+    # serves a withheld read (it returns before the key is built), so a hit
+    # has no reason to report.
+    parameters.discard("withheld_reason_out")
     assert parameters == set(QUOTA_LOADER_VALUE_PAIRS), (
         "the loader's parameters and this test's value table disagree; add a "
         "value pair for a new parameter (and key on it) or drop a removed one: "
@@ -4828,6 +4849,8 @@ def test_projects_week_grid_probe_does_not_count_snapshots(tmp_path,
     import _cctally_dashboard as dash
     monkeypatch.setattr(dash._cctally(), "_compute_subscription_weeks",
                         lambda *_a, **_k: [])
+    # #1218: the grid reads that walk's anchors itself, and shares them.
+    monkeypatch.setattr(dash, "_subscription_anchor_rows", lambda *_a: [])
     stats = ns["open_db"]()
     try:
         def seed(count):
@@ -6249,6 +6272,87 @@ def test_each_failed_panel_read_recovers_on_the_next_unchanged_tick(
             "a cross-nav failure changed the Claude source version")
 
 
+def test_a_failed_current_week_flags_exactly_the_panels_it_empties(
+        tmp_path, monkeypatch):
+    """#1179: the 5h blocks, both milestone lists and the week index are read
+    from the current week, so its failure empties them without a leg of their
+    own. Detects one of them left reading as "none recorded", a panel read on
+    its own flagged with them, and a store that simply has no current week
+    reported as a failed read."""
+    ns, paths = _rm_warm_world(tmp_path / "world", monkeypatch, 6,
+                               setup=_rm_t6_seed("milestones"))
+    good = _rm_build(ns)
+    assert good.current_week is not None and good.percent_milestones
+    assert good.week_index and good.panel_read_failures == ()
+    _rm_retry_clock(monkeypatch)
+    fault = _rm_fault(monkeypatch, sys.modules["_cctally_tui"],
+                      "_tui_build_current_week",
+                      _rm_sqlite3.OperationalError("1179 week read"))
+    _rm_mutate(ns, paths, "append")
+    failed = _rm_build(ns)
+    assert fault["calls"] >= 1 and failed.current_week is None
+    assert failed.percent_milestones == []
+    assert set(failed.panel_read_failures) == {
+        "current-week", "blocks", "milestones", "five-hour-milestones",
+        "week-index"}
+    fault["on"] = False
+    recovered = _rm_build(ns)
+    assert recovered.panel_read_failures == ()
+    assert len(recovered.percent_milestones) == len(good.percent_milestones)
+    assert recovered.week_index
+
+    empty_ns = _rm_cold_world(tmp_path / "empty", monkeypatch)
+    stats = empty_ns["open_db"]()
+    try:
+        stats.execute("DELETE FROM weekly_usage_snapshots")
+        stats.commit()
+    finally:
+        stats.close()
+    empty = _rm_build(empty_ns)
+    assert empty.current_week is None and empty.last_sync_error is None
+    assert empty.panel_read_failures == ()
+
+
+def test_a_recovered_read_leaves_only_the_reads_still_failing(
+        tmp_path, monkeypatch):
+    """#1179: two reads fail and one recovers. Detects a recovered panel that
+    still says it failed, a failing one that stopped saying so, and the
+    twelve-week history withheld because only the compact trend failed."""
+    ns, paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+    good = _rm_build(ns)
+    assert good.trend and good.weekly_history and good.sessions
+    clock = _rm_retry_clock(monkeypatch)
+    import _cctally_read_model_query as query
+    sessions = _rm_fault(monkeypatch, query, "claude_sessions",
+                         _rm_sqlite3.OperationalError("1179 sessions"))
+    real = ns["build_trend_view"]
+    compact = {"on": True, "calls": 0}
+
+    def trend(conn, **kwargs):
+        if kwargs.get("n") == 8 and compact["on"]:
+            compact["calls"] += 1
+            raise _rm_sqlite3.OperationalError("1179 trend")
+        return real(conn, **kwargs)
+
+    monkeypatch.setitem(ns, "build_trend_view", trend)
+    _rm_mutate(ns, paths, "append")
+    failed = _rm_build(ns)
+    assert sessions["calls"] and compact["calls"] and failed.trend == []
+    assert failed.panel_read_failures == ("sessions", "trend")
+    wire = ns["snapshot_to_envelope"](failed, now_utc=_RM_NOW)["trend"]
+    assert wire["weeks"] == [] and len(wire["history"]) == len(
+        failed.weekly_history) > 0
+    compact["on"] = False
+    partly = _rm_build(ns)
+    assert partly.trend and partly.panel_read_failures == ("sessions",)
+    idle = _rm_build(ns)
+    assert idle.panel_read_failures == ("sessions",), "an idle copy"
+    sessions["on"] = False
+    clock["t"] += 121.0
+    recovered = _rm_build(ns)
+    assert recovered.sessions and recovered.panel_read_failures == ()
+
+
 def _rm_cold_world(tmp_path, monkeypatch):
     """The warm world's estate before any build (no prior bundle, no memo)."""
     ns = load_script()
@@ -7173,7 +7277,8 @@ def test_a_codex_share_leaves_the_owner_caches_as_its_builds_left_them(
     owner publication is refused into a cold rebuild), and the owner's next
     build still reuses its Codex generation with no capture. Detects the
     share fold that reset the owner's caches and refilled them with its own
-    request-local population on a request thread."""
+    request-local population on a request thread. #888 S2 L9: nor may
+    it, projected or cold, move the owner's consumed-accounting record."""
     import json
     ns, cache, stats, module = _rm_codex_world(tmp_path, monkeypatch)
     try:
@@ -7202,9 +7307,22 @@ def test_a_codex_share_leaves_the_owner_caches_as_its_builds_left_them(
                                "data": _rm_plain(state.data)},
                               sort_keys=True, default=str)
 
+        sc = sys.modules["_lib_snapshot_cache"]
+        record = sc.codex_accounting_consumed_record()
+        consumed = sc.codex_accounting_consumed_provenance()
+        assert record is not None and record.token == consumed
         served = call()
         assert json.loads(served)["data"]["sessions"]["rows"], (
             "non-vacuity: the share folded a Codex population")
+        # #888 S2 L9: the route-private fold, projected or cold, never
+        # moves the owner's consumed record or token.
+        with monkeypatch.context() as patcher:
+            patcher.setattr(sys.modules["_cctally_read_model_query"],
+                            "capture_cut", lambda *_a, **_k: None)
+            call()
+        assert sc.codex_accounting_consumed_record() == record, (
+            "a custom-period share moved the owner's consumed record")
+        assert sc.codex_accounting_consumed_provenance() == consumed
         assert charges() == before, (
             "the share changed the owner's Codex cache charges",
             before, charges())
@@ -10311,6 +10429,40 @@ def _rm_codex_clear_step(cache, ids, *, start):
     return cols, removed
 
 
+def test_1179_a_flagged_codex_state_never_becomes_live(tmp_path, monkeypatch):
+    """Detects: a rebuild that freezes the last coherent publication serving
+    an empty alert list a failed read left behind."""
+    from test_codex_account_read_model import _alert_read, _FaultyStats
+    ns, cache, stats, prior, live, _installed = _888_world(
+        tmp_path, monkeypatch)
+    serving = sys.modules["_cctally_read_model_serving"]
+    module = sys.modules["_cctally_dashboard_sources"]
+    try:
+        real = module._alerts_wire
+        failed = []
+
+        def alerts(conn, **kwargs):
+            faulty = _FaultyStats(conn, _alert_read)
+            rows = real(faulty, **kwargs)
+            failed.append(faulty.failed)
+            return rows
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(module, "_alerts_wire", alerts)
+            snap = _rm_codex_build(ns)
+        assert failed == [1]
+        assert snap.source_bundle.sources["codex"].panel_read_failures == (
+            ("alerts",), ())
+        assert serving._LIVE.get("codex") is live["codex"]
+        assert serving._LIVE.get("claude") is not live["claude"], (
+            "the healthy provider still publishes")
+        _888_assert_recovers(ns, live, prior, ("codex",), "1179")
+    finally:
+        cache.close()
+        stats.close()
+
+
+
 @pytest.mark.parametrize("process", _RM_FREEZE_PROCESSES)
 def test_codex_bulk_clear_serves_the_frozen_publication(
         tmp_path, monkeypatch, process):
@@ -10384,6 +10536,82 @@ def test_codex_bulk_clear_serves_the_frozen_publication(
         assert _rm_diff(_content(done.source_bundle.sources["codex"]).data,
                         _content(prior).data) is None
         assert _rm_frozen_rows("codex") == [], "the freeze is dropped"
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_restarted_codex_freeze_inherits_no_accounting_consumption(
+        tmp_path, monkeypatch):
+    """#888 S2 L9 (§5.8): the frozen Codex publication persisted across a
+    restart carries no accounting provenance token (its decision deadline
+    still persists), a token an older payload offers is ignored on load,
+    the restarted process serves the freeze without inheriting any
+    consumption, and the thaw consumes afresh. Detects a persisted token
+    that a later process's allocator could mint again for a different
+    population, which would admit the frozen generation as current."""
+    import _cctally_db as db
+    ns, cache, stats, module = _rm_codex_world(tmp_path, monkeypatch)
+    import _cctally_read_model_serving as serving
+    sc = sys.modules["_lib_snapshot_cache"]
+    key = sc.CODEX_ACCOUNTING_PROVENANCE_KEY
+    try:
+        _rm_codex_drain(ns)
+
+        def build():
+            return ns["_tui_build_snapshot"](
+                now_utc=NOW, skip_sync=True, precompute_envelope=True)
+
+        prior = build().source_bundle.sources["codex"]
+        token = prior.clock_data[key]
+        assert token is not None and token == (
+            sc.codex_accounting_consumed_provenance()), (
+            "precondition: a consumed, stamped generation")
+        ids = [row[0] for row in cache.execute(
+            "SELECT id FROM codex_session_entries ORDER BY id")]
+        cols, removed = _rm_codex_clear_step(
+            cache, ids[: len(ids) // 2], start=True)
+        build()
+        rows = _rm_frozen_rows("codex")
+        assert len(rows) == 1, "precondition: the freeze persisted"
+        assert key.encode() not in rows[0], (
+            "the persisted Codex state carries the provenance token")
+        if "codex_next_decision_at" in prior.clock_data:
+            assert b"codex_next_decision_at" in rows[0], (
+                "the decision deadline must still persist")
+
+        _rm_new_process()
+        sc.reset_codex_accounting_consumption_for_tests()
+        module.reset_codex_projected_provenance_for_tests()
+        real_decode = serving.decode_payload
+
+        def older_payload(provider, payload):
+            state, panels, legs = real_decode(provider, payload)
+            if provider == "codex" and state is not None:
+                state = replace(state, clock_data={
+                    **dict(state.clock_data or {}), key: token})
+            return state, panels, legs
+
+        monkeypatch.setattr(serving, "decode_payload", older_payload)
+        frozen = build().source_bundle.sources["codex"]
+        assert frozen.data_version == prior.data_version, (
+            "precondition: the restart served the freeze")
+        assert key not in frozen.clock_data, (
+            "a loaded payload's token survived the restart")
+        assert sc.codex_accounting_consumed_provenance() is None, (
+            "the frozen load inherited an accounting consumption")
+
+        marks = ", ".join("?" for _ in cols)
+        cache.executemany(
+            f"INSERT INTO codex_session_entries ({', '.join(cols)})"
+            f" VALUES ({marks})", removed)
+        cache.execute("INSERT INTO cache_meta(key, value) VALUES (?, 't')",
+                      (db.ACCOUNTING_CODEX_COMPLETION_KEY,))
+        cache.commit()
+        thawed = build().source_bundle.sources["codex"]
+        consumed = sc.codex_accounting_consumed_provenance()
+        assert consumed is not None and thawed.clock_data[key] == consumed, (
+            "the thaw must consume afresh before Codex is current")
     finally:
         cache.close()
         stats.close()
@@ -12838,6 +13066,577 @@ def test_tui_build_during_a_codex_clear_keeps_its_claude_panels(
         stats.close()
 
 
+# ── #1196 T6: a failed walk's provider is held in the serving layer ─────────
+
+_RM_FAILED_ERROR = "sync-cache: the walk stopped before it completed"
+
+
+@pytest.fixture
+def rm_failed_record():
+    """The failed-provider record is process-wide: no #1196 case leaves an
+    entry behind for the next test in the worker."""
+    yield
+    serving = sys.modules.get("_cctally_read_model_serving")
+    if serving is not None:
+        serving.reset_process_state()
+
+
+def _rm_fail(provider, frame, error=_RM_FAILED_ERROR):
+    """Register ``provider``'s failed walk from the coherent pre-tick
+    ``frame``, as the refresh does; returns the retained ``data_version``."""
+    import _cctally_read_model_serving as serving
+    coherent = sys.modules["_cctally_tui"]._tui_dashboard_frame_is_coherent(
+        frame)
+    assert coherent, "precondition: a coherent pre-tick frame"
+    state = frame.source_bundle.sources[provider]
+    assert state.availability != "unavailable" and state.data_version, (
+        "precondition: a genuine prior generation", state.availability)
+    serving.note_walk_failed(provider, frame, sync_error=error,
+                             prior_sync_at=frame.last_sync_at,
+                             coherent=coherent)
+    assert serving.failed_providers() >= {provider}
+    return state.data_version
+
+
+def _rm_assert_failed(snap, provider, version, label):
+    """``provider`` is the failed walk's retained generation, and All is
+    composed from the published providers."""
+    sources = snap.source_bundle.sources
+    state = sources[provider]
+    assert (state.availability, state.freshness) == ("partial", "stale"), (
+        label, state.availability, state.freshness, state.warnings)
+    assert [w.code for w in state.warnings] == ["source_ingest_failed"], (
+        label, state.warnings)
+    assert state.data_version == version, (label, state.data_version, version)
+    composed = sys.modules["_lib_dashboard_sources"].compose_all_state(
+        sources["claude"], sources["codex"])
+    assert sources["all"].data_version == composed.data_version, (
+        label, "All was not recomposed from the published providers")
+
+
+def _rm_installs(patcher):
+    """Every provider ``finish`` records as installed (pass-through)."""
+    import _cctally_read_model_owner as owner
+    calls: list = []
+    real = owner.note_installed
+
+    def note(provider, generation):
+        calls.append(provider)
+        return real(provider, generation)
+
+    patcher.setattr(owner, "note_installed", note)
+    return calls
+
+
+def _rm_assert_not_live(provider, live, installed, installs, label):
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    assert provider not in installs, (label, "installed", installs)
+    assert serving._LIVE.get(provider) is live, (
+        label, "the failed provider was recorded live")
+    assert owner._PUBLISHED_READERS.get(provider) == installed, (
+        label, "the failed provider's installed generation moved")
+
+
+def _rm_spy_keep(patcher):
+    """Each ``keep_uncovered`` call's cut coverage and keep plan."""
+    import _cctally_read_model_serving as serving
+    seen: list = []
+    real = serving.keep_uncovered
+
+    def keep(decisions, handle, **kwargs):
+        cut = getattr(handle, "cut", None)
+        seen.append({"claude_covered": cut is not None
+                     and cut.covers("claude"),
+                     "keep": frozenset(kwargs.get("keep") or ())})
+        return real(decisions, handle, **kwargs)
+
+    patcher.setattr(serving, "keep_uncovered", keep)
+    return seen
+
+
+def test_failed_entry_is_never_recorded_live_on_an_uncovered_cut(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): a failed Claude whose build cut does not cover it
+    (a successor generation bootstrapping) would be built cold and recorded
+    as the live publication. Detects a failed walk's provider recorded live
+    or installed, which would make the store's partial prefix the next
+    keep, rebuild or straddle source."""
+    ns, cache, stats, prior = _rm_uncovered_world(tmp_path, monkeypatch,
+                                                  "claude")
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    try:
+        live = serving._LIVE.get("claude")
+        assert live is not None, "precondition: Claude was recorded live"
+        installed = owner._PUBLISHED_READERS.get("claude")
+        version = _rm_fail("claude", prior)
+        _rm_claude_entry(cache, 1)
+        with monkeypatch.context() as patcher:
+            seen = _rm_spy_keep(patcher)
+            installs = _rm_installs(patcher)
+            snap = _rm_codex_build(ns)
+        assert seen and not any(s["claude_covered"] for s in seen), (
+            "non-vacuity: the build's cut did not cover Claude", seen)
+        _rm_assert_not_live("claude", live, installed, installs, "uncovered")
+        _rm_assert_failed(snap, "claude", version, "uncovered")
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_failed_entry_is_never_recorded_live_on_a_keep_plan_retry(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): a covered Claude read past the pin ceiling unwinds
+    the build and its keep-plan retry keeps Codex's live publication. With
+    Codex failed, neither attempt records it live or installed and the
+    retry publishes it failed. Detects the retry serving (and so
+    re-recording) a Codex the failed walk must not publish as current."""
+    ns, cache, stats, _module = _rm_codex_world(tmp_path, monkeypatch)
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    try:
+        _rm_claude_entry(cache, 0)
+        _rm_codex_drain(ns)
+        prior = _rm_codex_build(ns)
+        live = serving._LIVE.get("codex")
+        assert live is not None, "precondition: Codex was recorded live"
+        installed = owner._PUBLISHED_READERS.get("codex")
+        version = _rm_fail("codex", prior)
+        with monkeypatch.context() as patcher:
+            advance = _rm_pin_clock(patcher)
+            slowed = _rm_slow_first_read(patcher, advance, 61,
+                                         provider="claude")
+            expiries = _rm_expiries(patcher)
+            seen = _rm_spy_keep(patcher)
+            installs = _rm_installs(patcher)
+            snap = _rm_codex_build(ns)
+        assert slowed and True in expiries, (
+            "non-vacuity: the covered read held past the ceiling", expiries)
+        assert any("codex" in s["keep"] for s in seen), (
+            "non-vacuity: a keep-plan retry kept Codex", seen)
+        _rm_assert_not_live("codex", live, installed, installs, "keep plan")
+        _rm_assert_failed(snap, "codex", version, "keep plan")
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_failed_entry_is_never_recorded_live_on_a_rebuild_straddle(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): a Claude rebuild starts and completes inside one
+    build, so Claude is `ready` at both ends under another token, the
+    straddle a bracket serves its live publication for. A failed Claude is
+    neither recorded live nor installed, and is published failed. Detects
+    the straddle bracket re-deciding a provider the failed entry holds."""
+    ns, paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+    import _cctally_read_model_owner as owner
+    import _lib_perf
+    import _cctally_read_model_serving as serving
+    prior = _rm_dashboard_build(ns)
+    live = serving._LIVE.get("claude")
+    assert live is not None, "precondition: Claude was recorded live"
+    installed = owner._PUBLISHED_READERS.get("claude")
+    version = _rm_fail("claude", prior)
+    wiped = [f"t{i:03d}" for i in range(50, _RM_TARGET_SESSIONS)]
+    tokens: list = []
+    stage: list = []
+    real_readiness = serving._readiness
+    real_phase = _lib_perf.phase
+
+    def readiness(conn):
+        out = real_readiness(conn)
+        tokens.append(out.get("claude"))
+        return out
+
+    def phase(name):
+        if name == "signature" and not stage:
+            stage.append(1)
+            _rm_claude_refill_step(paths, wiped, start=True)
+            _rm_claude_rebuild_complete()
+        return real_phase(name)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(serving, "_readiness", readiness)
+        patcher.setattr(_lib_perf, "phase", phase)
+        installs = _rm_installs(patcher)
+        snap = _rm_dashboard_build(ns)
+    assert stage and len(tokens) >= 2, ("non-vacuity", stage, tokens)
+    assert tokens[0][0] == "ready" == tokens[-1][0] and (
+        tokens[0][1] != tokens[-1][1]), (
+        "non-vacuity: ready at both ends under another token", tokens)
+    _rm_assert_not_live("claude", live, installed, installs, "straddle")
+    _rm_assert_failed(snap, "claude", version, "straddle")
+
+
+def _rm_failed_over_a_rebuild_freeze(tmp_path, monkeypatch, *, unavailable):
+    """A Claude walk failed, then another writer starts a Claude rebuild:
+    the owner phase freezes Claude for it (its live publication, or
+    unavailable with none), and the failed entry must still win in the
+    build, the memo and the reference guard alike."""
+    ns, paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+    import _lib_snapshot_cache as sc
+    import _cctally_read_model_serving as serving
+    prior = _rm_dashboard_build(ns)
+    if unavailable:
+        _rm_new_process()  # no live publication, no persisted freeze
+    version = _rm_fail("claude", prior)
+    wiped = [f"t{i:03d}" for i in range(50, _RM_TARGET_SESSIONS)]
+    _rm_claude_refill_step(paths, wiped[:27], start=True)
+    seen: list = []
+    real = serving.owner_phase
+
+    def owner_phase(*a, **k):
+        out = real(*a, **k)
+        seen.append(out.frozen.get("claude"))
+        return out
+
+    ref, hub = ns["_SnapshotRef"](prior), _RmHub()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(serving, "owner_phase", owner_phase)
+        ns["_make_run_sync_now_locked"](
+            ref=ref, hub=hub, pinned_now=_RM_NOW,
+            display_tz_pref_override=None)(skip_sync=True)
+    found = seen[0] if seen else None
+    assert found is not None and found.kind == "rebuild", (
+        "non-vacuity: the owner phase froze Claude for the rebuild", seen)
+    if unavailable:
+        assert found.unavailable, found
+    else:
+        assert not found.unavailable and "source_ingest_failed" not in [
+            w.code for w in found.state.warnings], (
+            "non-vacuity: the rebuild freeze diverges from the failed state")
+    assert hub.published, "the refresh published nothing"
+    for label, snap in (("reference", ref.get()), ("hub", hub.published[-1]),
+                        ("memo", sc.dispatch_state()[1])):
+        _rm_assert_failed(snap, "claude", version, label)
+
+
+def test_failed_entry_wins_over_a_divergent_rebuild_freeze(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): the rebuild freeze would serve Claude's last live
+    publication as current (`ok`). Detects the build, the memo and the
+    reference guard disagreeing on which freeze serves a provider."""
+    _rm_failed_over_a_rebuild_freeze(tmp_path, monkeypatch, unavailable=False)
+
+
+def test_failed_entry_wins_over_an_unavailable_rebuild_freeze(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): with no live or persisted publication the rebuild
+    freeze is unavailable (`source_ingest_contended`). Detects the retained
+    failed generation lost to the rebuild's unavailable state."""
+    _rm_failed_over_a_rebuild_freeze(tmp_path, monkeypatch, unavailable=True)
+
+
+@pytest.mark.parametrize("exit_path", [
+    "store_refusal", "adapter_failure", "stats_generation_move", "deferral",
+    "crash"])
+def test_guard_retains_the_failed_provider_on(tmp_path, monkeypatch,
+                                             rm_failed_record, exit_path):
+    """#1196 A11 (T6): every fallback frame a refresh publishes carries a
+    failed Codex at its retained generation, through the real refresh
+    closure: the store-refusal kept frame (`_tui_last_coherent_frame`), a
+    source-bundle adapter failure (the retained prior bundle), a stats
+    generation move during the build (the prior bundle again), a stats
+    deferral frame and a crash frame (both the reference's frame). Detects
+    a fallback that republishes the healthy pre-failure Codex as current."""
+    ns, cache, stats, module = _rm_codex_world(tmp_path, monkeypatch)
+    import _cctally_core as core
+    import _cctally_read_model_query as query
+    import _cctally_read_model_serving as serving
+    tui = sys.modules["_cctally_tui"]
+    try:
+        _rm_claude_entry(cache, 0)
+        _rm_codex_drain(ns)
+        prior = _rm_codex_build(ns)
+        version = _rm_fail("codex", prior)
+        reached: list = []
+        ref, hub = ns["_SnapshotRef"](prior), _RmHub()
+        with monkeypatch.context() as patcher:
+            fault = None
+            if exit_path == "store_refusal":
+                fault = _rm_fault(patcher, query, "claude_sessions",
+                                  _rm_refusal(core))
+                patcher.setattr(core, "notify_owner",
+                                lambda *a, **k: reached.append("notified"))
+            elif exit_path == "adapter_failure":
+                fault = _rm_fault(patcher, tui, "_tui_build_source_bundle",
+                                  RuntimeError("1196 adapter"))
+            elif exit_path == "stats_generation_move":
+                real_compose = tui.compose_all_state
+                real_bundle = tui._tui_build_source_bundle
+
+                def compose(claude, codex):
+                    if "committed" not in reached:
+                        # Another process's stats commit (the build itself
+                        # reads under query authority).
+                        writer = _rm_sqlite3.connect(
+                            str(core.DB_PATH), timeout=10)
+                        try:
+                            writer.execute(
+                                "INSERT INTO quota_projection_state"
+                                " (source_root_key, physical_signature,"
+                                " generation, completed_at_utc) VALUES"
+                                " ('root-1196', 'signature', 'generation', ?)",
+                                (NOW.isoformat(),))
+                            writer.commit()
+                        finally:
+                            writer.close()
+                        reached.append("committed")
+                    return real_compose(claude, codex)
+
+                def bundle(*a, **k):
+                    out = real_bundle(*a, **k)
+                    if k.get("prior_bundle") is not None and (
+                            out is k["prior_bundle"]):
+                        reached.append("prior")
+                    return out
+
+                patcher.setattr(tui, "compose_all_state", compose)
+                patcher.setattr(tui, "_tui_build_source_bundle", bundle)
+            elif exit_path == "deferral":
+                fault = _rm_fault(
+                    patcher, serving, "finish",
+                    sys.modules["_cctally_db"].StatsRebuildDeferred(
+                        "spawned", "1196 deferral"))
+            else:
+                fault = _rm_fault(patcher, serving, "finish",
+                                  RuntimeError("1196 crash"))
+            ns["_make_run_sync_now_locked"](
+                ref=ref, hub=hub, pinned_now=NOW,
+                display_tz_pref_override=None)(skip_sync=True)
+        assert hub.published, "the refresh published nothing"
+        published = hub.published[-1]
+        if fault is not None:
+            assert fault["calls"] >= 1, "non-vacuity: the fault was reached"
+        if exit_path == "store_refusal":
+            assert "notified" in reached, (
+                "non-vacuity: the build met the refusal", reached)
+        elif exit_path == "stats_generation_move":
+            assert {"committed", "prior"} <= set(reached), (
+                "non-vacuity: the build returned the prior bundle", reached)
+        elif exit_path == "deferral":
+            assert tui._tui_snapshot_is_stats_deferral(published), (
+                "non-vacuity: a deferral frame", published.last_sync_error)
+        elif exit_path == "crash":
+            assert published.last_sync_error.startswith("sync crashed"), (
+                published.last_sync_error)
+        for label, snap in (("reference", ref.get()), ("hub", published)):
+            _rm_assert_failed(snap, "codex", version, f"{exit_path} {label}")
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_guard_leaves_a_hydrating_seed_recognizably_hydrating(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): a frame whose provider states are the bootstrap
+    placeholders (the sync-mode seed, a startup deferral) keeps them, so
+    the client still renders hydration. Detects the guard turning a seed
+    into a half-populated frame no longer recognized as hydrating."""
+    ns, cache, stats, _module = _rm_codex_world(tmp_path, monkeypatch)
+    tui = sys.modules["_cctally_tui"]
+    try:
+        _rm_codex_drain(ns)
+        prior = _rm_codex_build(ns)
+        _rm_fail("codex", prior)
+        seed = replace(prior, source_bundle=tui._tui_hydrating_source_bundle(),
+                       hydrating=True)
+        out = ns["_SnapshotRef"](prior).set(seed)
+        assert tui._tui_is_hydrating_source_bundle(out.source_bundle)
+        assert out.source_bundle.sources["codex"] is (
+            seed.source_bundle.sources["codex"])
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_guard_keeps_a_build_s_refreshed_titles(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A11 (T6): a build serving the failed Claude re-reads its
+    request-gated session titles; the reference guard must leave that
+    already-retained state alone. Detects a guard that swaps the entry's
+    panels back on every publication, so a renamed session shows its old
+    title for as long as the failure stands."""
+    ns, paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+    import _lib_snapshot_cache as sc
+    cache_module = sys.modules["_cctally_cache"]
+    titles = {"title": "title-before-1196"}
+    monkeypatch.setattr(cache_module, "read_session_titles_bounded",
+                        lambda ids, *a, **k: {
+                            i: titles["title"] for i in ids if i == "t000"})
+    sc.reset_dispatch_state()
+    prior = _rm_dashboard_build(ns)
+    assert any(r.title == "title-before-1196" for r in prior.sessions), (
+        "non-vacuity: a request-gated title")
+    version = _rm_fail("claude", prior)
+    titles["title"] = "title-after-1196"
+    ref, hub = ns["_SnapshotRef"](prior), _RmHub()
+    ns["_make_run_sync_now_locked"](
+        ref=ref, hub=hub, pinned_now=_RM_NOW,
+        display_tz_pref_override=None)(skip_sync=True)
+    built = sc.dispatch_state()[1]
+    assert any(r.title == "title-after-1196" for r in built.sessions), (
+        "non-vacuity: the build re-read the title")
+    for label, snap in (("reference", ref.get()), ("hub", hub.published[-1])):
+        _rm_assert_failed(snap, "claude", version, label)
+        assert [r.title for r in snap.sessions] == [
+            r.title for r in built.sessions], (label, "the title was lost")
+
+
+def test_guard_carries_the_standing_sync_error(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A13 (T6): while a failure stands, every frame carries its sync
+    error and the last successful `last_sync_at`, unless the frame records
+    an error of its own. Detects a later clean-looking frame (a contended
+    or deferred tick) answered and shown as a success."""
+    ns, cache, stats, _module = _rm_codex_world(tmp_path, monkeypatch)
+    try:
+        _rm_codex_drain(ns)
+        prior = _rm_codex_build(ns)
+        assert prior.last_sync_at is not None, "precondition: a sync stamp"
+        _rm_fail("codex", prior, error="sync-codex-cache: 1196")
+        later = prior.last_sync_at + 300.0
+        ref = ns["_SnapshotRef"](prior)
+        clean = ref.set(replace(prior, last_sync_error=None,
+                                last_sync_at=later))
+        assert clean.last_sync_error == "sync-codex-cache: 1196"
+        assert clean.last_sync_at == prior.last_sync_at
+        own = ref.set_final(replace(prior, last_sync_error="stats-open: x",
+                                    last_sync_at=later))
+        assert own.last_sync_error == "stats-open: x"
+        assert own.last_sync_at == prior.last_sync_at
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_the_guard_and_the_build_change_nothing_without_an_entry(
+        rm_failed_record):
+    """#1196 A11 (T6): with no standing (or no non-exempt) entry the guard
+    returns the very frame it was given, and the build its decisions:
+    the guard runs on every publication. Detects a copy or a re-stamp of
+    every frame in steady state."""
+    _rm_loaded_tui()
+    import _cctally_read_model_serving as serving
+    serving.reset_process_state()
+    frame = SimpleNamespace(source_bundle=None, last_sync_error=None,
+                            last_sync_at=None)
+    decisions = serving.Decisions({}, {})
+    assert serving.retain_failed(frame) is frame
+    assert serving.with_failed(decisions) is decisions
+    serving.note_walk_failed("codex", frame, sync_error="e",
+                             prior_sync_at=None, coherent=False)
+    exempt = frozenset({"codex"})
+    assert serving.retain_failed(frame, exempt=exempt) is frame
+    assert serving.with_failed(decisions, exempt=exempt) is decisions
+    token = serving.RELEASE_EXEMPT.set(exempt)
+    try:
+        assert serving.retain_failed(frame) is frame
+    finally:
+        serving.RELEASE_EXEMPT.reset(token)
+    held = serving.with_failed(decisions)
+    assert held.frozen["codex"].kind == "failed" and (
+        held.frozen["codex"].state.availability == "unavailable"), (
+        "a failed walk with no coherent prior is unavailable")
+
+
+def test_a_provisional_build_records_no_live_publication(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 A10 (T6): an A2 progress build (provisional) publishes the
+    walk's partial store but must never become the live publication a later
+    keep, rebuild or straddle serves. Detects a progress frame recorded
+    live or installed; the next ordinary build records it (control)."""
+    ns, paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    prior = _rm_dashboard_build(ns)
+    live = serving._LIVE.get("claude")
+    installed = owner._PUBLISHED_READERS.get("claude")
+    assert live is not None, "precondition: Claude was recorded live"
+    _rm_hook_commit(paths, 0)
+    with monkeypatch.context() as patcher:
+        installs = _rm_installs(patcher)
+        token = serving.PROVISIONAL.set(True)
+        try:
+            provisional = _rm_dashboard_build(ns)
+        finally:
+            serving.PROVISIONAL.reset(token)
+        assert provisional.daily_total_cost_usd > prior.daily_total_cost_usd, (
+            "non-vacuity: the provisional build published the commit")
+        _rm_assert_not_live("claude", live, installed, installs,
+                            "provisional")
+        _rm_dashboard_build(ns)
+        assert "claude" in installs and serving._LIVE.get("claude") is not (
+            live), "control: an ordinary build records its publication"
+
+
+@pytest.mark.parametrize("freeze", ["failed", "rebuild"])
+def test_the_idle_branch_does_not_clock_a_frozen_provider(
+        tmp_path, monkeypatch, rm_failed_record, freeze):
+    """#1196 A6 (T6): a Codex served in place (``failed``: a failed walk's
+    retained generation; ``rebuild``: a bulk clear's freeze) is never
+    re-clocked, on full and idle builds alike, so its projected budget
+    never reads the rolling spend of a store its publication does not
+    describe. The control: a healthy idle tick clocks Codex and reads that
+    spend. Detects the idle fast branch reclocking a frozen provider (its
+    result is discarded by `finish`, but the rolling read still runs)."""
+    ns, cache, stats, module = _rm_codex_world(tmp_path, monkeypatch)
+    import _cctally_core
+    tui = sys.modules["_cctally_tui"]
+    try:
+        _cctally_core.CONFIG_PATH.write_text(_rm_json.dumps({"budget": {
+            "codex": {"amount_usd": 10.0, "period": "calendar-month",
+                      "alert_thresholds": [80, 100]}}}) + "\n")
+        _rm_claude_entry(cache, 0)
+        _rm_codex_drain(ns)
+
+        def build(minutes):
+            return ns["_tui_build_snapshot"](
+                now_utc=NOW + dt.timedelta(minutes=minutes), skip_sync=True,
+                precompute_envelope=True)
+
+        base = build(0)
+        with monkeypatch.context() as patcher:
+            idles = _rm_count_idle_builds(patcher)
+            recent = _rm_fault(patcher, module, "_codex_recent_24h_usd", None)
+            codex_clocks = _rm_fault(patcher, tui,
+                                     "refresh_codex_source_clock", None)
+            claude_clocks = _rm_fault(patcher, tui,
+                                      "_refresh_claude_source_clock", None)
+            build(2)
+            assert idles == [1] and codex_clocks["calls"] >= 1 and (
+                recent["calls"] >= 1), (
+                "control: a healthy idle tick reclocks Codex",
+                idles, codex_clocks, recent)
+            if freeze == "failed":
+                version = _rm_fail("codex", base)
+            else:
+                ids = [row[0] for row in cache.execute(
+                    "SELECT id FROM codex_session_entries ORDER BY id")]
+                _rm_codex_clear_step(cache, ids[: len(ids) // 2], start=True)
+            before = (codex_clocks["calls"], recent["calls"],
+                      claude_clocks["calls"])
+            first = build(4)    # the decisions' identity moved: a full build
+            again = build(6)    # unchanged key: idle
+            assert idles == [1, 1], ("non-vacuity: the tick idled", idles)
+            assert (codex_clocks["calls"], recent["calls"]) == before[:2], (
+                "a frozen Codex was reclocked", codex_clocks, recent)
+            if freeze == "rebuild":
+                assert claude_clocks["calls"] > before[2], (
+                    "non-vacuity: the idle fast branch ran (it clocked the "
+                    "unfrozen Claude)")
+        for snap in (first, again):
+            if freeze == "failed":
+                _rm_assert_failed(snap, "codex", version, "frozen idle")
+            else:
+                assert snap.source_bundle.sources["codex"].data_version == (
+                    base.source_bundle.sources["codex"].data_version)
+    finally:
+        cache.close()
+        stats.close()
+
+
 def _rm_request(ns, monkeypatch, snap, method, path, payload=None):
     """One request through the real dashboard handler, in process, over the
     published ``snap``: the raw request bytes are fed to
@@ -13103,6 +13902,137 @@ def test_claude_request_routes_publish_exact_money(tmp_path, monkeypatch):
         detail["cost_total_usd"], row.cost_usd)
 
 
+def _rm_published_world(provider, tmp_path, monkeypatch):
+    """``provider``'s warm world and its published frame, with the closer
+    of whatever it opened."""
+    if provider == "claude":
+        ns, _paths = _rm_warm_world(tmp_path, monkeypatch, 6)
+        return ns, _rm_dashboard_build(ns), lambda: None
+    ns, cache, stats, _module = _rm_codex_world(tmp_path, monkeypatch)
+
+    def close():
+        cache.close()
+        stats.close()
+    try:
+        _rm_codex_drain(ns)
+        snap = ns["_tui_build_snapshot"](now_utc=NOW, skip_sync=True,
+                                         precompute_envelope=True)
+    except BaseException:
+        close()
+        raise
+    return ns, snap, close
+
+
+def _rm_record_store_reads(ns, monkeypatch, handler_name):
+    """Record a request's store reads: every query session it opens, the
+    rebuilding read and its route handler's call."""
+    import _cctally_read_model_serving as serving
+    import _cctally_store_access
+    reads = []
+    real_session = _cctally_store_access.QueryService.session
+
+    def session(*args, **kwargs):
+        reads.append(("session", args[:1]))
+        return real_session(*args, **kwargs)
+    monkeypatch.setattr(_cctally_store_access.QueryService, "session",
+                        staticmethod(session))
+    real_rebuilding = serving.rebuilding_providers
+
+    def rebuilding(*args, **kwargs):
+        reads.append(("rebuilding", ()))
+        return real_rebuilding(*args, **kwargs)
+    monkeypatch.setattr(serving, "rebuilding_providers", rebuilding)
+    cls = ns["DashboardHTTPHandler"]
+    real_handler = getattr(cls, handler_name)
+
+    def handler(self, *args, **kwargs):
+        reads.append(("handler", (handler_name,)))
+        return real_handler(self, *args, **kwargs)
+    monkeypatch.setattr(cls, handler_name, handler)
+    return reads
+
+
+def _rm_assert_failed_refusal(label, status, headers, raw):
+    import json as _json
+    assert status == 503, (label, status, raw[:300])
+    assert headers.get("retry-after") == "1", (label, headers)
+    assert _json.loads(raw) == {"code": "source_ingest_failed",
+                                "error": "Source ingest failed."}, (
+        label, raw[:300])
+
+
+@pytest.mark.parametrize("provider, label, handler_name", (
+    ("claude", "session", "_handle_get_session_detail"),
+    ("codex", "source-session", "_handle_get_source_detail")),
+    ids=("claude-session-detail", "codex-source-detail"))
+def test_a_failed_provider_s_detail_route_answers_the_failed_refusal(
+        tmp_path, monkeypatch, rm_failed_record, provider, label,
+        handler_name):
+    """#1196 §6.8 (A12). Detects a failed provider's live accounting served
+    through a detail route: while a refresh walk's failure holds the
+    provider at its prior generation, a detail of it read the store the
+    failed walk left (its committed prefix), so the modal disagreed with
+    the retained panel. The route answers the retryable 503 with the failed
+    reason and reads nothing — no query session, no rebuilding read, no
+    handler — and reads normally once the walk validates."""
+    ns, snap, close = _rm_published_world(provider, tmp_path, monkeypatch)
+    try:
+        [(_label, method, path, payload)] = [
+            r for r in _rm_rebuilding_requests(provider, snap)
+            if r[0] == label]
+        _rm_fail(provider, snap)
+        reads = _rm_record_store_reads(ns, monkeypatch, handler_name)
+        status, headers, raw = _rm_request(ns, monkeypatch, snap, method,
+                                           path, payload)
+        _rm_assert_failed_refusal(label, status, headers, raw)
+        assert reads == [], f"{label}: a refused request read {reads}"
+
+        import _cctally_read_model_serving as serving
+        serving.note_walk_validated(provider)
+        status, _headers, raw = _rm_request(ns, monkeypatch, snap, method,
+                                            path, payload)
+        assert status == 200, (label, status, raw[:300])
+        assert ("handler", (handler_name,)) in reads, (
+            "non-vacuity: the recorder sees the route's reads", reads)
+    finally:
+        close()
+
+
+def test_a_failed_provider_s_share_period_override_answers_the_failed_refusal(  # noqa: E501
+        tmp_path, monkeypatch, rm_failed_record):
+    """#1196 §6.8 (A12). Detects a failed provider's live accounting served
+    through a share: a share render or compose with a period override
+    re-reads the provider's accounting from the store the failed walk left.
+    Both answer the retryable 503 with the failed reason while the failure
+    stands and render once the walk validates; a current-period share,
+    which renders the published (retained) snapshot, still renders."""
+    ns, snap, close = _rm_published_world("claude", tmp_path, monkeypatch)
+    try:
+        overrides = [r for r in _rm_rebuilding_requests("claude", snap)
+                     if r[0].startswith("share-")]
+        assert {r[0] for r in overrides} == {"share-render-period",
+                                             "share-compose-period"}
+        current = ("share-render-current", "POST", "/api/share/render",
+                   {"panel": "daily", "template_id": "daily-recap",
+                    "options": dict(_RM_SHARE_OPTIONS), "source": "claude"})
+        _rm_fail("claude", snap)
+        for label, method, path, payload in overrides:
+            status, headers, raw = _rm_request(ns, monkeypatch, snap, method,
+                                               path, payload)
+            _rm_assert_failed_refusal(label, status, headers, raw)
+        status, _h, raw = _rm_request(ns, monkeypatch, snap, *current[1:])
+        assert status == 200, (current[0], status, raw[:300])
+
+        import _cctally_read_model_serving as serving
+        serving.note_walk_validated("claude")
+        for label, method, path, payload in overrides:
+            status, _h, raw = _rm_request(ns, monkeypatch, snap, method,
+                                          path, payload)
+            assert status == 200, (label, status, raw[:300])
+    finally:
+        close()
+
+
 def test_codex_request_routes_publish_exact_money(tmp_path, monkeypatch):
     """#862 F10: the Codex twin — Codex source detail, the cycle detail and
     the past-period share render and compose compute exact money on the
@@ -13115,6 +14045,347 @@ def test_codex_request_routes_publish_exact_money(tmp_path, monkeypatch):
         modes = _rm_money_modes(ns, monkeypatch, snap,
                                 _rm_rebuilding_requests("codex", snap))
         _rm_assert_money_modes(modes)
+    finally:
+        cache.close()
+        stats.close()
+
+
+# ── #888 S2 §5.2 (L2): a retained provider is never the live publication ──
+
+
+def _888_world(tmp_path, monkeypatch, *, moves=True):
+    """A previously installed healthy frame, then (``moves``) both providers
+    advanced to a different covered generation (a priced Claude entry, an
+    appended Codex row, both projected). Returns ``(ns, cache, stats, prior, live,
+    installed)`` with each provider's live publication and installed
+    generation after ``prior``."""
+    ns, cache, stats, _module = _rm_codex_world(tmp_path, monkeypatch)
+    # After the world: its loader re-imports the `_cctally_*` siblings.
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    _rm_claude_entry(cache, 0)
+    _rm_codex_drain(ns)
+    prior = _rm_codex_build(ns)
+    live = {p: serving._LIVE.get(p) for p in ("claude", "codex")}
+    installed = {p: owner._PUBLISHED_READERS.get(p)
+                 for p in ("claude", "codex")}
+    assert all(live.values()), ("precondition: both providers live", live)
+    if moves:
+        _rm_claude_entry(cache, 1)
+        _rm_codex_mutate(cache, "append", 888_001)
+        _rm_codex_drain(ns)
+    return ns, cache, stats, prior, live, installed
+
+
+def _888_finish_spy(patcher):
+    """Each `finish` call's preconditions: frozen providers, both ends'
+    readiness, an A2 provisional build, the panel-retry record and a
+    failed store leg."""
+    import _cctally_read_model_serving as serving
+    seen: list = []
+    real = serving.finish
+
+    def finish(snap, decisions, **kwargs):
+        out = real(snap, decisions, **kwargs)
+        conn = sys.modules["_cctally_tui"]._tui_open_cache_read()
+        try:
+            after = serving._readiness(conn)
+        finally:
+            conn.close()
+        seen.append({
+            "frozen": frozenset(decisions.frozen),
+            "ready": {p: ((decisions.readiness.get(p) or ("?",))[0],
+                          (after.get(p) or ("?",))[0])
+                      for p in ("claude", "codex")},
+            "provisional": bool(serving.PROVISIONAL.get()),
+            "panel_retry": getattr(snap, "panel_retry", None),
+            "store_leg_failed": getattr(snap, "store_leg_failed", False),
+        })
+        return out
+
+    patcher.setattr(serving, "finish", finish)
+    return seen
+
+
+def _888_assert_final(seen, label):
+    assert seen, (label, "the build never reached finish")
+    last = seen[-1]
+    assert not last["frozen"], (label, "a provider was frozen", last)
+    assert last["ready"] == {"claude": ("ready", "ready"),
+                             "codex": ("ready", "ready")}, (label, last)
+    assert not last["provisional"], (label, "a provisional build", last)
+    assert last["panel_retry"] is None, (label, "a panel retry", last)
+    assert not last["store_leg_failed"], (label, "a failed store leg", last)
+
+
+def _888_assert_recovers(ns, live, prior, providers, label, *,
+                         advanced=True):
+    """The next successful build installs and advances each provider."""
+    import _cctally_read_model_serving as serving
+    with pytest.MonkeyPatch.context() as patcher:
+        installs = _rm_installs(patcher)
+        snap = _rm_codex_build(ns)
+    for provider in providers:
+        state = snap.source_bundle.sources[provider]
+        assert provider in installs, (label, "recovery", installs)
+        assert serving._LIVE.get(provider) is not live[provider], label
+        assert serving._LIVE[provider].state.data_version == (
+            state.data_version), (label, provider)
+        if advanced:
+            assert state.data_version != (
+                prior.source_bundle.sources[provider].data_version), (
+                label, provider, "the recovery did not advance")
+
+
+@pytest.mark.parametrize("path", [
+    "keyed_quota_projection", "provider_exception", "keyless",
+    "post_validation", "throttled_partial"])
+def test_888_a_retained_provider_is_never_the_live_publication(
+        tmp_path, monkeypatch, rm_failed_record, path):
+    """#888 S2 §5.2 (L2): a build that serves a provider from the prior
+    generation (a keyed `QuotaProjectionIncomplete` tail, a caught Codex
+    build exception, a keyless failure, the post-validation fallback, a
+    throttled prior partial) is not what it validated. Detects `finish`
+    recording that provider as the live publication and moving its reader
+    lease, so a later keep, rebuild or straddle serves the stale generation
+    as the coherent one; the healthy peer of a provider-only failure still
+    installs, and the next successful build installs and advances both."""
+    ns, cache, stats, prior, live, installed = _888_world(
+        tmp_path, monkeypatch, moves=path != "throttled_partial")
+    import _cctally_core as core
+    tui = sys.modules["_cctally_tui"]
+    retained = {"claude", "codex"}
+    reached: list = []
+    try:
+        with monkeypatch.context() as patcher:
+            seen = _888_finish_spy(patcher)
+            if path == "keyed_quota_projection":
+                fault = _rm_fault(patcher, tui, "_tui_build_source_bundle",
+                                  tui.QuotaProjectionIncomplete("888 tail"))
+            elif path == "provider_exception":
+                retained = {"codex"}
+                fault = _rm_fault(patcher, tui,
+                                  "build_codex_source_state_from_capture",
+                                  RuntimeError("888 codex build"))
+            elif path == "keyless":
+                keyless = _rm_one_shot(
+                    patcher, tui, "_tui_compute_dispatch_signature",
+                    tui.QuotaProjectionIncomplete("888 keyless"))
+                fault = _rm_fault(patcher, tui, "_tui_build_source_bundle",
+                                  RuntimeError("888 keyless tail"))
+            elif path == "post_validation":
+                fault = None
+                real_compose = tui.compose_all_state
+
+                def compose(claude, codex):
+                    if "committed" not in reached:
+                        writer = _rm_sqlite3.connect(
+                            str(core.DB_PATH), timeout=10)
+                        try:
+                            writer.execute(
+                                "INSERT INTO quota_projection_state"
+                                " (source_root_key, physical_signature,"
+                                " generation, completed_at_utc) VALUES"
+                                " ('root-888', 'signature', 'generation', ?)",
+                                (NOW.isoformat(),))
+                            writer.commit()
+                        finally:
+                            writer.close()
+                        reached.append("committed")
+                    return real_compose(claude, codex)
+
+                patcher.setattr(tui, "compose_all_state", compose)
+            else:
+                # The planner's retention of a refused Codex partial (its
+                # throttle window), reached through the real decision site:
+                # no evidence moved (any cache write moves the Codex
+                # dependency and forces a rebuild instead) and the idle gate
+                # refuses once, so the bounded adapter runs.
+                retained = {"codex"}
+                fault = None
+                real_can_idle = tui._tui_source_bundle_can_idle
+                once = {"left": 1}
+
+                def refuse_once(*args, **kwargs):
+                    if once["left"]:
+                        once["left"] -= 1
+                        return False
+                    return real_can_idle(*args, **kwargs)
+
+                patcher.setattr(tui, "_tui_source_bundle_can_idle",
+                                refuse_once)
+                real_retain = tui._tui_retain_refused_partial
+
+                def retain(prior_state, *, provider, **kwargs):
+                    if provider == "codex":
+                        reached.append("throttled")
+                        return True
+                    return real_retain(prior_state, provider=provider,
+                                       **kwargs)
+
+                # This world's Codex is the settled cycle-unavailable
+                # partial, whose certified exception would reuse it first.
+                patcher.setattr(tui, "_tui_codex_settled_cycle_holds",
+                                lambda *a, **k: False)
+                patcher.setattr(tui, "_tui_retain_refused_partial", retain)
+                patcher.setattr(tui, "_tui_retain_refused_partial", retain)
+            installs = _rm_installs(patcher)
+            snap = _rm_codex_build(ns)
+        if fault is not None:
+            assert fault["calls"] >= 1, (path, "the handler never ran")
+        if path == "keyless":
+            assert keyless["left"] == 0 and snap.data_version == "", (
+                "precondition: a keyless build")
+        elif path == "post_validation":
+            assert "committed" in reached, "precondition: the stats moved"
+        elif path == "throttled_partial":
+            assert "throttled" in reached, (
+                "precondition: Codex was retained", reached)
+        _888_assert_final(seen, path)
+        sources = snap.source_bundle.sources
+        for provider in ("claude", "codex"):
+            if provider in retained:
+                assert sources[provider].data_version == (
+                    prior.source_bundle.sources[provider].data_version), (
+                    path, provider, "precondition: the prior generation")
+                _rm_assert_not_live(provider, live[provider],
+                                    installed[provider], installs, path)
+            else:
+                assert provider in installs, (
+                    path, "the healthy peer did not install", installs)
+        _888_assert_recovers(ns, live, prior, sorted(retained), path,
+                             advanced=path != "throttled_partial")
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_naturally_throttled_metadata_partial_is_never_the_live_publication(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#888 S2 §5.2 (L2, natural variant): the real planner, with no
+    retention stub, throttles a settled metadata-incomplete Codex partial
+    (an undecodable thread cwd beside the settled cycle-unavailable hero);
+    the build that serves it from the prior generation must neither install
+    nor release its reader lease, while Claude still installs, and a ledger
+    move rebuilds and installs Codex again. Detects a naturally retained
+    partial recorded as the live publication."""
+    ns, cache, stats, _prior, _live, _installed = _888_world(
+        tmp_path, monkeypatch, moves=False)
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    tui = sys.modules["_cctally_tui"]
+    try:
+        key = cache.execute(
+            "SELECT conversation_key FROM codex_conversation_threads"
+            " WHERE cwd IS NOT NULL AND cwd != ''"
+            " ORDER BY conversation_key LIMIT 1").fetchone()[0]
+        cache.execute(
+            "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT)"
+            " WHERE conversation_key = ?", (b"/synthetic/\xffproject", key))
+        cache.commit()
+        _rm_codex_build(ns)  # the ledger moved: a forced rebuild
+        armed = _rm_codex_build(ns)  # the planner's first admission arms
+        codex = armed.source_bundle.sources["codex"]
+        assert {w.code for w in codex.warnings} == {
+            "codex_metadata_incomplete", "codex_cycle_unavailable"}, (
+            "precondition: the settled metadata-incomplete partial",
+            codex.warnings)
+        entry = tui._PARTIAL_RETRY_STATE.get("codex")
+        assert entry is not None and entry.cause == "metadata_incomplete", (
+            "precondition: the real planner armed the partial", entry)
+        live = {p: serving._LIVE.get(p) for p in ("claude", "codex")}
+        installed = {p: owner._PUBLISHED_READERS.get(p)
+                     for p in ("claude", "codex")}
+        assert all(live.values()), live
+        captures = {"n": 0}
+        with monkeypatch.context() as patcher:
+            seen = _888_finish_spy(patcher)
+            real_can_idle = tui._tui_source_bundle_can_idle
+            once = {"left": 1}
+
+            def refuse_once(*args, **kwargs):
+                if once["left"]:
+                    once["left"] -= 1
+                    return False
+                return real_can_idle(*args, **kwargs)
+
+            real_capture = tui.capture_codex_source_state
+
+            def counted(*args, **kwargs):
+                captures["n"] += 1
+                return real_capture(*args, **kwargs)
+
+            patcher.setattr(tui, "_tui_source_bundle_can_idle", refuse_once)
+            patcher.setattr(tui, "capture_codex_source_state", counted)
+            installs = _rm_installs(patcher)
+            snap = _rm_codex_build(ns)
+        assert once["left"] == 0, "precondition: the bounded adapter ran"
+        assert captures["n"] == 0, (
+            "precondition: the planner retained Codex", captures)
+        _888_assert_final(seen, "natural")
+        assert snap.source_bundle.sources["codex"].data_version == (
+            codex.data_version)
+        _rm_assert_not_live("codex", live["codex"], installed["codex"],
+                            installs, "natural")
+        assert "claude" in installs, (
+            "the healthy peer did not install", installs)
+        cache.execute(
+            "UPDATE codex_session_entries SET output_tokens = output_tokens + 1"
+            " WHERE id = (SELECT MAX(id) FROM codex_session_entries)")
+        cache.commit()
+        _888_assert_recovers(ns, live, armed, ["codex"], "natural",
+                             advanced=False)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_failed_idle_adapter_never_records_the_kept_bundle_live(
+        tmp_path, monkeypatch, rm_failed_record):
+    """#888 S2 §5.2 (L2, idle retention): an unchanged tick whose idle gate
+    refuses runs the bounded adapter, and the adapter fails, so the tick
+    keeps the prior bundle. Detects `finish` recording the kept generation
+    as a new live publication (moving its reader lease) although the tick
+    validated nothing."""
+    ns, cache, stats, prior, _live, _installed = _888_world(
+        tmp_path, monkeypatch)
+    import _cctally_read_model_owner as owner
+    import _cctally_read_model_serving as serving
+    tui = sys.modules["_cctally_tui"]
+    try:
+        advanced = _rm_codex_build(ns)
+        live = {p: serving._LIVE.get(p) for p in ("claude", "codex")}
+        installed = {p: owner._PUBLISHED_READERS.get(p)
+                     for p in ("claude", "codex")}
+        assert live["claude"].state.data_version == (
+            advanced.source_bundle.sources["claude"].data_version), (
+            "precondition: the advanced build installed")
+        with monkeypatch.context() as patcher:
+            seen = _888_finish_spy(patcher)
+            idles = _rm_count_idle_builds(patcher)
+            real_can_idle = tui._tui_source_bundle_can_idle
+            once = {"left": 1}
+
+            def refuse_once(*args, **kwargs):
+                if once["left"]:
+                    once["left"] -= 1
+                    return False
+                return real_can_idle(*args, **kwargs)
+
+            patcher.setattr(tui, "_tui_source_bundle_can_idle", refuse_once)
+            fault = _rm_fault(patcher, tui, "_tui_build_source_bundle",
+                              RuntimeError("888 idle adapter"))
+            installs = _rm_installs(patcher)
+            snap = _rm_codex_build(ns)
+        assert idles == [1] and once["left"] == 0, (
+            "precondition: the idle gate refused once", idles)
+        assert fault["calls"] == 1, "precondition: the adapter ran and failed"
+        _888_assert_final(seen, "idle")
+        for provider in ("claude", "codex"):
+            assert snap.source_bundle.sources[provider].data_version == (
+                advanced.source_bundle.sources[provider].data_version)
+            _rm_assert_not_live(provider, live[provider], installed[provider],
+                                installs, "idle")
     finally:
         cache.close()
         stats.close()

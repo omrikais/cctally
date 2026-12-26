@@ -1,4 +1,5 @@
-import { useEffect, useRef, useSyncExternalStore, type CSSProperties } from 'react';
+import { useEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { useClaudeWeek } from '../hooks/useClaudeWeek';
 import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useDisplayTz } from '../hooks/useDisplayTz';
@@ -7,13 +8,21 @@ import { resolveVerdict } from '../lib/verdict';
 import { humanizeAge } from '../lib/syncFreshness';
 import { heroFreshnessLabel } from '../lib/heroFreshness';
 import { cardRegionClick } from '../lib/cardRegion';
+import {
+  codexCurrentWeekly,
+  codexDollarsPerPercent,
+  panelReadState,
+  type ProviderReadState,
+} from '../lib/dashboardPresentation';
 import { joinCodexQuotaLabels } from '../lib/sourceRows';
 import { combinedHeading, combinedPresentation, warningForDomain } from '../lib/sourceGating';
 import { trendVocabulary } from '../lib/trendVocabulary';
+import { claudeWeekShortReason, selectClaudeAccountWeek } from '../store/claudeWeek';
 import { resolveSourceView } from '../store/sourceView';
 import { useAccountScope } from '../hooks/useScopedSnapshot';
 import { sourceAccounts } from '../store/accountFocus';
 import { AccountHeroCards } from './AccountHeroCards';
+import { PanelReadFailure } from './PanelReadFailure';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import type {
   AccountCard,
@@ -196,11 +205,7 @@ function HeroPendingFigure() {
 export function HeroStrip() {
   const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
-  const h = env?.header;
-  const cw = env?.current_week ?? null;
-  const freshness = cw?.freshness ?? null;
-  const verdict = resolveVerdict(h?.forecast_verdict ?? null);
-  const heroLabel = heroFreshnessLabel(freshness?.age_seconds);
+  const verdict = resolveVerdict(env?.header?.forecast_verdict ?? null);
   const display = useDisplayTz();
   const ctx: FmtCtx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
 
@@ -229,7 +234,7 @@ export function HeroStrip() {
   const openCurrentWeek = () => dispatch({ type: 'OPEN_MODAL', kind: 'current-week' });
   const activate = openCurrentWeek;
 
-  const body = <SharedHero source={activeSource} env={env} ctx={ctx} verdict={verdict} heroLabel={heroLabel} />;
+  const body = <SharedHero source={activeSource} env={env} ctx={ctx} verdict={verdict} />;
 
   return (
     <section
@@ -267,20 +272,22 @@ function SharedHero({
   env,
   ctx,
   verdict,
-  heroLabel,
 }: {
   source: 'claude' | 'codex' | 'all';
   env: Envelope | null;
   ctx: FmtCtx;
   verdict: ReturnType<typeof resolveVerdict>;
-  heroLabel: string;
 }) {
   const h = env?.header;
-  const cw = env?.current_week ?? null;
+  // #960 — the Claude cycle this view shows: the focused account's own, or the
+  // owner's when nothing is focused. `h.used_pct` and `h.five_hour_pct` restate
+  // the owner's, so they are read only on the unfocused paths below.
+  const claudeWeek = useClaudeWeek(source);
+  const cw = claudeWeek.currentWeek;
   // #556 S5 §5.4 — one scope PER PROVIDER. Under All the view and the provider
   // are no longer the same thing, and the two providers carry independent
-  // focus slots, so a single view-shaped scope cannot answer for both.
-  const claudeScope = useAccountScope(source, 'claude');
+  // focus slots, so a single view-shaped scope cannot answer for both. Claude's
+  // half is the selection above; it publishes no `account_scopes` to scope by.
   const codexScope = useAccountScope(source, 'codex');
   // Every countdown on this hero is measured from the SERVER's snapshot
   // instant, never from the browser clock. The Claude tab already prints a
@@ -290,39 +297,56 @@ function SharedHero({
   // anchored to it ages exactly the way `reset_in_sec` does. `Date.now()`
   // remains the fallback for an envelope that carries no instant.
   const nowMs = snapshotNowMs(env);
+  // #1179 — the read behind the Claude figures. "All accounts" on a decorated
+  // store shows one card per account, each filled from that account's own cycle.
+  const claudeRead = panelReadState(
+    env, 'claude', 'current-week', claudeWeek.focused ? claudeWeek.accountKey : null,
+  )[0];
+  const claudeCards = claudeWeek.focused
+    ? null : sourceAccounts(resolveSourceView(env, 'claude').entry);
+  const claudeUnread = claudeCards == null
+    ? claudeRead.status === 'failed'
+    : claudeCards.some((card) => selectClaudeAccountWeek(env, card.accountKey).state === 'failed');
+  // A focused account's failure stands where its countdown would, with the
+  // account named, so it needs no line of its own.
+  const claudeAccountFailed = claudeWeek.focused && claudeWeek.state === 'failed';
+  const claudeFailure = claudeUnread && !claudeAccountFailed
+    ? <HeroReadFailure read={claudeRead} hasRows={claudeCards == null && cw != null} /> : null;
+  const claudeAbsentReason = claudeAccountFailed ? (
+    <PanelReadFailure
+      source="claude" noun="current cycle" retrying={claudeRead.retrying} hasRows={false}
+      className="panel-read-line" sentence={claudeWeekShortReason(claudeWeek)}
+    />
+  ) : claudeWeekShortReason(claudeWeek);
+  const codexRead = panelReadState(env, 'codex', 'current-week')[0];
+  const codexFailure = codexRead.status === 'failed'
+    ? <HeroReadFailure read={codexRead} hasRows={false} /> : null;
   if (source === 'claude') {
-    const claudeEntry = resolveSourceView(env, 'claude').entry;
-    const accounts = sourceAccounts(claudeEntry);
-    const focusedCard = claudeScope.requestedKey == null
-      ? null
-      : accounts?.find((card) => card.accountKey === claudeScope.requestedKey) ?? null;
-    const perAccount = accounts != null && focusedCard == null;
+    const accounts = sourceAccounts(resolveSourceView(env, 'claude').entry);
+    // The unattributed bucket has no quota cycle, so its hero stays totals-only
+    // and reads the one figure it owns from its roster card.
+    const bucket = claudeWeek.focused && claudeWeek.state === 'unattributed'
+      ? accounts?.find((card) => card.accountKey === claudeWeek.accountKey) ?? null
+      : null;
+    const perAccount = accounts != null && !claudeWeek.focused;
+    // Neither decorated nor focused: the single-account hero.
+    const plain = accounts == null && !claudeWeek.focused;
     const allAccountPeriodsKnown = accounts?.every((card) => card.spendWindow != null) ?? false;
-    const focusedResetInSec = remainingSeconds(focusedCard?.resetsAt, nowMs);
     const mergedSpendUsd = accounts?.reduce((sum, card) => sum + card.spendUsd, 0) ?? null;
     return (
       <CanonicalHero
-        weekLabel={accounts == null ? h?.week_label : null}
-        // #556 S5 round-2 QA P1 — a FOCUSED card answers for every slot it owns,
-        // including when its answer is "no figure". `??` made a null per-account
-        // percent fall through to the merged `header.used_pct`, which published
-        // the whole provider's weekly consumption under one account's chip and
-        // printed the same number for every account. Claude's per-account quota
-        // evidence is far sparser than its accounting, so that null is the
-        // COMMON case, not an edge one. Each slot switches on card PRESENCE.
-        usedPct={focusedCard != null ? focusedCard.weeklyPercent : perAccount ? null : h?.used_pct}
-        fiveHourPct={focusedCard != null
-          ? focusedCard.fiveHourPercent
-          : perAccount ? null : h?.five_hour_pct}
-        resetInSec={focusedCard != null ? focusedResetInSec : perAccount ? null : cw?.reset_in_sec}
-        spentUsd={focusedCard != null
-          ? focusedCard.spendUsd
-          : perAccount ? mergedSpendUsd : cw?.spent_usd}
-        // The account wire does not emit this metric. Do not manufacture it
-        // from rounded card values: the canonical merged value is a different
-        // accounting scope and cannot be borrowed while focused.
-        dollarPerPct={accounts == null ? h?.dollar_per_pct : null}
-        forecastPct={accounts == null ? h?.forecast_pct : null}
+        weekLabel={perAccount ? null : claudeWeek.weekLabel}
+        // #960 — a focused account answers for every slot it owns, including
+        // when its answer is "no figure": `cw` is that account's own cycle or
+        // null, never the owner's. The unfocused header values keep their path.
+        usedPct={perAccount ? null : plain ? h?.used_pct : cw?.used_pct}
+        fiveHourPct={perAccount ? null : plain ? h?.five_hour_pct : cw?.five_hour_pct}
+        resetInSec={perAccount ? null : cw?.reset_in_sec}
+        spentUsd={perAccount ? mergedSpendUsd : bucket != null ? bucket.spendUsd : cw?.spent_usd}
+        dollarPerPct={perAccount ? null : plain ? h?.dollar_per_pct : cw?.dollar_per_pct}
+        // No per-account forecast or comparison exists, and the merged ones are
+        // another accounting scope that cannot be borrowed while focused.
+        forecastPct={plain ? h?.forecast_pct : null}
         // #661 S2 section 10.1 — the shared Claude/All branch brought into
         // line with the Codex branch below, which has always guarded its
         // delta on a non-null rate. Without this the hero could render a
@@ -331,34 +355,32 @@ function SharedHero({
         // guard between them. The envelope now couples them too; this is the
         // client half, and it holds even against an older server whose
         // envelope predates that coupling.
-        vsLastWeekDelta={
-          accounts == null && h?.dollar_per_pct != null
-            ? h?.vs_last_week_delta
-            : null
-        }
-        freshness={accounts == null ? cw?.freshness ?? null : null}
+        vsLastWeekDelta={plain && h?.dollar_per_pct != null ? h?.vs_last_week_delta : null}
+        freshness={perAccount ? null : cw?.freshness ?? null}
         ctx={ctx}
-        verdict={accounts == null ? verdict : null}
-        heroLabel={heroLabel}
+        verdict={plain ? verdict : null}
+        heroLabel={heroFreshnessLabel(cw?.freshness?.age_seconds)}
         period="cycle"
         // The decorated sum takes each account's latest cost row independently;
         // their cycle bounds need not coincide, and a malformed row can retain
-        // cost with no known bounds. A focused row is likewise the latest
-        // retained account cycle, not necessarily the current quota cycle.
-        // Only the undecorated current_week figure means "this cycle".
+        // cost with no known bounds. The unattributed bucket is likewise a
+        // retained total. Every other figure is a current cycle's own spend, so
+        // it takes the default "this cycle" label.
         spentLabel={perAccount
           ? allAccountPeriodsKnown ? 'SPENT · ACCOUNT CYCLES' : 'SPENT · ACCOUNT TOTAL'
-          : focusedCard != null
-            ? focusedCard.spendWindow == null ? 'SPENT · ACCOUNT' : 'SPENT · ACCOUNT CYCLE'
+          : bucket != null
+            ? bucket.spendWindow == null ? 'SPENT · ACCOUNT' : 'SPENT · ACCOUNT CYCLE'
             : undefined}
         spentLabelSpoken={perAccount
           ? allAccountPeriodsKnown ? 'Spent across latest account cycles' : 'Sum of available account costs'
-          : focusedCard != null
-            ? focusedCard.spendWindow == null ? 'Spent for selected account' : 'Spent over latest account cycle'
+          : bucket != null
+            ? bucket.spendWindow == null ? 'Spent for selected account' : 'Spent over latest account cycle'
             : undefined}
-        showFiveHour={!perAccount && (focusedCard?.fiveHourPercent != null || accounts == null)}
+        showFiveHour={plain || (claudeWeek.focused && cw?.five_hour_pct != null)}
         perAccountNote={perAccount ? 'per account' : null}
-        withheldUsedPct={focusedCard != null && focusedCard.weeklyPercent == null}
+        withheldUsedPct={claudeWeek.focused}
+        absentReason={bucket != null ? null : claudeAbsentReason}
+        readFailure={claudeFailure}
       />
     );
   }
@@ -380,7 +402,10 @@ function SharedHero({
       ? codexScope.scope?.quota ?? null
       : codex?.quota ?? null;
   const windows = codex?.hero && quota ? joinCodexQuotaLabels(codex.hero, quota) : [];
-  const weekly = [...windows].sort((a, b) => {
+  // #1222 — the window the server resolved. The sort below is only for a scope
+  // with no such answer; `none` blanks the slots instead of promoting a sibling.
+  const weeklySelection = codexCurrentWeekly(quota);
+  const legacyWeekly = [...windows].sort((a, b) => {
     const aMatchesCycle = a.current.resets_at === cycle?.resets_at;
     const bMatchesCycle = b.current.resets_at === cycle?.resets_at;
     if (aMatchesCycle !== bMatchesCycle) return aMatchesCycle ? -1 : 1;
@@ -390,7 +415,17 @@ function SharedHero({
     return b.current.current_percent - a.current.current_percent
       || Date.parse(b.current.captured_at) - Date.parse(a.current.captured_at);
   })[0];
-  const fiveHour = windows.find((window) => window.windowMinutes === 300);
+  const weeklyActive = weeklySelection.kind === 'live'
+    ? weeklySelection.active
+    : weeklySelection.kind === 'legacy' ? legacyWeekly?.current : undefined;
+  // #1074 — the highest 5-hour reading, as the account card and the Blocks row
+  // report it; the first one listed on a tie.
+  const fiveHour = windows
+    .filter((window) => window.windowMinutes === 300)
+    .reduce<(typeof windows)[number] | undefined>((highest, window) => (
+      highest == null || window.current.current_percent > highest.current.current_percent
+        ? window : highest
+    ), undefined);
   // #769 S6 / #753 — the server decides what the hero shows, and this reads it.
   //
   // The provider capability is `unavailable` for the whole reconciliation gap,
@@ -413,18 +448,18 @@ function SharedHero({
   const codexBacklogLabel = codexIngestBacklogLabel(codex?.ingest_backlog);
   const codexBacklogCompactLabel = codexIngestBacklogCompactLabel(codex?.ingest_backlog);
   const warning = warningForDomain(codexEntry?.warnings, 'hero');
-  const quotaForecast = quota?.histories.find((row) => row.key === weekly?.key)?.forecast;
-  const resetSeconds = remainingSeconds(weekly?.current.resets_at, nowMs);
-  const capturedMs = weekly ? Date.parse(weekly.current.captured_at) : Number.NaN;
+  const quotaForecast = (weeklySelection.kind === 'live'
+    ? weeklySelection.history
+    : quota?.histories.find((row) => row.key === weeklyActive?.key))?.forecast;
+  const resetSeconds = remainingSeconds(weeklyActive?.resets_at, nowMs);
+  const capturedMs = weeklyActive ? Date.parse(weeklyActive.captured_at) : Number.NaN;
   const ageSeconds = Number.isFinite(capturedMs)
     ? Math.max(0, (Date.now() - capturedMs) / 1000)
     : null;
   const codexHeroLabel = heroFreshnessLabel(ageSeconds);
-  const usedPct = weekly?.current.current_percent ?? null;
+  const usedPct = weeklyActive?.current_percent ?? null;
   const spentUsd = codex?.hero.cost_usd ?? null;
-  const dollarPerPct = spentUsd != null && usedPct != null && usedPct > 0
-    ? spentUsd / usedPct
-    : null;
+  const dollarPerPct = codexDollarsPerPercent(codex, usedPct, weeklyActive);
   const cycleStartMs = codex?.hero.cycle?.start_at ? Date.parse(codex.hero.cycle.start_at) : Number.NaN;
   const previousDollarPerPct = codex?.periods.weekly.rows
     .filter((row) => {
@@ -445,8 +480,8 @@ function SharedHero({
   const codexVerdict = forecastPct == null
     ? null
     : resolveVerdict(forecastPct >= 100 ? 'capped' : forecastPct >= 90 ? 'cap' : 'ok');
-  const codexFreshness: FreshnessEnvelope | null = weekly && ageSeconds != null
-    ? { ...weekly.current, label: codexHeroLabel, age_seconds: ageSeconds }
+  const codexFreshness: FreshnessEnvelope | null = weeklyActive && ageSeconds != null
+    ? { ...weeklyActive, label: codexHeroLabel, age_seconds: ageSeconds }
     : null;
   const cycleStartLabel = cycle ? fmt.dateShort(cycle.start_at, ctx) : null;
   const cycleEndLabel = cycle ? fmt.dateShort(cycle.resets_at, ctx) : null;
@@ -511,7 +546,7 @@ function SharedHero({
         }
         // The two disclosures have DIFFERENT scopes and cannot share one gate.
         // The stale-cycle note is account-scoped — under focus `focusedHero`
-        // derives `cycle_freshness` from that child's own quota summary, and
+        // derives `cycle_freshness` from that account's own card, and
         // under All accounts the forecast slot it talks about already reads
         // "per account" — so #416's D6 blanking keeps it. The ingest backlog is
         // a store-wide INGEST condition with no per-account meaning, and All
@@ -520,7 +555,9 @@ function SharedHero({
         // caveat in the one view that most needed it (QA P1).
         spentNote={joinHeroNotes(
           codexHeroUpdating ? CODEX_HERO_RECONCILING_NOTE : null,
-          perAccount || !codexCycleStale ? null : CODEX_STALE_CYCLE_NOTE,
+          // #1222 — while the spend is retained, "this spend is current" is
+          // untrue, so the reconciling note stands alone.
+          perAccount || !codexCycleStale || codexHeroUpdating ? null : CODEX_STALE_CYCLE_NOTE,
           spendWindowNote,
           codexBacklogNote,
         )}
@@ -556,6 +593,7 @@ function SharedHero({
           ? undefined
           : `Spent over the ${spendWindowLabel(focusedSpendWindow)}`}
         perAccountNote={perAccount ? 'per account' : null}
+        readFailure={codexFailure}
       />
     );
   }
@@ -618,11 +656,10 @@ function SharedHero({
   // byte-identical (R8).
   //
   // #556 S5 §5.8/§5.9 — a focus under All un-blanks the focused provider's own
-  // slots. Codex reads its scoped child; Claude substitutes the focused card's
-  // weekly percent and reset, which is the SAME substitution the Claude tab
-  // performs (§1.4) and is what the row's `hero and alerts only` qualifier
-  // states. The panels stay unscoped for Claude, because Claude publishes no
-  // `account_scopes`.
+  // slots. Codex reads its scoped child; Claude reads the focused account's own
+  // current cycle, exactly as the Claude tab does (#960), which is what the
+  // row's `cycle and alerts only` qualifier states. The panels stay unscoped
+  // for Claude, because Claude publishes no `account_scopes`.
   const codexPerAccount = codexDecorated && codexScope.accountKey == null;
   // #589 — under an All-tab account focus the combined figure stays withheld,
   // so its provider legs are intentionally absent. The support row is a
@@ -632,32 +669,40 @@ function SharedHero({
   const codexFocusedSpendUsd = codexScope.accountKey == null
     ? null
     : codexScope.card?.spendUsd ?? null;
-  const claudeEntry = resolveSourceView(env, 'claude').entry;
-  const claudeAccounts = sourceAccounts(claudeEntry);
-  const claudeFocusedCard = claudeScope.requestedKey == null
-    ? null
-    : claudeAccounts?.find((card) => card.accountKey === claudeScope.requestedKey) ?? null;
-  const claudePerAccount = claudeAccounts != null && claudeFocusedCard == null;
-  // #588 — mirror the focused Codex leg above. The combined legs stay absent
-  // under account decoration, but this provider-native row can read the same
-  // server-published card as the focused headline and card strip. A resolved
-  // zero is data, so pass it through instead of falling back to `no data`.
-  const claudeFocusedSpendUsd = claudeFocusedCard?.spendUsd ?? null;
-  // #556 S5 round-2 QA P1 — the focused card answers, including when its answer
-  // is "no figure". Falling through to `h.used_pct` published the PROVIDER-WIDE
-  // weekly percentage as one account's own, so two accounts that had consumed
-  // nothing measurable both showed the whole provider's number — while the leg
-  // beside it said `no data` and the account's own card said `Weekly —`. This
-  // is the headline layer of the rule `store/accountScope.ts` states for the
-  // panels: under focus, never fall back to the parent. Claude's per-account
-  // quota evidence is much sparser than its accounting, so a null weekly
-  // percent is the common case rather than an edge one.
-  const claudeHeadlinePct = claudeFocusedCard != null
-    ? claudeFocusedCard.weeklyPercent
+  const claudeAccounts = sourceAccounts(resolveSourceView(env, 'claude').entry);
+  const claudePerAccount = claudeAccounts != null && !claudeWeek.focused;
+  // The unattributed bucket has no cycle; its leg stays its retained total.
+  const claudeBucket = claudeWeek.focused && claudeWeek.state === 'unattributed'
+    ? claudeAccounts?.find((card) => card.accountKey === claudeWeek.accountKey) ?? null
+    : null;
+  // #588 — mirror the focused Codex leg above: a provider-native row, so it
+  // reads the focused account rather than the combined composition. A resolved
+  // zero is data; a focused account WITHOUT a figure is `absent`, so the leg
+  // cannot fall through to the aggregate of every account (#960).
+  const claudeFocusedSpendUsd = claudeBucket?.spendUsd
+    ?? (claudeWeek.focused ? cw?.spent_usd ?? null : null);
+  const claudeLegIsLive = claudeWeek.focused && claudeBucket == null;
+  // #1179 — the server withholds both legs when a failed read leaves one cycle
+  // unresolved. That says nothing about the other provider, so each leg then
+  // falls back to its own current-cycle spend, where a cycle was resolved.
+  const claudeLegFailed = claudeRead.status === 'failed'
+    || panelReadState(env, 'claude', 'daily')[0].status === 'failed';
+  const codexLegFailed = codexRead.status === 'failed';
+  const legsLostToFailure = withheldReason != null && (claudeLegFailed || codexLegFailed);
+  const claudeOwnSpendUsd = legsLostToFailure ? cw?.spent_usd ?? null : null;
+  const codexOwnSpendUsd = legsLostToFailure && cycle != null ? spentUsd : null;
+  // Under focus the account answers, including when its answer is "no figure".
+  // Falling through to `h.used_pct` would publish the owner's percentage as
+  // this account's own. This is the headline layer of the rule
+  // `store/accountScope.ts` states for the panels: under focus, never fall back
+  // to the parent.
+  const claudeHeadlinePct = claudeWeek.focused
+    ? cw?.used_pct ?? null
     : claudePerAccount ? null : h?.used_pct ?? null;
-  // Decorated and without a figure is a DELIBERATE blank, so it is dimmed. The
-  // undecorated case keeps its undimmed em-dash byte-for-byte (R8).
-  const claudeHeadlineBlank = claudeAccounts != null && claudeHeadlinePct == null;
+  // Decorated or focused, and without a figure, is a DELIBERATE blank, so it is
+  // dimmed. The undecorated case keeps its undimmed em-dash byte-for-byte (R8).
+  const claudeHeadlineBlank = (claudeAccounts != null || claudeWeek.focused)
+    && claudeHeadlinePct == null;
 
   // Each provider block carries its OWN labelled reset (§5, retiring A6).
   //
@@ -675,8 +720,8 @@ function SharedHero({
   // published row of the matrix, so without this an install with Codex quota
   // observations but no Codex accounting rows showed a percentage with no
   // countdown beneath it, where the previous hero showed one.
-  const claudeResetSeconds = claudeFocusedCard != null
-    ? remainingSeconds(claudeFocusedCard.resetsAt, nowMs)
+  const claudeResetSeconds = claudeWeek.focused
+    ? cw?.reset_in_sec ?? null
     : claudeLeg?.state === 'current'
       ? periodResetSeconds(claudeLeg.period, nowMs)
       : cw?.reset_in_sec ?? null;
@@ -703,6 +748,7 @@ function SharedHero({
             provider="claude"
             perAccount={claudePerAccount}
             resetInSec={claudeResetSeconds}
+            absentReason={claudeBucket != null ? null : claudeAbsentReason}
           />
         </div>
         <div className="hu-block" data-provider-block="codex">
@@ -713,7 +759,7 @@ function SharedHero({
           {/* One precision across both blocks, and no `.hu-num--sm`: two
               quantities of the same kind, rendered the same size. */}
           <div className={codexPerAccount ? 'hu-num is-blank' : 'hu-num'}>
-            {codexPerAccount ? '—' : fmt.pct1(weekly?.current.current_percent)}
+            {codexPerAccount ? '—' : fmt.pct1(usedPct)}
           </div>
           <ProviderReset
             provider="codex"
@@ -721,12 +767,18 @@ function SharedHero({
             resetInSec={codexResetSeconds}
           />
         </div>
+        {claudeFailure}
+        {codexFailure}
       </div>
 
       <div
         className="hero-zone hero-spent"
         data-testid="shared-hero-spent"
-        title={withheldReason?.message}
+        // #960 — a focused Claude leg is live, and these addends are not: each
+        // account contributes the last cycle cost recorded for it.
+        title={withheldReason?.message ?? (claudeLeg?.scope === 'account_cycles'
+          ? "Adds up each account's last recorded cycle cost."
+          : undefined)}
       >
         <div className="hs-label" data-testid="hero-combined-heading">{heading}</div>
         <HeroSpendFigure amount={figure?.costUsd} dimWhenBlank />
@@ -780,7 +832,9 @@ function SharedHero({
       <div className="hero-zone hero-support" data-testid="shared-hero-support">
         <div className="sup-row">
           <span className="sup-l">
-            Claude · {claudeLeg?.scope === 'account_cycles' ? 'account cycles' : 'week to date'}
+            Claude · {claudeLegIsLive
+              ? 'this cycle, live'
+              : claudeLeg?.scope === 'account_cycles' ? 'account cycles' : 'week to date'}
           </span>
           <span className="sup-v" data-testid="hero-leg-claude">
             <LegAmount
@@ -788,6 +842,9 @@ function SharedHero({
               perAccount={claudePerAccount}
               provider="claude"
               focusedCostUsd={claudeFocusedSpendUsd}
+              absent={claudeLegIsLive && claudeFocusedSpendUsd == null}
+              ownSpendUsd={claudeOwnSpendUsd}
+              read={claudeLegFailed ? 'failed' : claudeRead.status}
             />
           </span>
         </div>
@@ -801,6 +858,8 @@ function SharedHero({
               perAccount={codexPerAccount}
               provider="codex"
               focusedCostUsd={codexFocusedSpendUsd}
+              ownSpendUsd={codexOwnSpendUsd}
+              read={codexRead.status}
             />
           </span>
         </div>
@@ -855,10 +914,14 @@ function ProviderReset({
   provider,
   perAccount,
   resetInSec,
+  absentReason = null,
 }: {
   provider: SourceName;
   perAccount: boolean;
   resetInSec: number | null;
+  // Why the focused account has no cycle to count down, printed in the
+  // countdown's place because a tooltip is unreachable on touch.
+  absentReason?: ReactNode;
 }) {
   const label = PROVIDER_LABEL[provider];
   if (perAccount) {
@@ -872,6 +935,11 @@ function ProviderReset({
       </div>
     );
   }
+  if (absentReason != null) {
+    return (
+      <div className="hu-reset" data-testid={`hero-${provider}-reset`}>{absentReason}</div>
+    );
+  }
   if (resetInSec == null) return null;
   return (
     <div className="hu-reset" data-testid={`hero-${provider}-reset`}>
@@ -880,19 +948,40 @@ function ProviderReset({
   );
 }
 
-// One provider's contribution to the figure beside it. `no data` is the honest
-// reading for both an absent leg and an `empty` one: neither adds spend.
+function HeroReadFailure({ read, hasRows }: { read: ProviderReadState; hasRows: boolean }) {
+  return (
+    <PanelReadFailure
+      source={read.source} noun="current cycle" retrying={read.retrying} hasRows={hasRows}
+      className="hu-reset"
+    />
+  );
+}
+
+// One provider's contribution to the figure beside it. Once the provider was
+// read, `no data` is the honest reading for both an absent leg and an `empty`
+// one: neither adds spend.
 function LegAmount({
   leg,
   perAccount,
   provider,
   focusedCostUsd = null,
+  absent = false,
+  ownSpendUsd,
+  read,
 }: {
   leg: AllCombinedLeg | null;
   perAccount: boolean;
   provider: SourceName;
   focusedCostUsd?: number | null;
+  // An account IS focused and has no figure. Distinct from a null
+  // `focusedCostUsd`, which also means "nothing is focused".
+  absent?: boolean;
+  // #1179 — the provider's own current-cycle spend, when a failed read withheld
+  // the legs. Consulted only where the row would say "no data".
+  ownSpendUsd: number | null;
+  read: ProviderReadState['status'];
 }) {
+  if (absent) return <span className="hero-leg-no-data">—</span>;
   // A focus narrows this provider-native support row even though the combined
   // headline remains the unscoped certified total.
   if (focusedCostUsd != null) {
@@ -919,7 +1008,12 @@ function LegAmount({
     );
   }
   if (leg == null || leg.state === 'empty') {
-    return <span className="hero-leg-no-data">no data</span>;
+    if (leg == null && ownSpendUsd != null) return <>{fmt.usd2(ownSpendUsd)}</>;
+    return (
+      <span className="hero-leg-no-data">
+        {read === 'failed' ? 'unavailable' : read === 'loading' ? '—' : 'no data'}
+      </span>
+    );
   }
   return <>{fmt.usd2(leg.cost_usd)}</>;
 }
@@ -962,6 +1056,8 @@ function CanonicalHero({
   spentLabelSpoken,
   perAccountNote = null,
   withheldUsedPct = false,
+  absentReason = null,
+  readFailure = null,
 }: {
   weekLabel: string | null | undefined;
   usedPct: number | null | undefined;
@@ -1019,6 +1115,11 @@ function CanonicalHero({
   // reset line and the three other slots the way `perAccountNote` does: those
   // slots have their own focused answers.
   withheldUsedPct?: boolean;
+  // #960 — why the focused account has no current cycle. Dims the spend blank
+  // and takes the countdown's place, visibly, since there is no cycle to count.
+  absentReason?: ReactNode;
+  // #1179 — the failed line, under the dashes it explains.
+  readFailure?: ReactNode;
 }) {
   const periodUnit = period === 'cycle' ? trendVocabulary('claude').unit : 'week';
   const periodTitle = periodUnit.toUpperCase();
@@ -1075,7 +1176,9 @@ function CanonicalHero({
             <div className="hu-num hu-num--sm">{fmt.pct0(fiveHourPct)}</div>
           </div>
         )}
-        {perAccountNote == null ? (
+        {absentReason != null ? (
+          <div className="hu-reset" data-testid="hero-absent-reason">{absentReason}</div>
+        ) : perAccountNote == null ? (
           <div className="hu-reset">
             resets in <span>{fmt.ddhh(resetInSec)}</span>
           </div>
@@ -1088,6 +1191,7 @@ function CanonicalHero({
             usage + reset <span>{perAccountNote}</span>
           </div>
         )}
+        {readFailure}
       </div>
 
       <div
@@ -1124,7 +1228,7 @@ function CanonicalHero({
         <div className="hs-label">{resolvedSpentLabel}</div>
         {spendState === 'pending'
           ? <HeroPendingFigure />
-          : <HeroSpendFigure amount={spentUsd} />}
+          : <HeroSpendFigure amount={spentUsd} dimWhenBlank={absentReason != null} />}
         {spendState === 'updating' && (
           <div
             className="chip chip-aging hs-updating"

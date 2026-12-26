@@ -9,7 +9,7 @@ cctally cache-sync
     [--rebuild]
     [--prune-orphans]
     [--prune-conversations]
-    [--source {claude,codex,all}]
+    [--source {claude,codex,antigravity,all}]
 ```
 
 ## Purpose
@@ -28,7 +28,25 @@ run. Use `cache-sync` when you want to:
   readers drain, and the requested source scope is re-ingested. The default
   `--source all` recovery rebuilds both transcript providers.
 - Prune cache rows left behind by session directories that were removed from disk (for example a deleted git worktree), without paying for a full rebuild — see `--prune-orphans` below.
-- Limit work to one source (Claude or Codex) when the other half is large.
+- Limit work to one source (Claude, Codex or Antigravity) when another is large.
+
+## Codex tier history after an upgrade
+
+Run `cctally cache-sync --source codex` to fill in tier history for an
+existing cache. The first full Codex sync reads retained rollouts, including
+compressed history, and updates the existing usage rows. Later syncs resume
+from the recorded cursor. This upgrade does not require `--rebuild`.
+
+A report that reads only the cache can refuse automatic pricing while this
+work is pending. Run the command above and retry the report. After the sync,
+requests without usable tier evidence use the Standard estimate. Changing
+the current Fast setting never supplies evidence for an earlier request.
+
+If a missing Zstandard decoder prevents a legacy replay, cctally keeps
+the previously readable cache. That can include plain files waiting for
+the same replay. Requests with no recorded tier in that cache use the
+Standard estimate. Once decoding is available again, sync before relying
+on automatic costs for that history.
 
 ## Options
 
@@ -37,7 +55,21 @@ run. Use `cache-sync` when you want to:
 | `--rebuild` | Drop all cached entries and re-ingest from scratch. It first checks an existing transcript store and safely recovers confirmed corruption. Waits up to 30s for each provider lock; each transcript-provider phase has a 30-minute no-progress ceiling and exits non-zero if incomplete (see Notes). |
 | `--prune-orphans` | Remove cache rows for source files no longer on disk, without a full rebuild (Claude cache only; Codex orphans are pruned after every Codex sync, see [Compressed Codex rollouts](#compressed-codex-rollouts)). |
 | `--prune-conversations` | Prune conversation transcripts older than `conversation.retention_days` (default 90) right now, without a full rebuild. Reports the rows removed per provider. See `--prune-conversations` below. |
-| `--source {claude,codex,all}` | Which ingest half to sync/rebuild. Default `all`. |
+| `--source {claude,codex,antigravity,all}` | Which provider to sync/rebuild. Default `all`. `antigravity` syncs only Antigravity and touches no Claude or Codex state; `all` runs the Antigravity leg after a legacy sync that exited 0. See [Antigravity](#antigravity). |
+
+## Antigravity
+
+`--source antigravity` reads the conversation stores of the official Antigravity clients (see [`antigravity`](antigravity.md#where-the-data-comes-from)) into `cache.db`, then runs its read-model projection. It prints, on stderr:
+
+```
+Antigravity: N stores read, M unchanged, K new calls.
+```
+
+followed by one line for each coverage gap that applies, such as "N stores could not be read (unsupported format) and are not counted." With no Antigravity store on this machine the direct form prints "No Antigravity data found (no Antigravity store on this machine)." and the default `all` prints nothing for Antigravity, so its output is unchanged.
+
+- **Never pruned.** Antigravity calls stay in `cache.db` after their store is deleted. `--source antigravity` with `--prune-orphans` or `--prune-conversations` exits 2 with "cache-sync: --prune-orphans does not apply to Antigravity; Antigravity history is never pruned." Under `all` the prune runs for Claude and Codex, and "Antigravity: skipped (never pruned)." is printed when an Antigravity store or retained call exists.
+- **`--rebuild`** rescans every Antigravity store without deleting a retained call.
+- **Exit status.** 0 after a completed sync, whatever stores it could not read; 2 for the data-directory overlap refusal; 3 when the leg raised an error (`cache-sync: <error>`) or migration 059 is not applied.
 
 ## `--prune-orphans`
 
@@ -126,7 +158,7 @@ cctally cache-sync --source claude
   integrity-clean. If the clean full walk/finalization had not completed, its
   durable provider rebuild marker also keeps the partial store retry-required.
   In every phase, re-run the provider-specific command printed in the diagnostic.
-- An interrupted Codex `--rebuild` (a crash, Ctrl-C or a killed process after it cleared the Codex cache) is finished by the next Codex sync, which reads the rollouts again from the start and keeps the history recorded before cctally tracked accounts unattributed rather than giving it to the account now in `auth.json`. A Codex `--rebuild` whose walk fails a file or defers one on a changing `auth.json` stays pending the same way until that file reads cleanly; until then Codex transcript ingest waits, and `cctally doctor` reports the pending or stalled replay under `data.codex_replay`.
+- An interrupted Codex `--rebuild` (a crash, Ctrl-C or a killed process after it cleared the Codex cache) is finished by the next Codex sync, which reads the rollouts again from the start and keeps the history recorded before cctally tracked accounts unattributed rather than giving it to the account now in `auth.json`. A Codex `--rebuild` whose walk fails a file or defers one on a changing `auth.json` stays pending the same way until that file reads cleanly; until then Codex transcript ingest waits, and `cctally doctor` reports the pending or stalled replay under `data.codex_replay`. While a Codex transcript pass is held back — by a pending replay, by pending Codex cache maintenance, or because the Codex publication views could not be opened — the transcript step prints a deferral line naming the reason and the command to run again (`[cache-sync] codex transcripts deferred: …`, or `[cache-sync] transcript rebuild deferred: provider=codex …` under `--rebuild`, which names `cctally cache-sync --source codex --rebuild`) instead of `codex transcripts done:`, and the exit status is unchanged.
 - Concurrent ingests are serialized by `fcntl.flock` on
   `cache.db.lock` / `cache.db.codex.lock` for accounting and
   `conversations.db.lock` / `conversations.db.codex.lock` for transcripts.
@@ -165,7 +197,7 @@ cctally cache-sync --source claude
   maintenance-exclusive opener completes the same incident after a killed
   owner or move failure; it does not create a fresh DB until every snapshotted
   main/WAL/SHM member is accounted for in quarantine.
-- Both stores are fully re-derivable from JSONL. Prefer
+- Both stores are fully re-derivable from JSONL (except Antigravity calls whose source Antigravity has deleted). Prefer
   `cctally cache-sync --rebuild`; never unlink a SQLite main/WAL/SHM family
   while any cctally process may still have it open.
 - Cost is **not** stored in the cache; pricing-dict updates are visible

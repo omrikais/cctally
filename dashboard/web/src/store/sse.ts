@@ -1,7 +1,8 @@
 import type { Envelope } from '../types/envelope';
 import { dispatch, updateSnapshot, resetSnapshotOrdering, getState } from './store';
 import { coerceUpdateState, coerceUpdateSuppress } from './update';
-import { collectToastAlertRows } from '../lib/alertIdentity';
+import { collectToastAlertRows, type AlertFeed } from '../lib/alertIdentity';
+import { panelReadState } from '../lib/dashboardPresentation';
 import {
   createDashboardStreamTransport,
   type DashboardStreamTransport,
@@ -45,6 +46,15 @@ const statusSubs = new Set<() => void>();
 // alerts that fired during the drop). Module-scoped so it survives
 // React StrictMode double-mounts (matches the SSE singleton lifecycle).
 let isFirstTick = true;
+// #1179 — the alert feeds that have had a readable frame on this connection.
+// A feed is seeded as already seen on its own first readable frame, so one that
+// failed on the first frame does not announce its history when it recovers.
+const seededFeeds = new Set<AlertFeed>();
+
+function armColdStart(): void {
+  isFirstTick = true;
+  seededFeeds.clear();
+}
 
 // #583 S3 §8. A connected client costs the server one projection and the
 // browser one full parse on every tick, for as long as the tab is open, whether
@@ -147,7 +157,7 @@ export function startSSE(cb: SSECallbacks = {}): void {
   // Re-arm the cold-start rule on every fresh startSSE — the next
   // INGEST_SNAPSHOT_ALERTS dispatch (from the first update) will populate
   // seenAlertIds without surfacing toasts.
-  isFirstTick = true;
+  armColdStart();
   emitStatus();
   resetSnapshotOrdering();
 
@@ -189,7 +199,7 @@ function suspendForHidden(): void {
   // alert that fired while the tab was hidden repaints in its panel but raises
   // no toast, because the client cannot distinguish a genuinely new crossing
   // from one it simply did not receive.
-  isFirstTick = true;
+  armColdStart();
 }
 
 // The visibility state machine. It governs ONLY the main dashboard stream. The
@@ -263,7 +273,6 @@ function openStream(cb: SSECallbacks): void {
       }
       ingestAlerts(snap);
       ingestUpdate(snap);
-      ingestDoctor(snap);
       ingestDashboardPrefs(snap);
       let connectFired = false;
       if (!bootstrapped) {
@@ -292,11 +301,11 @@ function openStream(cb: SSECallbacks): void {
       // should populate seenAlertIds without surfacing toasts, so a
       // network drop doesn't replay every alert that fired meanwhile.
       // Spec §4.3 / §8.7 ("post-reconnect after a drop").
-      isFirstTick = true;
+      armColdStart();
     }
     if (!errorReported) {
       errorReported = true;
-      isFirstTick = true;
+      armColdStart();
       cb.onDisconnect?.();
     }
     },
@@ -318,7 +327,8 @@ function openStream(cb: SSECallbacks): void {
 // validator would produce for a missing config. After the first
 // dispatch per connect-cycle, isFirstTick flips false so subsequent
 // ticks compute fresh = alerts \ seenAlertIds and surface a toast
-// for the first unseen entry. Re-armed by `onerror` on disconnect.
+// for the first unseen entry, except for a feed not yet in `seededFeeds`.
+// Both are re-armed by `onerror` on disconnect.
 const FALLBACK_ALERTS_SETTINGS = {
   enabled: false,
   weekly_thresholds: [90, 95],
@@ -353,6 +363,12 @@ function ingestAlerts(snap: Envelope): void {
   // read the active source's projection directly through the seam. On a pre-S4
   // envelope (no `sources` bundle) the union is empty and no toast fires —
   // matching the seam's pre-S4 Claude legacy-compatible view.
+  const read: Record<AlertFeed, boolean> = {
+    claude: panelReadState(snap, 'claude', 'alerts')[0].status === 'ok',
+    codex: panelReadState(snap, 'codex', 'alerts')[0].status === 'ok',
+    'rate-changes': panelReadState(snap, 'claude', 'meter-rate-changes')[0].status === 'ok',
+  };
+  const feeds = Object.keys(read) as AlertFeed[];
   dispatch({
     type: 'INGEST_SOURCE_ALERTS',
     rows: collectToastAlertRows(snap),
@@ -362,8 +378,10 @@ function ingestAlerts(snap: Envelope): void {
     rateChanges: snap.meter_rate_changes ?? [],
     alertsSettings: snap.alerts_settings ?? FALLBACK_ALERTS_SETTINGS,
     isFirstTick,
+    silentFeeds: feeds.filter((feed) => !seededFeeds.has(feed)),
   });
   isFirstTick = false;
+  for (const feed of feeds) if (read[feed]) seededFeeds.add(feed);
 }
 
 // Mirror of the envelope's `update` block (added alongside
@@ -381,25 +399,9 @@ function ingestUpdate(snap: Envelope): void {
   dispatch({ type: 'SET_UPDATE_STATE', state, suppress });
 }
 
-// Mirror of the envelope's `doctor` block (spec §6). Pre-mirror Python
-// builds omit the field entirely; in that case the slice stays at its
-// previous value (the chip just doesn't repaint until a backend with
-// the field arrives — same posture as ingestUpdate). The Python
-// emits a synthetic-FAIL aggregate with `_error` when the gather
-// raised, so absent-field and gather-failure are distinct cases:
-// absent = no dispatch, failure = dispatch a payload whose severity
-// is "fail".
-function ingestDoctor(snap: Envelope): void {
-  if (!snap.doctor) return;
-  // Trust the server's shape — coerceDoctor would be overkill since
-  // the field is small and Python writes it via a typed dict. Cast
-  // straight through the import type.
-  dispatch({ type: 'SET_DOCTOR_AGGREGATE', doctor: snap.doctor });
-}
-
 // cache-failure-markers spec §5 — mirror the envelope's `dashboard_prefs`
-// block into the named store slice. Unlike ingestUpdate/ingestDoctor (which
-// no-op on an absent field to keep their last-known-good slice), we ALWAYS
+// block into the named store slice. Unlike ingestUpdate (which
+// no-ops on an absent field to keep its last-known-good slice), we ALWAYS
 // dispatch — `dashboard_prefs ?? {}` — so an older Python that omits the field
 // (or a server flip to the default) resolves to the opt-out default (markers
 // ON) via `selectMarkersEnabled`, never a stale prior value.
@@ -427,7 +429,7 @@ export function closeSSE(): void {
   bootstrapped = false;
   // Re-arm cold-start so the next startSSE begins in cold-start mode
   // (matches startSSE's own re-arm on entry; defensive).
-  isFirstTick = true;
+  armColdStart();
   emitStatus();
   resetSnapshotOrdering();
 }
@@ -441,6 +443,6 @@ export function _resetForTests(): void {
   bootstrapErrorMsg = null;
   bootstrapped = false;
   startGeneration = 0;
-  isFirstTick = true;
+  armColdStart();
   statusSubs.clear();
 }

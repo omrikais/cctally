@@ -1511,6 +1511,21 @@ describe('<SettingsOverlay />', () => {
     uninstallGlobalKeydown();
   });
 
+  // #1198 — the Codex/All detail modal sits above Settings (z-index 150 vs 100),
+  // so `s` beneath it opened Settings hidden behind the detail.
+  it('`s` is a no-op while a source detail is open, and opens once it closes', async () => {
+    render(<SettingsOverlay />);
+    const user = userEvent.setup();
+    const { dispatch } = await import('../store/store');
+    act(() => { dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'codex', resource: 'block', key: 'block:x' }); });
+    await user.keyboard('s');
+    expect(document.getElementById('settings-root')).toBeNull();
+    act(() => { dispatch({ type: 'CLOSE_SOURCE_DETAIL' }); });
+    await user.keyboard('s');
+    expect(document.getElementById('settings-root')).toBeTruthy();
+    uninstallGlobalKeydown();
+  });
+
   it('Escape closes the overlay', async () => {
     render(<SettingsOverlay />);
     const user = userEvent.setup();

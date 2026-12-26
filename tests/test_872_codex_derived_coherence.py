@@ -30,7 +30,9 @@ import _lib_snapshot_cache as sc
 from _cctally_dashboard_sources import DashboardReadContext
 
 import test_dashboard_source_read_model as trm
-from test_codex_account_read_model import _observations, _split_corpus_accounts
+from test_codex_account_read_model import (
+    _FaultyStats, _observations, _of, _seed_weekly_block,
+    _split_corpus_accounts, _weekly_read)
 from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B, _seed_codex_accounts
 from test_dashboard_source_read_model import NOW, START, _cache_root_key, _seeded_context
 
@@ -805,6 +807,36 @@ def test_a17_a_degraded_scope_build_after_a_partial_advance_equals_cold(env):
     _assert_incoherent(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
     env.monkeypatch.setattr(env.module, "_codex_cache_report_wire", real)
     _assert_cold(env, _build(env, "g2"), "g2")
+    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
+
+
+def test_1179_a_failed_boundary_read_leaves_no_half_advanced_memo(env):
+    """Detects a recovered week that lacks the rows appended during the
+    failed build: that build advanced the accounting while its own weekly
+    view was made from no boundaries."""
+    _decorate(env, (_ACCT_A, _ACCT_B))
+    root = _cache_root_key(env.cache)
+    for key, days in ((_ACCT_A, 2), (_ACCT_B, 3)):
+        reset = NOW + dt.timedelta(days=days)
+        _seed_weekly_block(
+            env.stats, root=root, account_key=key,
+            start_at=reset - dt.timedelta(days=7), resets_at=reset,
+            current_percent=40.0)
+    env.stats = _FaultyStats(env.stats)
+    assert _build(env, "g0").data["periods"]["weekly"]["rows"]
+    healthy_child = env.module._CODEX_ACCOUNT_SCOPE_CACHE[_ACCT_A]
+    _bump_tokens(env, _ACCT_A)
+    env.stats.fails = _of(_ACCT_A, _weekly_read)
+    broken = _build(env, "g1")
+    assert env.stats.failed
+    assert broken.panel_read_failures == ((), ((_ACCT_A, ("weekly",)),))
+    _assert_incoherent(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
+    assert env.module._CODEX_ACCOUNT_SCOPE_CACHE[_ACCT_A] is healthy_child, (
+        "the flagged child entered the child memo")
+    env.stats.fails = lambda sql, params: False
+    recovered = _build(env, "g1")
+    assert recovered.panel_read_failures == ((), ())
+    _assert_cold(env, recovered, "g1")
     _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
 
 

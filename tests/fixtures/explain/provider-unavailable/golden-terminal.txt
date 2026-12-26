@@ -94,4 +94,7 @@ Classes this provider does not support:
 
 Verdict for codex: withheld (provider_unavailable) [6 of 6 applicable classes withheld]
 
+== antigravity · all accounts ==
+No Antigravity data found (no Antigravity store on this machine).
+
 Overall: contributor_detected [9 of 13 applicable classes withheld]

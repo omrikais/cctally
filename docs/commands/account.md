@@ -1,6 +1,6 @@
 # `cctally account`
 
-Inspect the per-provider account registry. cctally observes which Claude or Codex account each usage sample was written under — reading the provider's own on-disk credential state, never any third-party switcher tool — and records milestones, quota, and alerts **per account**. This subcommand lists the observed accounts, shows one account's identity and attribution summary, and sets a durable friendly label.
+Inspect the per-provider account registry. cctally observes which Claude, Codex or Antigravity account each usage sample was written under — reading the provider's own on-disk credential state (for Antigravity, the email in the `agy` status-line payload), never any third-party switcher tool — and records milestones, quota, and alerts **per account**. This subcommand lists the observed accounts, shows one account's identity and attribution summary, and sets a durable friendly label.
 
 Multi-account support is byte-stable: with at most one real account per provider (a legacy `unattributed` bucket does not count), every default render is identical to a single-account install. Account decoration — labels, extra columns, JSON keys — appears only once a provider has more than one real account, or when you explicitly ask for it (`--account`, `cctally account …`).
 
@@ -91,11 +91,17 @@ Everywhere a `<ref>` is accepted (`show`, `label`, and the `--account` filter be
 
 The literal `unattributed` is accepted for the pre-feature / unresolved bucket by `show`, `label` and the `--account` filter. It is **not** accepted by `attribute`, which requires a real Codex account: `unattributed` means "the account could not be determined", so it is never something an operator can assert data belongs to. An ambiguous or unknown ref exits **2** with the candidate keys printed on stderr.
 
+### Antigravity accounts
+
+Antigravity accounts come from the `agy` status line (see [`setup --antigravity`](setup.md#antigravity-status-line---antigravity)): each reading's email is trimmed, case-folded and turned into a one-way account key, and only that key is stored. The email itself is never kept, so an email never matches an Antigravity account; refer to one by its label, a unique key prefix or `unattributed`. A reading without a usable email is `unattributed`, which never creates a registry row and never counts as an account switch.
+
+`account list` and `show` give an Antigravity account `last observed <time>`, never an `active` marker: no Antigravity credential state is read. A ref that matches accounts of more than one provider is ambiguous (exit 2, candidates listed); a longer key prefix resolves it. R8 applies per provider: Antigravity readings never count toward Claude's or Codex's decoration, and one real Antigravity account plus `unattributed` stays undecorated. Antigravity spend has no account evidence, so it stays `unattributed`, and Antigravity budgets are vendor-wide only.
+
 ## The `--account <ref>` filter
 
-`--account <ref>` scopes a command's output to a single account. It is wired onto the Claude usage/analytics family — `report`, `forecast`, `weekly`, `percent-breakdown`, `five-hour-blocks`, `five-hour-breakdown`, `daily`, `monthly`, `session`, `project`, `diff`, `range-cost`, `cache-report` (provider `claude`) — and the five `codex quota` views `history` / `statusline` / `forecast` / `blocks` / `breakdown` (provider `codex`). Under `--json`, a selected account adds the `accountKey` / `accountLabel` keys; without the flag the render is byte-identical to the pre-feature output (R8).
+`--account <ref>` scopes a command's output to a single account. It is wired onto the Claude usage/analytics family — `report`, `forecast`, `weekly`, `percent-breakdown`, `five-hour-blocks`, `five-hour-breakdown`, `daily`, `monthly`, `session`, `project`, `diff`, `range-cost`, `cache-report` (provider `claude`) — the five `codex quota` views `history` / `statusline` / `forecast` / `blocks` / `breakdown` (provider `codex`), and the five [`antigravity quota`](antigravity-quota.md) views and `report --source antigravity` (provider `antigravity`). Under `--json`, a selected account adds the `accountKey` / `accountLabel` keys; without the flag the render is byte-identical to the pre-feature output (R8).
 
-On the source-aware analytics commands (`project`, `diff`, `range-cost`, `cache-report`, `report`), `--account` scopes the Claude analytics and is only valid with `--source claude` (the default); combining it with `--source codex` or `--source all` is a usage error (exit 2), since the account dimension is provider-scoped and Codex account filtering lives on `codex quota`.
+On the source-aware analytics commands (`project`, `diff`, `range-cost`, `cache-report`, `report`), `--account` scopes the Claude analytics and is only valid with `--source claude` (the default); combining it with `--source codex` or `--source all` is a usage error (exit 2), since the account dimension is provider-scoped and Codex account filtering lives on `codex quota`. The exception is `report --source antigravity`, where `--account` takes an Antigravity account; with `--source all` it stays a usage error.
 
 If `--account` is requested but the entry cache is unavailable (the direct-JSONL fallback path), the command exits **3** with an attribution-unavailable diagnostic — historical JSONL lines carry no account identity and must never be stamped with the current login at read time.
 

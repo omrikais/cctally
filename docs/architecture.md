@@ -9,6 +9,7 @@
 | Claude Code status-line JSON (`rate_limits`) | `record-usage` |
 | Claude Code session JSONLs (`~/.claude/projects/**/*.jsonl`) | Claude usage/cost commands that read session data via `cache.db` (`report` without `--sync-current` is stats-only) |
 | Codex CLI session JSONLs (`~/.codex/sessions/**/*.jsonl`) | every `codex-*` command via `cache.db` |
+| Antigravity conversation stores (`~/.gemini/antigravity{,-cli,-ide,-backup}/**`, or the `ANTIGRAVITY_DATA_DIR` roots) | `cctally antigravity <cmd>` and `--source antigravity`/`all` on `project`, `diff`, `range-cost`, `cache-report`, `explain` and `cache-sync`, via `cache.db` (#1144 S1; see [Antigravity cost coverage](antigravity-cost-coverage.md)) |
 
 ## Storage layers
 
@@ -129,7 +130,9 @@ The dashboard applies this per request and per thread:
 
 **The Doctor block (AD28).** Every caller gathers Doctor the same way: at `process`, with only its database legs narrowed to diagnostic sessions. The TUI and dashboard builds run their owner precomputes (Doctor and stats readiness) at `process` outside the build's narrowed reads, and every owner publication carries a Doctor block: the computed one, or a FAIL block when the gather fails (the memo is bypassed). The next build recomputes a FAIL block; under `--no-sync` the obligation thread does, replacing only `doctor_payload` and republishing, on its backoff.
 
-**The read-model cut handle** is the one bounded exception to "a session lives for one read unit": a dashboard or TUI build holds one read-only `cache.db` query session across its consumer section, from the end of its owner phase to its release before installation and before any read of a provider its cut does not cover, under one absolute pin ceiling of 60 seconds from the pin, so that every projection and stamp input reads one snapshot (see *Incremental accounting read models* below). It is admitted once under the interactive read budget (500 ms cumulative per thread) with its typed refusals, and while it is held its read unit's budget is the build thread's, so every stats, accounts, configuration or conversations session the build opens inside the interval draws on what the handle's admission left and keeps its own refusal. It holds no stats.db session, runs no `process` step while open, and is never opened on a request thread.
+**The read-model cut handle** is the one bounded exception to "a session lives for one read unit": a dashboard or TUI build holds one read-only `cache.db` query session across its consumer section, from the end of its owner phase to its release before installation and before any read of a provider its cut does not cover, under one absolute pin ceiling of 60 seconds from the pin, so that every projection and stamp input reads one snapshot (see *Incremental accounting read models* below). It is admitted once under the interactive read budget (500 ms cumulative per thread) with its typed refusals, and while it is held its read unit's budget is the build thread's, so every accounts, configuration or conversations session the build opens inside the interval draws on what the handle's admission left and keeps its own refusal; a stats.db session draws on the build's own allowance instead (next paragraph). It holds no stats.db session, runs no `process` step while open, and is never opened on a request thread.
+
+**stats.db beside a writer (#1199).** `stats.db` keeps a rollback journal, so an ordinary writer's `stats.db-journal` says nothing about whether a reader may read. A build and a dashboard request therefore admit their interactive stats.db reads inside `stats_beside_writer()`, which skips the wait for that file and lets SQLite arbitrate; every other precheck stays, and `command` and `diagnostic` reads, and an interactive read outside the scope, keep the wait. A build opens the scope once with a 5.0 s allowance over all its attempts, never replenished, and releases every lock before it sleeps. A stats.db read still refused then (contention, an interrupted write to roll back, maintenance, an unreadable header) ends the build: `StatsReadInterrupted` is a `BaseException`, so no leg can record it as an empty panel, and the publisher keeps the frame it holds with the failure's status, or a frame that is still loading when it holds none. A request has no allowance: it retries once and then answers 503, never "not found". A database that is only locked is `StatsDbBusyError` (exit 3), never corruption, at every step of the live `open_db()` up to its schema work.
 
 The ceiling is set inside a per-request `operation_boundary` in `_dispatch` and
 cleared on exit, so a keep-alive request starts clean; `send_response` and
@@ -163,16 +166,23 @@ Every JSONL-reading command goes through a delta cache:
 
 1. On invocation, `sync_cache()` walks `~/.claude/projects/` (Codex commands use the parallel `sync_codex_cache()` over `~/.codex/sessions/`, with its own `codex_session_files`/`codex_session_entries` tables and `cache.db.codex.lock`).
 2. For each file, it reads `(size_bytes, mtime_ns)` and compares to the Claude-side `session_files.last_byte_offset`.
-3. New bytes are tail-ingested into the Claude-side `session_entries`. Old bytes are not
-   re-read.
+3. New bytes are tail-ingested into the Claude-side `session_entries`. A new incarnation of a transcript (rewritten in place or re-created at the same path, detected by inode and a prefix digest, #789) is re-read from zero instead; a complete, consistent re-read admits a different record that the rewrite put at an occupied offset by rewriting the displaced row in place (#1172).
 4. Queries (`iter_entries()`) then run against `session_entries` instead of
    re-parsing JSONL.
+
+**Torn rewrites (#1193):** a re-read of a proven new incarnation that ends on a half-written last line commits nothing but a `session_files.deferred_incarnation` marker (cache migration 061): canonical JSON fenced by the store's `cache_incarnation_id`, the file's committed cursor tuple and the frozen stat the sync observed. The file keeps its last complete incarnation until the line completes. A pre-pass before the up-front change check skips an unchanged marked file with no I/O, refreshes a still-torn one by reading only the committed prefix and the last byte, and hands every other one back to the planner, so the completing read is #1172's planned read of the final bytes. A deferral, a refresh and a #1193 read raced by a write are settled, not outstanding, a deliberate exception to #789's completion contract: until the line completes and a read lands, readiness consumers see the file's previous committed accounting state.
 
 **Concurrency:** `cache.db.lock` is the global compact-cache writer/checkpoint
 flock. Claude takes it directly; Codex takes it before its provider-specific
 `cache.db.codex.lock`. Schema and recovery work first takes the maintenance
 flock, preserving the total order
-`maintenance → global cache → Codex provider → SQLite transaction`. Transcript
+`maintenance → global cache → Codex provider → Antigravity provider → SQLite transaction`.
+An Antigravity writer takes the global flock and then `cache.db.antigravity.lock`;
+it skips the Codex slot and never holds it, and no path takes the Codex flock
+after the Antigravity flock. A hook-tick Claude leg refused the global flock by
+an Antigravity write transaction registers as the #1055 Claude waiter and
+waits it out (1 ms polls, the 5 s bound), and every Antigravity writer yields
+to a fresh waiter before taking its lock set. Transcript
 writers use the independent `conversations.db.lock`,
 `conversations.db.codex.lock`, and maintenance lock, so a large reingest never
 extends the core sync critical section.
@@ -183,7 +193,10 @@ Changing an embedded table is not sufficient to certify every retained or
 long-running reader. Preserve fingerprint ordering, invalidation and stale-writer
 refusal when changing a pricing or query boundary.
 
-**Resilience:** both derived stores are fully re-derivable; use
+**Resilience:** both derived stores are fully re-derivable (except Antigravity
+calls whose source Antigravity has deleted: `cache.db` is the only remaining
+copy of such a call, and `cache-sync --rebuild` rescans Antigravity without
+deleting retained attempts); use
 `cache-sync --rebuild` rather than unlinking a live SQLite family. Classified
 cache corruption converges through a single forensics-first, whole-family
 quarantine contract at open time or during ingest, then retries once. An
@@ -215,7 +228,7 @@ The dashboard and the TUI no longer re-walk retained history to publish a warm v
 
 **Exact sums at every node.** Every dashboard and TUI money node that was a left fold, a builtin `sum` or a per-entry float fold is the exact sum of the same terms, rounded once at that node of the existing tree, and each parent is the exact sum of its rounded children (spec section 5.3a of #862). The switch is the `_EXACT_MONEY` context variable in `bin/_lib_exact_sum.py`, which `install_build_cut` and `using_cut` set for the whole build, the cold builder (`using_cut(None)`) included, so a cold and an incremental build round identically. The shared kernels accumulate through `money_zero`, `money_add` and `money_value`, and `stable_sum` routes through `node_fsum`; outside a build (every CLI command) these are the old left fold and `math.fsum`, so CLI output and goldens are byte-identical. Inside a build an `fsum` node whose intermediate partial sums overflow publishes its correctly rounded total instead of raising (spec 4.2 item 6). The dashboard's Codex crossing arithmetic is `DASHBOARD_CROSSING_ARITHMETIC = "exact"` in `bin/_cctally_quota.py`. Cross-build accelerators (the session cache, the weekref cost cache, the Group A accumulators, the Codex accounting cache and the projects envelope caches) are keyed to the arithmetic mode by `money_arithmetic_guard`, which clears them on a mode change, so a CLI call in a dashboard process never reuses an exact accumulator or the reverse. The publication oracles compare warm and cold bit for bit; `tests/test_d7_exact_sum_audit.py` audits every regenerated golden against an independent `Fraction` recomputation.
 
-**Stamps.** The top-level `data_version` keeps its nine legs, the optional Codex digest and its fragments, and gains `.k<n>` after the digest and before `.a` once a source deletion has been recorded: `n` is the sum over providers of `accounting_feed_state.retraction_seq`, which the delete and probe triggers increment in the writer's own transaction, read at the build's published cut (`_tui_captured_retractions`; the dispatch signature's own read for a provider outside the cut). A non-maximum delete by any process moves no other leg, so the dispatch signature carries the counts (`SnapshotSignature.retraction_seq`) and an idle dispatch cannot reuse a snapshot taken before the deletion, and `SourceDashboardBundle.retractions` records the counts each bundle was built at, so the provider reuse and retention paths refuse a prior provider state built at another count. Provider versions keep their bytes. The share data digest version (`_SHARE_DATA_DIGEST_VERSION`) is 3 since the exact-sum change, so a basket item saved earlier reads `digest_comparable: false`.
+**Stamps.** The top-level `data_version` keeps its nine legs, the optional Codex digest and its fragments, and gains `.k<n>` after the digest and before `.a` once a source deletion has been recorded: `n` is the sum over providers of `accounting_feed_state.retraction_seq`, which the delete and probe triggers increment in the writer's own transaction, read at the build's published cut (`_tui_captured_retractions`; the dispatch signature's own read for a provider outside the cut). A non-maximum delete by any process moves no other leg, so the dispatch signature carries the counts (`SnapshotSignature.retraction_seq`) and an idle dispatch cannot reuse a snapshot taken before the deletion, and `SourceDashboardBundle.retractions` records the counts each bundle was built at, so the provider reuse and retention paths refuse a prior provider state built at another count. Provider versions keep their bytes. The share data digest version (`_SHARE_DATA_DIGEST_VERSION`) became 3 with the exact-sum change (4 since #960), so a basket item saved earlier reads `digest_comparable: false`.
 
 **Leases.** The owner phase holds a `reader` lease on each serving generation before the handle opens (a provider whose generation turns out unleased is dropped from the cut). A lease follows the *installed* publication: a build that captures a replacement generation and is then rejected or kept leaves the installed publication's lease in place, however often that happens, and the lease moves only when the replacement is installed (`note_installed`, recorded by `finish`). The owner's lease maintenance releases only its own `builder` leases outside the generations it maintains, never a reader lease, so collection cannot retire a generation a published value still describes.
 
@@ -247,6 +260,8 @@ ties on `speed`-presence. This matches ccusage's
 uses `ON CONFLICT(msg_id, req_id) WHERE msg_id IS NOT NULL AND req_id
 IS NOT NULL DO UPDATE … WHERE …` to match it.
 
+**Pauses under a writer flock.** A whole-tree Codex walk may pause for at most 0.5 s in total while it holds a writer flock, because every hook and command that writes waits behind it. `_paced_codex_walk` in `bin/_cctally_cache.py` gives the discovery half of that bound and the rest of the walk the other half plus what discovery left unused. The two halves are sibling regions, never nested ones: a nested region hands its remainder to the region around it, so a spent first half would leave the rest of the walk nothing. No pause falls inside a transaction. The second half serves only a whole-tree walk without a deadline: a pause between a hook's deadline check and its file would defeat that check. The full bulk estimate, which runs before the flock, has its own bound of 0.25 s and never spends the walk's.
+
 ## Shared source discovery (macOS)
 
 On macOS the dashboard, the TUI, the hooks and the reporting commands learn which Claude transcripts changed from the operating system's file-change notifications (FSEvents, through `bin/_lib_fsevents.py`) instead of walking every transcript directory. Codex keeps its native discovery, walks and cadence: FSEvents reports the content changes of a file held open for writing only when it is closed, and Codex keeps its live rollout open, so its provider is always reported incomplete (`held_open_writers`) and takes the native planner. Other platforms, and a forced-off mechanism (`CCTALLY_DISCOVERY_MECHANISM=unavailable`), keep today's planner, walks and cadence for both providers.
@@ -255,7 +270,7 @@ On macOS the dashboard, the TUI, the hooks and the reporting commands learn whic
 - **Roles.** A dashboard started with sync runs the producer thread: it holds the lease when it can (`holder`), otherwise it observes (`observer`): wake-only streams over the roots and the registry, and a lease retry every 5 s. `--no-sync` runs no producer. A CLI report, the TUI tick and the hooks are one-shots: a 1 s catch-up, then a covered plan, falling back to today's full path in the same invocation when coverage is not proven or the covered result cannot be certified. A store with no acknowledgement yet (a CLI-only install included) plans full once and acknowledges that certified walk as its baseline, so the next invocation is covered. A one-shot that holds the lease publishes the discovery file once (at its release, within the catch-up budget), and one whose registry cannot be written (a full disk, or a file a privileged run left) takes today's full path.
 - **Consumers.** Accounting (`cache.db`) and transcripts (`conversations.db`) acknowledge their own Claude positions. A covered plan reads only the paths its slice names (`targeted`) or nothing (`caught_up`); a rescan, a lost or damaged journal, an unproven root or a rotated population token plans full. Every runtime sync goes through `_cctally_cache.discovery_sync`, which runs the Codex syncs unchanged (no catch-up, no covered plan, no acknowledgement).
 - **Derived work.** Claude work that full walks used to trigger keeps its own trigger: a pricing change re-planning the transcript rollup full, and the orphan self-heal deciding recorded candidates instead of a census. Codex quota reconciliation and rollup attribution stay on the native Codex passes.
-- **Scheduling.** A record wakes each consumer loop through its own event, within the loop's existing duty floor; the first iteration that completes the initial population is not charged to the cooldown, and time-driven boundaries (resets, day and week ends, evidence maturity, freshness thresholds) schedule a republication at their instant.
+- **Scheduling.** Between two iterations each owner loop of the dashboard sleeps on its own wake event until its next target, and looks at its flags again after at most 1 s (`_wait_for_wake`). That look reads no store and no source. A record wakes each consumer loop through that event, within the loop's existing duty floor; the first iteration that completes the initial population is not charged to the cooldown, and time-driven boundaries (resets, day and week ends, evidence maturity, freshness thresholds) schedule a republication at their instant.
 - **Diagnostics.** `/api/debug/backend` carries a `discovery` block of closed enums, counts and durations only (`docs/commands/dashboard-perf.md` reads the endpoint).
 
 ## Week boundaries
@@ -314,9 +329,16 @@ Cost formula:
 
 Reasoning is **not** added separately.
 
-When `--speed fast` is in effect (or `--speed auto` resolves to fast from
-`~/.codex/config.toml`'s `service_tier`), the whole per-entry cost is multiplied
-by a per-model fast-tier factor (`gpt-5.5` ×2.5, otherwise ×2.0).
+The fused rollout reader tracks `thread_settings_applied` in file order.
+It binds `payload.thread_id` to `session_meta.payload.id` and saves the
+normalized `payload.thread_settings.service_tier` with each admitted usage
+record. The cursor keeps the terminal tier for the next append.
+`--speed auto` prices each entry from this evidence, using Standard when
+unknown. An explicit `--speed standard` or `--speed fast` overrides the whole
+selection. Fast multiplies the request cost by 2.5 for `gpt-5.5` and its
+aliases, otherwise by 2. Incremental reads keep the sum of the selected
+per-request amounts alongside the two whole-tier comparisons, including
+cache savings. A later settings change leaves earlier sums intact.
 
 ## Intentional divergence from upstream `ccusage-codex`
 

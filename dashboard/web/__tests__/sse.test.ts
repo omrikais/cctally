@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { startSSE, isDisconnected, closeSSE, _resetForTests as _resetSSE } from '../src/store/sse';
-import { getState, _resetForTests as _resetStore } from '../src/store/store';
+import { dispatch, getState, _resetForTests as _resetStore } from '../src/store/store';
 
 // Minimal EventSource mock
 class MockEventSource {
@@ -380,5 +380,142 @@ describe('startSSE — INGEST_SNAPSHOT_ALERTS wiring (T15)', () => {
     // newer update (the stale alert never got seeded).
     expect(getState().alertsConfig).toEqual({ ...freshSettings, weekly_usd: null });
     expect(getState().seenAlertIds.has(staleAlert.id)).toBe(false);
+  });
+});
+
+// #1221 — the frame's `doctor` block is a server memo up to 30 s old (older
+// while a build is blocked), so a frame can arrive after a live `/api/doctor`
+// report and still describe an earlier check. Each case would put a wrong
+// health state on the header chip.
+describe('startSSE — Doctor report order (#1221)', () => {
+  const NO_REPORT = 'sha1:' + '0'.repeat(40);
+  const block = (at: string, fail: number, over: object = {}) => ({
+    severity: fail > 0 ? 'fail' as const : 'ok' as const,
+    counts: { ok: 70, warn: 0, fail }, generated_at: `2026-04-24T${at}Z`,
+    fingerprint: 'sha1:server', rebuild_worker: null, ...over,
+  });
+  const frame = (at: string, doctor: object, server_epoch = 'epoch-a') => ({
+    ...snap(`2026-04-24T${at}Z`), doctor,
+    sync_activity: {
+      server_epoch, rebuilding: false, requested_id: 0, started_id: 0,
+      settled_id: 0, settled_status: null, settled_warnings: [],
+    },
+  });
+  const report = (at: string, fail: number) => block(at, fail, { fingerprint: 'client-reconcile' });
+  const placeholder = (at: string) => block(at, 0, { severity: 'warn', fingerprint: NO_REPORT });
+  const failedGather = (at: string) => block(at, 1, { fingerprint: NO_REPORT, _error: 'RuntimeError: boom' });
+
+  it.each([
+    {
+      name: 'an older clean block never hides a newer failure',
+      first: frame('10:00:00', block('10:00:00.074965', 0)),
+      fetched: report('10:00:00.229403', 1),
+      next: [
+        frame('10:00:05', block('10:00:00.074965', 0)),
+        frame('10:00:10', block('10:00:00.074965', 0)),
+      ],
+      shows: report('10:00:00.229403', 1),
+    },
+    {
+      name: 'an older failing block never brings back a cleared failure',
+      first: frame('10:00:00', block('10:00:00', 1)),
+      fetched: report('10:00:00.500000', 0),
+      next: [frame('10:00:05', block('10:00:00', 1)), frame('10:00:10', block('10:00:00', 1))],
+      shows: report('10:00:00.500000', 0),
+    },
+    {
+      name: 'a newer server block reports a new failure',
+      first: frame('10:00:00', block('10:00:00', 0)),
+      fetched: report('10:00:01', 0),
+      // The update-check republish patches a newer block into the held frame.
+      next: [frame('10:00:00', block('10:00:31', 1))],
+      shows: block('10:00:31', 1),
+    },
+    {
+      name: 'a newer server block clears a failure',
+      first: frame('10:00:00', block('10:00:00', 1)),
+      fetched: report('10:00:01', 1),
+      next: [frame('10:00:31', block('10:00:31', 0))],
+      shows: block('10:00:31', 0),
+    },
+    {
+      name: 'reports less than a millisecond apart keep their order',
+      first: frame('10:00:00', block('10:00:00.123100', 0)),
+      fetched: report('10:00:00.123900', 1),
+      next: [frame('10:00:05', block('10:00:00.123100', 0))],
+      shows: report('10:00:00.123900', 1),
+    },
+    {
+      // A heal that defers in mid-run publishes a placeholder with a current
+      // stamp; the next build can go back to the memoized report before it.
+      name: 'a placeholder never hides the newest report',
+      first: frame('10:00:10', block('10:00:10', 0)),
+      fetched: report('10:00:15', 1),
+      next: [frame('10:00:20', placeholder('10:00:20')), frame('10:00:25', block('10:00:10', 0))],
+      shows: report('10:00:15', 1),
+    },
+    {
+      name: 'a placeholder never outranks a real report',
+      first: frame('10:00:10', placeholder('10:00:10')),
+      fetched: null,
+      next: [frame('10:00:15', block('10:00:05', 1))],
+      shows: block('10:00:05', 1),
+    },
+    {
+      name: 'a newer Doctor that itself failed is shown',
+      first: frame('10:00:00', block('10:00:00', 0)),
+      fetched: report('10:00:01', 0),
+      next: [frame('10:00:31', failedGather('10:00:31'))],
+      shows: failedGather('10:00:31'),
+    },
+    {
+      name: 'a restarted server whose clock is behind is believed',
+      first: frame('10:00:00', block('10:00:00', 1)),
+      fetched: report('10:00:01', 1),
+      next: [frame('09:00:00', block('09:00:00', 0), 'epoch-b')],
+      shows: block('09:00:00', 0),
+    },
+    {
+      // The update-check republish advances the block but not the frame's stamp.
+      name: 'a restarted server is believed over a newer-stamped block of the old one',
+      first: frame('10:00:00', block('10:03:20', 1)),
+      fetched: null,
+      next: [frame('10:01:00', block('10:01:00', 0), 'epoch-b')],
+      shows: block('10:01:00', 0),
+    },
+    {
+      name: 'a restarted server that has no report yet replaces a block of the old one',
+      first: frame('10:00:00', block('10:00:00', 0)),
+      fetched: null,
+      next: [frame('10:00:20', placeholder('10:00:20'), 'epoch-b')],
+      shows: placeholder('10:00:20'),
+    },
+    {
+      name: 'a report fetched from a restarted server outlives its placeholder',
+      first: frame('10:00:00', block('10:00:00', 0)),
+      fetched: report('10:00:15', 1),
+      next: [
+        frame('10:00:20', placeholder('10:00:20'), 'epoch-b'),
+        frame('10:00:25', block('10:00:10', 0), 'epoch-b'),
+      ],
+      shows: report('10:00:15', 1),
+    },
+    {
+      name: 'a report fetched from a restarted server outlives its older first block',
+      first: frame('10:00:00', block('10:00:00', 0)),
+      fetched: report('10:00:20', 1),
+      next: [frame('10:00:15', block('10:00:15', 0), 'epoch-b')],
+      shows: report('10:00:20', 1),
+    },
+  ])('$name', ({ first, fetched, next, shows }) => {
+    startSSE();
+    seed(first);
+    expect(getState().doctor).toEqual(first.doctor);
+    if (fetched) dispatch({ type: 'SET_DOCTOR_AGGREGATE', doctor: fetched });
+    for (const env of next) {
+      seed(env);
+      expect(getState().snapshot?.generated_at).toBe(env.generated_at);
+    }
+    expect(getState().doctor).toEqual(shows);
   });
 });

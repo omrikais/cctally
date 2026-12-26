@@ -14,7 +14,7 @@
 // builder, not a half-dozen call sites.
 import type { BasketItem } from '../store/basketSlice';
 import type { DashboardSelection } from '../types/envelope';
-import { ShareApiError } from './api';
+import { claudeAccountNotHonored, ShareApiError } from './api';
 
 export interface ComposeRequest {
   title: string;
@@ -38,6 +38,7 @@ export interface ComposeRequest {
       // sections (no blended snapshot exists client-side).
       source: DashboardSelection;
       account?: string;
+      claude_account?: string;
     };
   }>;
 }
@@ -92,10 +93,16 @@ export function buildComposeRequest(
         kernel_version: it.kernel_version,
         source: it.source,
         ...(it.account == null ? {} : { account: it.account }),
+        ...(it.claude_account == null ? {} : { claude_account: it.claude_account }),
       },
     })),
   };
 }
+
+// #960 — the digest version from which a server scopes a section to a Claude
+// account. A composed body carries no per-section account echo, so this is what
+// tells such a server from an older one that ignored the field.
+const CLAUDE_ACCOUNT_DIGEST_VERSION = 4;
 
 export async function composeShare(
   req: ComposeRequest,
@@ -119,5 +126,11 @@ export async function composeShare(
       payload.code,
     );
   }
-  return resp.json() as Promise<ComposeResponse>;
+  const composed = await resp.json() as ComposeResponse;
+  const results = composed.snapshot?.section_results ?? [];
+  if (req.sections.some((section, i) => section.snapshot.claude_account != null
+    && !((results[i]?.data_digest_version ?? 0) >= CLAUDE_ACCOUNT_DIGEST_VERSION))) {
+    throw claudeAccountNotHonored();
+  }
+  return composed;
 }

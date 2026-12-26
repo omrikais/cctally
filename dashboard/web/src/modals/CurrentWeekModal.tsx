@@ -8,10 +8,13 @@ import {
   type ReactNode,
 } from 'react';
 import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { useClaudeWeek } from '../hooks/useClaudeWeek';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { useKeymap } from '../hooks/useKeymap';
 import { Modal } from './Modal';
 import { ShareIcon } from '../components/ShareIcon';
+import { PanelReadFailure } from '../components/PanelReadFailure';
+import { PanelSkeleton } from '../components/PanelSkeleton';
 import {
   CODEX_STALE_CYCLE_NOTE,
   CODEX_HERO_RECONCILING_NOTE,
@@ -21,13 +24,26 @@ import {
 import { fmt, spendWindowLabel, type FmtCtx } from '../lib/fmt';
 import { dispatch, getState, subscribeStore, topmostStoreFocusLayer } from '../store/store';
 import type { Binding } from '../store/keymap';
+import {
+  NO_CURRENT_READING_LABEL,
+  claudeWeekReason,
+  type ClaudeWeekSelection,
+} from '../store/claudeWeek';
 import { openShareModal } from '../store/shareSlice';
+import { resolveSourceView } from '../store/sourceView';
 import { shouldShowMilestoneTicks } from '../lib/milestoneTicks';
-import { codexLiveQuotaKeys } from '../lib/dashboardPresentation';
+import {
+  codexCurrentWeekly,
+  codexDollarsPerPercent,
+  codexLiveQuotaKeys,
+  panelReadState,
+  type ProviderReadState,
+} from '../lib/dashboardPresentation';
 import { combinedPresentation, warningForDomain } from '../lib/sourceGating';
 import { SourceChip } from '../panels/sourcePanel';
 import { fetchWeekDetail, stepWeek } from './milestoneHistory';
 import type {
+  CodexQuotaDomain,
   CodexQuotaMilestoneRow,
   CodexSourceData,
   AllCombinedLeg,
@@ -37,7 +53,9 @@ import type {
   Milestone,
   FiveHourMilestone,
   FiveHourCredit,
+  PanelReadId,
   SourceEntry,
+  SourceName,
   WeekDetailBlock,
   ObservationGapRun,
   WeekDetailPayload,
@@ -178,6 +196,9 @@ function milestoneFiveHourPercent(
 
 interface MilestoneNav {
   index: WeekIndexEntry[];
+  // #960 — false when `weekKey: null` is an account without a current cycle
+  // rather than a live one, which changes what the older step opens.
+  hasCurrent: boolean;
   weekKey: string | null;              // null == current week
   setWeekKey: (k: string | null) => void;
   selectedEntry: WeekIndexEntry | null;
@@ -196,7 +217,7 @@ interface MilestoneNav {
 }
 
 interface NavSelection {
-  // The account (or '' for none) this selection was made in.
+  // The view, focus mode and account this selection was made in.
   scope: string;
   weekKey: string | null;
   blockSel: string | number | null;
@@ -215,6 +236,37 @@ interface NavResult {
   error?: { status?: number; code?: string };
 }
 
+// #1179 — the reads behind one provider's cycle section.
+interface CycleReads {
+  cycle: ProviderReadState;
+  milestones: ProviderReadState;
+  fiveHour: ProviderReadState;
+  index: ProviderReadState;
+}
+
+function cycleReads(
+  env: Envelope | null, source: SourceName, accountKey: string | null,
+): CycleReads {
+  const read = (panel: PanelReadId) => panelReadState(env, source, panel, accountKey)[0];
+  return {
+    cycle: read('current-week'),
+    milestones: read('milestones'),
+    fiveHour: read('five-hour-milestones'),
+    index: read('week-index'),
+  };
+}
+
+function CycleReadFailure({
+  read, noun, hasRows, sentence,
+}: { read: ProviderReadState; noun: string; hasRows: boolean; sentence?: string | null }) {
+  return (
+    <PanelReadFailure
+      source={read.source} noun={noun} retrying={read.retrying} hasRows={hasRows}
+      className="empty-state" sentence={sentence}
+    />
+  );
+}
+
 function useMilestoneNav(
   source: 'claude' | 'codex',
   index: WeekIndexEntry[],
@@ -227,9 +279,16 @@ function useMilestoneNav(
   // A decorated Claude block can be first or last among the account-owned
   // rows for the same window. Fetch to know its actual position before nav.
   eagerCurrentBlocks = false,
+  // #960 — what the selection belongs to. An account alone does not name it:
+  // "All accounts" and a focus on the owner show the same account, and moving
+  // between them is a switch like any other.
+  scope = accountKey ?? '',
+  hasCurrent = true,
+  // #1179 — `index` could not be read, so a cycle missing from it is not gone.
+  indexFailed = false,
 ): MilestoneNav {
   // #836 §5.8 — scope-owned navigation state. Every selection belongs to the
-  // scope (the account) it was made in, and is derived from that identity
+  // scope it was made in, and is derived from that identity
   // during render: on the render where the account changes, the selection is
   // already the new account's current cycle, with no selected block, no
   // pending step, no stale error and no stale detail. Resetting in an effect
@@ -237,7 +296,6 @@ function useMilestoneNav(
   // new account's label — and since cycle keys and stamps can be identical
   // across accounts, that cycle may even resolve in the new index. Switching
   // the Codex account chip replaces the whole cycle index the same way.
-  const scope = accountKey ?? '';
   const [selection, setSelection] = useState<NavSelection>(() => initialSelection(scope));
   // Adopt the new scope in state too (React re-renders before committing), so
   // flipping back to an earlier account cannot revive its old selection.
@@ -251,11 +309,19 @@ function useMilestoneNav(
   const reqSeq = useRef(0);
 
   const currentEntry = useMemo(() => index.find((e) => e.is_current) ?? null, [index]);
-  const selectedEntry = useMemo(
+  const listedEntry = useMemo(
     () => (weekKey == null ? currentEntry : index.find((e) => e.key === weekKey) ?? null),
     [weekKey, index, currentEntry],
   );
-  const vanished = weekKey != null && !index.some((e) => e.key === weekKey);
+  // The selected past cycle as the last readable index listed it. It names the
+  // same request while the index is unreadable, so the loaded detail stays.
+  const [lastListed, setLastListed] = useState<WeekIndexEntry | null>(null);
+  if (weekKey != null && listedEntry != null && listedEntry !== lastListed) {
+    setLastListed(listedEntry);
+  }
+  const selectedEntry = listedEntry
+    ?? (indexFailed && weekKey != null && lastListed?.key === weekKey ? lastListed : null);
+  const vanished = weekKey != null && listedEntry == null && !indexFailed;
 
   // Updates from a stale scope (an effect or handler of the previous account)
   // land on a selection the current scope ignores and replaces.
@@ -338,7 +404,7 @@ function useMilestoneNav(
   const retry = useCallback(() => doFetch(), [doFetch]);
 
   return {
-    index, weekKey, setWeekKey, selectedEntry, currentEntry, detail, loading,
+    index, hasCurrent, weekKey, setWeekKey, selectedEntry, currentEntry, detail, loading,
     error, vanished, wantDetail, pendingBlockStep, requestCurrentDetail,
     clearPendingBlockStep, retry, blockSel, setBlockSel,
   };
@@ -368,9 +434,11 @@ function WeekNavChip({
   // block row's quiet sub-text style. Present only on a decorated store.
   accountLabel?: string;
 }) {
-  const { index, weekKey, setWeekKey } = nav;
-  const olderTarget = stepWeek(index, weekKey, 1);
-  const newerTarget = weekKey == null ? null : (stepWeek(index, weekKey, -1) ?? null);
+  const { index, hasCurrent, weekKey, setWeekKey } = nav;
+  const olderTarget = stepWeek(index, weekKey, 1, hasCurrent);
+  const newerTarget = weekKey == null
+    ? null
+    : (stepWeek(index, weekKey, -1, hasCurrent) ?? null);
   const canOlder = olderTarget != null;
   // Newer than the current week is impossible; from a historic week, the
   // "newer" step can land back on the current week (represented as null).
@@ -708,6 +776,28 @@ function flattenClaudeWeekly(detail: WeekDetailPayload): { rows: WeeklyRow[]; co
   return { rows, count };
 }
 
+// The choices these two views made before the server published its own (#1222).
+// Reached only for `legacy`: an older server, or no live weekly window.
+// #373: a separate model pool stays listed but is never the account's week.
+function legacyLiveWeeklies(quota: CodexQuotaDomain | null | undefined) {
+  const liveKeys = codexLiveQuotaKeys(quota);
+  return (quota?.histories ?? []).filter((row) => (
+    row.window_minutes === 10_080 && !row.model_scoped && liveKeys.has(row.key)
+  ));
+}
+
+function legacyActiveWeekly(quota: CodexQuotaDomain | null | undefined) {
+  const first = legacyLiveWeeklies(quota)[0];
+  return quota?.summary.active.find((row) => row.key === first?.key);
+}
+
+function legacyWeeklyHistory(quota: CodexQuotaDomain | null | undefined) {
+  return legacyLiveWeeklies(quota).sort((a, b) => (
+    (b.current_percent ?? -1) - (a.current_percent ?? -1)
+      || (b.captured_at ?? '').localeCompare(a.captured_at ?? '')
+  ))[0];
+}
+
 // #416 QA P0-B — the honest "All accounts" cycle state.
 //
 // The hero that opens this modal already blanks percent and reset under All
@@ -719,7 +809,7 @@ function flattenClaudeWeekly(detail: WeekDetailPayload): { rows: WeeklyRow[]; co
 // exists), so the honest and more useful state is the per-account strip in
 // table form. Spend and tokens come from the same `accounts[]` cards the hero
 // renders; percentage and reset come from that card's own
-// `account_scopes` child, intersected with its `quota.summary.active[]`.
+// `account_scopes` child, through `codexCurrentWeekly`.
 // `accounts[].weeklyPercent` is deliberately null for a totals-only
 // unattributed card even when its retained weekly window is live, so the card
 // field cannot serve as liveness. Nothing is summed or averaged.
@@ -752,15 +842,10 @@ function CodexPerAccountCycleTable({
         <tbody>
           {accounts.map((card) => {
             const quota = codex.account_scopes?.[card.accountKey]?.quota;
-            const liveKeys = codexLiveQuotaKeys(quota);
-            const liveWeekly = quota?.histories.find(
-              (row) => row.window_minutes === 10_080
-                && !row.model_scoped
-                && liveKeys.has(row.key),
-            );
-            const activeWeekly = quota?.summary.active.find(
-              (row) => row.key === liveWeekly?.key,
-            );
+            const selection = codexCurrentWeekly(quota);
+            const activeWeekly = selection.kind === 'live'
+              ? selection.active
+              : selection.kind === 'legacy' ? legacyActiveWeekly(quota) : undefined;
             return (
               <tr
                 key={card.accountKey}
@@ -849,7 +934,12 @@ function CodexCurrentCycleModal({
   const cycleIndex: WeekIndexEntry[] = Array.isArray(codex?.quota.cycle_index)
     ? codex!.quota.cycle_index!
     : [];
-  const nav = useMilestoneNav('codex', cycleIndex, accountKey);
+  const reads = cycleReads(env, 'codex', accountKey);
+  const cycleUnread = reads.cycle.status === 'failed';
+  const indexFailed = reads.index.status === 'failed';
+  const nav = useMilestoneNav(
+    'codex', cycleIndex, accountKey, false, accountKey ?? '', true, indexFailed,
+  );
   const {
     weekKey, setWeekKey, selectedEntry, detail, loading, error, vanished,
     blockSel, setBlockSel, requestCurrentDetail, wantDetail, pendingBlockStep,
@@ -864,21 +954,16 @@ function CodexCurrentCycleModal({
   // taking the bounded fallback branch that publishes `spendWindow`.
   const spentWindow = isHistoric ? null : focusedSpendWindow;
 
-  const weeklyHistories = codex?.quota.histories
-    .filter((row) => row.window_minutes === 10_080)
-    // #373: a window outside account-level standard quota (a separate model
-    // pool) stays listed in the envelope but is not this account's week.
-    .filter((row) => !row.model_scoped) ?? [];
-  const activeWeeklyKeys = codexLiveQuotaKeys(codex?.quota);
-  const history = [...weeklyHistories]
-    .filter((row) => activeWeeklyKeys.has(row.key))
-    .sort((a, b) => {
-      return (b.current_percent ?? -1) - (a.current_percent ?? -1)
-        || (b.captured_at ?? '').localeCompare(a.captured_at ?? '');
-    })[0];
-  const activeHistory = codex?.quota.summary.active.find(
-    (row) => row.key === history?.key,
-  );
+  // #1222 — the weekly window the server resolved, so this view shows the one
+  // the account card shows. With `none` both rows stay empty and the percent
+  // blanks; only `legacy` chooses for itself.
+  const weeklySelection = codexCurrentWeekly(codex?.quota);
+  const history = weeklySelection.kind === 'live'
+    ? weeklySelection.history
+    : weeklySelection.kind === 'legacy' ? legacyWeeklyHistory(codex?.quota) : undefined;
+  const activeHistory = weeklySelection.kind === 'live'
+    ? weeklySelection.active
+    : codex?.quota.summary.active.find((row) => row.key === history?.key);
   const envCurrentPercent = history?.current_percent
     ?? activeHistory?.current_percent
     ?? null;
@@ -892,7 +977,9 @@ function CodexCurrentCycleModal({
       : true;
   };
   const envWeeklyMilestones = allMilestones
-    .filter((row) => row.window_minutes === 10_080
+    // A crossing without a `quota_key` must not match "no current window".
+    .filter((row) => weeklySelection.kind !== 'none'
+      && row.window_minutes === 10_080
       && row.quota_key === history?.key
       && row.resets_at === cycle?.resets_at
       && inCycle(row))
@@ -907,6 +994,7 @@ function CodexCurrentCycleModal({
   );
   const currentFiveHourBlock = codex?.quota.blocks.find((row) =>
     row.window_minutes === 300
+    && !row.model_scoped
     && row.is_active
     && !row.orphaned
     && (
@@ -937,6 +1025,11 @@ function CodexCurrentCycleModal({
     : [];
   const weeklyMilestones = useDetail ? detailWeekly : envWeeklyMilestones;
   const fiveHourMilestones = useDetail ? detailFiveHour : envFiveHourMilestones;
+  // A past cycle's ledger comes from its own fetch, not from this frame.
+  const milestonesFailed = !isHistoric && reads.milestones.status === 'failed';
+  const weeklyUnread = milestonesFailed && weeklyMilestones.length === 0;
+  const weeklyPending = !isHistoric && reads.milestones.status === 'loading'
+    && weeklyMilestones.length === 0;
   const currentPercent = useDetail
     ? (weeklyMilestones.length ? weeklyMilestones[weeklyMilestones.length - 1].percent : 0)
     : envCurrentPercent;
@@ -946,9 +1039,11 @@ function CodexCurrentCycleModal({
   const spent = useDetail
     ? (weeklyMilestones.length ? weeklyMilestones[weeklyMilestones.length - 1].cumulative_usd ?? null : null)
     : hero?.cost_usd ?? null;
-  const dpp = spent != null && currentPercent != null && currentPercent > 0
-    ? spent / currentPercent
-    : null;
+  const dpp = !useDetail
+    ? codexDollarsPerPercent(codex, currentPercent, activeHistory)
+    : spent != null && currentPercent != null && currentPercent > 0
+      ? spent / currentPercent
+      : null;
   const weeklyTicks = dedupeTicks(
     weeklyMilestones.map((r) => ({ ...r, percent: r.percent })),
   );
@@ -1085,13 +1180,18 @@ function CodexCurrentCycleModal({
       headerExtras={headerExtras}
     >
       <section className="modal-current-week" data-source="codex">
-        {cycleIndex.length > 0 ? (
+        {cycleIndex.length > 0 || isHistoric ? (
           <WeekNavChip nav={nav} pillText={pill} accentClass="accent-orange" singleId={singleId} unitNoun="cycle" />
         ) : (
           <div className="m-chipstrip" id={singleId('mcw-badges')}>
             <span className="m-pill accent-orange" id={singleId('mcw-week-pill')}>{pill}</span>
             <span className="m-pill accent-orange">native 7-day quota</span>
           </div>
+        )}
+        {cycleUnread && !isHistoric ? (
+          <CycleReadFailure read={reads.cycle} noun="current cycle" hasRows={false} />
+        ) : indexFailed && (
+          <CycleReadFailure read={reads.index} noun="cycle history" hasRows={cycleIndex.length > 0} />
         )}
         {/* #350 — this modal renders cost, percent and cycle bounds without
             consulting freshness, and `providerReason` checks only warnings and
@@ -1112,7 +1212,10 @@ function CodexCurrentCycleModal({
             {CODEX_HERO_RECONCILING_NOTE}
           </p>
         ) : null}
-        {!embedded && !isHistoric && hero?.cycle_freshness === 'stale' ? (
+        {/* #1222 — not beside the reconciling note: "this spend is current" is
+            untrue while the spend is retained. */}
+        {!embedded && !isHistoric && hero?.cycle_freshness === 'stale'
+          && hero.update_state !== 'updating' ? (
           <p className="mcw-ms-sub" data-testid="codex-cycle-stale-note">
             {CODEX_STALE_CYCLE_NOTE}
           </p>
@@ -1169,10 +1272,14 @@ function CodexCurrentCycleModal({
           Milestones
         </SecTag>
         <div className="mcw-mshead">
-          <span className="m-pill accent-orange" id={singleId('mcw-ms-count')}>{weeklyMilestones.length} crossed</span>
+          <span className="m-pill accent-orange" id={singleId('mcw-ms-count')}>{weeklyUnread ? 'unavailable'
+            : weeklyPending ? 'loading' : `${weeklyMilestones.length} crossed`}</span>
           <span className="mcw-ms-sub">Derived from retained OpenAI quota observations</span>
         </div>
-        {loading ? (
+        {milestonesFailed && !cycleUnread && (
+          <CycleReadFailure read={reads.milestones} noun="milestones" hasRows={!weeklyUnread} />
+        )}
+        {weeklyUnread ? null : weeklyPending ? <PanelSkeleton /> : loading ? (
           <p className="empty-state">Loading…</p>
         ) : error ? (
           <p className="empty-state">
@@ -1243,7 +1350,7 @@ function CodexCurrentCycleModal({
               />
               {loading ? <BlockDetailLoading id={singleId('mcw-block-loading')} /> : null}
             </>
-          ) : (
+          ) : !isHistoric && (milestonesFailed || indexFailed) ? null : (
             <p className="mcw-ms-sub">No 5h data retained for this cycle.</p>
           )
         )}
@@ -1253,26 +1360,55 @@ function CodexCurrentCycleModal({
 }
 
 function ClaudeCurrentWeekModal({
-  env,
+  selection,
+  reads,
+  view,
+  hydrating,
   ctx,
   display,
   embedded = false,
 }: {
-  env: Envelope | null;
+  // #1179 — the outcome of the reads behind `selection`, from the same caller.
+  reads: CycleReads;
+  // #960 — the cycle to show, already resolved for `view`: the focused
+  // account's own, or the owner's when nothing is focused. This component
+  // never reads the envelope, so it cannot show another account's figures.
+  selection: ClaudeWeekSelection;
+  view: DashboardSelection;
+  // The page is still assembling its first full frame.
+  hydrating: boolean;
   ctx: FmtCtx;
   display: ReturnType<typeof useDisplayTz>;
   embedded?: boolean;
 }) {
-  const cw = env?.current_week ?? null;
-  const header = env?.header ?? null;
-  const index: WeekIndexEntry[] = Array.isArray(cw?.week_index) ? cw!.week_index! : [];
+  const cw = selection.currentWeek;
+  // The focused account has no current cycle to stand on, for whatever reason.
+  const absent = selection.focused && selection.state !== 'available';
+  // The cycle carries its own milestones and history, so without it neither has
+  // a line of its own.
+  const cycleFailed = reads.cycle.status === 'failed';
+  const cycleUnread = cycleFailed && cw == null;
+  const indexFailed = cycleUnread || reads.index.status === 'failed';
+  const index: WeekIndexEntry[] = absent
+    ? selection.pastIndex
+    : Array.isArray(cw?.week_index) ? cw!.week_index! : [];
   // #836 §5.8: the displayed account, published only on a decorated store.
   // It scopes the navigator and every detail fetch (U1) and labels the cycle
   // pill (U2); a decorated current week fetches its detail eagerly to learn the
   // account's real block order.
-  const activeAccountKey = cw?.account_key;
-  const accountLabel = cw?.account_label;
-  const nav = useMilestoneNav('claude', index, activeAccountKey ?? null, activeAccountKey != null);
+  // While the week is unreadable the last card still names the account, so the
+  // open past cycle stays open.
+  const [lastCard, setLastCard] = useState(cw);
+  if (cw != null && cw !== lastCard) setLastCard(cw);
+  const owner = cw ?? (cycleUnread ? lastCard : null);
+  const activeAccountKey = selection.focused ? selection.accountKey : owner?.account_key;
+  const accountLabel = selection.focused ? selection.accountLabel : owner?.account_label;
+  const nav = useMilestoneNav(
+    'claude', index, activeAccountKey ?? null, activeAccountKey != null,
+    `${view}|${selection.focused ? 'focused' : 'all'}|${activeAccountKey ?? ''}`,
+    !absent,
+    indexFailed,
+  );
   const {
     weekKey, setWeekKey, selectedEntry, detail, loading, error, vanished,
     blockSel, setBlockSel, requestCurrentDetail, wantDetail, pendingBlockStep,
@@ -1327,6 +1463,12 @@ function ClaudeCurrentWeekModal({
     ? flat.rows
     : isHistoric ? [] : envMs.map((m) => ({ kind: 'ms', m, key: `ms-${m.percent}` }));
   const weeklyCount = flat ? flat.count : isHistoric ? 0 : envMs.length;
+  // The envelope's own rows are on screen, so their read decides.
+  const weeklyFailed = !isHistoric && flat == null
+    && (cycleUnread || reads.milestones.status === 'failed');
+  const weeklyUnread = weeklyFailed && weeklyCount === 0;
+  const weeklyPending = !isHistoric && flat == null && weeklyCount === 0
+    && reads.milestones.status === 'loading';
 
   // Hero numbers: current → envelope; historic → last segment's last
   // milestone. The override is HISTORIC-only (spec §4): the current week's
@@ -1355,7 +1497,7 @@ function ClaudeCurrentWeekModal({
   const hasSelectedCycleFacts = !isHistoric || detail != null;
   const weekPillText = isHistoric && selectedEntry
     ? formatCycleRange(selectedEntry, ctx)
-    : (cw ? formatWeekWindow(header?.week_label, cw.reset_at_utc, ctx) : '—');
+    : (cw ? formatWeekWindow(selection.weekLabel, cw.reset_at_utc, ctx) : '—');
   const ticks = dedupeTicks(
     weeklyRows.filter((r): r is Extract<WeeklyRow, { kind: 'ms' }> => r.kind === 'ms').map((r) => r.m),
   );
@@ -1408,6 +1550,8 @@ function ClaudeCurrentWeekModal({
   ]);
   const selectedBlock = selectedBlockIndex >= 0 ? payloadBlocks[selectedBlockIndex] : null;
   const stepBlock = (dir: -1 | 1) => {
+    // No cycle is selected, so there is no block to step and nothing to fetch.
+    if (!isHistoric && absent) return;
     // On the current week before the payload is fetched, the first block-step
     // fetches the full week payload; the effect then re-renders with the nav.
     if (!isHistoric && !blocksReady) { requestCurrentDetail(dir); return; }
@@ -1431,6 +1575,9 @@ function ClaudeCurrentWeekModal({
       ))
     : isHistoric ? [] : fhStream;
 
+  const fiveHourFailed = !isHistoric && !cycleUnread && reads.fiveHour.status === 'failed'
+    && (selectedBlock == null || selectedIsActive);
+
   // Show the full navigator from compact facts only when the account is
   // unambiguous; decorated current weeks fetch to learn the real row order.
   const showBlockNav = hasPayloadBlocks;
@@ -1451,16 +1598,17 @@ function ClaudeCurrentWeekModal({
     const isTopmost = () =>
       topmostStoreFocusLayer(getState()) === 'panel' && getState().openModal === 'current-week';
     return [
-      { key: 'ArrowDown', scope: 'modal', when: isTopmost, action: () => { const t = stepWeek(index, weekKey, 1); if (t != null) setWeekKey(t); } },
-      { key: 'ArrowUp', scope: 'modal', when: isTopmost, action: () => { if (weekKey != null) setWeekKey(stepWeek(index, weekKey, -1)); } },
+      { key: 'ArrowDown', scope: 'modal', when: isTopmost, action: () => { const t = stepWeek(index, weekKey, 1, !absent); if (t != null) setWeekKey(t); } },
+      { key: 'ArrowUp', scope: 'modal', when: isTopmost, action: () => { if (weekKey != null) setWeekKey(stepWeek(index, weekKey, -1, !absent)); } },
       { key: 'ArrowLeft', scope: 'modal', when: isTopmost, action: () => stepBlock(-1) },
       { key: 'ArrowRight', scope: 'modal', when: isTopmost, action: () => stepBlock(1) },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, weekKey, selectedBlockIndex, payloadBlocks.length, useDetail]);
+  }, [index, weekKey, setWeekKey, absent, selectedBlockIndex, payloadBlocks.length, useDetail]);
   useKeymap(embedded ? EMPTY_BINDINGS : bindings);
 
-  const showShare = weekKey == null;
+  // A focused account without a current cycle has no report to share.
+  const showShare = weekKey == null && !absent;
   const headerExtras = showShare ? (
     <ShareIcon
       panel="current-week"
@@ -1469,6 +1617,40 @@ function ClaudeCurrentWeekModal({
       onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
     />
   ) : null;
+
+  // #960 — the focused account and why it has no cycle on screen. A reading that
+  // is merely absent keeps the navigator, so the finished cycles stay one step
+  // away; the other states name no cycle at all, and are shown even from inside
+  // the history because the index they arrived with is empty. The selection
+  // itself survives, so a later frame returns to the cycle that was open.
+  if (absent && (!isHistoric || selection.state !== 'no_current_reading')) {
+    return (
+      <CurrentWeekShell embedded={embedded} title="Current Cycle — per-percent milestones" accentClass="accent-green" headerExtras={headerExtras}>
+        <section className="modal-current-week" data-source="claude">
+          {index.length > 0 ? (
+            <WeekNavChip nav={nav} pillText={NO_CURRENT_READING_LABEL} accentClass="accent-green" singleId={singleId} unitNoun="cycle" accountLabel={accountLabel} />
+          ) : (
+            <div className="m-chipstrip" id={singleId('mcw-badges')}>
+              {selection.state === 'no_current_reading' && (
+                <span className="m-pill accent-green" id={singleId('mcw-week-pill')}>{NO_CURRENT_READING_LABEL}</span>
+              )}
+              <span className="mcw-ms-sub">{accountLabel}</span>
+            </div>
+          )}
+          {cycleFailed ? (
+            <CycleReadFailure
+              read={reads.cycle} noun="current cycle" hasRows={false}
+              sentence={claudeWeekReason(selection)}
+            />
+          ) : (
+            <p className="empty-state">
+              {selection.state === 'missing' && hydrating ? 'Loading…' : claudeWeekReason(selection)}
+            </p>
+          )}
+        </section>
+      </CurrentWeekShell>
+    );
+  }
 
   if (vanished) {
     return (
@@ -1486,13 +1668,20 @@ function ClaudeCurrentWeekModal({
       headerExtras={headerExtras}
     >
       <section className="modal-current-week" data-source="claude">
-        {index.length > 0 ? (
+        {index.length > 0 || isHistoric ? (
           <WeekNavChip nav={nav} pillText={weekPillText} accentClass="accent-green" singleId={singleId} unitNoun="cycle" accountLabel={accountLabel} />
         ) : (
           <div className="m-chipstrip" id={singleId('mcw-badges')}>
             <span className="m-pill accent-green" id={singleId('mcw-week-pill')}>{weekPillText}</span>
             {accountLabel != null && <span className="mcw-ms-sub">{accountLabel}</span>}
           </div>
+        )}
+
+        {cycleFailed && !isHistoric && (
+          <CycleReadFailure read={reads.cycle} noun="current cycle" hasRows={cw != null} />
+        )}
+        {indexFailed && (isHistoric || !cycleUnread) && (
+          <CycleReadFailure read={reads.index} noun="cycle history" hasRows={index.length > 0} />
         )}
 
         {/* The index supplies the historic date, but not its figures. An
@@ -1541,6 +1730,14 @@ function ClaudeCurrentWeekModal({
               <span className="k">reset</span>
               <span className="v" id={singleId('mcw-reset')}>{fmt.datetimeShortZ(resetCell, ctx)}</span>
             </div>
+            {/* #960 — the hero prints the focused account's live 5h percentage,
+                which need not have crossed an integer in the retained rows. */}
+            {selection.focused && !isHistoric && cw?.five_hour_pct != null && (
+              <div className="s">
+                <span className="k">5-hour</span>
+                <span className="v" id={singleId('mcw-five-hour')}>{fmt.pct0(cw.five_hour_pct)}</span>
+              </div>
+            )}
           </div>
           {isHistoric && hasNoRecordedBounds(selectedEntry) && (
             <p className="mcw-bounds-missing">{BOUNDS_MISSING_NOTE}</p>
@@ -1555,7 +1752,7 @@ function ClaudeCurrentWeekModal({
         </SecTag>
         <div className="mcw-mshead">
           <span className="m-pill accent-purple" id={singleId('mcw-ms-count')}>
-            {weeklyCount} crossed
+            {weeklyUnread ? 'unavailable' : weeklyPending ? 'loading' : `${weeklyCount} crossed`}
           </span>
           <span className="mcw-ms-sub" id={singleId('mcw-ms-sub')} hidden={!subText}>
             {subText ?? ''}
@@ -1568,6 +1765,9 @@ function ClaudeCurrentWeekModal({
             ))}
           </ul>
         )}
+        {weeklyFailed && !cycleUnread && (
+          <CycleReadFailure read={reads.milestones} noun="milestones" hasRows={!weeklyUnread} />
+        )}
         </>}
         {((loading && weeklyFromDetail) || (isHistoric && detail == null && !error)) ? (
           <p className="empty-state">Loading…</p>
@@ -1579,7 +1779,7 @@ function ClaudeCurrentWeekModal({
             Couldn’t load this cycle.{' '}
             <button type="button" className="m-pill accent-green" onClick={() => nav.retry()}>Retry</button>
           </p>
-        ) : weeklyCount === 0 ? (
+        ) : weeklyUnread ? null : weeklyPending ? <PanelSkeleton /> : weeklyCount === 0 ? (
           <p className="empty-state" id={singleId('mcw-empty')}>
             {isHistoric ? 'No milestones recorded this cycle' : 'No milestones yet — earliest crosses at 1 %.'}
           </p>
@@ -1651,7 +1851,7 @@ function ClaudeCurrentWeekModal({
             for the current-default navigator (`currentHasBlocks`) or a
             non-empty live stream; only the TABLE below varies (spec §4). */}
         {(!error || (!isHistoric && activeAccountKey != null))
-          && (showBlockNav || currentHasBlocks || selectedBlockStream.length > 0) && (
+          && (showBlockNav || currentHasBlocks || fiveHourFailed || selectedBlockStream.length > 0) && (
           <>
             <SecTag className="m-sec sec-ms sec-5h">
               <svg className="icon" aria-hidden="true">
@@ -1687,13 +1887,16 @@ function ClaudeCurrentWeekModal({
             ) : (
               <div className="mcw-mshead">
                 <span className="m-pill accent-purple" id={singleId('mcw-5h-count')}>
-                  {fhMs.length} crossed
+                  {fiveHourFailed && fhMs.length === 0 ? 'unavailable' : `${fhMs.length} crossed`}
                 </span>
               </div>
             )}
+            {fiveHourFailed && (
+              <CycleReadFailure read={reads.fiveHour} noun="milestones" hasRows={fhMs.length > 0} />
+            )}
             {loading && (isHistoric || activeAccountKey == null) ? (
               <BlockDetailLoading id={singleId('mcw-5h-loading')} />
-            ) : selectedBlockStream.length === 0 ? (
+            ) : selectedBlockStream.length === 0 ? fiveHourFailed ? null : (
               <p className="empty-state" id={singleId('mcw-5h-empty')}>
                 No integer-percent crossings in this block.
               </p>
@@ -1858,8 +2061,17 @@ function AllCurrentWeekModal({
   ctx: FmtCtx;
   display: ReturnType<typeof useDisplayTz>;
 }) {
-  const claudeReason = providerReason(env, 'claude');
-  const codexReason = providerReason(env, 'codex');
+  // #960 — under a Claude focus the section answers for that account and states
+  // its own reason; the owner's card cannot explain another account.
+  const claudeWeek = useClaudeWeek('all');
+  const claudeReads = cycleReads(
+    env, 'claude', claudeWeek.focused ? claudeWeek.accountKey : null,
+  );
+  // A failed cycle is stated once, with its remedy, inside the section.
+  const claudeReason = claudeWeek.focused || claudeReads.cycle.status === 'failed'
+    ? null : providerReason(env, 'claude');
+  const codexReason = panelReadState(env, 'codex', 'current-week')[0].status === 'failed'
+    ? null : providerReason(env, 'codex');
   // #556 S1 §4.4 — the combined figure's disclosure comes from ONE predicate,
   // shared with `HeroStrip` and `SourceStatusChip`, so the three cannot
   // disagree. This modal previously derived it from
@@ -1877,14 +2089,14 @@ function AllCurrentWeekModal({
       cardClassName="current-usage-modal"
       wide
       triggerId={CURRENT_WEEK_HERO_TRIGGER_ID}
-      headerExtras={
+      headerExtras={claudeWeek.focused && claudeWeek.state !== 'available' ? null : (
         <ShareIcon
           panel="current-week"
           placement="modal"
           triggerId="current-week-modal"
           onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
         />
-      }
+      )}
     >
       {combined.unavailable != null && (
         <p
@@ -1948,7 +2160,15 @@ function AllCurrentWeekModal({
             <span>subscription week</span>
           </div>
           {claudeReason && <p className="provider-section-reason">{claudeReason}</p>}
-          <ClaudeCurrentWeekModal env={env} ctx={ctx} display={display} embedded />
+          <ClaudeCurrentWeekModal
+            selection={claudeWeek}
+            reads={claudeReads}
+            view="all"
+            hydrating={isClaudeHydrating(env)}
+            ctx={ctx}
+            display={display}
+            embedded
+          />
         </section>
         <section
           className="source-provider-section provider-composition-section current-week-provider-section"
@@ -1968,15 +2188,31 @@ function AllCurrentWeekModal({
   );
 }
 
+function isClaudeHydrating(env: Envelope | null): boolean {
+  return env?.hydrating === true || resolveSourceView(env, 'claude').hydrating;
+}
+
 export function CurrentWeekModal() {
-  const env = useScopedSnapshot();
+  // The view is captured when the modal opens; the account inside it is live.
+  // Every scoped read therefore takes the captured view, never the tab under it.
   const source = useSyncExternalStore(
     subscribeStore,
     () => getState().openModalSource ?? getState().activeSource,
   );
+  const env = useScopedSnapshot(source);
+  const claudeWeek = useClaudeWeek(source);
   const display = useDisplayTz();
   const ctx: FmtCtx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
   if (source === 'codex') return <CodexCurrentCycleModal env={env} ctx={ctx} />;
   if (source === 'all') return <AllCurrentWeekModal env={env} ctx={ctx} display={display} />;
-  return <ClaudeCurrentWeekModal env={env} ctx={ctx} display={display} />;
+  return (
+    <ClaudeCurrentWeekModal
+      selection={claudeWeek}
+      reads={cycleReads(env, 'claude', claudeWeek.focused ? claudeWeek.accountKey : null)}
+      view="claude"
+      hydrating={isClaudeHydrating(env)}
+      ctx={ctx}
+      display={display}
+    />
+  );
 }

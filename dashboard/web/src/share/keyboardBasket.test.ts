@@ -88,6 +88,13 @@ describe('B keybinding (composer)', () => {
     expect(getState().composerModal).toBeNull();
   });
 
+  // #1198 — the Codex/All detail modal lives in its own slot, not `openModal`.
+  it('does nothing when a source detail is open (openSourceDetail !== null)', () => {
+    dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'codex', resource: 'block', key: 'block:x' });
+    fireB();
+    expect(getState().composerModal).toBeNull();
+  });
+
   it('does nothing on mobile', () => {
     vi.stubGlobal('matchMedia', (q: string) => ({
       matches: q === MOBILE_MEDIA_QUERY, media: q, onchange: null,

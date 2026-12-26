@@ -158,10 +158,13 @@ def test_a_traced_phase_records_its_write_bytes():
     assert tree["write_bytes"] == 800
 
 
-def test_every_ring_and_the_write_state_stay_inside_the_frozen_budget():
+def test_ring_carries_settlement_fields_within_budget():
     """Non-vacuity: every ring FULL with distinct worst-case values, a full
     timeline, a full exclusion ring, a 25-bucket ledger and a local
-    instance. The cap stays frozen at 73,728 bytes."""
+    instance. #1136: each maintenance record carries a version-3 receipt's
+    settlement fields at their widest (seven int64 byte fields beyond any
+    C int, f, T1's duration and the three closed sets). The cap stays frozen
+    at 73,728 bytes."""
     _counter(*range(10 ** 9, 10 ** 9 + 4096 * 3000, 4096))
     clock = {"ns": 1000 * S}
     wio.reset_for_tests(
@@ -200,7 +203,14 @@ def test_every_ring_and_the_write_state_stay_inside_the_frozen_budget():
             "reader_status": "read_budget_exhausted",
             "inspected_bytes": 10 ** 9 + i, "inspection_ms": 10 ** 4 + i,
             "freelist_reduction": 10 ** 4 + i,
-            "page_count_reduction": 10 ** 4 + i})
+            "page_count_reduction": 10 ** 4 + i,
+            "reserved_bytes": 2 ** 62 + i,
+            "interval_write_bytes": 2 ** 62 + i,
+            "excluded_bytes": 2 ** 62 + i,
+            "frames_written": 2 ** 31 - 1 - i,
+            "charge_basis": "measured", "settlement": "settle_failed",
+            "settlement_reason": "temp_not_memory",
+            "t1_seconds": 9.999 + i})
         obs = wio.end_interval(wio.begin_interval("maintenance"))
         wio.mark_deletion(obs, rows=10 ** 5 + i)
         clock["ns"] += 5 * S
@@ -236,6 +246,11 @@ def test_every_ring_and_the_write_state_stay_inside_the_frozen_budget():
     assert len(write_state[3]) == 3 * 25
     assert ts.MEMORY_BUDGET_BYTES == 73728, (
         "the budget is frozen; raising it is a separate reviewed decision")
+    newest = snap.maintenance_records[-1]
+    assert (newest.reserved_bytes, newest.frames_written, newest.settlement,
+            newest.settlement_reason) == (
+        2 ** 62 + ts.RING_CAPACITY * 2 - 1, 2 ** 31 - ts.RING_CAPACITY * 2,
+        "settle_failed", "temp_not_memory")
     total = ts._deep_size(snap) + ts._deep_size(write_state)
     assert total <= ts.MEMORY_BUDGET_BYTES, total
 
@@ -269,3 +284,123 @@ def test_the_skip_reasons_mirror_the_retention_module():
     import _lib_conversation_retention as retention
     assert set(ts.MAINTENANCE_SKIP_REASONS) == set(
         retention.RECLAIM_SKIP_REASONS)
+
+
+# ── #1136 settlement fields (spec §7.3, §13.7, §14.5) ────────────────────
+
+#: A version-3 receipt as `OperationResult.as_phase_payload` emits it.
+_V3 = {
+    "op_id": 9, "started_at": "2026-12-08T10:00:00Z", "duration_s": 0.25,
+    "rows": 216, "outcome": "ok", "mode": "spill_free",
+    "reservation_version": 3, "page_size": 4096, "page_count": 8_016_396,
+    "usable_size": 4096, "pointer_map_cap": 9_779,
+    "write_status": "ok", "process_write_bytes": 1_486_848,
+    "charged_bytes": 1_486_848, "reserved_bytes": 1_234_567_890,
+    "interval_write_bytes": 1_486_848, "excluded_bytes": 1_486_848,
+    "frames_written": 179, "charge_basis": "measured",
+    "settlement": "settled", "settlement_reason": None, "t1_seconds": 0.125,
+    "balance_before_bytes": 4_194_304, "balance_after_bytes": 2_707_456,
+}
+_BYTE_FIELDS = ("charged_bytes", "reserved_bytes", "interval_write_bytes",
+                "process_write_bytes", "balance_before_bytes",
+                "balance_after_bytes", "excluded_bytes")
+
+
+def test_three_gigabyte_reservation_round_trips():
+    """§13.7: the byte fields are lossless signed 64-bit: a fallback
+    reservation above 3 GB (beyond the C-int packing of the other operation
+    fields), a balance below -3 GB and an unknown charge (None) all reach
+    the record exactly. Detects a byte field clamped at 2**31 - 1, which
+    would understate a fallback charge on the wire by a factor of two."""
+    big = 3 * 10 ** 9 + 7
+    ts.record_maintenance_phase("delete", {
+        **_V3, "charged_bytes": big, "reserved_bytes": big,
+        "interval_write_bytes": 2 ** 40, "process_write_bytes": 2 ** 40,
+        "excluded_bytes": big, "balance_before_bytes": -(2 ** 33),
+        "balance_after_bytes": -big - 2 ** 33,
+        "charge_basis": "bounded", "settlement_reason": "fallback"})
+    record = ts.snapshot().maintenance_records[-1]
+    assert (record.charged_bytes, record.reserved_bytes,
+            record.interval_write_bytes, record.process_write_bytes,
+            record.excluded_bytes, record.balance_before_bytes,
+            record.balance_after_bytes) == (
+        big, big, 2 ** 40, 2 ** 40, big, -(2 ** 33), -big - 2 ** 33)
+    ts.record_maintenance_phase("delete", {
+        **_V3, "charged_bytes": None, "balance_after_bytes": None,
+        "excluded_bytes": None, "settlement": "record_changed"})
+    record = ts.snapshot().maintenance_records[-1]
+    assert (record.charged_bytes, record.balance_after_bytes,
+            record.excluded_bytes, record.reserved_bytes) == (
+        None, None, None, _V3["reserved_bytes"])
+    wire = record.as_wire()
+    assert all(name in wire for name in _BYTE_FIELDS)
+    assert (wire["charged_bytes"], wire["settlement"]) == (None,
+                                                           "record_changed")
+
+
+def test_unknown_settlement_value_normalizes():
+    """§7.3: `charge_basis`, `settlement` and `settlement_reason` are closed
+    sets; anything else (free text, a path, a number) publishes as
+    "unknown", and None stays None. Detects caller text reaching the debug
+    endpoint. The sets mirror the retention module's."""
+    import _lib_conversation_retention as retention
+    assert ts.MAINTENANCE_CHARGE_BASES == retention.CHARGE_BASES
+    assert ts.MAINTENANCE_SETTLEMENTS == retention.SETTLEMENTS
+    assert ts.MAINTENANCE_SETTLEMENT_REASONS == retention.SETTLEMENT_REASONS
+    ts.record_maintenance_phase("delete", {
+        **_V3, "charge_basis": "/etc/passwd", "settlement": "it broke",
+        "settlement_reason": 5})
+    record = ts.snapshot().maintenance_records[-1]
+    assert (record.charge_basis, record.settlement,
+            record.settlement_reason) == ("unknown", "unknown", "unknown")
+    ts.record_maintenance_phase("delete", {
+        **_V3, "charge_basis": None, "settlement": None,
+        "settlement_reason": None, "t1_seconds": None,
+        "frames_written": None})
+    record = ts.snapshot().maintenance_records[-1]
+    assert (record.charge_basis, record.settlement, record.settlement_reason,
+            record.t1_ns, record.frames_written) == (None,) * 5
+
+
+def test_wire_mixes_v2_and_v3_receipts(monkeypatch, tmp_path, capsys):
+    """§7.3: `/api/debug/backend` and `dashboard-perf --json` serve a
+    version-2 receipt (no settlement fields) and a version-3 receipt in one
+    ring, on the real wire: the v3 fields exactly, T1's duration in ns like
+    `duration_ns`, and None (never 0) where the v2 receipt has no value."""
+    import json
+    from conftest import load_script
+    from tests._support_http import stop
+    from tests.test_dashboard_perf_cli import _args, _boot
+
+    ns = load_script()
+    ts.reset_for_tests()
+    ts.record_maintenance_phase("delete", {
+        "op_id": 1, "started_at": "2026-12-01T00:00:00Z", "duration_s": 1.0,
+        "rows": 50, "outcome": "ok", "mode": "spill_free",
+        "reservation_version": 2, "charged_bytes": 700_000,
+        "balance_before_bytes": 4_194_304, "balance_after_bytes": 3_494_304,
+        "write_status": "ok", "process_write_bytes": 90_000})
+    ts.record_maintenance_phase("delete", _V3)
+    srv = _boot(ns, tmp_path, monkeypatch)
+    try:
+        rc = ns["cmd_dashboard_perf"](_args(port=srv.server_address[1],
+                                            json=True))
+        assert rc == 0
+        rows = json.loads(capsys.readouterr().out)["diagnostic"]["tick"][
+            "maintenance"]
+    finally:
+        ts.reset_for_tests()
+        stop(srv, srv._test_thread)
+    v2, v3 = rows
+    assert set(v2) == set(v3)
+    for name in _BYTE_FIELDS + ("frames_written",):
+        assert v3[name] == _V3[name], name
+    assert (v3["charge_basis"], v3["settlement"], v3["settlement_reason"],
+            v3["t1_ns"], v3["reservation_version"]) == (
+        "measured", "settled", None, 125_000_000, 3)
+    assert (v2["reservation_version"], v2["charged_bytes"],
+            v2["process_write_bytes"]) == (2, 700_000, 90_000)
+    assert all(v2[name] is None for name in (
+        "reserved_bytes", "interval_write_bytes", "excluded_bytes",
+        "frames_written", "charge_basis", "settlement", "settlement_reason",
+        "t1_ns"))

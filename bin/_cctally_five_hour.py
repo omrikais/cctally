@@ -44,6 +44,8 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 
+import _cctally_five_hour_close as _five_hour_close
+import _lib_five_hour_close
 import _cctally_core  # `weekly_held_exclusion`: the held-column guard (#836)
 import _lib_accounts  # pure stdlib kernel; UNATTRIBUTED sentinel (#341)
 import _lib_rebuild_progress  # #997 D9 progress ticks (stdlib only)
@@ -244,6 +246,8 @@ def _select_non_overlapping_recorded_windows(
 def _load_recorded_five_hour_windows(
     range_start: dt.datetime,
     range_end: dt.datetime,
+    *,
+    raise_refusal: bool = False,
 ) -> tuple[
     list[dt.datetime],
     dict[dt.datetime, dt.datetime],
@@ -315,7 +319,9 @@ def _load_recorded_five_hour_windows(
     Returns ``[]`` when the underlying DB can't be opened, the query
     fails, or the resulting row set is empty. This keeps ``cmd_blocks``
     on the pre-existing heuristic path whenever recorded-anchor data is
-    unavailable.
+    unavailable. With ``raise_refusal`` (the dashboard's block detail) a
+    query-layer refusal of stats.db is raised instead: read as "no recorded
+    windows", it regrouped the block away and answered "not found" (#1199).
     """
     _c = _cctally()
     # The stored resets are UTC ISO text and the range is compared as text,
@@ -357,7 +363,9 @@ def _load_recorded_five_hour_windows(
                     "  AND five_hour_resets_at <= ?",
                     (range_lo, range_hi),
                 ).fetchall()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                if raise_refusal:
+                    _store_access.raise_if_unread(exc)
                 canonical_rows = []
             # In-place credit events — used by Bug J to detect canonical
             # block overlaps that should be resolved by truncating the
@@ -395,9 +403,13 @@ def _load_recorded_five_hour_windows(
                 # ended the earlier block (its floor equals the next
                 # block's block_start_at by construction).
                 credit_moments.sort()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                if raise_refusal:
+                    _store_access.raise_if_unread(exc)
                 credit_moments = []
-    except (sqlite3.DatabaseError, OSError):
+    except (sqlite3.DatabaseError, OSError) as exc:
+        if raise_refusal:
+            _store_access.raise_if_unread(exc)
         # OSError covers ensure_dirs() failures (read-only FS, permission
         # denied on parent dir) that propagate from open_db() before any
         # SQL runs. Either way, fall back to the heuristic anchor path.
@@ -636,8 +648,9 @@ def cmd_blocks(args: argparse.Namespace) -> int:
     else:
         range_end = now_utc
 
-    # Collect all entries
-    all_entries = _c.get_entries(range_start, range_end)
+    # Collect all entries. #1195 6.9: a cache.db busy refuses (exit 3).
+    with _c.claude_totals_boundary():
+        all_entries = _c.get_entries(range_start, range_end)
 
     _c._emit_debug_samples_if_set(
         args, all_entries, command_label="blocks",
@@ -945,6 +958,16 @@ def _format_hhmm_in_tz(iso: str, tz: "ZoneInfo | None") -> str:
     return _c.format_display_dt(
         _c._round_to_ten_minutes(parsed), tz, fmt="%H:%M", suffix=False,
     )
+
+
+def _block_cost_coverage(block: dict, is_active: bool):
+    """``(costBasis, partial-cost state)`` of one ``five_hour_blocks`` row
+    (#876). ``is_active`` is its `_block_is_active`."""
+    basis = _lib_five_hour_close.cost_basis(
+        bool(block["is_closed"]), block["pricing_provenance_json"])
+    return basis, _lib_five_hour_close.partial_cost(
+        basis, last_reading=block["last_observed_at_utc"],
+        reset=block["five_hour_resets_at"], active=is_active)
 
 
 def _block_is_active(
@@ -1472,6 +1495,8 @@ def cmd_five_hour_blocks(args: argparse.Namespace) -> int:
             d = dict(r)
             is_active = _block_is_active(d, latest_window_key, now_utc)
             d["__is_active"] = is_active
+            d["__cost_basis"], d["__partial_cost"] = _block_cost_coverage(
+                d, is_active)
             # #834 S1 (#835) Gate A S1: BOTH weekly axes are filtered here, for
             # every block, closed or active. The stored end is the retired number
             # by construction on a weekly-clamped tick, and the stored start had
@@ -1680,6 +1705,7 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
         pct = block.get("final_five_hour_percent") or 0.0
         cost = block.get("total_cost_usd") or 0.0
         dpp = round(cost / pct, 9) if pct >= 0.5 else None
+        basis, partial_cost = _block_cost_coverage(block, is_active)
 
         block_out = {
             "blockStartAt":            block["block_start_at"],
@@ -1689,6 +1715,7 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
             "status":                  "active" if is_active else "closed",
             "finalFiveHourPercent":    round(pct, 1),
             "totalCost":               round(cost, 9),
+            "costBasis":               basis,
             "dollarsPerPercent":       dpp,
             "inputTokens":             block.get("total_input_tokens", 0),
             "outputTokens":            block.get("total_output_tokens", 0),
@@ -1756,7 +1783,14 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
             )
         else:
             ended = _format_hhmm_in_tz(block["five_hour_resets_at"], args._resolved_tz)
-            status_str = f"(closed, ended {ended})"
+            # #876: a window a new one replaced before its reset still ends
+            # at that reset.
+            tense = ("ended" if parse_iso_datetime(
+                block["five_hour_resets_at"], "five_hour_resets_at") <= now_utc
+                else "ends")
+            status_str = (
+                f"(pending, {tense} {ended})" if partial_cost == "pending"
+                else f"(closed, ended {ended})")
 
         delta_str = "—" if delta is None else f"Δ {delta:+.1f}pp"
         seven_d_str = (
@@ -1768,6 +1802,15 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
             f"Block: {formatted} {status_str} · "
             f"5h%: {pct:.1f}% · 7d% {seven_d_str} ({delta_str}){crossed_suffix}"
         )
+        if partial_cost is not None:
+            last_reading = _c.format_display_dt(
+                block["last_observed_at_utc"], args._resolved_tz,
+                fmt="%H:%M", suffix=False)
+            print(
+                "Cost counted only up to the last usage reading, "
+                f"{last_reading}." if partial_cost == "cutoff" else
+                "Final cost not settled yet; last usage reading "
+                f"{last_reading}.")
 
         if not ms_out:
             print("No milestones recorded — block did not cross 1%.")
@@ -1875,6 +1918,10 @@ def select_open_block_end(
     for a legacy window with neither (residual R4); the caller then leaves
     the end columns as they are.
 
+    Under the window-end close rule (#876 spec 4.6) only a reading captured
+    before the block's `reading_boundary` counts: the block now stays open
+    past its reset, where a stale reading must not move its end.
+
     Live ingest, derivation completion and the rebuild's Phase 2a all read
     the end here, so an earlier capture appended later, a credit that
     suppresses the selected reading and a `record-credit` synthetic move
@@ -1897,6 +1944,12 @@ def select_open_block_end(
         """,
         (account_key, int(five_hour_window_key)),
     ).fetchall()
+    boundary = _five_hour_close.reading_boundary(
+        conn, account_key=account_key,
+        five_hour_window_key=five_hour_window_key)
+    if boundary is not None:
+        rows = [row for row in rows if row["captured_epoch"] is not None
+                and row["captured_epoch"] < boundary]
     if not rows:
         seed = conn.execute(
             "SELECT first_observed_at_utc, five_hour_percent, "
@@ -1930,7 +1983,7 @@ def select_open_block_end(
 
 def project_open_block_end(
     conn: sqlite3.Connection, block, end: "OpenBlockEnd | None", *,
-    ownership, journal_ctx, as_of: str,
+    ownership, journal_ctx, as_of: str, accounting: bool = True,
 ) -> None:
     """Project one OPEN block's end columns and accounting from ``end``
     (#956 class 1, spec 4.5.1), within the caller's transaction.
@@ -1949,7 +2002,15 @@ def project_open_block_end(
 
     Cache inputs are read with ``skip_sync=True``: this runs inside a stats
     transaction (and inside `open_db()` on the rebuild path), and the live
-    tick's own totals computation already synced the cache."""
+    tick's own totals computation already synced the cache.
+
+    Under the window-end close rule (#876 spec 4.7) the totals count only
+    the block's account, without requests a nearby closed block holds. When
+    the cache cannot answer for one account the block keeps its last totals:
+    they are provisional, and the close recomputes them. ``accounting=False``
+    is that close: it sets the end columns only and reads no entries."""
+    import _cctally_cache
+
     _c = _cctally()
     current = conn.execute(
         "SELECT * FROM five_hour_blocks WHERE id = ?", (int(block["id"]),),
@@ -1972,29 +2033,42 @@ def project_open_block_end(
     cutoff_dt = parse_iso_datetime(
         last_observed, "five_hour_blocks.last_observed_at_utc",
     )
-    windows = list(ownership)
-    if not any(w.key == window_key for w in windows):
-        windows.append(_c.OwnedWindow(
-            key=window_key,
-            start=block_start_dt.astimezone(dt.timezone.utc),
-            reset=parse_iso_datetime(
-                current["five_hour_resets_at"],
-                "five_hour_blocks.five_hour_resets_at",
-            ).astimezone(dt.timezone.utc),
-        ))
-    pricing_evidence: dict = {}
-    source_sink = getattr(journal_ctx, "block_source_evidence", None)
-    source_key = (account_key, window_key)
-    owned_entries = (
-        [] if source_sink is not None and source_key in source_sink else None
-    )
-    totals = _c._compute_block_totals(
-        block_start_dt, cutoff_dt, skip_sync=True,
-        owner_key=window_key, windows=windows,
-        pricing_evidence=pricing_evidence, owned_entries=owned_entries,
-    )
-    if owned_entries is not None:
-        source_sink[source_key] = tuple(owned_entries)
+    totals = None
+    if accounting:
+        windows = list(ownership)
+        if not any(w.key == window_key for w in windows):
+            windows.append(_c.OwnedWindow(
+                key=window_key,
+                start=block_start_dt.astimezone(dt.timezone.utc),
+                reset=parse_iso_datetime(
+                    current["five_hour_resets_at"],
+                    "five_hour_blocks.five_hour_resets_at",
+                ).astimezone(dt.timezone.utc),
+            ))
+        pricing_evidence: dict = {}
+        source_sink = getattr(journal_ctx, "block_source_evidence", None)
+        source_key = (account_key, window_key)
+        owned_entries = (
+            [] if source_sink is not None and source_key in source_sink else None
+        )
+        population = {"population": "historical"}
+        if _five_hour_close.close_rule_active(conn):
+            population = {
+                "population": "account", "account_key": account_key,
+                "held": _five_hour_close.held_beside_open_block(
+                    conn, journal_ctx, account_key, window_key=window_key,
+                    block_start=block_start_dt),
+            }
+        try:
+            totals = _c._compute_block_totals(
+                block_start_dt, cutoff_dt, skip_sync=True,
+                owner_key=window_key, windows=windows, **population,
+                pricing_evidence=pricing_evidence, owned_entries=owned_entries,
+            )
+        except _cctally_cache.AccountAttributionUnavailable:
+            pass
+        if owned_entries is not None:
+            source_sink[source_key] = tuple(owned_entries)
     # The reset-crossing flag over [block_start_at, end], from the same two
     # sources and predicates as the live sweep
     # (`_flag_blocks_spanning_week_resets`), computed exactly so an end that
@@ -2025,30 +2099,48 @@ def project_open_block_end(
            SET last_observed_at_utc       = ?,
                final_five_hour_percent    = ?,
                seven_day_pct_at_block_end = ?,
-               total_input_tokens         = ?,
-               total_output_tokens        = ?,
-               total_cache_create_tokens  = ?,
-               total_cache_read_tokens    = ?,
-               total_cost_usd             = ?,
-               pricing_provenance_json    = ?,
                crossed_seven_day_reset    = ?,
                last_updated_at_utc        = ?
          WHERE id = ? AND is_closed = 0
         """,
+        (last_observed, final_five_hour, weekly_end, 1 if crossed else 0,
+         as_of, int(current["id"])),
+    )
+    if totals is not None:
+        store_open_block_accounting(
+            conn, block_id=int(current["id"]), window_key=window_key,
+            account_key=account_key, totals=totals,
+            pricing_provenance_json=_c._block_pricing_provenance_json(
+                pricing_evidence))
+
+
+def store_open_block_accounting(
+    conn: sqlite3.Connection, *, block_id: int, window_key: int,
+    account_key: str, totals: dict, pricing_provenance_json: str,
+) -> None:
+    """Set one open block's totals, pricing provenance and both child sets
+    from a `_compute_block_totals` answer, within the caller's transaction."""
+    conn.execute(
+        """
+        UPDATE five_hour_blocks
+           SET total_input_tokens         = ?,
+               total_output_tokens        = ?,
+               total_cache_create_tokens  = ?,
+               total_cache_read_tokens    = ?,
+               total_cost_usd             = ?,
+               pricing_provenance_json    = ?
+         WHERE id = ? AND is_closed = 0
+        """,
         (
-            last_observed, final_five_hour, weekly_end,
             totals["input_tokens"], totals["output_tokens"],
             totals["cache_create_tokens"], totals["cache_read_tokens"],
-            totals["cost_usd"],
-            _c._block_pricing_provenance_json(pricing_evidence),
-            1 if crossed else 0, as_of, int(current["id"]),
+            totals["cost_usd"], pricing_provenance_json, block_id,
         ),
     )
     # Replace-all children, keyed on the window (not block_id) so an orphan
     # child of an earlier parent rebuild is cleaned up as well. An identical
     # stored set is left in place (#1050): a DELETE and re-INSERT of the same
     # rows would advance the content revision with nothing changed.
-    block_id = int(current["id"])
     model_rows = _open_block_child_rows(
         block_id, window_key, account_key, "model", totals.get("by_model"))
     if not _lib_stats_content_revision.child_set_unchanged(
@@ -2505,6 +2597,7 @@ def _backfill_five_hour_blocks(
                 # cascade here would reopen cache.db recursively.
                 totals = _c._compute_block_totals(
                     block_start_dt, last_obs_dt, skip_sync=True,
+                    population="historical",
                     owner_key=key, windows=ownership.get(acct, []),
                 )
 

@@ -223,6 +223,10 @@ class BlocksPanelRow:
     # unambiguous retained-facts decision replaces the row totals; absent
     # retained facts stay ``computed`` (including partial/inconsistent facts).
     facts_source: str = "computed"
+    # #876: what a retained cost covers (`_lib_five_hour_close.cost_basis`)
+    # and its block's last usage reading. None on a computed row.
+    cost_basis: "str | None" = None
+    last_observed_at: "str | None" = None
 
 
 @dataclass
@@ -1100,17 +1104,23 @@ def build_trend_view(conn, *, now_utc, n=8, display_tz=None, skip_sync=False,
     except Exception:
         _fresh_cfg = c._get_oauth_usage_config({})
 
+    _read_group = _load_lib("_cctally_store_access").read_group
     intermediate: list = []
     for _chrono_index, week_ref in enumerate(chrono):
         _since_utc, _before_utc = segment_bounds_by_index.get(
             _chrono_index, (None, None))
-        usage = get_usage(
-            conn, week_ref, as_of_utc=None,
-            account_key=account_key,
-            since_utc=_since_utc, before_utc=_before_utc,
-        )
-        usage_captured_at = usage["captured_at_utc"] if usage else None
-        if c._week_ref_has_reset_event(conn, week_ref):
+        # #1218: one read unit per week, ended before a live cost is computed.
+        with _read_group(conn):
+            usage = get_usage(
+                conn, week_ref, as_of_utc=None,
+                account_key=account_key,
+                since_utc=_since_utc, before_utc=_before_utc,
+            )
+            usage_captured_at = usage["captured_at_utc"] if usage else None
+            has_reset_event = c._week_ref_has_reset_event(conn, week_ref)
+            cost = None if has_reset_event else c.get_latest_cost_for_week(
+                conn, week_ref, account_key=account_key)
+        if has_reset_event:
             if (
                 use_weekref_cost_cache
                 and week_ref.week_start_at
@@ -1144,8 +1154,6 @@ def build_trend_view(conn, *, now_utc, n=8, display_tz=None, skip_sync=False,
             range_start_iso = week_ref.week_start_at
             range_end_iso = week_ref.week_end_at
         else:
-            cost = c.get_latest_cost_for_week(
-                conn, week_ref, account_key=account_key)
             cost_usd = float(cost["cost_usd"]) if cost else None
             cost_captured_at = cost["captured_at_utc"] if cost else None
             range_start_iso = (
@@ -2132,7 +2140,7 @@ def _codex_period_start_from_month_bucket(buckets) -> "dt.datetime | None":
         return None
 
 
-def build_codex_daily_view(entries, *, now_utc, tz_name=None, speed="standard"):
+def build_codex_daily_view(entries, *, now_utc, tz_name=None, speed="auto"):
     """Build a ``CodexDailyView`` from a list of ``CodexEntry`` (issue #58).
 
     Delegates bucketing to ``_aggregate_codex_daily`` (LiteLLM-snapshot
@@ -2154,7 +2162,7 @@ def build_codex_daily_view(entries, *, now_utc, tz_name=None, speed="standard"):
     )
 
 
-def build_codex_monthly_view(entries, *, now_utc, tz_name=None, speed="standard"):
+def build_codex_monthly_view(entries, *, now_utc, tz_name=None, speed="auto"):
     """Build a ``CodexMonthlyView`` from a list of ``CodexEntry`` (issue #58).
 
     Same wrap-the-kernel posture as ``build_codex_daily_view``; bucket
@@ -2176,7 +2184,7 @@ def build_codex_monthly_view(entries, *, now_utc, tz_name=None, speed="standard"
 
 
 def build_codex_weekly_view(entries, *, now_utc, tz_name=None,
-                            week_start_idx=0, speed="standard"):
+                            week_start_idx=0, speed="auto"):
     """Build a ``CodexWeeklyView`` from a list of ``CodexEntry`` (issue #58).
 
     ``week_start_idx`` is the resolved Mon=0..Sun=6 index the caller
@@ -2232,7 +2240,7 @@ class CodexCurrentWindowView:
 
 
 def build_codex_current_window_view(entries, *, window, as_of, zone_name=None,
-                                    speed="standard"):
+                                    speed="auto"):
     """Build the `codex weekly --current-window` view (one bucket).
 
     ``window`` is the resolver's ``CodexCurrentWindow``; ``entries`` are
@@ -2299,7 +2307,7 @@ def _build_codex_session_view_from_rows(sessions, *, now_utc, tz_name):
     )
 
 
-def build_codex_session_view(entries, *, now_utc, tz_name=None, speed="standard"):
+def build_codex_session_view(entries, *, now_utc, tz_name=None, speed="auto"):
     """Build a ``CodexSessionView`` from CLI ``CodexEntry`` rows (issue #58)."""
     _agg = _load_lib("_lib_aggregators")
     return _build_codex_session_view_from_rows(
@@ -2309,7 +2317,7 @@ def build_codex_session_view(entries, *, now_utc, tz_name=None, speed="standard"
     )
 
 
-def build_rooted_codex_session_view(entries, *, now_utc, tz_name=None, speed="standard"):
+def build_rooted_codex_session_view(entries, *, now_utc, tz_name=None, speed="auto"):
     """Build dashboard sessions from cache-rooted accounting without I/O.
 
     The file identity is lexical: ``(source_root_key, source_path)``.  It
@@ -2332,6 +2340,8 @@ def build_rooted_codex_session_view(entries, *, now_utc, tz_name=None, speed="st
             reasoning_output_tokens=int(getattr(entry, "reasoning_output_tokens")),
             total_tokens=int(getattr(entry, "total_tokens")),
             source_path=source_path,
+            service_tier=getattr(entry, "service_tier", None),
+            cost_usd=getattr(entry, "cost_usd", None),
         )
         keyed.append((codex_entry, _agg.CodexSessionIdentity(
             group_key=(source_root_key, source_path),

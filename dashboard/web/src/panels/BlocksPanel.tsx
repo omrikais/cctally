@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailures } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { ModelLegend } from '../components/ModelLegend';
@@ -15,6 +16,8 @@ import { openShareModal } from '../store/shareSlice';
 import {
   blocksDisplayedSpan,
   blocksFooterLegs,
+  failedSources,
+  panelReadState,
   presentationBlocks,
   presentationProviders,
   type BlockPresentationRow,
@@ -42,6 +45,21 @@ function openBlockDetail(r: BlockPresentationRow): void {
   }
 }
 
+const PARTIAL_COST = 'cost counted only up to the last usage reading';
+
+// #876 — a retained cost that stops before its window's reset.
+function isPartialCost(r: BlockPresentationRow): boolean {
+  return r.source === 'claude' && r.cost_basis === 'lastObservation'
+    && r.last_observed_at != null
+    && Date.parse(r.last_observed_at) < Date.parse(r.end_at);
+}
+
+// #1074 — the chip has room for the part of a pool's name that tells it apart;
+// its tooltip and the row's accessible name carry the whole one.
+function compactPool(pool: string): string {
+  return pool.replace(/^gpt-[\d.]+-/, '');
+}
+
 function Row({
   r,
   maxCost,
@@ -60,18 +78,28 @@ function Row({
   const fillPct = maxCost > 0 ? (r.value / maxCost) * 100 : 0;
   const open = () => openBlockDetail(r);
   const retained = r.facts_source === 'retained';
-  const factsAccessibleHint = retained
+  const partial = isPartialCost(r);
+  const factsAccessibleHint = (retained
     ? ' — retained totals from block close'
-    : '';
+    : '') + (partial ? `, ${PARTIAL_COST}` : '');
+  const used = r.usedPct == null ? null : `${fmt.pct0(r.usedPct)} used`;
+  const pool = r.modelPool ?? null;
+  const limitAccessibleHint = (pool == null
+    ? '' : `, ${pool} limit only, not account usage`)
+    + (used == null ? '' : `, ${used}`)
+    + (pool == null ? '' : ', cost is Codex activity in the window');
   return (
     <div
-      className={retained ? 'blocks-row blocks-row--retained' : 'blocks-row'}
+      className={
+        `blocks-row${retained ? ' blocks-row--retained' : ''}${
+          r.source === 'codex' ? ' blocks-row--limit' : ''}`
+      }
       role="button"
       tabIndex={0}
       aria-label={
         accountLabel == null
-          ? `Open detail for block starting ${r.label} [${zone}]${factsAccessibleHint}`
-          : `Open detail for ${accountLabel} block starting ${r.label} [${zone}]${factsAccessibleHint}`
+          ? `Open detail for block starting ${r.label} [${zone}]${factsAccessibleHint}${limitAccessibleHint}`
+          : `Open detail for ${accountLabel} block starting ${r.label} [${zone}]${factsAccessibleHint}${limitAccessibleHint}`
       }
       onClick={open}
       onKeyDown={(e) => {
@@ -99,6 +127,15 @@ function Row({
               {accountLabel}
             </span>
           )}
+          {pool != null && (
+            <span
+              className="blocks-pool-chip"
+              data-testid="block-pool-chip"
+              title={`${pool} limit only, not account usage`}
+            >
+              {compactPool(pool)}
+            </span>
+          )}
           {retained && (
             <span
               className="blocks-facts-chip"
@@ -115,7 +152,11 @@ function Row({
           <span className="blocks-time">{r.label}{' '}<ZoneTag tz={zone} /></span>
           {r.is_active && <span className="pill-active">Active</span>}
         </span>
-        <span className="cost">{r.valueLabel}</span>
+        {used != null && <span className="blocks-used">{used}</span>}
+        <span className="cost">
+          {r.valueLabel}
+          {partial && <span className="cost-mark">†</span>}
+        </span>
       </div>
       <div className="gauge-track">
         <div
@@ -170,6 +211,8 @@ export function BlocksPanel() {
   // so the stated rule (decorated AND no chip focused) now holds on that tab
   // too: a focused view has exactly one owner and needs no per-row label.
   const scope = useAccountScope(activeSource, scopeProviderFor(activeSource));
+  const reads = panelReadState(env, activeSource, 'blocks', scope.accountKey);
+  const failed = failedSources(reads);
   const showCodexAccountLabels = activeSource === 'all'
     ? sourceAccounts(codexEntry) != null && scope.accountKey == null
     : scope.scopesSupported && scope.accountKey == null;
@@ -201,6 +244,7 @@ export function BlocksPanel() {
   // are already source-qualified, so summing their displayed values preserves
   // the no-double-count invariant while keeping Codex-only totals truthful.
   const total = allRows.reduce((sum, row) => sum + row.value, 0);
+  const hasPartialCost = rows.some(isPartialCost);
   const hasHeuristic = rows.some((r) => r.anchor === 'heuristic');
   const display = useDisplayTz();
   // #556 S2 §6.4 — the summed total stays (the blocks contract requires the
@@ -208,7 +252,9 @@ export function BlocksPanel() {
   // and the coverage it never stated. Coverage is the interval the DISPLAYED
   // rows span, never a claim of continuous coverage and never a shared cycle:
   // the two providers run independent five-hour clocks.
-  const footerLegs = activeSource === 'all' ? blocksFooterLegs(allRows) : null;
+  const footerLegs = activeSource === 'all' ? blocksFooterLegs(allRows, failed) : null;
+  // A failed provider without rows leaves the total short of the panel's scope.
+  const partial = footerLegs?.some((leg) => leg.cost == null) ?? false;
   // Clamped to the snapshot instant: an ACTIVE block's `end_at` is its
   // projected reset, so the coverage line would otherwise name a future hour
   // as an interval windows were shown for.
@@ -263,6 +309,7 @@ export function BlocksPanel() {
               openBlockDetail(row);
             }}
             disabled={allRows.length === 0}
+            unavailable={failed.length > 0}
           />
           <button
             type="button"
@@ -292,9 +339,14 @@ export function BlocksPanel() {
           pattern. It stays outside the collapsible body, because it describes
           the title rather than the rows. */}
       <div className="panel-range-note">{blocksScope}</div>
-      <div className="panel-body" id="panel-blocks-body">
+      <div
+        className={hasPartialCost ? 'panel-body has-partial-cost' : 'panel-body'}
+        id="panel-blocks-body"
+      >
+        <PanelReadFailures reads={reads} noun="activity blocks" rows={allRows} />
         {rows.length === 0 ? (
-            presentationProviders(env, activeSource).hydrating ? (
+            failed.length > 0 ? null : presentationProviders(env, activeSource).hydrating
+              || reads.some((read) => read.status === 'loading') ? (
             <PanelSkeleton />
           ) : (
             <div className="panel-empty">
@@ -312,7 +364,8 @@ export function BlocksPanel() {
         ) : (
           rows.map((r) => (
             <Row
-              key={r.key}
+              // Two accounts can publish one block key (#1074).
+              key={`${r.source}:${r.key}:${r.accountKey ?? ''}`}
               r={r}
               maxCost={maxCost}
               isFirstMount={!seenStarts.current.has(r.start_at)}
@@ -328,7 +381,7 @@ export function BlocksPanel() {
           <span>
             {allRows.length} blocks
             <span className="sep" aria-hidden="true"> · </span>
-            <span className="total">{fmt.usd2(total)}</span>
+            <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : ''}</span>
             {hasHeuristic && (
               <>
                 <span className="sep" aria-hidden="true"> · </span>
@@ -336,6 +389,9 @@ export function BlocksPanel() {
               </>
             )}
           </span>
+          {hasPartialCost && (
+            <span className="blocks-foot-partial">† = {PARTIAL_COST}</span>
+          )}
           {footerLegs && (
             <span className="blocks-foot-attribution">
               {displayedSpan && (
@@ -349,8 +405,11 @@ export function BlocksPanel() {
               {footerLegs.map((leg, index) => (
                 <span key={leg.source} className="blocks-foot-leg">
                   {index > 0 && <span className="sep" aria-hidden="true"> · </span>}
-                  {leg.label} {leg.count} {leg.count === 1 ? 'block' : 'blocks'}{' '}
-                  {fmt.usd2(leg.cost)}
+                  {leg.label}{' '}
+                  {leg.cost == null
+                    ? 'unavailable'
+                    : <>{leg.count} {leg.count === 1 ? 'block' : 'blocks'}{' '}
+                      {fmt.usd2(leg.cost)}</>}
                 </span>
               ))}
             </span>

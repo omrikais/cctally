@@ -2957,6 +2957,13 @@ def _setup_install(args: argparse.Namespace) -> int:
     out.append("    cctally tui                # terminal dashboard")
     out.append("    cctally setup --status     # verify install state")
 
+    # #1145 S2 §6.13: plain setup never touches agy; it only points at the
+    # opt-in when agy's CLI root exists and carries no cctally-managed entry.
+    agy_hint = _setup_antigravity_hint()
+    if agy_hint:
+        out.append("")
+        out.append(agy_hint)
+
     # Install-time telemetry disclosure (spec 2026-07-07 §4). Text summary
     # only — the --json envelope carries a structured `telemetry` field
     # instead (never prose). Shown unconditionally as a factual disclosure of
@@ -3049,6 +3056,95 @@ def _setup_install(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── Antigravity (#1145 S2 §6.13) ───────────────────────────────────────
+
+#: Flags that belong to the Claude/Codex setup and are refused with
+#: `--antigravity` (exit 2).
+_ANTIGRAVITY_REFUSED_FLAGS = (
+    ("purge", "--purge"),
+    ("migrate_legacy_hooks", "--migrate-legacy-hooks"),
+    ("no_migrate_legacy_hooks", "--no-migrate-legacy-hooks"),
+)
+
+
+def _setup_antigravity_hint() -> "str | None":
+    """The plain-setup hint line, or None. Never raises: a hint is advisory."""
+    try:
+        import _lib_antigravity_setup
+        return _lib_antigravity_setup.plain_setup_hint(
+            _cctally_core.APP_DIR, pathlib.Path.home())
+    except Exception:
+        return None
+
+
+def _setup_antigravity(args: argparse.Namespace) -> int:
+    """`cctally setup --antigravity [--status | --dry-run | --uninstall]`.
+
+    Provider-only: the Claude/Codex flags are refused. The JSON envelope keeps
+    `schema_version` 2 with the result in an additive `antigravity` member."""
+    for attr, flag in _ANTIGRAVITY_REFUSED_FLAGS:
+        if getattr(args, attr, False):
+            eprint(f"setup: {flag} cannot be combined with --antigravity")
+            return 2
+    import _lib_antigravity_setup as AS
+    data_dir = _cctally_core.APP_DIR
+    home = pathlib.Path.home()
+    as_json = getattr(args, "json", False)
+
+    def emit(mode: str, payload: dict, exit_code: int, lines: "list[str]") -> int:
+        if as_json:
+            print(json.dumps({
+                "schema_version": SETUP_JSON_SCHEMA_VERSION,
+                "mode": mode,
+                "result": "ok" if exit_code == 0 else "error",
+                "antigravity": payload,
+                "exit_code": exit_code,
+            }, indent=2))
+        else:
+            stream = sys.stdout if exit_code == 0 else sys.stderr
+            for line in lines:
+                print(line, file=stream)
+        return exit_code
+
+    if getattr(args, "status", False):
+        st = AS.antigravity_setup_status(data_dir, home)
+        lines = [f"Antigravity status line: {st.status}"]
+        if st.target:
+            lines.append(f"  settings: {st.target}")
+        if st.status == "pending":
+            lines.append(f"  unfinished setup ({st.manifest_state}); the next "
+                         f"cctally setup --antigravity run will {st.inferred.replace('_', ' ')}")
+        if st.reason:
+            lines.append(f"  reason: {st.reason}")
+        return emit("status", st.as_json(), 0, lines)
+    if getattr(args, "dry_run", False):
+        plan = AS.antigravity_setup_plan(data_dir, home)
+        lines = [f"Antigravity status line: {plan.status.status}"]
+        if plan.status.target:
+            lines.append(f"  settings: {plan.status.target}")
+        if plan.action == "install":
+            how = "chaining your existing command" if plan.chaining else "as agy's status line"
+            lines.append(f"  would install cctally's receiver {how} ({plan.splice or 'resume'})")
+            lines.append(AS.QUIESCENCE_NOTE)
+        elif plan.action == "none":
+            lines.append("  nothing to do")
+        else:
+            lines.append(f"  would refuse: {plan.reason}")
+        if plan.reason == "receiver_missing":
+            # Install refuses an owned entry whose receiver is gone (exit 2),
+            # and so does its preview.
+            lines.append(AS.RECEIVER_MISSING_MESSAGE)
+            return emit("dry-run", plan.as_json(), 2, lines)
+        return emit("dry-run", plan.as_json(), 0, lines)
+    uninstall = getattr(args, "uninstall", False)
+    if not as_json:
+        print(AS.QUIESCENCE_NOTE)
+    fn = AS.antigravity_uninstall if uninstall else AS.antigravity_install
+    result = fn(data_dir, home, force_dev=getattr(args, "force_dev", False))
+    return emit("uninstall" if uninstall else "install", result.as_json(),
+                result.exit_code, result.lines)
+
+
 # ── entry point ────────────────────────────────────────────────────────
 
 
@@ -3077,6 +3173,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
     ):
         eprint(_DEV_SETUP_REFUSAL_MSG.format(data_dir=_cctally_core.APP_DIR))
         return 2
+    if getattr(args, "antigravity", False):
+        return _setup_antigravity(args)
     # P2: --force-dev install on a checkout with CCTALLY_DATA_DIR set splits
     # interactive runs (override dir) from background hook fires (auto-detect
     # dir, since the saved hook command can't carry the override env). Only

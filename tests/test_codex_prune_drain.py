@@ -152,6 +152,27 @@ def _executor():
     return _cache_mod().run_codex_prune_drain
 
 
+def _without_placement(ns):
+    """Skip migration 062, so the drain runs the pre-placement path.
+
+    #973 C15: with placement active an absence prune keeps an identity's
+    quota rows (journal-only history survives it), so its deletions change no
+    quota projection and leave no `quota_window_change_log` range. The
+    settlement (#1034) and the reset-anchor repair (#1033) exist for the
+    deletions that path still makes when 062 is pending, failed or skipped,
+    and the tests of them run it there."""
+    conn = _cache(ns)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations_skipped "
+            "(name, skipped_at_utc, reason) VALUES "
+            "('062_codex_quota_occurrences', '2026-07-20T00:00:00Z', 'test')")
+        conn.commit()
+        assert not _cache_mod().codex_quota_placement_active(conn)
+    finally:
+        conn.close()
+
+
 @pytest.fixture
 def debt_estate(estate):
     """``estate`` with the ORPHANS recorded as prune debt directly, without
@@ -329,6 +350,9 @@ class _CommittedPrefix:
             self.accounting_seq0 = int(conn.execute(
                 "SELECT value FROM cache_meta WHERE key='codex_accounting_mutation_seq'"
             ).fetchone()[0])
+            # #973 C15: with placement active the drain keeps quota history
+            # and rebinds the certificate instead of invalidating it.
+            self.placement = _cache_mod().codex_quota_placement_active(conn)
         finally:
             conn.close()
         _assert_partition_latest_matches_recomputation(ns)
@@ -344,14 +368,24 @@ class _CommittedPrefix:
             for table, column in _IDENTITY_TABLES.items():
                 index = self.columns[table].index(column)
                 removed = deleted_keys if column == "conversation_key" else set(self.committed)
+                if self.placement and table == "quota_window_snapshots":
+                    removed = set()
                 expected = [r for r in self.initial[table] if r[index] not in removed]
                 assert _rows(conn, table) == expected, (table, self.committed)
             coverage = conn.execute(
                 "SELECT key,value FROM cache_meta WHERE key IN (?,?) ORDER BY key",
                 _COVERAGE_KEYS).fetchall()
-            assert len(coverage) == (2 if coverage_present else 0), (
-                "durable coverage certificate AND recovery progress must be invalidated",
-                coverage)
+            if self.placement:
+                # A pure non-covered deletion rebinds the valid certificate
+                # to the sequence it bumped (spec 5.9); nothing is lost.
+                assert len(coverage) == 2, coverage
+                cert = _cache_mod().load_codex_journal_coverage_certificate(conn)
+                assert cert["physicalMutationSeq"] == _seq(ns), (
+                    "the certificate must stay bound to the current sequence")
+            else:
+                assert len(coverage) == (2 if coverage_present else 0), (
+                    "durable coverage certificate AND recovery progress must "
+                    "be invalidated", coverage)
             entries = self.initial["codex_session_entries"]
             entry_path = self.columns["codex_session_entries"].index("source_path")
             removed_entries = [r for r in entries if r[entry_path] in self.committed]
@@ -373,6 +407,8 @@ class _CommittedPrefix:
                 if r[quota_path] in self.committed)
             quota_delta = [r for r in _rows(conn, "quota_window_change_log")
                            if r not in self.quota0]
+            if self.placement:
+                expected_scopes = collections.Counter()
             assert all(r[1] == "delete" and r[8:] == (None,) * 6
                        for r in quota_delta)
             assert collections.Counter(r[2:8] for r in quota_delta) == expected_scopes
@@ -1237,8 +1273,13 @@ def test_archive_first_deletion_without_dated_dir_prunes(
     assert _debt(ns) == ({str(logical)}, {str(logical)})
     _drain_both()
     after = _identity_state(ns, logical)
+    # #973 C15: the absence prune keeps quota history; every other family
+    # goes, and the quota-only identity is never planned as debt again.
+    assert after.pop("quota_window_snapshots") == state["quota_window_snapshots"]
     assert all(rows == [] for rows in after.values()), after
     assert _identity_state(ns, keeper) == keeper_before
+    _sync_both(ns)
+    assert _debt(ns) == (set(), set())
 
 
 def test_verified_archive_adoption_then_deletion_prunes(archive_estate):
@@ -1436,6 +1477,9 @@ def test_1033_the_drain_bootstraps_first_and_repairs_once_after_pruning(
     drain = _executor()
     ns, paths, _spawned, _clock = debt_estate
     cc = _cache_mod()
+    # The repair follows the quota deletions, which only the pre-placement
+    # path makes (#973 C15).
+    _without_placement(ns)
     _ev_set_state(ns, "bootstrap")
     conn = _cache(ns)
     try:
@@ -1799,6 +1843,7 @@ def settle_estate(debt_estate):
     eligible pass, so the drain's deletions change a published projection."""
     from test_codex_hook_lifecycle import _eligible_reconcile
     ns, paths, spawned, clock = debt_estate
+    _without_placement(ns)
     home = pathlib.Path(os.environ["CODEX_HOME"])
     # A second survivor, so a continuation can also delete the keeper: #485
     # never deletes a root's last recognizable rollout.

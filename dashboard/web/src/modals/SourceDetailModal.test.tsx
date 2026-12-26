@@ -123,6 +123,25 @@ describe('SourceDetailModal — qualified fetch + native vocabulary (§5.6)', ()
     expect(screen.getByTestId('source-detail-error')).toHaveTextContent('no longer available');
   });
 
+  it('#1196 — names a failed source ingest instead of a transient failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve({
+          ok: false,
+          status: 503,
+          json: () => Promise.resolve({ code: 'source_ingest_failed', error: 'Source ingest failed.' }),
+        } as unknown as Response),
+      ),
+    );
+    dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'codex', resource: 'project', key: 'project:x' });
+    render(<SourceDetailModal />);
+    await waitFor(() => expect(screen.getByTestId('source-detail-error')).toBeInTheDocument());
+    expect(screen.getByTestId('source-detail-error')).toHaveTextContent(
+      'Source ingest failed. This detail returns after the next successful sync.',
+    );
+  });
+
   it('renders a qualified Claude session with canonical anatomy and safe project cross-navigation', async () => {
     const nativeSessionId = 'raw-session-id-must-stay-private';
     const nativeSourcePath = '/private/projects/project-red/raw-session.jsonl';
@@ -802,5 +821,65 @@ describe('#769 S9 — a block detail is qualified by the row that opened it', ()
 
     await waitFor(() => expect(fetchFn).toHaveBeenCalled());
     expect(fetchFn).toHaveBeenCalledWith('/api/source/codex/block/block%3Ashared');
+  });
+});
+
+// #1074 — a 5-hour window can hold a model's separate limit beside the
+// account's, or be that limit alone. Neither may read as account usage.
+describe('#1074 — a Codex block detail labels model-specific limits', () => {
+  const POOL = 'gpt-5.3-codex-spark';
+
+  async function openBlock(over: Record<string, unknown>): Promise<HTMLElement> {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({
+        source: 'codex', resource: 'block', data: {
+          detail_kind: 'codex_block', key: 'block:limits', label: 'Codex quota',
+          observed_slot: 0, window_minutes: 300,
+          start_at: '2026-07-14T13:00:00Z', end_at: '2026-07-14T18:00:00Z',
+          resets_at: '2026-07-14T18:00:00Z', orphaned: false, is_active: true,
+          cost_usd: 1.25, model_breakdowns: [], ...over,
+        },
+      }),
+    } as Response)));
+    dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'codex', resource: 'block', key: 'block:limits' });
+    render(<SourceDetailModal />);
+    return screen.findByTestId('codex-block-detail');
+  }
+
+  it('lists the other limits of an account window apart from its usage', async () => {
+    const detail = await openBlock({
+      current_percent: 9, model_pools: [{ model_pool: POOL, current_percent: 36 }],
+    });
+    expect(detail.querySelector('.kv-dur')).toHaveTextContent('9%Current usage');
+    expect(within(detail).getByRole('heading', { name: 'Model-specific limits' })).toBeInTheDocument();
+    expect(detail).toHaveTextContent(
+      'Separate limits over the same window. They are not part of the usage above.');
+    const rows = within(detail).getAllByTestId('codex-block-model-limit-row');
+    expect(rows.map((row) => row.textContent)).toEqual([`${POOL}36%`]);
+    expect(within(detail).queryByTestId('codex-block-pool-note')).toBeNull();
+  });
+
+  it('names the model on a window that is its limit only', async () => {
+    const detail = await openBlock({
+      current_percent: 41, model_scoped: true, model_pool: POOL,
+    });
+    const usage = detail.querySelector('.kv-dur')!;
+    expect(usage).toHaveTextContent('41%');
+    expect(usage).toHaveTextContent(POOL);
+    expect(usage).not.toHaveTextContent('Current usage');
+    const note = within(detail).getByTestId('codex-block-pool-note');
+    expect(note).toHaveTextContent(`${POOL} limit only`);
+    expect(note).toHaveTextContent('not account usage');
+    expect(note).toHaveTextContent('Codex activity counted in this window');
+    expect(within(detail).queryByRole('heading', { name: 'Model-specific limits' })).toBeNull();
+  });
+
+  it('leaves an ordinary block without either label', async () => {
+    const detail = await openBlock({ current_percent: 9 });
+    expect(detail).toHaveTextContent('Current usage');
+    expect(detail).not.toHaveTextContent('Model-specific limits');
+    expect(within(detail).queryByTestId('codex-block-pool-note')).toBeNull();
   });
 });

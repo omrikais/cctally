@@ -234,6 +234,29 @@ def capture_sql_plans(*, roots=(BIN_DIR,), temp_store=None):
         sqlite3.connect = real_connect
 
 
+#: The plan rows a recursive CTE adds for its own working rows: its
+#: co-routine's scan and the setup's constant row (#1216 §5.4).
+CTE_WORKING_SCANS = ("SCAN m", "SCAN CONSTANT ROW")
+
+
+def explain_failed(statement) -> bool:
+    """Whether ``statement``'s ``EXPLAIN QUERY PLAN`` capture failed, which
+    leaves nothing to judge (#1216 review N7)."""
+    return any(str(detail).startswith("<explain failed")
+               for detail in statement.plan)
+
+
+def history_scans(statement, working=CTE_WORKING_SCANS) -> list:
+    """The plan rows of ``statement`` that SCAN a table or one of its
+    indexes, other than a CTE's own ``working`` rows: a read of a whole
+    table where a seek was expected."""
+    return [detail for detail in statement.plan
+            if str(detail).startswith("SCAN ")
+            and str(detail) not in working
+            and not any(str(detail).startswith(row + " ")
+                        for row in working)]
+
+
 def temp_findings(statements):
     for statement in statements:
         for detail in statement.plan:
@@ -331,6 +354,17 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
                      r"observed_slot=\? AND window_minutes=\?"),
         detail_pattern=r"USE TEMP B-TREE FOR ORDER BY",
         reason="top-1: LIMIT 1, so the sorter keeps one row",
+    ),
+    TempStructureRule(
+        rule_id="read-model-enrol-snapshot-target",
+        call_site="_cctally_read_model_owner._enrol_snapshot",
+        sql_pattern=(r"LEFT JOIN \(SELECT .* FROM main\.read_model_generations "
+                     r"WHERE store_incarnation = .* ORDER BY generation DESC "
+                     r"LIMIT 1\) AS g ON 1$"),
+        detail_pattern=r"^MATERIALIZE g$",
+        reason=("top-1: the enrolment snapshot's target generation is a "
+                "LIMIT 1 subquery, so its materialization holds at most one "
+                "row (#1181)"),
     ),
     TempStructureRule(
         rule_id="reset-anchor-line-tiebreak",
@@ -434,7 +468,7 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
             "_cctally_dashboard_sources._budget_wire",
             "_cctally_dashboard_sources._codex_weekly_periods",
             "_cctally_dashboard_sources._projected_budget_wire",
-            "_cctally_dashboard_sources._quota_wire",
+            "_cctally_dashboard_sources._codex_five_hour_windows",
         )
     ),
 )

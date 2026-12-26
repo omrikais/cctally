@@ -413,6 +413,16 @@ def _prime(jr):
     return first
 
 
+#: Per-publication columns of the quota projection: the publication's
+#: generation identity and its pass's wall-clock stamps.
+_PUBLICATION_COLUMNS = {
+    "quota_window_blocks": ("generation",),
+    "quota_percent_milestones": ("generation",),
+    "quota_projection_state": ("generation", "completed_at_utc"),
+    "quota_projection_ledger_state": ("last_full_pass_at",),
+}
+
+
 def _dump(path):
     """Every row of every table in one index, for the oracle comparison."""
     import sqlite3
@@ -439,6 +449,18 @@ def _dump(path):
                 # second.  Keep every migration name in the comparison while
                 # discarding only that non-content timestamp.
                 rows = [(name, "<applied-at>") for name, _applied_at in rows]
+            masked = _PUBLICATION_COLUMNS.get(table)
+            if masked:
+                # #973 C16: the rebuild now projects a root that holds counted
+                # quota rows even when no configured root names it, as this
+                # fixture's `root-elide`. A projection names its publication
+                # (`generation`) and stamps its wall-clock pass, which every
+                # pass writes afresh, like the selector's generation above.
+                names = [col[1] for col in conn.execute(
+                    f"PRAGMA table_info({table})")]
+                drop = {names.index(name) for name in masked if name in names}
+                rows = [tuple(None if i in drop else value
+                              for i, value in enumerate(row)) for row in rows]
             result[table] = rows
         return result
     finally:

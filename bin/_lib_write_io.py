@@ -232,6 +232,10 @@ class _State:
         # start_ns, end_ns, start_bytes, end_bytes, rows, ended wall, kind
         # (the index into `_budget.EXCLUSION_KINDS`).
         self.ex = tuple(array.array("q") for _ in range(7))
+        # #1136 §13.13: exclusions the ring dropped while a five-minute
+        # window could still see them (ended within `WINDOW_SECONDS` + 5 s
+        # of the drop); the §13.9 guard keeps it at zero.
+        self.window_evictions = 0
         self.ledger = array.array("q")
         self.ledger_observed = False
         self.publications = 0
@@ -442,14 +446,52 @@ def _mark_exclusion(observation: IntervalObservation, *, rows: int,
                 -1 if observation.end_bytes is None else observation.end_bytes,
                 max(0, int(rows)), wall, code)):
             column.append(int(value))
-        while len(columns[0]) > EXCLUSION_CAPACITY:
-            for column in columns:
-                del column[0]
+        if len(columns[0]) > EXCLUSION_CAPACITY:
+            horizon = state.clock_ns() - (
+                _budget.WINDOW_SECONDS + 5) * 1_000_000_000
+            while len(columns[0]) > EXCLUSION_CAPACITY:
+                if columns[1][0] >= horizon:
+                    state.window_evictions += 1
+                for column in columns:
+                    del column[0]
 
 
-def mark_deletion(observation: IntervalObservation, *, rows: int) -> None:
-    """Record one deletion operation's BEGIN-to-COMMIT interval."""
+def mark_deletion(observation: IntervalObservation, *, rows: int,
+                  excluded_bytes: "int | None" = None) -> None:
+    """Record one deletion operation's BEGIN-to-COMMIT interval.
+
+    #1136 §13.4: ``excluded_bytes`` (E = min(X, durable charge)) caps the
+    bytes the steady statistic may subtract for it. Below the interval's
+    delta X the marked span keeps its start and ends at start + E in bytes,
+    and at start + floor((end - start) x E / X) in time (§14.3), so the
+    capped-out suffix stays counted, in bytes and in excluded time."""
+    if (excluded_bytes is not None and observation.start_bytes is not None
+            and observation.process_write_bytes is not None
+            and 0 <= int(excluded_bytes) < observation.process_write_bytes):
+        excluded = int(excluded_bytes)
+        total = int(observation.process_write_bytes)
+        duration = max(0, int(observation.ended_ns)
+                       - int(observation.started_ns))
+        observation = dataclasses.replace(
+            observation,
+            ended_ns=int(observation.started_ns) + duration * excluded // total,
+            end_bytes=observation.start_bytes + excluded,
+            process_write_bytes=excluded)
     _mark_exclusion(observation, rows=rows, kind="deletion")
+
+
+def exclusion_room(now_ns: "int | None" = None) -> int:
+    """#1136 §13.9: the exclusion ring's free slots that no five-minute
+    window can still need: `EXCLUSION_CAPACITY` minus the completed
+    exclusions ending within the last `WINDOW_SECONDS` + 5 seconds, minus
+    the open (running) exclusions. The instant is read under `_LOCK`, with
+    the ring it counts (§14.4)."""
+    state = _STATE
+    with _LOCK:
+        now = state.clock_ns() if now_ns is None else int(now_ns)
+        horizon = now - (_budget.WINDOW_SECONDS + 5) * 1_000_000_000
+        recent = sum(1 for ended in state.ex[1] if ended >= horizon)
+        return EXCLUSION_CAPACITY - recent - len(state.open_exclusions)
 
 
 def open_index_maintenance(interval: Interval) -> None:
@@ -539,10 +581,12 @@ def note_publication(*, cold: bool) -> None:
 
 
 def evaluate(now_ns=None, limits=None):
-    """`(SteadyStatistic, HysteresisState)` now; never moves the hysteresis."""
+    """`(SteadyStatistic, HysteresisState)` now; never moves the hysteresis.
+    Without ``now_ns`` the instant is read under `_LOCK`, with the snapshot
+    (#1136 §14.4)."""
     state = _STATE
-    now = state.clock_ns() if now_ns is None else int(now_ns)
     with _LOCK:
+        now = state.clock_ns() if now_ns is None else int(now_ns)
         return _steady_locked(now), state.hysteresis
 
 
@@ -1160,10 +1204,11 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
     limits = limits or _budget.LIMITS
     if state.last_status == "not_sampled":
         read_counter()
-    now = state.clock_ns() if now_ns is None else int(now_ns)
     wall = (dt.datetime.fromtimestamp(state.wall_s(), UTC)
             if now_utc is None else now_utc.astimezone(UTC))
     with _LOCK:
+        # #1136 §14.4: the instant is read with the snapshot it evaluates.
+        now = state.clock_ns() if now_ns is None else int(now_ns)
         stat = _steady_locked(now)
         hysteresis = state.hysteresis
         last_status = state.last_status
@@ -1176,6 +1221,7 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
         last_pass = state.last_pass
         local = None if state.local_instance is None else dict(state.local_instance)
         observed = state.ledger_observed
+        evictions = state.window_evictions
     verdict, reasons = _budget.steady_verdict(stat, hysteresis, limits)
     maintenance = (_budget.maintenance_statistic(maintenance_ledger(), wall)
                    .as_wire() if observed else None)
@@ -1201,6 +1247,9 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
             "lastEndedAt": (None if last_wall is None else _budget.iso_z(
                 dt.datetime.fromtimestamp(last_wall, UTC))),
         },
+        # #1136 §13.13 (additive): exclusions the ring evicted while a
+        # window could still see them, counted since this process started.
+        "exclusionEvictions": evictions,
         # #1094 F1 (additive): the conversation FTS verification's intervals,
         # also subtracted from `bytesWritten` but not deletions.
         "excludedIndexMaintenance": {

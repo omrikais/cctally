@@ -7,6 +7,8 @@ import json
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from conftest import load_script, redirect_paths
 from _lib_dashboard_sources import (
     SOURCE_SCHEMA_VERSION,
@@ -119,8 +121,10 @@ def _http_snapshot(ns, snapshot) -> dict:
         stop(server, thread)
 
 
+@pytest.mark.parametrize("antigravity", [False, True],
+                         ids=["alone", "beside_antigravity"])
 def test_http_snapshot_emits_singular_cycle_and_retained_independent_pool(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, antigravity,
 ):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -130,6 +134,9 @@ def test_http_snapshot_emits_singular_cycle_and_retained_independent_pool(
     cache = ns["open_cache_db"]()
     stats = ns["open_db"]()
     try:
+        if antigravity:  # #1145 S2 §8 (#1074 held path)
+            import test_antigravity_accounting as acc
+            assert acc.plant_antigravity_population(stats) > 0
         target = dt.datetime(2026, 7, 27, 0, tzinfo=UTC)
         _seed_cycle(
             stats,

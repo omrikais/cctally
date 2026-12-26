@@ -48,7 +48,7 @@ stay separate and `--weeks` resolves one absolute calendar range.
 | `--tz TZ` | config | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 | `--json` | off | Emit structured JSON. |
 | `--no-color` | off | Disable ANSI color. |
-| `--source {claude,codex,all}` | `claude` | Analytics provider. The default and explicit `claude` preserve the established Claude report. `all` renders Claude then Codex as separate sections. |
+| `--source {claude,codex,antigravity,all}` | `claude` | Analytics provider. The default and explicit `claude` preserve the established Claude report. `all` renders Claude, Codex and Antigravity as separate sections. |
 | `--speed {auto,standard,fast}` | `auto` | Codex pricing tier for the Codex or all-source leg. A non-`auto` value is rejected for Claude-only requests. |
 
 ## Provider-aware routing
@@ -83,6 +83,12 @@ percentage there is a share of the ranked cost and the panel legend says so.
 Codex cannot calculate Claude-style `--sort used`, so that value is rejected
 for Codex and all-source requests. Other project filters, grouping, ordering,
 breakdown, timezone, and share flags apply inside each source section.
+
+## Antigravity
+
+`--source antigravity` (or the fixed form `cctally antigravity project`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "project: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--sort used` is refused too. Antigravity projects are qualified: two workspaces with the same folder name stay separate rows, never merged by basename.
+
+With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
 ## Claude range resolution
 

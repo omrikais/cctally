@@ -12,7 +12,10 @@ Setup (each writes ONLY the clone named by --root / --db):
                                            root read beside the real (read-only) transcript roots
   synth-group --root ROOT --source-key K --new-key N --copies C
                                            R-cov (vi): a >60,000-row Codex group copied on the clone
-  record-snapshot --root ROOT              C: the #780 record's op_seq and charged total
+  record-snapshot --root ROOT              C: the #780 record's op_seq, charged total and
+                                           ledger buckets, taken only once no deletion is
+                                           settling (#1136 §13.10: retried every 0.5 s for
+                                           up to 120 s, else `"quiescent": false`)
 Verdicts (read a run directory; exit 0 PASS, 1 FAIL, 2 INVALID):
   ab-verdict RUN_DIR --tree TREE           A/B (and P2/P3), with the terminal drain as its own section;
                                            FAIL on a keeper-yield line in dash.log (revision 14, Q15)
@@ -266,13 +269,18 @@ def db_geometry(db) -> dict:
             "source": "observed: main-file header + read-only PRAGMA page_count"}
 
 
-def record_snapshot(root) -> dict:
-    """The clone's #780 record (op_seq and ledger), read-only: C binds its
-    receipts to the operations committed between two snapshots. Amendment
-    19: it also carries the record's continuation state (HR-15) and the
-    database geometry observed independently of the product (HR-16)."""
-    db = pathlib.Path(root) / "data" / "conversations.db"
-    conn = _ro(db)
+#: #1136 §7.4, §13.10: a bracket endpoint is taken only while no deletion is
+#: between its two transactions (no `"settling"` key in the record), read
+#: again every 0.5 s for up to 120 s; an endpoint never quiescent makes the
+#: run invalid.
+BRACKET_RETRY_SECONDS = 0.5
+BRACKET_TIMEOUT_SECONDS = 120.0
+
+
+def read_retention_record(db) -> dict:
+    """The #780 record in `db` (a conversations.db), read-only; {} when
+    absent."""
+    conn = _ro(pathlib.Path(db))
     try:
         row = conn.execute(
             "SELECT value FROM cache_meta WHERE key = "
@@ -280,11 +288,145 @@ def record_snapshot(root) -> dict:
     finally:
         conn.close()
     record = json.loads(row[0]) if row and row[0] else {}
-    return {"t": time.time(), "opSeq": record.get("op_seq"),
-            "charged": sum(b.get("charged", 0)
-                           for b in record.get("ledger") or []),
+    return record if isinstance(record, dict) else {}
+
+
+def quiescent_record(read, *, clock=time.monotonic, sleep=time.sleep,
+                     timeout: float = BRACKET_TIMEOUT_SECONDS,
+                     retry: float = BRACKET_RETRY_SECONDS):
+    """`read()` (the record) repeated every `retry` seconds until it is not
+    settling, for at most `timeout` seconds: (record, quiescent, waits). A
+    record settles only while its marker is exactly `"settling": true`, as
+    the product's `settling_marker` reads it. A record still settling at the
+    deadline comes back with quiescent False, which invalidates the
+    bracket."""
+    deadline = clock() + timeout
+    waits = 0
+    while True:
+        record = read() or {}
+        if record.get("settling") is not True:
+            return record, True, waits
+        if clock() >= deadline:
+            return record, False, waits
+        waits += 1
+        sleep(retry)
+
+
+def ledger_buckets(record) -> dict:
+    """The record's ledger as {hour: charged} (UTC hour, ISO Z)."""
+    out = {}
+    for bucket in (record or {}).get("ledger") or ():
+        if isinstance(bucket, dict) and isinstance(bucket.get("hour"), str):
+            out[bucket["hour"]] = (out.get(bucket["hour"], 0)
+                                   + int(bucket.get("charged") or 0))
+    return out
+
+
+def endpoint(record, *, quiescent: bool, waits: int = 0) -> dict:
+    """One bracket endpoint from a record read. An absent or legacy record
+    is op_seq 0, as the product reads it (`PacingState.from_record`)."""
+    seq = record.get("op_seq", 0)
+    return {"t": time.time(), "opSeq": seq if seq is not None else 0,
+            "charged": sum(int(b.get("charged") or 0)
+                           for b in record.get("ledger") or ()
+                           if isinstance(b, dict)),
+            "buckets": ledger_buckets(record),
+            "quiescent": bool(quiescent), "settlingWaits": int(waits)}
+
+
+def record_snapshot(root, *, clock=time.monotonic, sleep=time.sleep) -> dict:
+    """The clone's #780 record (op_seq and ledger), read-only: C binds its
+    receipts to the operations committed between two snapshots. Amendment
+    19: it also carries the record's continuation state (HR-15) and the
+    database geometry observed independently of the product (HR-16).
+    #1136: it is taken only once quiescent (`quiescent_record`) and carries
+    the ledger by bucket."""
+    db = pathlib.Path(root) / "data" / "conversations.db"
+    record, quiescent, waits = quiescent_record(
+        lambda: read_retention_record(db), clock=clock, sleep=sleep)
+    return {**endpoint(record, quiescent=quiescent, waits=waits),
             "continuation": {k: record.get(k) for k in CONTINUATION_FIELDS},
             "geometry": db_geometry(db)}
+
+
+def _hour_of(iso) -> "str | None":
+    try:
+        t = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        return None
+    return t.astimezone(UTC).replace(minute=0, second=0, microsecond=0
+                                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bracket_problems(ops, start_snap, end_snap, *,
+                     missing="no record snapshots bracket the window"
+                     ) -> "list[str]":
+    """#1136 §7.4, §13.10: the receipts between two quiescent endpoints.
+    Exactly one committed receipt (outcome ok) for each op_seq in
+    (start, end], whose `op_id` is that op_seq, bound by ID and never by
+    time; and the record's ledger compared bucket by bucket over the end
+    endpoint's buckets: each bucket's growth equals the durable charges of
+    the receipts that started in its hour. An unknown charge (None) leaves
+    its bucket unreconciled."""
+    if not start_snap or not end_snap or start_snap.get("opSeq") is None \
+            or end_snap.get("opSeq") is None:
+        return [missing]
+    problems = []
+    for name, snap in (("start", start_snap), ("end", end_snap)):
+        if snap.get("quiescent") is not True:
+            problems.append(f"the {name} endpoint was not taken quiescent "
+                            "(a deletion was still settling)")
+    if problems:
+        return problems
+    lo, hi = int(start_snap["opSeq"]), int(end_snap["opSeq"])
+    if hi < lo:
+        return [f"op_seq went backwards ({lo} to {hi})"]
+    committed = {}
+    for op in ops:
+        op_id = op.get("op_id")
+        if op.get("outcome") != "ok" or isinstance(op_id, bool) \
+                or not isinstance(op_id, int) or not lo < op_id <= hi:
+            continue
+        committed.setdefault(op_id, []).append(op)
+    missing_ids = [n for n in range(lo + 1, hi + 1) if n not in committed]
+    if missing_ids:
+        shown = ", ".join(str(n) for n in missing_ids[:10])
+        problems.append(f"op_seq advanced {hi - lo}, {hi - lo - len(missing_ids)} "
+                        f"receipts seen: no receipt for op_seq {shown}"
+                        + (" ..." if len(missing_ids) > 10 else ""))
+    doubled = sorted(n for n, rows in committed.items() if len(rows) > 1)
+    if doubled:
+        problems.append("more than one receipt for op_seq "
+                        + ", ".join(str(n) for n in doubled[:10]))
+    if "buckets" not in end_snap or "buckets" not in start_snap:
+        problems.append("an endpoint carries no ledger buckets")
+        return problems
+    expected, unknown = {}, set()
+    for op_id, rows in committed.items():
+        op = rows[0]
+        hour = _hour_of(op.get("started_at"))
+        charge = op.get("charged_bytes")
+        if hour is None:
+            problems.append(f"op {op_id}: no start to place it in a bucket")
+            continue
+        if charge is None:
+            unknown.add(hour)
+            problems.append(f"op {op_id}: its durable charge is unknown "
+                            f"(settlement {op.get('settlement')}); the "
+                            f"{hour} bucket cannot be reconciled")
+            continue
+        expected[hour] = expected.get(hour, 0) + int(charge)
+    start_b, end_b = start_snap["buckets"], end_snap["buckets"]
+    for hour in sorted(end_b):
+        if hour in unknown:
+            continue
+        growth = int(end_b[hour]) - int(start_b.get(hour, 0))
+        if growth != expected.get(hour, 0):
+            problems.append(f"the ledger's {hour} bucket grew {growth}, the "
+                            f"receipts charged {expected.get(hour, 0)}")
+    return problems
 
 
 def _claude_dir(root, scratch=False) -> pathlib.Path:
@@ -489,6 +631,12 @@ def c_record_problems(ops, start, end) -> "list[str]":
         if not start <= _epoch(op["started_at"]) <= end:
             continue
         name = f"op {op.get('op_id')} ({op.get('phase')})"
+        if op.get("charged_bytes") is None and op.get("settlement") in (
+                "record_changed", "unresolved"):
+            # #1136 §13.7: an unknown durable charge, never a zero one.
+            problems.append(f"{name}: its durable charge is unknown "
+                            f"(settlement {op['settlement']})")
+            continue
         missing = [k for k in ("started_at", "duration_s", "charged_bytes",
                                "balance_before_bytes", "balance_after_bytes")
                    if op.get(k) is None]
@@ -521,6 +669,20 @@ def c_continuation_problems(end_snap) -> "list[str]":
     return [f"the continuation state at the end lacks {missing}"] if missing else []
 
 
+#: The maintenance budget's accrual rate (`_lib_write_budget`, unchanged by
+#: #1136), mirrored so the pure verdicts need no candidate import.
+MAINTENANCE_RATE_BYTES_PER_MINUTE = 4 * MiB
+
+
+def maintenance_allowance(start: float, end: float, largest: int) -> int:
+    """#1136 §4.7: the exact-seconds maintenance allowance over [start, end]
+    (epoch seconds): rate x (elapsed_us + 60 s) // 60 s + the largest
+    charge, in integers, with `elapsed_us` the window's whole microseconds."""
+    elapsed_us = max(0, round((float(end) - float(start)) * 1_000_000))
+    return (MAINTENANCE_RATE_BYTES_PER_MINUTE * (elapsed_us + 60_000_000)
+            // 60_000_000 + int(largest))
+
+
 def c_conditions(ops, start, end, recompute) -> dict:
     """Spec §6.3 C conditions 1, 4 and 5 over op records (condition 2 is
     the deletion receipts').
@@ -541,24 +703,25 @@ def c_conditions(ops, start, end, recompute) -> dict:
     if incomplete:
         return {"valid": False, "problems": incomplete}
     charged = [op["charged_bytes"] for op in inside if op["outcome"] == "ok"]
-    minutes = (end - start) / 60
-    allowance = 4 * MiB * (minutes + 1) + max(charged)
+    allowance = maintenance_allowance(start, end, max(charged))
     if sum(charged) > allowance:
-        problems.append(f"charged {sum(charged)} > allowance {int(allowance)}")
+        problems.append(f"charged {sum(charged)} > allowance {allowance}")
     for op in inside:
         if op["outcome"] != "ok":
             continue
+        # #1136: a version-3 deletion's charge is its settled charge, which
+        # `recompute` derives from the receipt's own fields.
         expected = recompute(op)
         if expected is None or op["charged_bytes"] != expected:
             problems.append(f"op {op['op_id']} charged {op['charged_bytes']} "
-                            f"!= its reservation")
+                            f"!= its recomputed charge")
         if op["balance_before_bytes"] < 0:
             problems.append(f"op {op['op_id']} started in debt")
     # Revision 6 (dc4 T6): a deletion's write bound is its receipt's I4
     # verdict (c_deletion_receipts), never a process counter per row.
     return {"valid": True, "problems": problems,
             "deletions": len(deletions), "reclaims": len(reclaims),
-            "chargedBytes": sum(charged), "allowanceBytes": int(allowance),
+            "chargedBytes": sum(charged), "allowanceBytes": allowance,
             "beforeWindow": len(before)}
 
 
@@ -592,6 +755,30 @@ def counter_samples(run) -> list:
     return out
 
 
+def exclusion_replay(op) -> "tuple[int, int, int | None] | None":
+    """One deletion receipt's exclusion as the product marked it: (start_ns,
+    end_ns, bytes), or None when it marked none. A version-3 receipt
+    replays `excluded_bytes` over T1 (its start plus `t1_seconds` or
+    `t1_ns`), prorated when capped below X; an older receipt keeps the
+    whole operation and its process bytes."""
+    b0 = int(round(float(op["began"]) * _NS))
+    b1 = int(round(float(op["ended"]) * _NS))
+    version = op.get("reservation_version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 3:
+        return b0, b1, op.get("process_write_bytes")
+    excluded = op.get("excluded_bytes")
+    if excluded is None:
+        return None
+    t1_ns = op.get("t1_ns")
+    if t1_ns is None and op.get("t1_seconds") is not None:
+        t1_ns = int(float(op["t1_seconds"]) * _NS)
+    span = (b1 - b0) if t1_ns is None else min(int(t1_ns), b1 - b0)
+    measured = op.get("interval_write_bytes")
+    if measured is not None and 0 <= int(excluded) < int(measured):
+        span = span * int(excluded) // int(measured)
+    return b0, b0 + max(0, span), int(excluded)
+
+
 def kernel_deletions(samples, ops) -> list:
     """The deletion operations as the kernel's DeletionIntervals. The kernel
     takes the process counter at each operation's BEGIN and COMMIT; the
@@ -600,7 +787,13 @@ def kernel_deletions(samples, ops) -> list:
     no lower than the counter can have been at BEGIN and its end reading no
     higher than it can have been at COMMIT, so the bytes excluded from a
     window never exceed what the operation can have written inside it. An
-    operation without a counter delta excludes its time and no bytes."""
+    operation without a counter delta excludes its time and no bytes.
+
+    #1136 §13.4, §14.3: a version-3 receipt is replayed from its
+    `excluded_bytes` E, never from `process_write_bytes`: no exclusion at
+    all when E is None (the product marked nothing), E bytes over T1's
+    span, and when E < X that span cut to T1's duration x E / X, as the
+    product's capped mark does."""
     budget = _candidate("_lib_write_budget")
     valid = [s for s in samples if s.bytes is not None]
     times = [s.t_ns for s in valid]
@@ -615,9 +808,10 @@ def kernel_deletions(samples, ops) -> list:
 
     out = []
     for op in ops:
-        b0 = int(round(float(op["began"]) * _NS))
-        b1 = int(round(float(op["ended"]) * _NS))
-        pwb = op.get("process_write_bytes")
+        replay = exclusion_replay(op)
+        if replay is None:
+            continue
+        b0, b1, pwb = replay
         start_bytes = end_bytes = None
         lo_b, hi_b, lo_e, hi_e = before(b0), after(b0), before(b1), after(b1)
         if pwb is not None and None not in (lo_b, hi_b, lo_e, hi_e):
@@ -1351,22 +1545,10 @@ def captured_ops(run) -> "list | None":
 
 
 def c_completeness(ops, start_snap, end_snap) -> "list[str]":
-    """The captured operations committed between the two record snapshots
-    must account for the op_seq advance and the ledger's charged delta."""
-    if not start_snap or not end_snap or start_snap.get("opSeq") is None:
-        return ["no record snapshots bracket the window"]
-    committed = [op for op in ops if op.get("outcome") == "ok"
-                 and start_snap["t"] <= op["ended"] <= end_snap["t"]]
-    problems = []
-    advance = int(end_snap["opSeq"] or 0) - int(start_snap["opSeq"] or 0)
-    if advance != len(committed):
-        problems.append(f"op_seq advanced {advance}, {len(committed)} "
-                        "operations captured")
-    charged = sum(int(op.get("charged_bytes") or 0) for op in committed)
-    if int(end_snap["charged"]) - int(start_snap["charged"]) != charged:
-        problems.append("the ledger's charged delta differs from the "
-                        "captured charges")
-    return problems
+    """The captured operations committed between the two record snapshots,
+    bound by receipt ID and reconciled bucket by bucket (#1136
+    `bracket_problems`)."""
+    return bracket_problems(ops, start_snap, end_snap)
 
 
 def _etilqs_between(run, began, ended) -> "int | None":

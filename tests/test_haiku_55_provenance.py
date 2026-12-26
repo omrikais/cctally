@@ -1,11 +1,12 @@
-"""#929 S1 A8: cost provenance covers the whole-request (100K) pricing tier.
+"""#929 S1 A8, #930 A5: cost provenance covers the whole-request pricing tiers.
 
 A closed amount of exactly $0 proves a missing card only while no card prices
 a used token class at zero. For Claude Haiku 5.5 that rule must cover the four
 ``*_above_100k_tokens`` rates, the threshold marker and the derived higher
 1-hour write rate, and a malformed or mixed declaration must count as a
 violation. The per-entry predicate must judge the card the entry was actually
-priced with (the selected one), and refuse a malformed declaration.
+priced with (the selected one), and refuse a malformed declaration. The four
+Claude Sonnet 4/4.5 cards declare the same tier at 200,000 tokens.
 """
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ from types import SimpleNamespace
 _BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
 if str(_BIN) not in sys.path:
     sys.path.insert(0, str(_BIN))
+
+import pytest
 
 import _lib_cost_provenance as prov  # noqa: E402
 import _lib_pricing as pricing  # noqa: E402
@@ -50,10 +53,10 @@ def _card(**changes):
 _DROP = object()
 
 
-def _snapshot(card):
+def _snapshot(card, model=HAIKU):
     present = pricing.current_pricing_snapshot()
     cards = dict(present.claude_pricing)
-    cards[HAIKU] = card
+    cards[model] = card
     return pricing.PricingSnapshot(
         snapshot_date=present.snapshot_date,
         claude_pricing=cards,
@@ -124,9 +127,15 @@ def test_missing_tier_field_is_reported():
 
 
 def test_marker_problems_are_reported():
-    for value in (_DROP, 200_000, True, 100000.0):
+    for value in (_DROP, True, 100000.0):
         assert _haiku_violations(_card(**{MARKER: value})) == [
             (HAIKU, MARKER)], value
+    # The marker names the other tier: that tier's rates are missing and the
+    # stored ones are mixed in (#930).
+    assert _haiku_violations(_card(**{MARKER: 200_000})) == (
+        [(HAIKU, key.replace("100k", "200k")) for key in TIER_KEYS]
+        + [(HAIKU, "whole_request_mixed_tiers"),
+           (HAIKU, "cache_write_1h_above_200k_tokens")])
     # Marker without any higher rate: every missing rate is a violation.
     assert _haiku_violations(_card(**{k: _DROP for k in TIER_KEYS})) == (
         [(HAIKU, key) for key in TIER_KEYS] + [(HAIKU, DERIVED_1H)])
@@ -190,3 +199,91 @@ def test_entry_predicate_judges_the_selected_card():
     for bad in MALFORMED:
         assert not prov.claude_entry_rates_positive(bad, LONG, live), bad
         assert not prov.claude_entry_rates_positive(bad, SHORT, live), bad
+
+
+# --- #930: Claude Sonnet 4/4.5 at 200,000 prompt tokens ----------------------
+
+SONNETS = ("claude-sonnet-4-20250514", "claude-4-sonnet-20250514",
+           "claude-sonnet-4-5", "claude-sonnet-4-5-20250929")
+SONNET = "claude-sonnet-4-5"
+SONNET_FLAT = {
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07,
+}
+SONNET_TIER_KEYS = tuple(k.replace("100k", "200k") for k in TIER_KEYS)
+SONNET_CARD = {**SONNET_FLAT,
+               **dict(zip(SONNET_TIER_KEYS, (6e-06, 2.25e-05, 7.5e-06, 6e-07))),
+               MARKER: 200_000}
+READ_200K = READ_TIER.replace("100k", "200k")
+STRAY_200K = STRAY.replace("100k", "200k")
+DERIVED_1H_200K = "cache_write_1h_above_200k_tokens"
+
+
+def _sonnet_card(drop=(), **changes):
+    return {**{k: v for k, v in SONNET_CARD.items() if k not in drop},
+            **changes}
+
+
+def test_live_sonnet_cards_are_accepted_long_and_short():
+    """Detects a correction that makes the zero-cost inference refuse retained
+    Sonnet closes it accepted before."""
+    live = pricing.current_pricing_snapshot()
+    violations = prov.claude_card_rate_violations(live)
+    for model in SONNETS:
+        card = live.claude_pricing[model]
+        assert card == SONNET_CARD
+        assert [v for v in violations if v[0] == model] == []
+        for tokens in (40_000, 140_001):
+            assert prov.claude_entry_rates_positive(
+                card, _entry(model=model, input_tokens=tokens), live)
+
+
+@pytest.mark.parametrize("card, expected", [
+    (_sonnet_card(drop=(MARKER,)), [MARKER]),
+    ({**SONNET_FLAT, READ_200K: 6e-07},
+     [*(k for k in SONNET_TIER_KEYS if k != READ_200K), MARKER,
+      DERIVED_1H_200K]),
+    (_sonnet_card(drop=(READ_200K,)), [READ_200K]),
+    (_sonnet_card(**{READ_TIER: 6e-07}), ["whole_request_mixed_tiers"]),
+    (_sonnet_card(**{MARKER: True}), [MARKER]),
+    (_sonnet_card(**{MARKER: 200000.0}), [MARKER]),
+    ({**SONNET_FLAT, MARKER: 300_000}, [MARKER]),
+    (_sonnet_card(drop=("output_cost_per_token",)),
+     ["output_cost_per_token"]),
+    ({**SONNET_FLAT, STRAY_200K: 6e-06},
+     [*SONNET_TIER_KEYS, MARKER, DERIVED_1H_200K, STRAY_200K]),
+    ({**SONNET_FLAT, "input_cost_per_token_above_300k_tokens": 6e-06},
+     [MARKER, "input_cost_per_token_above_300k_tokens"]),
+], ids=["no marker", "one orphan rate", "three of four rates", "mixed tiers",
+        "marker True", "marker float", "marker of no tier",
+        "missing base rate", "only an unrecognised 200K field",
+        "only a field of no tier"])
+def test_malformed_sonnet_declaration_is_reported_and_refused(card, expected):
+    """Detects a malformed 200K declaration that provenance accepts, so that a
+    genuine $0 close reads as proof of a missing card."""
+    snapshot = _snapshot(card, SONNET)
+    assert [v for v in prov.claude_card_rate_violations(snapshot)
+            if v[0] == SONNET] == [(SONNET, name) for name in expected]
+    short = _entry(model=SONNET, input_tokens=1, output_tokens=0,
+                   cache_creation_tokens=0, cache_read_tokens=0)
+    assert not prov.claude_entry_rates_positive(card, short, snapshot)
+
+
+def test_sonnet_entry_is_judged_at_the_card_its_prompt_selects():
+    """Detects the read count alone choosing the band: 100,000 cache reads in a
+    250,000-token request are priced at the premium read rate, so a zero BASE
+    read rate says nothing about them. A zero PREMIUM rate is malformed and
+    refuses both."""
+    live = pricing.current_pricing_snapshot()
+    short = _entry(model=SONNET, input_tokens=1_000, output_tokens=0,
+                   cache_creation_tokens=0, cache_read_tokens=1_000)
+    long = _entry(model=SONNET, input_tokens=150_000, output_tokens=0,
+                  cache_creation_tokens=0, cache_read_tokens=100_000)
+    zero_base = _sonnet_card(cache_read_input_token_cost=0.0)
+    assert not prov.claude_entry_rates_positive(zero_base, short, live)
+    assert prov.claude_entry_rates_positive(zero_base, long, live)
+    zero_premium = _sonnet_card(**{READ_200K: 0.0})
+    assert not prov.claude_entry_rates_positive(zero_premium, short, live)
+    assert not prov.claude_entry_rates_positive(zero_premium, long, live)

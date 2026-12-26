@@ -679,6 +679,73 @@ def test_a_one_shot_read_side_listing_is_counted_as_scope(covered, reader):
                                  unverified=0)
 
 
+# ── #1216 §5.5: the doctor's compressed census, without the objects ─────────
+
+@pytest.fixture
+def selection_estate(tmp_path, monkeypatch, request):
+    from _codex_zstd_fixtures import SelectionEstate  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    estate = SelectionEstate(tmp_path / "estate", request.param)
+    try:
+        if estate.locked is not None and os.access(estate.locked, os.R_OK):
+            pytest.skip("the runner can read a mode-000 directory")
+        monkeypatch.setenv("CODEX_HOME", estate.codex_home)
+        yield estate
+    finally:
+        estate.restore()
+
+
+def _selection_case_ids():
+    from _codex_zstd_fixtures import SELECTION_CASES  # noqa: PLC0415
+    return list(SELECTION_CASES)
+
+
+@pytest.mark.parametrize("selection_estate", _selection_case_ids(),
+                         indirect=True)
+def test_the_compressed_census_equals_the_filtered_full_census(
+        selection_estate, monkeypatch):
+    """Detects (#1216 §5.5): a doctor census that misses or keeps a
+    compressed container. `codex_census_compressed_containers` must return
+    exactly the full census selector's compressed containers, in order, and
+    make the same system calls with the same arguments in the same order,
+    with the same work counters (one ``source_stats`` unit per selection,
+    plus one when the archive pair is tried), in every estate: aliased
+    archives (review F1), symlinked directories and candidates, unreadable
+    directories, two locations, and each deterministic interleaving (a file
+    compressed mid-pass, a transient stat failure, the archive leg's
+    re-probe (N1), a final component swapped and a failing directory
+    resolution (N2), and a mixed-spelling alias (R6))."""
+    import _lib_codex_rollout_container as rc  # noqa: PLC0415
+    estate = selection_estate
+    cache = sys.modules["_cctally_cache"]
+    work = sys.modules["_lib_work_counters"]
+
+    def arm(run):
+        return estate.observe(monkeypatch, run, pacer=cache._lib_cpu_pacer,
+                              counters=work)
+
+    reference = arm(lambda: [item for item in cache.codex_census_containers()
+                             if item.kind == rc.ZSTD])
+    candidate = arm(cache.codex_census_compressed_containers)
+    assert candidate[0] == reference[0]
+    assert candidate[1] == reference[1]
+    assert candidate[2] == reference[2]
+    # Every injected interleaving fired, once per arm where it is one-shot.
+    assert candidate[3] == reference[3]
+    assert all(reference[3])
+    assert reference[1], "the estate made no recorded system call"
+    assert reference[2].get(work.SOURCE_STATS, {}).get("codex", 0) > 0
+    if estate.case == "mixed-spelling-alias":
+        # R6: `b.jsonl.zst` is the identity `b.jsonl`, already taken by `a`.
+        from _codex_zstd_fixtures import estate_name  # noqa: PLC0415
+        assert [item.path.name for item in reference[0]] == [
+            estate_name(20, 3, zst=True)]
+    if estate.case == "final-component-swapped":
+        # The swapped link's identity takes the compressed rollout's.
+        assert reference[0] == []
+
+
 def _assistant_line(msg_id, req_id):
     import json
     return json.dumps({

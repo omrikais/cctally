@@ -484,6 +484,50 @@ describe('<ProjectsPanel /> while a Projects retry is scheduled (#1156)', () => 
     expect(all.container.querySelector('.panel-skeleton')).toBeNull();
   });
 
+  // Detects "restart the dashboard" for a read the server is already retrying,
+  // or that Sync now repeats (#1179).
+  it('names a read the server reports as failed, after the retry skeleton', () => {
+    const failed = {
+      claude: { retrying: false, legacy: ['projects' as const] },
+      codex: { retrying: true },
+    };
+    updateSnapshot({ ...baseEnvelope(), panel_read_failures: failed });
+    const claude = render(<ProjectsPanel />);
+    expect(claude.container.querySelector('.projects-body'))
+      .toHaveTextContent("Couldn't read Claude projects. Press Sync now (r) to try again.");
+    claude.unmount();
+
+    // A rebuild nobody runs keeps the frame hydrating, so a skeleton never ends.
+    _resetForTests();
+    updateSnapshot({ ...baseEnvelope(), hydrating: true, panel_read_failures: failed });
+    const unadmitted = render(<ProjectsPanel />);
+    expect(unadmitted.container.querySelector('[data-read-failure="claude"]')).not.toBeNull();
+    expect(unadmitted.container.querySelector('.panel-header h2 .sub')?.textContent)
+      .not.toBe('(loading)');
+    unadmitted.unmount();
+
+    _resetForTests();
+    updateSnapshot({ ...baseEnvelope(), panel_read_failures: failed, projects_retry_pending: true });
+    const waiting = render(<ProjectsPanel />);
+    expectLoading(waiting.container);
+    waiting.unmount();
+
+    _resetForTests();
+    updateSnapshot({
+      ...allEnvelope((env) => {
+        Object.assign(env.sources!.codex!, {
+          data: null, availability: 'unavailable',
+          warnings: [{ code: 'source_build_failed', message: 'could not be built' }],
+        });
+      }),
+      panel_read_failures: failed,
+    });
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    const codex = render(<ProjectsPanel />);
+    expect(codex.container.querySelector('.projects-body'))
+      .toHaveTextContent("Couldn't read Codex projects. Retrying automatically.");
+  });
+
   it('keeps the existing copy where the retry does not cover the view', () => {
     // The Codex tab reads no Claude input.
     updateSnapshot({

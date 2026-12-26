@@ -191,6 +191,14 @@ describe('S keybinding (share modal)', () => {
     expect(getState().shareModal).toBeNull();
   });
 
+  // #1198 — the Codex/All detail modal lives in its own slot, not `openModal`.
+  it('does nothing when a source detail is open (openSourceDetail !== null)', () => {
+    focusPanel('current-week');
+    dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'codex', resource: 'block', key: 'block:x' });
+    fireS();
+    expect(getState().shareModal).toBeNull();
+  });
+
   it('does nothing when the update modal is open', () => {
     // The update modal uses its own boolean slot (NOT `openModal`), so
     // it needs an explicit guard. Codified by user memory

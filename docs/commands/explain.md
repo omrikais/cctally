@@ -22,7 +22,7 @@ cctally explain --account work --reveal-projects   # one account, project labels
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--source {claude,codex,all}` | `claude` | Which provider to diagnose. `all` renders one section per provider, each with its own denominator and verdict. |
+| `--source {claude,codex,antigravity,all}` | `claude` | Which provider to diagnose. `all` renders one section per provider, each with its own denominator and verdict. `antigravity` resolves calendar weeks and never reads `stats.db`. |
 | `--account REF` | none | Scope to one account. The ref resolves case-insensitively by label, email or unique key prefix. Rejected with `--source all`. |
 | `--window TOKEN` | `this-week` | The window to diagnose. Same grammar as `cctally diff`: `this-week`, `last-week`, `Nw-ago`, `this-month`, `last-month`, `Nm-ago`, `last-Nd`, `prev-Nd`, or `YYYY-MM-DD..YYYY-MM-DD`. |
 | `--start-at ISO` | none | Exact window start instant, **inclusive**. Requires `--end-at`, and cannot be combined with `--window`. |
@@ -35,6 +35,12 @@ cctally explain --account work --reveal-projects   # one account, project labels
 **`--start-at` / `--end-at` exist because date grammar cannot name the window a warning fired against.** A five-hour block starts at an instant, not on a calendar day, so the pair the dashboard route has always accepted is now on the CLI too — and it is what every conversation-derived class's next step carries, so following one reproduces the population the row measured rather than a day that contains it. A **date-only** value is refused rather than read as midnight in some zone, which is the rule `five-hour-breakdown --block-start` already applies; a naive datetime is read as UTC, and a full-ISO form carries its own offset and is timezone-independent. An inverted or malformed pair is exit 2, the code a malformed `--window` token gets.
 
 `explain` does not take the rest of the shareable-output surface (`--format`, `--theme`, `--output`, `--copy`, `--open`). That surface is a separate concern with its own render kernel.
+
+## Antigravity
+
+`--source antigravity` diagnoses retained Antigravity calls over calendar weeks from the configured week start, without reading `stats.db`, so it works before any Claude week anchor exists. Its denominator counts only calls retained locally (a lower bound), and its cost is a dated API-equivalent list price, not a subscription charge.
+
+Under `--source all` the Antigravity result is a third `results[]` entry. When no subscription-week anchor exists and the Antigravity leg is not absent, every leg uses calendar weeks and JSON records `windowBasis: "calendar"`; with no Antigravity store the legacy exit 2 for a missing anchor is unchanged.
 
 ## Exit codes
 

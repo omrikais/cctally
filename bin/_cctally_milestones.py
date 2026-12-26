@@ -707,13 +707,10 @@ def _resolve_budget_window(conn, *, vendor, now_utc, period, config, tz,
 
     Returns the period-start ``datetime`` or ``None`` (claude subscription-week
     pre-snapshot)."""
-    if vendor == "claude":
-        window = _resolve_claude_budget_window(
-            conn, now_utc, period=period, config=config, tz=tz,
-            window_account_key=window_account_key,
-        )
-    else:
-        window = _resolve_codex_budget_period_window(period, now_utc, config, tz)
+    window = budget_vendor(vendor).period_resolver(
+        conn, now_utc, period=period, config=config, tz=tz,
+        window_account_key=window_account_key,
+    )
     if window is None:
         return None
     start_at, _end_at = window
@@ -735,6 +732,7 @@ def _budget_spend_for_vendor(conn, *, vendor, start_at, now_utc,
     a per-account ladder counts only its own spend (unattributed spend can never
     trip a per-account alert)."""
     c = _cctally()
+    vendor = stats_first_budget_vendor(vendor).id
     scope = None if account_key == "*" else account_key
     # Byte-stability: the vendor-wide (`*`) path calls with the EXACT legacy
     # signature (no `account_key` kwarg), so existing cost-sum test doubles +
@@ -966,6 +964,8 @@ def _reconcile_codex_budget_on_config_write(
                 if own_conn:
                     conn.close()
     except Exception as exc:  # best-effort; never fail the write
+        if c.report_owned_busy(exc):
+            raise  # #1195 6.9: a report-owned cycle's refusal
         eprint(f"[codex-budget-milestone] reconcile on set failed: {exc}")
 
 
@@ -1030,6 +1030,8 @@ def _reconcile_budget_on_config_write(validated_budget, *, conn=None, as_of=None
                 if own_conn:
                     conn.close()
     except Exception as exc:  # best-effort; never fail the write
+        if c.report_owned_busy(exc):
+            raise  # #1195 6.9: a report-owned cycle's refusal
         eprint(f"[budget-milestone] reconcile on set failed: {exc}")
 
 
@@ -1160,6 +1162,425 @@ def _reconcile_project_budget_milestones_on_write(
                 if own_conn:
                     conn.close()
     except Exception as exc:  # best-effort; never fail the write
+        if _cctally().report_owned_busy(exc):
+            raise  # #1195 6.9: a report-owned cycle's refusal
         eprint(
             f"[project-budget-milestone] reconcile on write failed: {exc}"
         )
+
+
+# ══ #1145 S2 §6.11: the budget vendor table and the Antigravity budget ═════
+
+@dataclass(frozen=True)
+class BudgetVendor:
+    """One budget vendor's branch points (#1145 S2 §6.11). Every vendor
+    branch — ``cmd_budget``, ``_build_vendor_budget_inputs``,
+    ``_resolve_budget_window``, ``_budget_spend_for_vendor`` and
+    ``_record_budget_milestone_for_vendor`` — resolves its vendor here, and an
+    unknown vendor raises: nothing falls back to Claude or Codex.
+
+    ``stats_first`` marks a vendor whose crossings ride the record path's
+    stats-first latch (Claude, Codex). Antigravity's never do: its claims are
+    journal-first, in the quota worker's budget leg."""
+
+    id: str
+    wording: str
+    axis: str
+    stats_first: bool
+    config_reader: object        # (cfg) -> validated block | None
+    period_resolver: object      # (conn, now_utc, *, period, config, tz, window_account_key) -> (start, end) | None
+    status_builder: object       # the status entry point the CLI renders
+
+
+def _claude_budget_block(cfg):
+    import _cctally_core
+    return _cctally_core._get_budget_config(cfg)
+
+
+def _codex_budget_block(cfg):
+    import _cctally_core
+    return _cctally_core._get_budget_config(cfg)["codex"]
+
+
+def _antigravity_budget_block(cfg):
+    import _cctally_core
+    return _cctally_core._get_antigravity_budget_config(cfg)
+
+
+def _calendar_period_window(conn, now_utc, *, period, config, tz,
+                            window_account_key=None):
+    del conn, window_account_key
+    return _resolve_codex_budget_period_window(period, now_utc, config, tz)
+
+
+def _forecast_inputs_builder(**kwargs):
+    import _cctally_forecast
+    return _cctally_forecast._build_vendor_budget_inputs(**kwargs)
+
+
+_BUDGET_VENDORS = {
+    "claude": BudgetVendor(
+        id="claude", wording="Claude", axis="budget", stats_first=True,
+        config_reader=_claude_budget_block,
+        period_resolver=lambda *a, **k: _resolve_claude_budget_window(*a, **k),
+        status_builder=_forecast_inputs_builder),
+    "codex": BudgetVendor(
+        id="codex", wording="Codex", axis="codex_budget", stats_first=True,
+        config_reader=_codex_budget_block, period_resolver=_calendar_period_window,
+        status_builder=_forecast_inputs_builder),
+    "antigravity": BudgetVendor(
+        id="antigravity", wording="Antigravity", axis="antigravity_budget",
+        stats_first=False, config_reader=_antigravity_budget_block,
+        period_resolver=_calendar_period_window,
+        status_builder=lambda *a, **k: antigravity_budget_status(*a, **k)),
+}
+
+
+def budget_vendor(vendor) -> BudgetVendor:
+    """The descriptor for ``vendor``; an unknown vendor raises."""
+    spec = _BUDGET_VENDORS.get(vendor)
+    if spec is None:
+        raise ValueError(f"unknown budget vendor: {vendor!r}")
+    return spec
+
+
+def stats_first_budget_vendor(vendor) -> BudgetVendor:
+    """A vendor whose crossings ride the record path's stats-first latch;
+    Antigravity raises (its rows never go through the stats-first harvest)."""
+    spec = budget_vendor(vendor)
+    if not spec.stats_first:
+        raise ValueError(
+            f"{spec.wording} budget crossings are journal-first (the quota "
+            "worker's budget leg), never the stats-first record path")
+    return spec
+
+
+ANTIGRAVITY_COVERAGE_STATES = ("complete", "partial", "unproven")
+ANTIGRAVITY_VERDICTS = ("ok", "warn", "over", "unknown")
+#: Trailing-24-hour spend, pace and projection: not computed (§6.11).
+ANTIGRAVITY_UNSUPPORTED = ("trailing24h", "pace", "projection")
+
+
+@dataclass(frozen=True)
+class AntigravityBudgetStatus:
+    """The typed Antigravity budget status (#1145 S2 §6.11).
+
+    ``priced_lower_bound`` is S1's priced subtotal over the period (never
+    re-priced), ``None`` when S1 reports no priced call. ``coverage`` is
+    ``complete``, ``partial`` (a usable lower bound with incomplete roots) or
+    ``unproven`` (no subtotal, an unavailable store or a superseded
+    selection), with S1's reason."""
+
+    amount: float
+    period: str
+    period_start: dt.datetime
+    period_end: dt.datetime
+    priced_lower_bound: "float | None"
+    coverage: str
+    coverage_reason: "str | None"
+    verdict: str
+    alert_thresholds: "tuple[int, ...]"
+    alerts_enabled: bool
+    fingerprint: str
+    latched: "tuple[int, ...]" = ()
+
+    @property
+    def period_key(self) -> str:
+        return self.period_start.isoformat(timespec="seconds")
+
+    @property
+    def consumption_pct(self) -> "float | None":
+        if self.coverage == "unproven":
+            return None
+        if self.priced_lower_bound is None:
+            return 0.0 if self.coverage == "complete" else None
+        return self.priced_lower_bound / self.amount * 100.0
+
+    def proven_thresholds(self) -> "tuple[int, ...]":
+        """Every threshold the priced lower bound proves (partial included);
+        nothing for an unproven status."""
+        pct = self.consumption_pct
+        if pct is None:
+            return ()
+        return tuple(t for t in sorted(self.alert_thresholds) if pct + 1e-9 >= t)
+
+
+def antigravity_budget_fingerprint(block: dict) -> str:
+    """The claim authority a worker re-validates under ``config_writer_lock``:
+    amount, period, thresholds and the alert switch."""
+    import hashlib
+    import json as _json
+    body = _json.dumps({"amount_usd": float(block["amount_usd"]),
+                        "period": block["period"],
+                        "alert_thresholds": sorted(int(t) for t in block["alert_thresholds"]),
+                        "alerts_enabled": bool(block["alerts_enabled"])},
+                       sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("ascii")).hexdigest()
+
+
+def _antigravity_verdict(amount, bound, coverage, thresholds) -> str:
+    warn_fraction = (min(thresholds) / 100.0) if thresholds else 1.0
+    if coverage == "unproven":
+        return "unknown"
+    spent = 0.0 if bound is None else float(bound)
+    if coverage == "partial" and (bound is None or spent + 1e-9 < warn_fraction * amount):
+        return "unknown"
+    if spent > amount + 1e-9:
+        return "over"
+    if spent + 1e-9 >= warn_fraction * amount:
+        return "warn"
+    return "ok"
+
+
+def _antigravity_period_spend(cache_conn, start, upper, *, sync=None, discovery=None):
+    """S1's priced subtotal and coverage over ``[start, upper]``: the one
+    place the budget reads Antigravity spend (never re-priced). Returns
+    ``(priced_usd | None, CoverageResult)``."""
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_db
+    import _lib_antigravity_report as report
+    totals = report.Aggregate(key="total")
+    if cache_conn is None:
+        return None, report.CoverageResult.unavailable("Antigravity cache is unavailable")
+    try:
+        if not _cctally_db.accounting_admits_antigravity(cache_conn):
+            raise ingest.AntigravityUnavailable(
+                "Antigravity accounting is unavailable until migration"
+                " 059_antigravity_accounting is applied")
+        discovery = discovery or ingest.default_discovery()
+        selection = ingest.resolve_selection(cache_conn, discovery)
+        attempts = ingest.read_attempts(cache_conn, selection, start, upper)
+        coverage = report.antigravity_coverage(
+            cache_conn, selection, (start, upper), sync=sync, attempts=attempts,
+            discovery=discovery)
+        for row, measures, price in report.measure_attempts(attempts):
+            totals.add(row, measures, price)
+    except (ingest.AntigravityUnavailable, OSError, sqlite3.Error,
+            RuntimeError) as exc:
+        return None, report.CoverageResult.unavailable(str(exc))
+    return totals.cost_usd, coverage
+
+
+def antigravity_budget_status(conn, cache_conn, cfg, *, now, sync=None, discovery=None,
+                              tz=None) -> AntigravityBudgetStatus:
+    """Build the status from S1's priced subtotal over the configured
+    calendar period (never re-priced).
+
+    ``conn`` (stats, may be ``None``) supplies the latched thresholds;
+    ``cache_conn`` is an open cache connection inside the caller's read
+    snapshot, or ``None`` when the cache is unavailable; ``sync`` is the run's
+    ``AntigravitySyncResult`` when the caller synced. Raises
+    ``_BudgetConfigError`` for a malformed or refused block and
+    ``ValueError`` when no Antigravity budget is configured."""
+    import _cctally_core
+    block = _cctally_core._get_antigravity_budget_config(cfg)
+    if block is None:
+        raise ValueError("no Antigravity budget is configured")
+    amount = float(block["amount_usd"])
+    period = block["period"]
+    start, end = _resolve_codex_budget_period_window(period, now, cfg, tz)
+    upper = min(now, end) - dt.timedelta(microseconds=1)
+    bound, coverage = _antigravity_period_spend(
+        cache_conn, start, upper, sync=sync, discovery=discovery)
+    sync_state = getattr(sync, "state", None)
+    if coverage.state == "unavailable":
+        state, reason = "unproven", coverage.unavailable_reason or "unavailable"
+    elif sync_state == "superseded":
+        state, reason = "unproven", "superseded selection"
+    elif coverage.cost_complete and sync_state in (None, "complete"):
+        state, reason = "complete", None
+    else:
+        reason = (getattr(sync, "incomplete_reason", None) if sync_state == "incomplete"
+                  else None) or (coverage.warnings[0] if coverage.warnings else None) \
+            or "unpriced calls"
+        state = "partial" if bound is not None else "unproven"
+    thresholds = tuple(int(t) for t in block["alert_thresholds"])
+    latched: "tuple[int, ...]" = ()
+    if conn is not None:
+        try:
+            latched = tuple(sorted(int(r[0]) for r in conn.execute(
+                "SELECT threshold FROM budget_milestones WHERE vendor = 'antigravity' "
+                "AND account_key = '*' AND period_start_at = ? AND period = ?",
+                (start.isoformat(timespec="seconds"), period))))
+        except sqlite3.Error:
+            latched = ()
+    return AntigravityBudgetStatus(
+        amount=amount, period=period, period_start=start, period_end=end,
+        priced_lower_bound=bound, coverage=state, coverage_reason=reason,
+        verdict=_antigravity_verdict(amount, bound, state, thresholds),
+        alert_thresholds=thresholds, alerts_enabled=bool(block["alerts_enabled"]),
+        fingerprint=antigravity_budget_fingerprint(block), latched=latched)
+
+
+def read_antigravity_budget_status(cfg, *, now, budget_s=None, lock_wait_s=None,
+                                   tz=None, stats_conn=None):
+    """Open the cache, sync the Antigravity stores (bounded), and build the
+    status in one read snapshot. Returns ``(status, sync)``."""
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_cache
+    import _cctally_db
+    discovery = ingest.default_discovery()
+    try:
+        cache = _cctally_cache.open_cache_db()
+    except Exception:  # noqa: BLE001 — an unopenable cache is unproven
+        return antigravity_budget_status(stats_conn, None, cfg, now=now, tz=tz), None
+    sync = None
+    try:
+        if _cctally_db.accounting_admits_antigravity(cache):
+            kwargs = {"discovery": discovery,
+                      "lock_wait_s": (ingest.READ_PATH_LOCK_WAIT_S
+                                      if lock_wait_s is None else lock_wait_s)}
+            if budget_s is not None:
+                kwargs["budget_s"] = budget_s
+            try:
+                sync = ingest.sync_antigravity_cache(cache, **kwargs)
+            except Exception as exc:  # noqa: BLE001 — the read still proceeds
+                sync = _SyncFailure(f"sync failed: {type(exc).__name__}")
+        cache.execute("BEGIN DEFERRED")
+        try:
+            status = antigravity_budget_status(
+                stats_conn, cache, cfg, now=now, sync=sync, discovery=discovery, tz=tz)
+        finally:
+            if cache.in_transaction:
+                cache.execute("ROLLBACK")
+    finally:
+        cache.close()
+    return status, sync
+
+
+@dataclass(frozen=True)
+class _SyncFailure:
+    """A sync that raised: incomplete, with its reason."""
+
+    incomplete_reason: str
+    state: str = "incomplete"
+    outcomes: tuple = ()
+    stores_discovered: int = 0
+    stores_read: int = 0
+    unchanged: int = 0
+
+
+def _antigravity_budget_event(status: AntigravityBudgetStatus, threshold: int, *,
+                              crossed_at: str, alerted: bool) -> dict:
+    """One vendor-wide ``budget`` evt under the harvest natural key
+    (``bm``, account ``*``); its payload keys are exactly the table's
+    columns."""
+    import _lib_journal as jl
+    bound = status.priced_lower_bound or 0.0
+    payload = {
+        "vendor": "antigravity", "period_start_at": status.period_key,
+        "period": status.period, "threshold": int(threshold),
+        "budget_usd": float(status.amount), "spent_usd": float(bound),
+        "consumption_pct": float(status.consumption_pct or 0.0),
+        "crossed_at_utc": crossed_at, "alerted_at": crossed_at if alerted else None,
+        "account_key": "*",
+    }
+    eid = jl.evt_id("bm", "*", "antigravity", status.period_key, status.period,
+                    int(threshold))
+    return jl.make_evt(kind="budget", id=eid, at=crossed_at, payload=payload)
+
+
+def is_antigravity_budget_event(record) -> bool:
+    """Any Antigravity ``budget`` evt: the conflict of a budget claim and of
+    a reconcile-on-set latch append."""
+    if not isinstance(record, dict) or record.get("t") != "evt":
+        return False
+    payload = record.get("payload")
+    return (isinstance(payload, dict) and payload.get("kind") == "budget"
+            and payload.get("vendor") == "antigravity")
+
+
+#: The bound of the sync a `budget set` runs, under the config lock.
+SET_SYNC_BUDGET_S = 5.0
+
+
+def _latch_antigravity_on_set(config, *, now) -> int:
+    """Reconcile-on-set (§6.11): latch as suppressed every threshold the
+    current priced lower bound proves. Called UNDER ``config_writer_lock``;
+    the latch events are appended through ``append_records_if_clear`` (one
+    ``journal.lock`` hold) against the stats cursor, so a latch never
+    duplicates a claim that is journaled but not yet folded. Best effort:
+    returns the number of latches appended."""
+    import _cctally_journal as jr
+    try:
+        block = _antigravity_budget_block(config)
+        if block is None:
+            return 0
+        try:
+            jr.run_stats_ingest(mode="authoritative", timeout_s=2)
+        except Exception:  # noqa: BLE001 — the suffix check covers a lag
+            pass
+        stats = open_db()
+        try:
+            status, _sync = read_antigravity_budget_status(
+                config, now=now, stats_conn=stats, budget_s=SET_SYNC_BUDGET_S)
+            frontier = jr._read_cursor(stats)
+        finally:
+            stats.close()
+        pending = [t for t in status.proven_thresholds() if t not in status.latched]
+        if not pending:
+            return 0
+        crossed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        records = [_antigravity_budget_event(status, t, crossed_at=crossed, alerted=False)
+                   for t in pending]
+        end = jr.append_records_if_clear(
+            records, frontier=frontier, conflict=is_antigravity_budget_event)
+        return len(records) if end is not None else 0
+    except Exception as exc:  # noqa: BLE001 — a latch never fails the write
+        eprint(f"[antigravity-budget] reconcile on set failed: {exc}")
+        return 0
+
+
+def budget_set_antigravity(amount, *, period=None, thresholds=None, now=None) -> dict:
+    """``budget set --vendor antigravity`` (§6.11): write
+    ``budget.antigravity`` under ``config_writer_lock`` and, in the same
+    hold, latch the thresholds the current lower bound proves. Returns the
+    validated block. Raises ``_BudgetConfigError``."""
+    import _cctally_config
+    import _cctally_core
+    now = now or _command_as_of()
+    with _cctally_config.config_writer_lock():
+        config = _cctally_config._load_config_unlocked()
+        budget = config.get("budget")
+        if budget is not None and not isinstance(budget, dict):
+            raise _cctally_core._BudgetConfigError("budget must be an object",
+                                                   field="budget")
+        block = dict(budget or {})
+        existing = block.get("antigravity")
+        if existing is not None and not isinstance(existing, dict):
+            raise _cctally_core._BudgetConfigError(
+                "budget.antigravity must be an object", field="budget.antigravity")
+        prospective = dict(existing or {})
+        prospective["amount_usd"] = amount
+        if period is not None:
+            prospective["period"] = period
+        if thresholds is not None:
+            prospective["alert_thresholds"] = list(thresholds)
+        validated = _cctally_core._validate_antigravity_budget_block(prospective)
+        block["antigravity"] = dict(validated)
+        config["budget"] = block
+        _cctally_config.save_config(config)
+        _latch_antigravity_on_set(config, now=now)
+    return validated
+
+
+def budget_unset_antigravity() -> bool:
+    """``budget unset --vendor antigravity``: remove the block under
+    ``config_writer_lock``. Returns whether one was removed."""
+    import _cctally_config
+    import _cctally_core
+    with _cctally_config.config_writer_lock():
+        config = _cctally_config._load_config_unlocked()
+        budget = config.get("budget")
+        if budget is not None and not isinstance(budget, dict):
+            raise _cctally_core._BudgetConfigError("budget must be an object",
+                                                   field="budget")
+        block = dict(budget or {})
+        removed = block.pop("antigravity", None) is not None
+        if removed:
+            if block:
+                config["budget"] = block
+            else:
+                config.pop("budget", None)
+            _cctally_config.save_config(config)
+    return removed

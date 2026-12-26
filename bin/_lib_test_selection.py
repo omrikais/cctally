@@ -82,6 +82,14 @@ SERIAL: tuple[str, ...] = (
     # to 188.7 ms; Actions run 47558724326 attempts 1 and 3, run 47542860563);
     # the whole file passed 3 of 3 serial runs at about 110 s each (#1176).
     'tests/test_read_model_feed_protocol.py',
+    # Both parameters bound a thread-CPU span and an interpreter hold at 5 ms.
+    # The unit takes about 3 ms on an idle host, but in a 10-worker bulk leg
+    # on the 10-core runner the CPU span failed twice (5.07
+    # ms in Actions run 46412663519; 5.32 to 7.38 ms in run 47587483718
+    # attempt 1), and beside 10 loaded processes the interpreter hold failed
+    # 4 of 24 iterations (#1162). The bound is the product's handoff contract,
+    # so the node runs alone instead.
+    'tests/test_dashboard_json_wire.py::test_request_and_publisher_units_stay_within_the_handoff_budget',
 )
 
 COMMON: tuple[str, ...] = ('-q', '-rfE', '-p', 'no:cacheprovider')

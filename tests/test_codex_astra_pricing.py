@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import sys
 
@@ -242,6 +243,11 @@ ASTRA_62 = "gpt-6.2-astra"
 SOL_62 = "gpt-6.2-sol"
 ASTRA_LAW_62 = "gpt-6.2-astra-law"
 CYBER_6 = "gpt-6-cyber"
+# 2026-12-12: OpenAI released GPT-6.3 Astra; without a card it priced at the
+# `gpt-5` fallback with isFallback=true, under-reporting it about fivefold.
+# Card written from OpenAI's model and pricing pages (read 2026-12-12),
+# cross-checked against LiteLLM's openai-provider row.
+ASTRA_63 = "gpt-6.3-astra"
 _MTOK = 1e6
 
 NEW_GPT6_CARDS = {
@@ -253,13 +259,15 @@ NEW_GPT6_CARDS = {
         "cache_read_input_token_cost_above_272k_tokens": 0.10 / _MTOK,
         "output_cost_per_token_above_272k_tokens": 7.50 / _MTOK,
     },
+    # OpenAI's specialized Standard table, 2026-12-26. Rosalind's new
+    # promotional rate also applies to retained requests on recalculation.
     ROSALIND: {
-        "input_cost_per_token": 15.00 / _MTOK,
-        "cache_read_input_token_cost": 1.50 / _MTOK,
-        "output_cost_per_token": 75.00 / _MTOK,
-        "input_cost_per_token_above_272k_tokens": 30.00 / _MTOK,
-        "cache_read_input_token_cost_above_272k_tokens": 3.00 / _MTOK,
-        "output_cost_per_token_above_272k_tokens": 112.50 / _MTOK,
+        "input_cost_per_token": 10.00 / _MTOK,
+        "cache_read_input_token_cost": 1.00 / _MTOK,
+        "output_cost_per_token": 50.00 / _MTOK,
+        "input_cost_per_token_above_272k_tokens": 20.00 / _MTOK,
+        "cache_read_input_token_cost_above_272k_tokens": 2.00 / _MTOK,
+        "output_cost_per_token_above_272k_tokens": 75.00 / _MTOK,
     },
     # Promotional "at least through December 31, 2026". The long-context tier
     # ($20 / $2 / $75) was published on 2026-11-17 (#1118); at #989's
@@ -300,6 +308,38 @@ NEW_GPT6_CARDS = {
         "cache_read_input_token_cost_above_272k_tokens": 0.80 / _MTOK,
         "output_cost_per_token_above_272k_tokens": 60.00 / _MTOK,
     },
+    # Standard $8 / $0.40 / $40 (cache writes unpriced); above 272K input
+    # $16 / $0.80 / $60 for the full request. Fast is 2x (vendor-published).
+    ASTRA_63: {
+        "input_cost_per_token": 8.00 / _MTOK,
+        "cache_read_input_token_cost": 0.40 / _MTOK,
+        "output_cost_per_token": 40.00 / _MTOK,
+        "input_cost_per_token_above_272k_tokens": 16.00 / _MTOK,
+        "cache_read_input_token_cost_above_272k_tokens": 0.80 / _MTOK,
+        "output_cost_per_token_above_272k_tokens": 60.00 / _MTOK,
+    },
+    # Input, cached input and output per million tokens, short then long.
+    **{
+        model: {
+            "input_cost_per_token": uncached / _MTOK,
+            "cache_read_input_token_cost": cached / _MTOK,
+            "output_cost_per_token": output / _MTOK,
+            "input_cost_per_token_above_272k_tokens": long_in / _MTOK,
+            "cache_read_input_token_cost_above_272k_tokens": long_cached / _MTOK,
+            "output_cost_per_token_above_272k_tokens": long_out / _MTOK,
+        }
+        for model, uncached, cached, output, long_in, long_cached, long_out in [
+            ("gpt-6.2-cyber", 40, 2, 200, 80, 4, 300),
+            ("gpt-6.3-astra-law", 8, 0.40, 40, 16, 0.80, 60),
+            ("gpt-6.3-astra-healthcare", 8, 0.40, 40, 16, 0.80, 60),
+            ("gpt-6.2-astra-healthcare", 8, 0.40, 40, 16, 0.80, 60),
+            ("gpt-6.2-sol-healthcare", 2, 0.10, 10, 4, 0.20, 15),
+            ("gpt-6-astra-healthcare", 10, 1, 50, 20, 2, 75),
+            ("gpt-6.1-sol-healthcare", 2, 0.10, 10, 4, 0.20, 15),
+            ("gpt-6.1-terra-healthcare", 1, 0.05, 5, 2, 0.10, 7.50),
+            ("gpt-6-luna-healthcare", 0.10, 0.01, 0.50, 0.20, 0.02, 0.75),
+        ]
+    },
     # Daybreak Red access; above 272K input $40 / $4 / $150.
     CYBER_6: {
         "input_cost_per_token": 20.00 / _MTOK,
@@ -338,8 +378,8 @@ def test_new_gpt6_cards_are_direct_vendor_cards(model, capsys):
         # a subset of output, billed once).
         (TERRA_61, "standard", 0.112),
         (TERRA_61, "fast", 0.224),       # vendor: Fast is 2x Standard
-        (ROSALIND, "standard", 1.71),
-        (ROSALIND, "fast", 3.42),        # fallback-contract: no vendor fast tier
+        (ROSALIND, "standard", 1.14),
+        (ROSALIND, "fast", 2.28),        # fallback-contract: no vendor fast tier
         (ASTRA_LAW, "standard", 1.14),
         (ASTRA_LAW, "fast", 2.28),       # fallback-contract: no vendor fast tier
         # #1118: 60,000 x rate + 40,000 x cached rate + 10,000 x output rate,
@@ -356,6 +396,10 @@ def test_new_gpt6_cards_are_direct_vendor_cards(model, capsys):
         (CYBER_6, "standard",
          (60_000 * 20.00 + 40_000 * 2.00 + 10_000 * 100.00) / _MTOK),  # 2.28
         (CYBER_6, "fast", 2 * 2.28),     # compatibility: no vendor fast tier
+        (ASTRA_63, "standard",
+         (60_000 * 8.00 + 40_000 * 0.40 + 10_000 * 40.00) / _MTOK),   # 0.896
+        ("gpt-6-luna-healthcare", "fast", 0.0228),
+        (ASTRA_63, "fast", 2 * 0.896),   # vendor: Fast is 2x Standard
     ],
 )
 def test_new_gpt6_standard_and_fast_costs(model, speed, expected, capsys):
@@ -379,8 +423,8 @@ def test_new_gpt6_standard_and_fast_costs(model, speed, expected, capsys):
         # reprices the whole request, output included.
         (TERRA_61, 272_000, 0, 10_000, 0.322),
         (TERRA_61, 272_001, 0, 10_000, 0.619002),
-        (ROSALIND, 272_000, 0, 10_000, 4.83),
-        (ROSALIND, 272_001, 0, 10_000, 9.28503),
+        (ROSALIND, 272_000, 0, 10_000, 3.22),
+        (ROSALIND, 272_001, 0, 10_000, 6.19002),
         # Long-context tier published 2026-11-17 (#1118): 300,000 x $20 +
         # 100,000 x $2 + 20,000 x $75 per MTok. Before it, $4.10 at base.
         (ASTRA_LAW, 400_000, 100_000, 20_000,
@@ -403,6 +447,11 @@ def test_new_gpt6_standard_and_fast_costs(model, speed, expected, capsys):
          (232_001 * 4.00 + 40_000 * 0.20 + 10_000 * 15.00) / _MTOK),   # 1.086004
         (CYBER_6, 272_001, 40_000, 10_000,
          (232_001 * 40.00 + 40_000 * 4.00 + 10_000 * 150.00) / _MTOK),  # 10.94004
+        ("gpt-6.2-cyber", 272_001, 40_000, 10_000, 21.72008),
+        (ASTRA_63, 272_000, 40_000, 10_000,
+         (232_000 * 8.00 + 40_000 * 0.40 + 10_000 * 40.00) / _MTOK),   # 2.272
+        (ASTRA_63, 272_001, 40_000, 10_000,
+         (232_001 * 16.00 + 40_000 * 0.80 + 10_000 * 60.00) / _MTOK),  # 4.344016
     ],
 )
 def test_new_gpt6_long_context_and_cached_rates(
@@ -415,7 +464,7 @@ def test_new_gpt6_long_context_and_cached_rates(
     assert cost == pytest.approx(expected, abs=1e-9)
 
 
-@pytest.mark.parametrize("model", [ASTRA_62, SOL_62, ASTRA_LAW_62])
+@pytest.mark.parametrize("model", [ASTRA_62, SOL_62, ASTRA_LAW_62, ASTRA_63])
 @pytest.mark.parametrize("input_tokens", [272_000, 272_001])
 def test_gpt62_fast_doubles_each_side_of_the_context_boundary(
     model, input_tokens,
@@ -440,7 +489,7 @@ def test_coverage_and_drift_scope_accept_the_new_gpt6_cards():
     )
 
     assert gaps == []
-    assert set(pricing_check.scope_litellm({
-        model: {"litellm_provider": "openai", "input_cost_per_token": 1e-06}
-        for model in NEW_GPT6_CARDS
-    })) == set(NEW_GPT6_CARDS)
+    # The drift check cannot catch a rate that vanishes from the fixture.
+    fixture = ROOT / "tests" / "fixtures" / "pricing" / "litellm_scoped.json"
+    scoped = pricing_check.scope_litellm(json.loads(fixture.read_text()))
+    assert NEW_GPT6_CARDS.keys() <= scoped.keys()

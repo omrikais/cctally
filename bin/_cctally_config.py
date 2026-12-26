@@ -350,6 +350,13 @@ ALLOWED_CONFIG_KEYS = (
     "conversation.retention_days",
     "storage.artifact_retention",
     "codex.hook.ingest_budget_seconds",
+    # #1145 S2 §6.11: the vendor-wide Antigravity budget. Omitted from a bulk
+    # `config get` while no Antigravity budget is configured.
+    "budget.antigravity",
+    "budget.antigravity.amount_usd",
+    "budget.antigravity.period",
+    "budget.antigravity.alerts_enabled",
+    "budget.antigravity.alert_thresholds",
 )
 
 
@@ -367,6 +374,147 @@ CODEX_HOOK_INGEST_BUDGET_MAX_SECONDS = 20.0
 
 
 _CODEX_BUDGET_LEAF_PREFIX = "budget.codex."
+_AG_BUDGET_BLOCK = "budget.antigravity"
+_AG_BUDGET_LEAF_PREFIX = "budget.antigravity."
+
+
+def _is_ag_budget_key(key: str) -> bool:
+    return key == _AG_BUDGET_BLOCK or key.startswith(_AG_BUDGET_LEAF_PREFIX)
+
+
+def _ag_budget_refusal(key: str) -> "str | None":
+    """The vendor-wide refusal for ``budget.antigravity.accounts`` /
+    ``.projected_enabled`` (§6.11), else ``None``."""
+    import _cctally_core
+    if key in tuple(_AG_BUDGET_LEAF_PREFIX + leaf
+                    for leaf in _cctally_core.ANTIGRAVITY_BUDGET_REFUSED_LEAVES):
+        return _cctally_core.ANTIGRAVITY_BUDGET_VENDOR_WIDE
+    return None
+
+
+def _ag_budget_configured(config: dict) -> bool:
+    budget = config.get("budget") if isinstance(config, dict) else None
+    return isinstance(budget, dict) and budget.get("antigravity") is not None
+
+
+def _config_ag_budget_value(config: dict, key: str) -> object:
+    """``config get`` for the Antigravity budget: the validated block (or a
+    leaf of it), ``None`` when unconfigured or malformed (contained: a
+    malformed Antigravity block never fails another key's read)."""
+    import _cctally_core
+    try:
+        block = _cctally_core._get_antigravity_budget_config(config)
+    except _BudgetConfigError:
+        block = None
+    if key == _AG_BUDGET_BLOCK:
+        return block
+    if block is None:
+        return None
+    return block.get(key.removeprefix(_AG_BUDGET_LEAF_PREFIX))
+
+
+def _parse_ag_budget_value(key: str, raw_value: str) -> object:
+    """Parse one Antigravity budget key's wire value."""
+    if key == _AG_BUDGET_BLOCK:
+        try:
+            parsed = json.loads(raw_value)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise _BudgetConfigError(
+                "budget.antigravity must be a JSON object or null",
+                field="budget.antigravity") from exc
+        return parsed
+    leaf = key.removeprefix(_AG_BUDGET_LEAF_PREFIX)
+    value = _parse_codex_budget_leaf_value(leaf, raw_value)
+    return value
+
+
+def _ag_budget_write(key: str, raw_value: "str | None") -> "dict | None":
+    """Set (``raw_value`` given) or unset one Antigravity budget key under
+    ``config_writer_lock``; a set latches, in the same hold, every threshold
+    the current priced lower bound proves (reconcile-on-set). Returns the
+    resulting block (``None`` when removed). Raises ``_BudgetConfigError``."""
+    import _cctally_core
+    import _cctally_milestones
+    with config_writer_lock():
+        config = _load_config_unlocked()
+        budget = config.get("budget")
+        if budget is not None and not isinstance(budget, dict):
+            raise _BudgetConfigError("budget must be an object", field="budget")
+        block = dict(budget or {})
+        existing = block.get("antigravity")
+        if existing is not None and not isinstance(existing, dict):
+            raise _BudgetConfigError(
+                f"budget.antigravity must be an object or null, got "
+                f"{type(existing).__name__}", field="budget.antigravity")
+        if raw_value is None:
+            if existing is None:
+                return None
+            if key == _AG_BUDGET_BLOCK or key.endswith(".amount_usd"):
+                prospective = None
+            else:
+                prospective = dict(_cctally_core._validate_antigravity_budget_block(
+                    existing))
+                prospective.pop(key.removeprefix(_AG_BUDGET_LEAF_PREFIX), None)
+        elif key == _AG_BUDGET_BLOCK:
+            prospective = _parse_ag_budget_value(key, raw_value)
+        else:
+            leaf = key.removeprefix(_AG_BUDGET_LEAF_PREFIX)
+            if existing is None and leaf != "amount_usd":
+                raise _BudgetConfigError(
+                    "budget.antigravity.amount_usd must be configured before "
+                    f"setting budget.antigravity.{leaf}",
+                    field=f"budget.antigravity.{leaf}")
+            prospective = dict(_cctally_core._validate_antigravity_budget_block(
+                existing) or {}) if existing is not None else {}
+            prospective[leaf] = _parse_ag_budget_value(key, raw_value)
+        validated = _cctally_core._validate_antigravity_budget_block(prospective)
+        if validated is None:
+            block.pop("antigravity", None)
+        else:
+            block["antigravity"] = dict(validated)
+        if block:
+            config["budget"] = block
+        else:
+            config.pop("budget", None)
+        save_config(config)
+        if validated is not None:
+            _cctally_milestones._latch_antigravity_on_set(
+                config, now=_cctally_core._command_as_of())
+    return validated
+
+
+def _render_ag_budget_value(key: str, value: object) -> str:
+    if key == _AG_BUDGET_BLOCK:
+        return json.dumps(value)
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return ",".join(str(x) for x in value)
+    return str(value)
+
+
+def _cmd_config_ag_budget(args: argparse.Namespace, *, unset: bool) -> int:
+    key = args.key
+    try:
+        result = _ag_budget_write(key, None if unset else args.value)
+    except _BudgetConfigError as exc:
+        eprint(f"cctally config: {exc}")
+        return 2
+    if unset:
+        return 0
+    value = result if key == _AG_BUDGET_BLOCK else (result or {}).get(
+        key.removeprefix(_AG_BUDGET_LEAF_PREFIX))
+    if getattr(args, "emit_json", False):
+        if key == _AG_BUDGET_BLOCK:
+            print(json.dumps({"budget": {"antigravity": value}}, indent=2))
+        else:
+            print(json.dumps({"budget": {"antigravity": {
+                key.removeprefix(_AG_BUDGET_LEAF_PREFIX): value}}}, indent=2))
+    else:
+        print(f"{key}={_render_ag_budget_value(key, value)}")
+    return 0
 
 _DEFAULT_CONVERSATION_RETENTION_DAYS = 90
 
@@ -617,6 +765,7 @@ def _config_codex_leaf_value(config: dict, key: str) -> object:
 def _resolve_one_account_budget_ref(
     conn, ref: object, provider: str, label: str,
     *, stats_maintenance_unavailable: bool = False,
+    stats_guidance: "str | None" = None,
 ) -> str:
     """Resolve one per-account-budget ref to an immutable account_key at WRITE
     time (#341, spec §6 — a later label rename must never retarget the budget).
@@ -641,6 +790,12 @@ def _resolve_one_account_budget_ref(
     if _re.fullmatch(r"[0-9a-f]{32}", ref):
         return ref  # already an immutable account_key
     if conn is None:
+        if stats_guidance is not None:
+            raise _BudgetConfigError(
+                f"{label}: cannot resolve account ref {ref!r}: "
+                f"{stats_guidance}",
+                field=label,
+            )
         if stats_maintenance_unavailable:
             raise _BudgetConfigError(
                 f"{label}: cannot resolve account ref {ref!r} while stats.db "
@@ -669,6 +824,7 @@ def _normalize_account_budget_refs(raw_obj: dict, provider: str,
     import sqlite3
     conn = None
     stats_maintenance_unavailable = False
+    stats_guidance = None
     try:
         db_path = _cctally_core.DB_PATH
         if db_path.exists():
@@ -699,16 +855,30 @@ def _normalize_account_budget_refs(raw_obj: dict, provider: str,
                     "stats", startup=False,
                     policy=_store_access.reader_startup("stats"))
                 conn.execute("SELECT 1").fetchall()
-            except _cctally_db.StatsDbMaintenanceError:
+            except _cctally_db.StatsDbMaintenanceError as exc:
                 stats_maintenance_unavailable = True
+                stats_guidance = exc.guidance
                 conn = None
             except sqlite3.DatabaseError:
                 conn = None
+        else:
+            # #1220: a store that is missing behind a recovery file has
+            # accounts in the journal; only a store with no such file beside
+            # it has observed none.
+            import _cctally_db
+            stats_guidance = (
+                None if _cctally_db.stats_maintenance_held_elsewhere()
+                else _cctally_db.stats_control_error().guidance)
+            stats_maintenance_unavailable = stats_guidance is None and any(
+                control.state != "absent" for control in (
+                    _cctally_db.inspect_stats_repair_marker(),
+                    _cctally_db.inspect_pending_quarantine()))
         out: dict = {}
         for ref, val in raw_obj.items():
             key = _resolve_one_account_budget_ref(
                 conn, ref, provider, label,
                 stats_maintenance_unavailable=stats_maintenance_unavailable,
+                stats_guidance=stats_guidance,
             )
             out[key] = val
         return out
@@ -1258,6 +1428,8 @@ def _config_known_value(config: dict, key: str) -> "object":
         return c.resolve_update_channel(config)
     if key.startswith(_CODEX_BUDGET_LEAF_PREFIX):
         return _config_codex_leaf_value(config, key)
+    if _is_ag_budget_key(key):
+        return _config_ag_budget_value(config, key)
     if key in (
         "statusline.visual_burn_rate",
         "statusline.cost_source",
@@ -1320,6 +1492,10 @@ def _config_known_value(config: dict, key: str) -> "object":
 
 def _cmd_config_get(args: argparse.Namespace, config: dict) -> int:
     key = args.key
+    refusal = _ag_budget_refusal(key) if key is not None else None
+    if refusal is not None:
+        eprint(f"cctally config: {refusal}")
+        return 2
     if key is not None and key not in ALLOWED_CONFIG_KEYS:
         eprint(f"cctally config: unknown config key {key!r}")
         return 2
@@ -1331,13 +1507,16 @@ def _cmd_config_get(args: argparse.Namespace, config: dict) -> int:
         if k in (
             "alerts.command_template", "alerts.quota", "budget.projects",
             "budget.accounts", "budget.codex", "storage.artifact_retention",
-        ) or k.startswith(_CODEX_BUDGET_LEAF_PREFIX):
+        ) or k.startswith(_CODEX_BUDGET_LEAF_PREFIX) or _is_ag_budget_key(k):
             return v
         return v if v is not None else ""
 
     pairs: "list[tuple[str, object]]" = []
     if key is None:
+        ag_configured = _ag_budget_configured(config)
         for k in ALLOWED_CONFIG_KEYS:
+            if _is_ag_budget_key(k) and not ag_configured:
+                continue  # §6.11: unconfigured Antigravity keys never appear
             pairs.append((k, _coerce(k, _config_known_value(config, k))))
     else:
         pairs.append((key, _coerce(key, _config_known_value(config, key))))
@@ -1382,6 +1561,8 @@ def _cmd_config_get(args: argparse.Namespace, config: dict) -> int:
                 # `budget.projects` / `budget.accounts` are objects;
                 # `budget.codex` is an object|null (the no-budget sentinel).
                 rendered = json.dumps(v)
+            elif _is_ag_budget_key(k):
+                rendered = _render_ag_budget_value(k, v)
             elif k.startswith(_CODEX_BUDGET_LEAF_PREFIX) and isinstance(v, dict):
                 # `budget.codex.accounts` (#341) is a JSON object; round-trips
                 # through the codex-leaf setter's JSON parse.
@@ -1403,6 +1584,12 @@ def _cmd_config_get(args: argparse.Namespace, config: dict) -> int:
 def _cmd_config_set(args: argparse.Namespace) -> int:
     c = _cctally()
     key, raw = args.key, args.value
+    refusal = _ag_budget_refusal(key)
+    if refusal is not None:
+        eprint(f"cctally config: {refusal}")
+        return 2
+    if _is_ag_budget_key(key):
+        return _cmd_config_ag_budget(args, unset=False)
     if key not in ALLOWED_CONFIG_KEYS:
         eprint(f"cctally config: unknown config key {key!r}")
         return 2
@@ -2339,6 +2526,12 @@ def _cmd_config_set(args: argparse.Namespace) -> int:
 
 def _cmd_config_unset(args: argparse.Namespace) -> int:
     key = args.key
+    refusal = _ag_budget_refusal(key)
+    if refusal is not None:
+        eprint(f"cctally config: {refusal}")
+        return 2
+    if _is_ag_budget_key(key):
+        return _cmd_config_ag_budget(args, unset=True)
     if key not in ALLOWED_CONFIG_KEYS:
         eprint(f"cctally config: unknown config key {key!r}")
         return 2

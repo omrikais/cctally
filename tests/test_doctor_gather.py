@@ -336,7 +336,8 @@ def test_codex_metadata_health_rereads_only_changed_paths_and_tracks_every_input
     re-rooted or made unusable; a thread deleted, inserted or re-pointed; a
     file alias inserted, re-pointed or deleted; a write from another process;
     a bulk clear's ``full`` marker; a pruned ledger; a ledger trigger missing
-    then restored; or the store replaced; and (c) an unchanged store's
+    then restored, observed by a gather or (#1216 §5.9) not; or the store
+    replaced; and (c) an unchanged store's
     gather re-reading the thread and alias inventory for the undecodable
     reason every 30 s (18 ms at full size), while a thread made undecodable
     by an ingest is still seen. Work is measured in VM steps
@@ -441,6 +442,15 @@ def test_codex_metadata_health_rereads_only_changed_paths_and_tracks_every_input
         db._apply_codex_accounting_change_ledger(conn)
         entry("/codex/small.jsonl", "key-s")
 
+    def unobserved_ledger_outage():
+        # #1216 §5.9: the trigger is dropped, a keyless row written and the
+        # ledger restored, all between two gathers, so no gather sees the
+        # outage; the restored ledger's sequence never moved for that row.
+        conn.execute("DROP TRIGGER trg_codex_accounting_ins")
+        entry("/codex/small.jsonl", None)
+        ingest_tick()
+        db._apply_codex_accounting_change_ledger(conn)
+
     def bulk_clear():
         conn.execute("BEGIN")
         conn.execute("INSERT INTO cache_meta(key, value)"
@@ -528,6 +538,7 @@ def test_codex_metadata_health_rereads_only_changed_paths_and_tracks_every_input
             conn.execute("DROP TRIGGER trg_codex_accounting_ins"),
             entry("/codex/small.jsonl", "key-s"))),
         ("ledger trigger restored", ledger_trigger_restored),
+        ("ledger trigger outage no gather observed", unobserved_ledger_outage),
     )
     previous = appended
     for label, mutate in mutations:
@@ -569,7 +580,10 @@ def test_path_log_readers_refuse_a_prune_that_split_the_memo_sequence(
     reused metadata partition or a retained browse page cost goes stale. A
     memo inside the retained tail, which no prune reaches, still reads
     exactly. The ledger is sparse (sequences without rows), so the
-    page-cost reader's row cap cannot stand in for the check."""
+    page-cost reader's row cap cannot stand in for the check. Since #1187 a
+    bounded prune deletes whole sequences, but a store an earlier binary
+    pruned can still hold the split sequence, so the readers keep refusing
+    it; the split is built here directly."""
     import inspect
     sys.path.insert(0, str(REPO / "tests"))
     from conftest import load_script, redirect_paths  # noqa: PLC0415
@@ -595,7 +609,9 @@ def test_path_log_readers_refuse_a_prune_that_split_the_memo_sequence(
         "INSERT INTO cache_meta(key, value) VALUES"
         " ('codex_accounting_mutation_seq', ?) ON CONFLICT(key)"
         " DO UPDATE SET value = excluded.value", (str(head),))
-    assert cache._prune_codex_accounting_change_log(conn, max_rows=1) == 1
+    # The split an earlier binary's ``max_rows`` prune left behind.
+    conn.execute("DELETE FROM codex_accounting_change_log"
+                 " WHERE source_path = '/codex/a.jsonl'")
     assert conn.execute(
         "SELECT mutation_seq, source_path FROM codex_accounting_change_log"
         " ORDER BY seq LIMIT 1").fetchone() == (memo + 1, "/codex/b.jsonl"), (
@@ -1758,3 +1774,695 @@ def test_distinct_message_sessions_seek_per_session_with_the_exact_count(tmp_pat
         conn.execute(f'DROP INDEX "{name[0]}"')
     assert doctor._conversation_distinct_message_sessions(conn) == 6
     conn.close()
+
+
+# --- #1216 §5.1 / §5.2: the entry census memos ------------------------------
+
+
+@pytest.fixture
+def census_store(tmp_path, monkeypatch):
+    """Owner-opened stores in a private data dir and an in-process doctor,
+    with both census memos isolated."""
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    core = sys.modules["_cctally_core"]
+    cache = sys.modules["_cctally_cache"]
+    app = pathlib.Path(core.APP_DIR)
+    app.mkdir(parents=True, exist_ok=True)
+    os.chmod(app, 0o700)
+    with core.establish_authority("process"):
+        core.open_db().close()
+        cache.open_cache_db().close()
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    import _cctally_db as db  # noqa: PLC0415
+    import _cctally_store_access as access  # noqa: PLC0415
+    monkeypatch.setattr(doctor, "_CLAUDE_ENTRY_CENSUS_MEMO", {})
+    monkeypatch.setattr(doctor, "_CODEX_ENTRY_CENSUS_MEMO", {})
+    path = pathlib.Path(core.CACHE_DB_PATH)
+    conn = sqlite3.connect(str(path))
+    # The incarnation, the generation and the sequence are minted by the
+    # writers (every `sync_cache`), which a fresh owner open has not run.
+    db._ensure_store_incarnation_id(conn, "cache.db")
+    cache._ensure_claude_accounting_generation(conn)
+    conn.execute(*_BUMP)
+    conn.commit()
+    conn.close()
+    reads = {"claude": 0, "codex": 0}
+    real = {"claude": doctor._read_claude_entry_census,
+            "codex": doctor._read_codex_entry_census}
+
+    def counted(provider):
+        def read(conn):
+            reads[provider] += 1
+            return real[provider](conn)
+        return read
+
+    monkeypatch.setattr(doctor, "_read_claude_entry_census",
+                        counted("claude"))
+    monkeypatch.setattr(doctor, "_read_codex_entry_census", counted("codex"))
+
+    def census(provider, *, force_cold=False):
+        fn = {"claude": doctor._claude_entry_census,
+              "codex": doctor._codex_entry_census}[provider]
+        with core.establish_authority("process"), \
+                access.QueryService.session(
+                    "cache", policy="diagnostic") as session:
+            served = fn(session, force_cold=force_cold)
+            fresh = real[provider](session.conn)
+        assert served == fresh, (provider, served, fresh)
+        return served
+
+    def write(*statements):
+        conn = sqlite3.connect(str(path), timeout=5)
+        try:
+            for sql, params in statements:
+                conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {"census": census, "reads": reads, "write": write, "path": path,
+            "db": db, "cache": cache, "core": core}
+
+
+_CLAUDE_ROW = ("INSERT INTO session_entries(source_path, line_offset, "
+               "timestamp_utc, model) VALUES (?, ?, ?, 'claude-test')")
+_BUMP = ("INSERT INTO cache_meta(key, value) "
+         "VALUES ('session_entries_mutation_seq', '1') ON CONFLICT(key) "
+         "DO UPDATE SET value = CAST(cache_meta.value AS INTEGER) + 1", ())
+
+
+def _claude_insert(n):
+    return [(_CLAUDE_ROW, (f"/c/{n}.jsonl", n, f"2026-05-1{n % 10}T00:00:00Z")),
+            _BUMP]
+
+
+def _replace_file(store):
+    path = store["path"]
+    src = sqlite3.connect(str(path))
+    replacement = path.with_name(path.name + ".replacement")
+    dst = sqlite3.connect(str(replacement))
+    src.backup(dst)
+    src.close()
+    dst.close()
+    os.replace(replacement, path)
+
+
+def _unused(store, provider):
+    before = store["reads"][provider]
+    store["census"](provider)
+    store["census"](provider)
+    return store["reads"][provider] - before
+
+
+def test_the_claude_entry_census_is_served_only_for_an_equal_input(
+        census_store):
+    """#1216 §5.1: the gather re-scanned `session_entries` (COUNT, MAX) on
+    every refresh, 0.64 CPU-s per window at full size. Detects a served
+    census that differs from a fresh read after any input changes (an
+    insert or upsert, a delete, a schema change, an incarnation rotation, a
+    replaced file), a forced-cold gather that stores, and a memo used on a
+    store that is behind, has a pending migration or carries no accounting
+    generation."""
+    store = census_store
+    census, reads, write = store["census"], store["reads"], store["write"]
+    census("claude")
+    census("claude")
+    assert reads["claude"] == 1, "an unchanged store re-read its census"
+    for change in (
+            _claude_insert(1),
+            [("DELETE FROM session_entries WHERE line_offset = 1", ()),
+             ("UPDATE cache_meta SET value = 'rotated' WHERE key = ?",
+              (store["cache"].CLAUDE_ACCOUNTING_GENERATION_KEY,))],
+            [("DROP INDEX idx_entries_source", ()),
+             ("CREATE INDEX idx_entries_source "
+              "ON session_entries(source_path)", ())],
+            [("UPDATE cache_meta SET value = 'incarnation-1216' "
+              "WHERE key = 'cache_incarnation_id'", ())]):
+        before = reads["claude"]
+        write(*change)
+        census("claude")
+        census("claude")
+        assert reads["claude"] == before + 1, change
+    before = reads["claude"]
+    _replace_file(store)
+    census("claude")
+    assert reads["claude"] == before + 1, "a replaced file was served"
+    before = reads["claude"]
+    census("claude", force_cold=True)
+    census("claude")
+    assert reads["claude"] == before + 1, "a forced-cold read stored"
+    # Unusable stores: every census reads and none is stored.
+    head = len(store["db"]._CACHE_MIGRATIONS)
+    last = store["db"]._CACHE_MIGRATIONS[-1].name
+    write(("DELETE FROM schema_migrations WHERE name = ?", (last,)))
+    assert _unused(store, "claude") == 2, "a pending migration was served"
+    write(("INSERT INTO schema_migrations(name, applied_at_utc) "
+           "VALUES (?, '2026-12-20T00:00:00Z')", (last,)))
+    write((f"PRAGMA user_version = {head - 1}", ()))
+    assert _unused(store, "claude") == 2, "a behind store was served"
+    write((f"PRAGMA user_version = {head}", ()))
+    write(("DELETE FROM cache_meta WHERE key = ?",
+           (store["cache"].CLAUDE_ACCOUNTING_GENERATION_KEY,)))
+    assert _unused(store, "claude") == 2, "an absent generation was served"
+
+
+def test_the_codex_entry_census_is_served_only_for_an_equal_input(
+        census_store):
+    """#1216 §5.2: the gather re-scanned `codex_session_entries` on every
+    refresh (0.30 CPU-s per window). Detects a served census that differs
+    from a fresh read after a ledger-tracked insert, after a write made
+    while a ledger trigger was dropped and then restored (the sequence does
+    not move; the schema cookie does), and a memo used during a bulk
+    clear."""
+    store = census_store
+    census, reads, write = store["census"], store["reads"], store["write"]
+    row = ("INSERT INTO codex_session_entries(source_path, line_offset, "
+           "timestamp_utc, session_id, model, total_tokens, "
+           "source_root_key, conversation_key) VALUES "
+           "(?, ?, ?, 'native', 'gpt-test', 1, 'root-a', NULL)")
+    census("codex")
+    census("codex")
+    assert reads["codex"] == 1, "an unchanged store re-read its census"
+    before = reads["codex"]
+    write((row, ("/x/a.jsonl", 1, "2026-05-12T00:00:00Z")))
+    census("codex")
+    census("codex")
+    assert reads["codex"] == before + 1
+    before = reads["codex"]
+    write(("DROP TRIGGER trg_codex_accounting_ins", ()),
+          (row, ("/x/a.jsonl", 2, "2026-05-13T00:00:00Z")))
+    conn = sqlite3.connect(str(store["path"]))
+    store["db"]._apply_codex_accounting_change_ledger(conn)
+    conn.commit()
+    conn.close()
+    census("codex")
+    census("codex")
+    assert reads["codex"] == before + 1, "a write around a trigger was served"
+    write(("INSERT INTO cache_meta(key, value) "
+           "VALUES ('codex_accounting_bulk_clear', '1')", ()))
+    assert _unused(store, "codex") == 2, "a bulk clear was served"
+
+
+# --- #1216 §5.3: credited weeks, one streamed pass per chunk -----------------
+
+
+def _credit_store(tmp_path, *, legacy=False):
+    """The three tables the credited-week leg reads, with their stats.db
+    column types. ``legacy`` drops `week_reset_events.new_week_end_at`'s
+    NOT NULL, which only a pre-constraint table lacks."""
+    conn = sqlite3.connect(str(tmp_path / f"credit-{legacy}.db"),
+                           isolation_level=None)
+    conn.execute(
+        "CREATE TABLE week_reset_events (id INTEGER PRIMARY KEY,"
+        " new_week_end_at TEXT" + ("" if legacy else " NOT NULL") + ","
+        " effective_reset_at_utc TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE weekly_usage_snapshots (id INTEGER PRIMARY KEY"
+        " AUTOINCREMENT, captured_at_utc TEXT NOT NULL, week_start_date TEXT"
+        " NOT NULL, week_end_at TEXT, weekly_percent REAL NOT NULL,"
+        " weekly_observation_held INTEGER NOT NULL DEFAULT 0)")
+    conn.execute(
+        "CREATE INDEX idx_weekly_usage_week ON weekly_usage_snapshots"
+        "(week_start_date, captured_at_utc DESC, id DESC)")
+    conn.execute(
+        "CREATE TABLE percent_milestones (week_start_date TEXT NOT NULL,"
+        " reset_event_id INTEGER NOT NULL DEFAULT 0)")
+    return conn
+
+
+@pytest.fixture
+def credit_store(tmp_path):
+    """`_credit_store` connections, closed at teardown."""
+    opened = []
+
+    def make(*, legacy=False):
+        opened.append(_credit_store(tmp_path, legacy=legacy))
+        return opened[-1]
+
+    yield make
+    for conn in opened:
+        conn.close()
+
+
+def _credit_rows(conn):
+    return conn.execute(
+        "SELECT id, new_week_end_at, effective_reset_at_utc"
+        " FROM week_reset_events ORDER BY id").fetchall()
+
+
+def _credited(conn, **kwargs):
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    out = []
+    conn.execute("BEGIN")
+    try:
+        doctor._collect_credited_weeks(conn, _credit_rows(conn), out, **kwargs)
+    finally:
+        conn.execute("ROLLBACK")
+    return out
+
+
+class _CreditConn:
+    """A connection that records its statements; ``on_streamed`` runs in
+    place of the streamed credited-week statement."""
+
+    def __init__(self, conn, on_streamed=None):
+        self.conn = conn
+        self.on_streamed = on_streamed
+        self.statements = []
+
+    @property
+    def in_transaction(self):
+        return self.conn.in_transaction
+
+    def execute(self, sql, params=()):
+        self.statements.append(" ".join(sql.split()))
+        if "week_end_at IN (" in sql and self.on_streamed:
+            return self.on_streamed(self.conn, sql, params)
+        return self.conn.execute(sql, params)
+
+
+_PER_EVENT = "WHERE week_end_at = ?"
+
+
+@pytest.fixture
+def credit_doctor(tmp_path, monkeypatch):
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    return doctor
+
+
+def test_streamed_credited_weeks_equal_the_per_event_lookup(
+        credit_store, credit_doctor):
+    """#1216 §5.3 (failure: a wrong credited-week percent, and so a wrong or
+    lost doctor warning). The gather looked up each reset event's latest
+    unheld snapshot with its own `ORDER BY ... LIMIT 1` scan of the snapshot
+    table (0.66 CPU-s per window at full size). The streamed map must equal
+    it over ties on `captured_at_utc` (the higher id wins), held rows, a
+    week with no snapshot, repeated weeks and more than one chunk."""
+    conn = credit_store()
+    events, snaps = [], []
+    for week in range(1203):
+        end = f"2026-{1 + week % 12:02d}-{1 + week % 28:02d}T{week % 24:02d}" \
+              f":{week % 60:02d}:00Z#{week}"
+        events.append((end, "2026-01-01T00:00:00Z"))
+        if week % 7 == 3:
+            continue        # no snapshot for this week
+        for n in range(3):
+            snaps.append((f"2026-02-0{1 + n}T00:00:00Z", f"ws-{week}",
+                          end, float(week + n), 0))
+        snaps.append(("2026-02-03T00:00:00Z", f"tie-{week}", end, 99.0, 0))
+        snaps.append(("2026-02-09T00:00:00Z", f"held-{week}", end, 5.0, 1))
+    events.append((events[0][0], "2026-01-02T00:00:00Z"))
+    conn.executemany("INSERT INTO week_reset_events(new_week_end_at,"
+                     " effective_reset_at_utc) VALUES (?, ?)", events)
+    conn.executemany("INSERT INTO weekly_usage_snapshots(captured_at_utc,"
+                     " week_start_date, week_end_at, weekly_percent,"
+                     " weekly_observation_held) VALUES (?, ?, ?, ?, ?)", snaps)
+    conn.executemany("INSERT INTO percent_milestones VALUES (?, ?)",
+                     [("tie-0", 1), ("tie-0", 1), ("tie-1", 2)])
+    recorded = _CreditConn(conn)
+    streamed = _credited(recorded)
+    reference = _credited(conn, streamed=False)
+    assert streamed == reference
+    assert len(reference) > 1000 and reference[0] == {
+        "week_start_date": "tie-0", "latest_weekly_percent": 99.0,
+        "post_credit_milestone_count": 2, "event_id": 1}, reference[0]
+    scans = [s for s in recorded.statements if "week_end_at IN (" in s]
+    assert len(scans) == 3, "one streamed statement per chunk of 500"
+    assert not [s for s in recorded.statements if _PER_EVENT in s]
+
+
+def test_a_null_week_end_matches_nothing_in_either_form(
+        credit_store, credit_doctor):
+    """#1216 §5.3: a NULL `end_at`, which only a legacy-shaped
+    `week_reset_events` can hold, matched nothing before and matches
+    nothing now, beside a snapshot whose own `week_end_at` is NULL."""
+    conn = credit_store(legacy=True)
+    conn.executemany("INSERT INTO week_reset_events(new_week_end_at,"
+                     " effective_reset_at_utc) VALUES (?, 'x')",
+                     [(None,), ("w1",)])
+    conn.executemany("INSERT INTO weekly_usage_snapshots(captured_at_utc,"
+                     " week_start_date, week_end_at, weekly_percent)"
+                     " VALUES (?, ?, ?, ?)",
+                     [("2026-01-01", "null-week", None, 9.0),
+                      ("2026-01-01", "w1-start", "w1", 3.0)])
+    assert _credited(conn) == _credited(conn, streamed=False) == [{
+        "week_start_date": "w1-start", "latest_weekly_percent": 3.0,
+        "post_credit_milestone_count": 0, "event_id": 2}]
+
+
+def _undecodable_loser(credit_store):
+    conn = credit_store()
+    conn.execute("INSERT INTO week_reset_events(new_week_end_at,"
+                 " effective_reset_at_utc) VALUES ('w1', 'x')")
+    conn.execute("INSERT INTO weekly_usage_snapshots(captured_at_utc,"
+                 " week_start_date, week_end_at, weekly_percent) VALUES"
+                 " ('2026-01-01', CAST(x'c328ff' AS TEXT), 'w1', 1.0)")
+    conn.execute("INSERT INTO weekly_usage_snapshots(captured_at_utc,"
+                 " week_start_date, week_end_at, weekly_percent) VALUES"
+                 " ('2026-01-02', 'winner', 'w1', 1.5)")
+    return conn
+
+
+def test_an_undecodable_losing_snapshot_falls_back_in_the_live_transaction(
+        credit_store, credit_doctor):
+    """#1216 §5.3 (review F4): the streamed statement decodes every unheld
+    snapshot of a week, the replaced one only the winner. An undecodable
+    losing `week_start_date` must not lose the winner's genuine warning
+    (percent >= 1.0, no post-credit milestone): the failure falls back to
+    the per-event statement on the same snapshot."""
+    conn = _undecodable_loser(credit_store)
+    recorded = _CreditConn(conn)
+    got = _credited(recorded)
+    assert got == _credited(conn, streamed=False) == [{
+        "week_start_date": "winner", "latest_weekly_percent": 1.5,
+        "post_credit_milestone_count": 0, "event_id": 1}]
+    assert [s for s in recorded.statements if _PER_EVENT in s], (
+        "non-vacuity: the losing row never failed the streamed statement")
+
+
+def test_a_streamed_credit_failure_falls_back_only_while_the_transaction_lives(
+        credit_store, credit_doctor):
+    """#1216 §5.3 (review N5, R3): an interrupted streamed read leaves the
+    read transaction live and falls back on the same snapshot; a failure
+    after SQLite ended the transaction (an I/O error) runs no replacement
+    statement and takes the existing failure path."""
+    conn = _undecodable_loser(credit_store)
+    conn.execute("UPDATE weekly_usage_snapshots SET week_start_date = 'ok'"
+                 " WHERE id = 1")
+
+    def interrupted(c, sql, params):
+        c.set_progress_handler(lambda: 1, 1)
+        try:
+            return c.execute(sql, params)
+        finally:
+            c.set_progress_handler(None, 0)
+
+    recorded = _CreditConn(conn, interrupted)
+    assert _credited(recorded) == _credited(conn, streamed=False)
+    assert [s for s in recorded.statements if _PER_EVENT in s]
+
+    def ended(c, sql, params):
+        c.execute("ROLLBACK")
+        assert not c.in_transaction
+        raise sqlite3.OperationalError("disk I/O error")
+
+    recorded = _CreditConn(conn, ended)
+    out = []
+    conn.execute("BEGIN")
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        credit_doctor._collect_credited_weeks(
+            recorded, _credit_rows(conn), out)
+    assert not conn.in_transaction
+    assert out == []
+    assert not [s for s in recorded.statements if _PER_EVENT in s], (
+        "a replacement statement ran after the transaction ended")
+
+
+# --- #1216 §6 row 1: the differential doctor gather -------------------------
+
+def _differential_rollout(home, day, tail, *, archived=False):
+    """A compressed rollout's name and bytes; the census never decodes."""
+    from _codex_zstd_fixtures import estate_name  # noqa: PLC0415
+    name = estate_name(day, tail, zst=True)
+    folder = (home / "archived_sessions" if archived
+              else home / "sessions" / "2026" / "07" / f"{day:02d}")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(b"compressed bytes the census never reads")
+    return folder / name
+
+
+@pytest.fixture
+def differential_store(tmp_path, monkeypatch):
+    """Owner-opened stores with every input the replaced code read
+    populated: Claude and Codex entries (an unpriced model in the 30-day
+    window and one before it), a Codex thread, credited weeks in stats.db,
+    and compressed rollouts, plain and archived, one of them ingested."""
+    import datetime as dt  # noqa: PLC0415
+    sys.path.insert(0, str(REPO / "tests"))
+    from conftest import load_script, redirect_paths  # noqa: PLC0415
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    codex_home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    for day, tail in ((20, 1), (20, 2), (21, 3)):
+        _differential_rollout(codex_home, day, tail)
+    _differential_rollout(codex_home, 22, 4, archived=True)
+    core = sys.modules["_cctally_core"]
+    cache = sys.modules["_cctally_cache"]
+    app = pathlib.Path(core.APP_DIR)
+    app.mkdir(parents=True, exist_ok=True)
+    os.chmod(app, 0o700)
+    with core.establish_authority("process"):
+        cache.open_cache_db().close()
+        stats = core.open_db()
+        try:
+            stats.executemany(
+                "INSERT INTO week_reset_events (detected_at_utc,"
+                " old_week_end_at, new_week_end_at, effective_reset_at_utc)"
+                " VALUES (?, ?, ?, ?)",
+                [("2026-05-01T00:00:00Z", f"old-{w}",
+                  f"2026-05-0{2 + w}T00:00:00Z", "2026-05-01T00:00:00Z")
+                 for w in range(3)])
+            stats.executemany(
+                "INSERT INTO weekly_usage_snapshots (captured_at_utc,"
+                " week_start_date, week_end_date, week_end_at,"
+                " weekly_percent, payload_json)"
+                " VALUES (?, ?, '2026-05-08', ?, ?, '{}')",
+                [(f"2026-05-0{1 + n}T00:00:00Z", f"ws-{w}",
+                  f"2026-05-0{2 + w}T00:00:00Z", float(w + n))
+                 for w in range(3) for n in range(3)])
+            stats.commit()
+        finally:
+            stats.close()
+    import _cctally_db as db  # noqa: PLC0415
+    import _cctally_doctor as doctor  # noqa: PLC0415
+    import _cctally_pricing_check as pricing  # noqa: PLC0415
+    import _cctally_store_access as access  # noqa: PLC0415
+    import _lib_codex_rollout_container as rc  # noqa: PLC0415
+    import _lib_doctor as lib  # noqa: PLC0415
+    path = pathlib.Path(core.CACHE_DB_PATH)
+    conn = sqlite3.connect(str(path))
+    db._ensure_store_incarnation_id(conn, "cache.db")
+    cache._ensure_claude_accounting_generation(conn)
+    conn.executemany(
+        "INSERT INTO session_entries(source_path, line_offset, timestamp_utc,"
+        " model, input_tokens) VALUES (?, ?, ?, ?, 7)",
+        [("/c/a.jsonl", 1, "2026-05-12T00:00:00Z", "claude-sonnet-4-5"),
+         ("/c/a.jsonl", 2, "2026-05-13T00:00:00Z", "claude-unpriced-1216"),
+         ("/c/b.jsonl", 1, "2026-03-01T00:00:00Z", "claude-ancient-1216")])
+    conn.execute(*_BUMP)
+    conn.execute(
+        "INSERT INTO codex_conversation_threads(conversation_key,"
+        " source_root_key, native_thread_id, root_thread_id, source_path)"
+        " VALUES ('key-d', 'root-a', 'native-d', 'native-d',"
+        " '/codex/d.jsonl')")
+    conn.executemany(
+        "INSERT INTO codex_session_entries(source_path, line_offset,"
+        " timestamp_utc, session_id, model, total_tokens, source_root_key,"
+        " conversation_key) VALUES (?, ?, ?, 'native', ?, 5, 'root-a', ?)",
+        [("/codex/d.jsonl", 1, "2026-05-11T00:00:00Z", "gpt-5", "key-d"),
+         ("/codex/d.jsonl", 2, "2026-05-12T00:00:00Z", "gpt-unpriced-1216",
+          None)])
+    conn.commit()
+    conn.close()
+    now = dt.datetime(2026, 5, 13, 14, 22, 31, tzinfo=dt.timezone.utc)
+    # The wall clock both arms read.
+    monkeypatch.setattr(doctor, "_now_utc", lambda: now)
+    monkeypatch.setattr(
+        doctor, "now_utc_iso",
+        lambda now_utc=None: core.now_utc_iso(now_utc or now))
+
+    def gather(**kwargs):
+        with core.establish_authority("process"):
+            return doctor.doctor_gather_state(now_utc=now, **kwargs)
+
+    def write(*statements):
+        conn = sqlite3.connect(str(path), timeout=5)
+        try:
+            for sql, params in statements:
+                conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {"gather": gather, "write": write, "path": path, "db": db,
+            "cache": cache, "core": core, "doctor": doctor,
+            "pricing": pricing, "access": access, "rc": rc, "lib": lib,
+            "codex_home": codex_home, "ns": ns}
+
+
+def test_credited_weeks_are_cut_at_the_gathers_instant(
+        differential_store, monkeypatch):
+    """#1216 review finding 7 (failure: a gather at an instant before a
+    weekly reset took effect counted that reset's week as credited, because
+    the credited-week cutoff read the wall clock instead of the gather's
+    ``now_utc``; `data.post_credit_milestones` then judged a week the
+    gather's own instant had not reached)."""
+    import datetime as dt  # noqa: PLC0415
+    store = differential_store
+    core, doctor = store["core"], store["doctor"]
+    # The real wall clock (after every effective reset in the store).
+    monkeypatch.setattr(doctor, "now_utc_iso", core.now_utc_iso)
+    early = dt.datetime(2026, 4, 30, tzinfo=dt.timezone.utc)
+    with core.establish_authority("process"):
+        before = doctor.doctor_gather_state(now_utc=early)
+    assert before.credited_weeks == []
+    assert store["gather"]().credited_weeks, (
+        "non-vacuity: the store's resets are credited at the later instant")
+
+
+_DOCTOR_MEMOS = ("_CLAUDE_COST_ATTRIBUTION_MEMO", "_QUOTA_OBSERVATION_MEMO",
+                 "_CODEX_NULL_RESET_ANCHOR_MEMO",
+                 "_CODEX_PROJECT_METADATA_MEMO",
+                 "_CLAUDE_ENTRY_CENSUS_MEMO", "_CODEX_ENTRY_CENSUS_MEMO")
+
+
+def _reference_gather(store, monkeypatch):
+    """The replaced code's gather: every raw input forced cold, every doctor
+    memo isolated, the per-event credited-week statement, the `GROUP BY`
+    pricing statement, the full census selector filtered to compressed
+    containers, and fresh unkept sessions."""
+    doctor, cache, rc = store["doctor"], store["cache"], store["rc"]
+    real_collect = doctor._collect_credited_weeks
+    real_park = store["access"]._KeptConnection.park
+    parks = []
+
+    def collect(conn, rows, out, latest_by_end=None, *, streamed=True):
+        return real_collect(conn, rows, out, streamed=False)
+
+    def grouped(conn, index, windowed, grouped_sql, cutoff_iso):
+        return conn.execute(grouped_sql, (cutoff_iso,)).fetchall()
+
+    def census(cache_conn=None):
+        return [item for item in cache.codex_census_containers(cache_conn)
+                if item.kind == rc.ZSTD]
+
+    def unkept(self, conn, state, file):
+        parks.append(real_park)
+        state.body = False
+        return False
+
+    with monkeypatch.context() as m:
+        for name in _DOCTOR_MEMOS:
+            m.setattr(doctor, name, {})
+        m.setattr(doctor, "_collect_credited_weeks", collect)
+        m.setattr(store["pricing"], "_windowed_observed_model_rows", grouped)
+        m.setattr(cache, "codex_census_compressed_containers", census)
+        m.setattr(store["access"]._KeptConnection, "park", unkept)
+        state = store["gather"](force_cold_inputs=True)
+    assert parks, "non-vacuity: the reference arm's units were not kept"
+    return state
+
+
+def _doctor_views(store, state):
+    import dataclasses  # noqa: PLC0415
+    lib = store["lib"]
+    report = lib.run_checks(state)
+    return {"inputs": dataclasses.asdict(state),
+            "report": lib.serialize_json(report),
+            "envelope": lib.envelope_block(report)}
+
+
+def test_the_candidate_gather_equals_the_replaced_code(
+        differential_store, monkeypatch):
+    """#1216 §6 row 1. Detects any memo, rewritten statement or kept
+    connection that changes a doctor value (an entry census, a credited
+    week, a pricing finding, the compressed-rollout census, the Codex
+    metadata health), and a doctor that got cheaper because a probe
+    silently stopped working. A gather on the candidate path (memos warm,
+    keeps on) must equal the replaced code's gather in its raw inputs, its
+    report and its dashboard envelope, with every relevant probe
+    succeeding, before and after each input change of the entry-census
+    memos, including the restored-trigger case, where the candidate keeps
+    its Codex metadata memo (§5.9 makes it exact)."""
+    store = differential_store
+    write, cache, db = store["write"], store["cache"], store["db"]
+    doctor = store["doctor"]
+    reads = []
+    for provider in ("claude", "codex"):
+        real = getattr(doctor, f"_read_{provider}_entry_census")
+        monkeypatch.setattr(
+            doctor, f"_read_{provider}_entry_census",
+            lambda conn, real=real, provider=provider: (
+                reads.append(provider), real(conn))[1])
+    store["gather"]()                       # warms every candidate memo
+
+    def ledger_outage():
+        write(("DROP TRIGGER trg_codex_accounting_ins", ()),
+              ("INSERT INTO codex_session_entries(source_path, line_offset,"
+               " timestamp_utc, session_id, model, total_tokens,"
+               " source_root_key, conversation_key) VALUES"
+               " ('/codex/d.jsonl', 9, '2026-05-13T01:00:00Z', 'native',"
+               " 'gpt-5', 5, 'root-a', NULL)", ()))
+        conn = sqlite3.connect(str(store["path"]))
+        db._apply_codex_accounting_change_ledger(conn)
+        conn.commit()
+        conn.close()
+
+    def replace_file():
+        _replace_file(store)
+
+    def add_rollout():
+        _differential_rollout(store["codex_home"], 23, 5)
+
+    # (label, change, whether it moves a doctor input)
+    changes = (
+        ("unchanged", lambda: None, False),
+        ("claude insert", lambda: write(*_claude_insert(4)), True),
+        ("claude newest timestamp, same count", lambda: write(
+            ("UPDATE session_entries SET timestamp_utc ="
+             " '2026-05-13T09:00:00Z' WHERE source_path = '/c/b.jsonl'", ()),
+            _BUMP), True),
+        ("claude delete and generation rotation", lambda: write(
+            ("DELETE FROM session_entries WHERE line_offset = 4", ()),
+            ("UPDATE cache_meta SET value = 'rotated' WHERE key = ?",
+             (cache.CLAUDE_ACCOUNTING_GENERATION_KEY,))), True),
+        ("schema change", lambda: write(
+            ("DROP INDEX idx_entries_source", ()),
+            ("CREATE INDEX idx_entries_source"
+             " ON session_entries(source_path)", ())), False),
+        ("incarnation rotation", lambda: write(
+            ("UPDATE cache_meta SET value = 'incarnation-1216-diff'"
+             " WHERE key = 'cache_incarnation_id'", ())), False),
+        ("replaced file", replace_file, False),
+        ("codex insert", lambda: write(
+            ("INSERT INTO codex_session_entries(source_path, line_offset,"
+             " timestamp_utc, session_id, model, total_tokens,"
+             " source_root_key, conversation_key) VALUES"
+             " ('/codex/d.jsonl', 3, '2026-05-13T00:00:00Z', 'native',"
+             " 'gpt-5', 5, 'root-a', 'key-d')", ())), True),
+        ("ledger trigger outage, restored", ledger_outage, True),
+        ("compressed rollout added", add_rollout, True),
+    )
+    previous = None
+    for label, change, moves in changes:
+        change()
+        del reads[:]
+        candidate = _doctor_views(store, store["gather"]())
+        if label == "unchanged":
+            assert reads == [], "non-vacuity: the candidate's memos were cold"
+        reference_state = _reference_gather(store, monkeypatch)
+        reference = _doctor_views(store, reference_state)
+        assert candidate == reference, label
+        # Every relevant probe succeeded and its population is nonempty.
+        st = reference_state
+        assert st.cache_entries_count and st.cache_last_entry_at, label
+        assert st.codex_entries_count and st.codex_last_entry_at, label
+        assert st.credited_weeks, label
+        assert ("claude", "claude-unpriced-1216") in {
+            (gap.provider, gap.model)
+            for gap in st.pricing_coverage or ()}, (label, st.pricing_coverage)
+        assert st.codex_compressed_census and \
+            st.codex_compressed_census["compressedOnly"], label
+        assert st.codex_project_metadata_health, label
+        if moves:
+            assert reference["inputs"] != previous, (
+                "non-vacuity: the change moved no doctor input", label)
+        previous = reference["inputs"]

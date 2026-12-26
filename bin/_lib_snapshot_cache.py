@@ -55,7 +55,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, NamedTuple
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from _cctally_core import parse_iso_datetime
 
@@ -431,10 +431,22 @@ def _codex_projection_certificate_digest(conn: sqlite3.Connection) -> str:
     return hashlib.sha256(str(row[0]).encode("utf-8")).hexdigest()
 
 
+#: #888 S2 §5.5: the bounded reasons `codex_quota_dependency_identity` hands
+#: its ``diagnostic`` sink, one per ``None`` return.
+CODEX_QUOTA_DEPENDENCY_UNREADABLE_REASONS = (
+    "unobserved_file",
+    "no_database_path",
+    "sqlite_error",
+    "ledger_unreadable",
+    "file_changed",
+)
+
+
 def codex_quota_dependency_identity(
     conn: sqlite3.Connection,
     *,
     opened_file: "tuple[int, int] | None",
+    diagnostic: "Callable[[str], None] | None" = None,
 ) -> tuple | None:
     """What a Codex quota verdict depends on beyond the signature legs (#857).
 
@@ -503,22 +515,61 @@ def codex_quota_dependency_identity(
     every idle tick. It is STABLE while nothing changes: none of the legs moves
     on a read, a WAL checkpoint, or a ledger prune. ``None`` means "cannot
     establish identity", which every caller must treat as "rebuild".
+
+    **Diagnostic (#888 S2 §5.5).** ``diagnostic``, when given, receives one
+    bounded reason from `CODEX_QUOTA_DEPENDENCY_UNREADABLE_REASONS` before each
+    ``None`` return, and nothing on success: ``unobserved_file`` (no pre-open
+    observation), ``no_database_path`` (the connection names no main file),
+    ``sqlite_error`` (a leg's read raised), ``ledger_unreadable`` (the quota
+    change ledger or its high-water could not be read) and ``file_changed``
+    (the file after the reads is not the one observed before the open, or
+    cannot be stat'ed). The reason names a category only, never a path or an
+    exception's text. The tuple-or-``None`` result is unchanged.
+
+    **The documented bound (#888 S2 §5.7).** The identity reads no file
+    timestamps. It binds the opened file by ``(st_dev, st_ino)`` before the
+    open and after the read, plus three mutation-count legs (the ledger
+    high-water, the attribution revision and the certificate digest) that
+    count mutations and do not hash the quota rows. Only a local filesystem is
+    supported: ``cache.db`` runs in WAL mode, which SQLite does not support
+    over NFS or SMB. Two collision blind spots remain, each mistaken for no
+    change only when every mutation-count leg matches too: (a) an A → B → A
+    pathname replacement inside one observation bracket, which needs no inode
+    reuse; (b) a replacement between brackets by a different store that
+    reuses the same device and inode numbers. Two stores with equal counts can
+    hold different quota rows, so a colliding identity can keep serving the
+    earlier evidence until another distinguishing input forces a rebuild (a
+    ledger advance, an attribution change, a certificate change or a decision
+    deadline); no finite bound is established. Persistent unreadability is
+    fail-closed: the identity is refused on every read, and the dashboard now
+    reports it through ``diagnostic``. A device or inode that changes between
+    individually successful brackets costs one rebuild per change and is never
+    ``None``; a stable device renumber costs one rebuild.
     """
+    def unreadable(reason: str) -> None:
+        if diagnostic is not None:
+            diagnostic(reason)
+
     if opened_file is None:
+        unreadable("unobserved_file")
         return None
     path = codex_main_database_path(conn)
     if not path:
+        unreadable("no_database_path")
         return None
     try:
         with one_read_snapshot(conn):
             legs = codex_quota_observation_legs(conn)
             certificate = _codex_projection_certificate_digest(conn)
     except sqlite3.Error:
+        unreadable("sqlite_error")
         return None
     if legs is None:
+        unreadable("ledger_unreadable")
         return None
     after = codex_cache_file_identity(path)
     if after is None or after != tuple(opened_file):
+        unreadable("file_changed")
         return None
     return (CODEX_QUOTA_DEPENDENCY_VERSION, *after, *legs, certificate)
 
@@ -1402,6 +1453,85 @@ _CODEX_ACCOUNTING_PROVENANCE_TOKENS = itertools.count(1)
 _CODEX_ACCOUNTING_CONSUMED_PROVENANCE: int | None = None
 
 
+@dataclass(frozen=True)
+class CodexConsumedRecord:
+    """What the owner's last finalized Codex accounting consumption covered.
+
+    #888 S2 item 5 (spec §5.6). A constant-size record kept beside
+    `_CODEX_ACCOUNTING_CONSUMED_PROVENANCE` and, like it, outside the evictable
+    carrier, so snapshot memory enforcement cannot make an unchanged store
+    read as pending accounting. ``token`` is the token that consumption
+    recorded as consumed; ``ledger_seq`` is the accounting ledger head it read
+    (``None`` when unreadable, which never certifies anything); ``kind`` says
+    which capture consumed (``cold`` also names a projected population, which
+    re-resolves every identity live); ``regroup_generation`` is the pending
+    #1059 regroup generation the consumption serviced, read after that build's
+    sweep (W1: Codex compares against it instead of waiting on Claude's
+    acknowledgment of the global marker). Process-local and never persisted
+    (§5.8); route-private folds never write it.
+    """
+
+    token: int
+    ledger_seq: int | None
+    kind: Literal["cold", "delta", "fallback"]
+    regroup_generation: int | None
+
+
+_CODEX_ACCOUNTING_CONSUMED_RECORD: CodexConsumedRecord | None = None
+
+
+def record_codex_accounting_consumed(record: CodexConsumedRecord) -> None:
+    """Record the owner's finalized Codex consumption (#888 S2 §5.6).
+
+    Written together with every owner assignment of the consumed token, by
+    `_consume_codex_accounting_provenance`. A route-private carrier's
+    consumption is request-local and never moves the owner's record.
+    """
+    global _CODEX_ACCOUNTING_CONSUMED_RECORD
+    if _route_codex_state() is not None:
+        return
+    _CODEX_ACCOUNTING_CONSUMED_RECORD = record
+
+
+def codex_accounting_consumed_record() -> CodexConsumedRecord | None:
+    """The owner's last consumed-accounting record, or ``None`` (§5.6).
+
+    ``None`` on a route-private carrier too: a route has no owner record to
+    certify an empty carrier with, so its pending check stays pending."""
+    if _route_codex_state() is not None:
+        return None
+    return _CODEX_ACCOUNTING_CONSUMED_RECORD
+
+
+def codex_regroup_pending() -> bool:
+    """Whether a #1059 regroup is pending FOR CODEX (#888 S2 W1).
+
+    The global pending generation clears only once Claude's projects,
+    publication and range fold all succeed (`_tui_acknowledge_project_regroup`),
+    so Codex compares it with the generation its own last consumption serviced
+    instead: pending while the global one is newer than that, or while no
+    consumption has recorded one."""
+    pending = project_regroup_pending()
+    if pending is None:
+        return False
+    record = codex_accounting_consumed_record()
+    return (record is None or record.regroup_generation is None
+            or record.regroup_generation < int(pending))
+
+
+def reset_codex_accounting_consumption_for_tests() -> None:
+    """Clear the consumed record and the consumed token (test hook only).
+
+    #888 S2 §5.8. The token allocator is never rewound, so no token a later
+    test mints can equal one an earlier test stamped. Ordinary eviction,
+    dispatch invalidation and checkpoint restoration never call this.
+    """
+    global _CODEX_ACCOUNTING_CONSUMED_PROVENANCE
+    global _CODEX_ACCOUNTING_CONSUMED_RECORD
+    _CODEX_ACCOUNTING_CONSUMED_PROVENANCE = None
+    _CODEX_ACCOUNTING_CONSUMED_RECORD = None
+
+
 def codex_accounting_consumed_provenance() -> int | None:
     """The token of the accounting population this process last consumed.
 
@@ -1423,14 +1553,31 @@ def _mint_codex_accounting_provenance() -> int:
     return next(_CODEX_ACCOUNTING_PROVENANCE_TOKENS)
 
 
-def _consume_codex_accounting_provenance(token: int) -> int:
-    """Record ``token`` as the last consumed population's name and return it."""
+def _consume_codex_accounting_provenance(
+    token: int,
+    *,
+    kind: Literal["cold", "delta", "fallback"],
+    ledger_seq: int | None,
+    regroup_generation: int | None,
+) -> int:
+    """Record ``token`` as the last consumed population's name and return it.
+
+    #888 S2 §5.6: the owner's consumed record is written in the same step,
+    so no consumption can move the token without the record that lets an
+    evicted carrier read as not pending."""
     global _CODEX_ACCOUNTING_CONSUMED_PROVENANCE
     route = _route_codex_state()
     if route is not None:
         route["consumed"] = token
         return token
     _CODEX_ACCOUNTING_CONSUMED_PROVENANCE = token
+    record_codex_accounting_consumed(CodexConsumedRecord(
+        token=int(token),
+        ledger_seq=None if ledger_seq is None else int(ledger_seq),
+        kind=kind,
+        regroup_generation=(
+            None if regroup_generation is None else int(regroup_generation)),
+    ))
     return token
 
 
@@ -1577,9 +1724,14 @@ def _collapse_codex_forced_paths() -> None:
     no clear helper touches. The next capture goes cold and clears it.
     """
     if _codex_accounting_state().get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY):
-        _codex_identity_state()["codex_requalify_all"] = True
-        _codex_identity_state()["codex_requalify_sets"] = (
-            int(_codex_identity_state().get("codex_requalify_sets", 0)) + 1)
+        _set_codex_requalify_all()
+
+
+def _set_codex_requalify_all() -> None:
+    """Set the requalify-all marker and count the setting (its generation)."""
+    _codex_identity_state()["codex_requalify_all"] = True
+    _codex_identity_state()["codex_requalify_sets"] = (
+        int(_codex_identity_state().get("codex_requalify_sets", 0)) + 1)
 
 
 def codex_requalify_all_mark() -> "tuple[bool, int]":
@@ -1613,7 +1765,15 @@ def force_codex_accounting_paths(select: "Callable[[object], bool]") -> int:
     state = _codex_accounting_state()
     if not state:
         # An empty state is cold by construction: nothing is retained, so
-        # nothing can be stale.
+        # nothing can be stale. #888 S2 (V3): but a population this process
+        # already CONSUMED — a fallback or projected generation, or one whose
+        # carrier memory enforcement evicted — may still be what a retained
+        # generation publishes, and its identities cannot be named any more.
+        # So the flip obliges a full re-qualification, conservatively, through
+        # the same marker forced-path collapse sets. Eviction alone (no flip)
+        # never reaches here and sets nothing.
+        if codex_accounting_consumed_provenance() is not None:
+            _set_codex_requalify_all()
         return 0
     pending = frozenset(state.get(_CODEX_ACCOUNTING_FORCED_PATHS_KEY) or ())
     selected = {
@@ -1733,13 +1893,29 @@ def codex_accounting_cache_pending(conn: sqlite3.Connection) -> bool:
     #1059 §6.4: also True while a regroup's Codex re-qualification is
     outstanding, so exact-version reuse and settled retention are refused
     until a capture consumes it.
+
+    #888 S2 §5.6: an empty carrier answers from the consumed record.
     """
     _assert_codex_owner()
     if codex_accounting_work_outstanding():
         return True
     current = _codex_accounting_mutation_seq(conn)
-    if current is None or not _codex_accounting_state():
+    if current is None:
         return True
+    if not _codex_accounting_state():
+        # #888 S2 item 5 (§5.6): an EMPTY carrier — evicted, reset by a
+        # fallback, or never filled — is pending unless the consumed record
+        # certifies that the population last consumed already saw this exact
+        # ledger head and that no regroup is pending for Codex (W1). Forced
+        # paths and requalification were refused above.
+        record = codex_accounting_consumed_record()
+        return not (
+            record is not None
+            and record.token == codex_accounting_consumed_provenance()
+            and record.ledger_seq is not None
+            and record.ledger_seq == current
+            and not codex_regroup_pending()
+        )
     return current != int(_codex_accounting_state().get("seq", -1))
 
 
@@ -1785,6 +1961,10 @@ def build_cached_codex_accounting(
     current_seq = _codex_accounting_mutation_seq(cache_conn)
     database_path = codex_main_database_path(cache_conn)
     attribution_revision = _codex_window_attribution_revision(cache_conn)
+    # #888 S2 W1: the regroup generation this capture services, read after
+    # the build's sweep and before any resolution (a cold load re-resolves
+    # every identity; a delta reloads every forced path).
+    serviced_regroup = project_regroup_pending()
     state = _codex_accounting_state()
     prior_cached_entries = tuple(state.get("entries", ())) if state else ()
     # #872: the delta's base, read before any branch below mutates the state.
@@ -1913,7 +2093,8 @@ def build_cached_codex_accounting(
             entries, (), accounts, True, prior_cached_entries, entries,
             population_signature=population_signature,
             provenance_token=_consume_codex_accounting_provenance(
-                provenance_token),
+                provenance_token, kind="cold", ledger_seq=current_seq,
+                regroup_generation=serviced_regroup),
         )
 
     prior_entries = tuple(state["entries"])
@@ -1936,7 +2117,8 @@ def build_cached_codex_accounting(
             prior_entries, (), (), False,
             population_signature=population_signature,
             provenance_token=_consume_codex_accounting_provenance(
-                provenance_token),
+                provenance_token, kind="delta", ledger_seq=current_seq,
+                regroup_generation=serviced_regroup),
             base_population_signature=prior_signature,
             base_provenance_token=prior_token,
         )
@@ -1996,7 +2178,9 @@ def build_cached_codex_accounting(
     return CodexAccountingCacheResult(
         entries, dirty_paths, dirty_accounts, False, changed_old, changed_new,
         population_signature=population_signature,
-        provenance_token=_consume_codex_accounting_provenance(provenance_token),
+        provenance_token=_consume_codex_accounting_provenance(
+            provenance_token, kind="delta", ledger_seq=current_seq,
+            regroup_generation=serviced_regroup),
         base_population_signature=prior_signature,
         base_provenance_token=prior_token,
     )
@@ -2098,6 +2282,7 @@ def doctor_payload_memo(
     *,
     ttl_s: float,
     compute: "Callable[[dt.datetime, str | None], dict]",
+    dependency: object = None,
 ) -> dict:
     """Return the doctor envelope payload, recomputing via ``compute`` only
     when the memo is cold — never computed, older than ``ttl_s``, a clock
@@ -2109,13 +2294,22 @@ def doctor_payload_memo(
     `security` subprocess fork never serializes other readers. In practice
     only the sync thread calls this, so the (harmless) double-compute a
     concurrent caller could trigger never happens.
+
+    ``dependency`` (#973 spec 5.9) is an opaque key the payload also depends
+    on, the cache's Codex quota conflict revision: a change recomputes inside
+    the TTL. ``None`` means the key could not be read (a live cache repair
+    marker, maintenance, no session), which is not evidence of a change: it
+    never invalidates by itself, and a recompute under it keeps the last
+    known value, so a real change is still caught once the key reads again.
     """
     with _DOCTOR_MEMO_LOCK:
         cached = _DOCTOR_MEMO
         computed_at = cached.get("computed_at")
+        known = cached.get("dependency")
         fresh = (
             bool(cached)
             and cached.get("runtime_bind") == runtime_bind
+            and (dependency is None or known == dependency)
             and computed_at is not None
             and now_utc >= computed_at
             and (now_utc - computed_at).total_seconds() < ttl_s
@@ -2128,6 +2322,8 @@ def doctor_payload_memo(
         _DOCTOR_MEMO["payload"] = payload
         _DOCTOR_MEMO["computed_at"] = now_utc
         _DOCTOR_MEMO["runtime_bind"] = runtime_bind
+        _DOCTOR_MEMO["dependency"] = (
+            dependency if dependency is not None else known)
     return payload
 
 

@@ -1,3 +1,4 @@
+import { useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
 import { alertNavigation, envelopeNow } from '../lib/alertScope';
 import { followAlertTarget } from '../store/followAlertTarget';
 import type { AlertEntry, Envelope } from '../types/envelope';
@@ -19,7 +20,7 @@ export function AlertFollowCell({
    *  leaving it over the modal it just opened would cover the answer. */
   onFollow?: () => void;
 }): JSX.Element {
-  const nav = alertNavigation(alert, env, envelopeNow(env));
+  const nav = alertNavigation(alert, env, envelopeNow(env), useDisplayedClaudeWeek(env));
   if (!nav.available || nav.target == null) {
     // #620 S2 — the sentence stays and stays true: the week, the block or the
     // period is genuinely not opened here. What is added beside it is the

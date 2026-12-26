@@ -4,7 +4,9 @@ Install cctally into each available local provider. It symlinks user-facing
 binaries into `~/.local/bin/`, adds Claude hook entries to
 `~/.claude/settings.json` when Claude Code is initialized, and independently
 manages native Codex handlers in every configured Codex home. A Codex-only
-machine does not need a `~/.claude/` directory.
+machine does not need a `~/.claude/` directory. Recording Antigravity quota
+from the `agy` CLI's status line is a separate, opt-in mode:
+[`cctally setup --antigravity`](#antigravity-status-line---antigravity).
 
 ## Modes
 
@@ -15,6 +17,7 @@ machine does not need a `~/.claude/` directory.
 | `cctally setup --status` | Report current install state |
 | `cctally setup --uninstall` | Remove hooks + symlinks; keep history |
 | `cctally setup --uninstall --purge` | Also wipe `~/.local/share/cctally/` |
+| `cctally setup --antigravity [--status \| --dry-run \| --uninstall]` | Install, inspect or remove `agy`'s status-line registration only (see [below](#antigravity-status-line---antigravity)) |
 
 ## Common flags
 
@@ -127,7 +130,7 @@ When your `~/.claude/settings.json` already has a `statusLine` block that points
 
 Ownership is **add-when-absent / never-mutate / never-remove**:
 
-- **Add when absent.** The key is inserted only when a recognized cctally `statusLine` block has no `refreshInterval`. Setup never *creates* a `statusLine` block where none exists — your status-line choice is yours; setup only augments a cctally-pointing one.
+- **Add when absent.** The key is inserted only when a recognized cctally `statusLine` block has no `refreshInterval`. In Claude's `~/.claude/settings.json`, setup never *creates* a `statusLine` block where none exists — your status-line choice is yours; setup only augments a cctally-pointing one. The one exception is the opt-in [`cctally setup --antigravity`](#antigravity-status-line---antigravity), which writes `agy`'s own `statusLine` and restores it on uninstall.
 - **Never mutate.** A `refreshInterval` you already set is left exactly as-is, whatever its value or JSON type (a number, or even a string). Setting your own value is the durable way to change or disable the cadence.
 - **Never remove.** `cctally setup --uninstall` removes cctally's hook entries but leaves the `statusLine` block and any `refreshInterval` untouched.
 
@@ -308,6 +311,50 @@ is `null` with no roots and otherwise true only when every root is
 `codex_home` and `hooks_path` are intentionally local setup diagnostics; they
 are not share/export data. A malformed document fails before any mutation;
 use the stated remediation, correct the JSON, and rerun setup.
+
+## Antigravity status line (`--antigravity`)
+
+```bash
+cctally setup --antigravity              # register cctally as agy's status line
+cctally setup --antigravity --status     # report the state; writes nothing
+cctally setup --antigravity --dry-run    # show the planned edit; writes nothing
+cctally setup --antigravity --uninstall  # restore agy's previous status line
+```
+
+The `agy` CLI hands the Antigravity quota it shows to a status-line command. `--antigravity` registers a small cctally receiver as that command, so each `agy` callback records the four quota buckets for [`cctally antigravity quota`](antigravity-quota.md), Antigravity quota alerts and the [Antigravity budget](budget.md#antigravity-budget)'s alerts. It is opt-in and the only place cctally writes under `~/.gemini`: the single `statusLine` member of `~/.gemini/antigravity-cli/settings.json`. The Antigravity App and IDE have no such hook, so a machine with only them reports `unavailable`.
+
+The mode is provider-only: it installs no Claude or Codex hooks and no symlinks, and `--purge` and the Claude- or Codex-only flags are refused with it (exit 2). The mutating modes keep the [dev-checkout refusal](#dev-checkout-refusal). Plain `cctally setup` never touches `agy`; when `~/.gemini/antigravity-cli` exists and cctally is not registered, it prints `agy found: run cctally setup --antigravity to record Antigravity quota from its status line.`
+
+**Close running `agy` sessions first.** `agy` may rewrite its settings while cctally edits them. Setup re-reads the file just before replacing it and, if it changed, stops with `agy's status-line setting changed since cctally read it; close agy sessions and re-run.` (status `drifted`, exit 2) and changes nothing.
+
+**What install writes.**
+- With no status line, or a disabled one, `agy` gets `{"type": "command", "command": <receiver>, "stack_with_default": true}`, so its own line still shows.
+- An enabled status line of your own is kept: the receiver records the quota, then runs your command (`--chain`) with the same input and shows its output exactly, keeping its `padding` and `stack_with_default`; cctally adds no line of its own. A command that has not finished after about 3.6 seconds is stopped and `cctally · Antigravity quota unavailable` is shown instead. The receiver itself writes nothing to stderr; your command's stderr passes through to `agy` unchanged.
+- Only the `statusLine` member's bytes change; every other key, the file's formatting and its mode stay as they were. A missing file is created.
+- The receiver command names this install's interpreter, its library directory (a Homebrew `Cellar` path is recorded through the stable `opt` link, so `brew upgrade` keeps it working) and the cctally data directory.
+- A manifest and a dated backup of the original file are kept under `<data dir>/antigravity-setup/`, never under `~/.gemini`.
+- Installing again over an existing registration changes nothing.
+
+**What uninstall restores.** Uninstall first stops new readings and records the ones already captured, waiting up to 60 seconds; if some remain, it exits 3 and keeps the registration, and running it again resumes. It then puts the original `statusLine` back. When nothing else changed the file since install, it is byte-for-byte what it was before. When another program rewrote it (`agy` itself does when you trust a new folder), only `statusLine` is restored, and that program's edits and formatting are kept. A file that install created is removed again if nothing else changed it.
+
+An interrupted install or uninstall is finished or rolled back by the next mutating `setup --antigravity`, from the manifest and the file's hash. `--status`, `--dry-run` and `doctor` only report it.
+
+**Status values** (`--status`, and the `antigravity` member of the `--json` envelope, `schema_version: 2`):
+
+| Status | Meaning |
+|---|---|
+| `installed` | cctally's receiver is `agy`'s status line. |
+| `installed_chaining` | Installed, running your own status-line command after it. |
+| `not_installed` | `agy` is present and cctally is not registered. |
+| `pending` | An install or uninstall did not finish; the next mutating run resolves it. |
+| `drifted` | `agy`'s status line no longer holds the value cctally wrote (a reformatted file alone does not count); cctally leaves it alone, and install and uninstall both refuse until it is resolved (see below). |
+| `managed_elsewhere` | Another cctally data directory owns the registration: `agy's status line is already managed by cctally from another data directory; uninstall it there first.` |
+| `receiver_missing` | The recorded interpreter or receiver no longer exists (for example after uninstalling cctally). Install and its `--dry-run` refuse (exit 2) rather than report the stale entry as installed: run `cctally setup --antigravity --uninstall`, then `cctally setup --antigravity`. |
+| `unavailable` | No `~/.gemini/antigravity-cli` directory. |
+
+**Resolving `drifted`.** cctally never overwrites a status line it did not write, so a hand-edited or removed entry stays `drifted`, and both install and uninstall refuse, until you take one of two ways out. To keep the registration, close running `agy` sessions and put back the exact `statusLine` value cctally installed: it is the `splice.value` member of `<data dir>/antigravity-setup/manifest.json`. `--status` then reports `installed` again and `--uninstall` works. To forget the registration when `agy`'s status line no longer runs cctally's receiver (you removed it or replaced it with your own), delete that `manifest.json`; the dated `settings.json.*.bak` backups beside it stay. Then run `cctally setup --antigravity` if you want cctally to record quota again.
+
+**Exit codes** for `--antigravity`: `0` done (or nothing to do); `1` no `agy` CLI directory, for install, and for uninstall while a registration is still recorded (the directory may be a link to a volume that is not mounted, and retiring the registration then would leave its line in `agy`'s settings with nothing to remove it); `2` refused (`drifted`, `managed_elsewhere`, `receiver_missing`, a settings file that is not one JSON object, is larger than 1 MiB or whose status line is not a command, a data directory inside an Antigravity directory, the dev-checkout refusal, or a refused flag); `3` try again (another setup holds the lock, a publication is still running, or uninstall could not record every pending reading in time).
 
 ## Exit codes
 

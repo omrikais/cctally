@@ -31,35 +31,42 @@ def _eprint(*args: Any) -> None:
     print(*args, file=sys.stderr)
 
 
+# The band edge of the compatibility cache-creation form (`_cache_create_cost`)
+# and an input of the pricing identities below. It selects no rate (#930): a
+# card's long-context tier is its whole-request declaration.
 TIERED_THRESHOLD = 200_000
 
-# #929: Claude Haiku 5.5 is priced by prompt length. A card that declares
-# `whole_request_prompt_threshold_tokens` selects ONE card per request from its
-# prompt (input + flat cache creation + cache read): over the threshold every
-# class of that request, output included, bills at the `_above_100k_tokens`
-# rates. This is a different mechanism from the per-class MARGINAL
-# `_above_200k_tokens` split older Sonnet cards carry, and a card never mixes
-# the two. A legacy card carries neither the marker nor any 100K field.
+# #929 / #930: some Claude cards are priced by prompt length. A card that
+# declares `whole_request_prompt_threshold_tokens` selects ONE card per request
+# from its prompt (input + flat cache creation + cache read): over the
+# threshold every class of that request, output included, bills at the premium
+# rates. The threshold names the one field suffix that carries those rates, and
+# the card must hold all four of them and no field of the other tier. A flat
+# card holds only the four base rates.
 CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY = "whole_request_prompt_threshold_tokens"
-CLAUDE_WHOLE_REQUEST_THRESHOLD = 100_000
-CLAUDE_WHOLE_REQUEST_TIER_FIELDS = (
-    ("input_cost_per_token", "input_cost_per_token_above_100k_tokens"),
-    ("output_cost_per_token", "output_cost_per_token_above_100k_tokens"),
-    ("cache_creation_input_token_cost",
-     "cache_creation_input_token_cost_above_100k_tokens"),
-    ("cache_read_input_token_cost",
-     "cache_read_input_token_cost_above_100k_tokens"),
+_CLAUDE_BASE_RATE_FIELDS = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_creation_input_token_cost",
+    "cache_read_input_token_cost",
 )
-CLAUDE_WHOLE_REQUEST_TIER_SUFFIX = "_above_100k_tokens"
-# The marker plus the four recognised tier fields. A card sharing none of them
-# is legacy; the hot path decides that with one `isdisjoint` call. A card that
-# carries some OTHER `_above_100k_tokens` field is malformed: the selector
-# refuses it when the card is otherwise whole-request, and
-# `check_table_shapes` refuses it on any card (`claude_whole_request_
-# declaration_problems`), so it can never silently price at the base card.
-_CLAUDE_WHOLE_REQUEST_KEYS = frozenset(
-    (CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY,
-     *(tier for _, tier in CLAUDE_WHOLE_REQUEST_TIER_FIELDS)))
+CLAUDE_FLAT_CARD_FIELDS = frozenset(_CLAUDE_BASE_RATE_FIELDS)
+# threshold -> (field suffix, ((base field, premium field), ...))
+CLAUDE_WHOLE_REQUEST_TIERS: dict[int, tuple[str, tuple[tuple[str, str], ...]]] = {
+    threshold: (suffix, tuple(
+        (base, base + suffix) for base in _CLAUDE_BASE_RATE_FIELDS))
+    for threshold, suffix in (
+        (100_000, "_above_100k_tokens"),    # Claude Haiku 5.5
+        (200_000, "_above_200k_tokens"),    # Claude Sonnet 4 and 4.5
+    )
+}
+_CLAUDE_TIER_FIELD_MARK = "_above_"
+_CLAUDE_PREMIUM_RATE_FIELDS = frozenset(
+    premium for _suffix, fields in CLAUDE_WHOLE_REQUEST_TIERS.values()
+    for _base, premium in fields)
+# The tier whose cards price cache creation with the direct form at their BASE
+# rates too; see `_calculate_entry_cost`.
+_CLAUDE_DIRECT_BASE_CREATION_THRESHOLD = 100_000
 
 
 def _chip_for_model(name: str) -> str:
@@ -101,7 +108,7 @@ def _chip_for_model(name: str) -> str:
 # pinned in `bin/_lib_detector_access_registry.py`, so its registry test fails
 # until the affected pins are re-pinned through the reviewed procedure in that
 # module's docstring. Bulk regeneration of the pins alone is not acceptance.
-PRICING_SNAPSHOT_DATE = "2026-11-17"
+PRICING_SNAPSHOT_DATE = "2026-12-26"
 PRICING_STALENESS_DAYS = 60  # release pre-flight WARNs past this age
 
 
@@ -313,15 +320,15 @@ LITELLM_PRICES_URL = (
 # identifier. Retained Preview rows therefore keep the explicit historical
 # rate rather than being rewritten to the successor's rate.
 #
-# gpt-5.6-sol (#643): OpenAI's pricing page stated that "GPT-5.6 Sol's
-# promotional pricing is available at least through November 21, 2026" and
-# published no post-promotional price, so LiteLLM's $4/$20 per MTok rate is
-# time-boxed. On 2026-11-17 (#1118) the page says the promotion "is available
-# until November 30, 2026", so the six entries now expire on that date. This table is date-blind and roughly half the retained Sol rows
-# predate the promotion, so the pre-promotional $5/$30 card is kept and the
-# promotion is suppressed here. `expires` is what stops the divergence
-# ossifying: `stale_allowlist_entries` only fires if LiteLLM reverts, so a
-# promotion made permanent would otherwise never surface.
+# gpt-5.6-sol (#643, removed 2026-12-12): six dated entries held Sol at its
+# pre-promotional $5/$30 per MTok card while OpenAI ran a $4/$20 promotion,
+# last stated as "available until November 30, 2026" (#1118). The promotion
+# ended on that date: on 2026-12-12 OpenAI's pricing page and LiteLLM's
+# openai-provider row both list $5/$30 again (above 272K $10/$45, cached
+# $0.50/$1.00), the card this table always carried, so the divergence is gone
+# and the entries, stale and expired, were removed. They are the worked
+# example of a dated suppression: `expires` made the end surface on its own,
+# as an `expiredSuppressions` finding from 2026-12-01.
 #
 # gpt-5.6 (#643): a model-only entry, which suppresses `missing_from_us` rather
 # than a value drift. OpenAI lists `gpt-5.6` as an alias of `gpt-5.6-sol`, so
@@ -355,30 +362,6 @@ PRICING_DRIFT_ALLOWLIST: list[dict] = [
         "output_cost_per_token",
         "cache_creation_input_token_cost",
         "cache_read_input_token_cost",
-    )
-] + [
-    {
-        "model": "gpt-5.6-sol",
-        "field": field,
-        "expires": "2026-11-30",
-        "reason": (
-            "OpenAI's pricing page says GPT-5.6 Sol's promotional $4/$20 "
-            "per MTok pricing is 'available until November 30, 2026' "
-            "(read 2026-11-17, #1118; previously 'at least through "
-            "November 21, 2026') and publishes no post-promotional price. "
-            "This table is "
-            "date-blind, so the pre-promotional $5/$30 card is kept rather "
-            "than adopting a rate that would have to be reverted by hand "
-            "when the promotion ends (#643)."
-        ),
-    }
-    for field in (
-        "input_cost_per_token",
-        "cache_read_input_token_cost",
-        "output_cost_per_token",
-        "input_cost_per_token_above_272k_tokens",
-        "cache_read_input_token_cost_above_272k_tokens",
-        "output_cost_per_token_above_272k_tokens",
     )
 ] + [
     {
@@ -475,13 +458,29 @@ PRICING_DRIFT_ALLOWLIST: list[dict] = [
 #   `pricing-check` missing_from_us and unpriced vendor models, pricing at $0.
 #   Verified against the vendor pricing and model pages and LiteLLM's
 #   anthropic-provider rows on 2026-11-17.
+#   2026-12-21: added claude-opus-5-6 at Anthropic's published $4/$20 per
+#   MTok, $5 five-minute cache write and $0.20 cache read, and
+#   claude-sonnet-5-6 at $2/$10, $2.50 and $0.10 (reads 0.05x base input):
+#   the Opus 5.5 and Sonnet 5.5 cards unchanged. The 1h writes stay derived
+#   ($8 and $4). Both run the full 1M window at standard pricing, so NO
+#   above-200k tier. Opus 5.6 has a published 2x fast rate ($8/$40); Sonnet
+#   5.6 has none. Verified against the vendor pricing and models pages and
+#   LiteLLM's anthropic-provider rows on 2026-12-21, their release day.
+#   2026-12-22 (#930): no rate changed. claude-sonnet-4-20250514,
+#   claude-4-sonnet-20250514, claude-sonnet-4-5 and
+#   claude-sonnet-4-5-20250929 now declare the 200K whole-request threshold:
+#   Anthropic billed the WHOLE request at the stored premium card ($6/$22.50
+#   per MTok, $7.50 five-minute cache write, $0.60 cache read, derived $12 1h
+#   write) once its prompt passed 200,000 tokens, where each token class used
+#   to be split at 200,000 on its own.
 # Anthropic prices a cache WRITE by TTL: 1.25x base input for a 5-minute write,
 # 2x for a 1-hour write. Both WRITE multipliers are documented as applying
 # consistently across all supported models, so the 1h rate is DERIVED from
 # input_cost_per_token rather than stored per-model — a model added later
 # cannot silently miss it (#195). Cache READS are NOT uniform and are NOT
 # derived: they are 0.1x base input on most models but 0.025x on Claude Fable
-# 5.1 / 5.2 and Claude Mythos 5.1 / 5.2 and 0.05x on Claude Opus 5.5, so the read rate stays stored per-model in
+# 5.1 / 5.2 and Claude Mythos 5.1 / 5.2 and 0.05x on Claude Opus 5.5 / 5.6
+# and Claude Sonnet 5.5 / 5.6, so the read rate stays stored per-model in
 # `cache_read_input_token_cost`, which represents a model-specific rate.
 CACHE_WRITE_1H_MULTIPLIER = 2.0
 
@@ -561,6 +560,7 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token_above_200k_tokens": 2.25e-05,
         "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
         "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+        "whole_request_prompt_threshold_tokens": 200_000,
     },
     "claude-fable-5": {
         "input_cost_per_token": 1e-05,
@@ -712,6 +712,13 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "cache_creation_input_token_cost": 5e-06,
         "cache_read_input_token_cost": 2e-07,
     },
+    "claude-opus-5-6": {
+        # Source: https://platform.claude.com/docs/en/models/opus-5-6/overview
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_read_input_token_cost": 2e-07,
+    },
     "claude-sonnet-4-20250514": {
         "input_cost_per_token": 3e-06,
         "output_cost_per_token": 1.5e-05,
@@ -721,6 +728,7 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token_above_200k_tokens": 2.25e-05,
         "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
         "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+        "whole_request_prompt_threshold_tokens": 200_000,
     },
     "claude-sonnet-4-5": {
         "input_cost_per_token": 3e-06,
@@ -731,6 +739,7 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token_above_200k_tokens": 2.25e-05,
         "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
         "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+        "whole_request_prompt_threshold_tokens": 200_000,
     },
     "claude-sonnet-4-5-20250929": {
         "input_cost_per_token": 3e-06,
@@ -741,6 +750,7 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token_above_200k_tokens": 2.25e-05,
         "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
         "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+        "whole_request_prompt_threshold_tokens": 200_000,
     },
     "claude-sonnet-4-6": {
         "input_cost_per_token": 3e-06,
@@ -761,14 +771,21 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_read_input_token_cost": 1e-07,
     },
+    "claude-sonnet-5-6": {
+        # Source: https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 1e-05,
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_read_input_token_cost": 1e-07,
+    },
 }
 
 # Anthropic fast-mode pricing is genuinely model-specific. Unsupported models
 # deliberately have no fallback multiplier: only a retained authoritative
 # `usage.speed == "fast"` row on one of these exact model IDs is premium-priced.
 # The 4.6/4.7 entries are historical retention rules; current new fast requests
-# are supported only on Opus 5.5, Opus 5, Opus 4.8, Fable 5.2 and Mythos 5.2
-# (#1118).
+# are supported only on Opus 5.6, Opus 5.5, Opus 5, Opus 4.8, Fable 5.2 and
+# Mythos 5.2 (#1118).
 CLAUDE_FAST_MULTIPLIER_OVERRIDES: dict[str, float] = {
     "claude-opus-4-6": 6.0,
     "claude-opus-4-6-20260205": 6.0,
@@ -777,6 +794,7 @@ CLAUDE_FAST_MULTIPLIER_OVERRIDES: dict[str, float] = {
     "claude-opus-4-8": 2.0,
     "claude-opus-5": 2.0,
     "claude-opus-5-5": 2.0,
+    "claude-opus-5-6": 2.0,
     "claude-fable-5-2": 2.0,
     "claude-mythos-5-2": 2.0,
 }
@@ -813,8 +831,10 @@ _unknown_model_warnings: set[str] = set()
 #   2026-11-05 (gpt-6.1-terra / gpt-6-rosalind / gpt-6-astra-law and the
 #   gpt-5.5-cyber-preview alias) and 2026-11-17 (gpt-6.2-astra / gpt-6.2-sol /
 #   gpt-6.2-astra-law / gpt-6-cyber, the gpt-6-astra-law long-context tier and
-#   the gpt-5.6-sol suppression expiry). Codex values outside the cards each
-#   of those syncs names were NOT re-verified on those days.
+#   the gpt-5.6-sol suppression expiry), 2026-12-12 (gpt-6.3-astra) and 2026-12-26
+#   (specialized Standard cards and the Rosalind promotion). Codex
+#   values outside the cards each of those syncs names were NOT re-verified on
+#   those days.
 # - As of the 2026-07-19 sync this carries every openai-provider
 #   gpt-5* model the LiteLLM snapshot lists, so `pricing-check`'s scope finds
 #   nothing missing. Models absent from this table still fall back to `gpt-5`
@@ -854,7 +874,8 @@ _unknown_model_warnings: set[str] = set()
 #   predate it. The accepted cost is that while the promotion runs, Sol
 #   reporting is high by 25% on input and 50% on output. (2026-11-17, #1118:
 #   OpenAI now says the promotion runs "until November 30, 2026", so the
-#   suppressions expire 2026-11-30.)
+#   suppressions expire 2026-11-30. 2026-12-12: it ended; OpenAI and LiteLLM
+#   list $5/$30 again, and the suppressions are removed.)
 #   2026-09-05 (#767): added gpt-6-astra at OpenAI's published $10.00 input /
 #   $1.00 cached input / $50.00 output per MTok. Prompts above 272,000 input
 #   tokens use the published $20.00 / $2.00 / $75.00 long-context card, and
@@ -915,6 +936,16 @@ _unknown_model_warnings: set[str] = set()
 #   Batch and Codex cache writes stay unpriced (docs/pricing-gotchas.md
 #   "Tiers cctally does not price"). gpt-5.6-sol's six suppressions now
 #   expire 2026-11-30, the date OpenAI now gives for the promotion's end.
+#   2026-12-12: added gpt-6.3-astra, released that day, from OpenAI's model
+#   and pricing pages, which agree with LiteLLM's openai-provider row:
+#   Standard $8.00 input / $0.40 cached / $40.00 output; above 272K $16.00 /
+#   $0.80 / $60.00 for the full request; Fast is the published 2x and
+#   resolves to CODEX_FAST_MULTIPLIER_FALLBACK. The card is identical to
+#   gpt-6.2-astra's. Audio input ($8.00 / $0.40) is not broken out in Codex
+#   rollouts, so it prices as text input; Ultrafast is not offered for 6.3.
+#   The same day: gpt-5.6-sol's promotion ended on 2026-11-30 and OpenAI and
+#   LiteLLM list the $5/$30 card this table held throughout, so its six
+#   PRICING_DRIFT_ALLOWLIST suppressions are removed; no rate changes.
 #
 # Billing rules:
 # - reasoning_output_tokens is billed at the *output* rate (matches
@@ -1010,9 +1041,9 @@ CODEX_MODEL_PRICING: dict[str, dict[str, Any]] = {
     # ── gpt-5.6 family (LiteLLM openai-provider entries) ──
     # Every member carries the above-272k tier, but the context windows differ:
     # -sol, -terra and -luna are max_input_tokens 922,000 and -cyber is 400,000.
-    # gpt-5.6-sol keeps gpt-5.5's rate card from the 2026-07-10 sync and is
-    # deliberately HELD there while OpenAI's promotion runs — see the
-    # gpt-5.6-sol block in PRICING_DRIFT_ALLOWLIST (#643). -terra and -luna
+    # gpt-5.6-sol keeps gpt-5.5's rate card from the 2026-07-10 sync. It was
+    # deliberately HELD there through OpenAI's $4/$20 promotion (#643), which
+    # ended on 2026-11-30; OpenAI and LiteLLM list this card again. -terra and -luna
     # carry OpenAI's 2026-07-30 post-cut rates (#441) and no longer track
     # gpt-5.4's card or any other model's. -cyber carries its own launch rates.
     # The bare `gpt-5.6` identifier is OpenAI's alias of -sol and has NO card
@@ -1114,17 +1145,15 @@ CODEX_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "cache_read_input_token_cost_above_272k_tokens": 1e-07,
         "output_cost_per_token_above_272k_tokens": 7.5e-06,
     },
+    # OpenAI's specialized Standard rates (2026-12-26). Rosalind's
+    # promotion runs at least through December 31, 2026.
     "gpt-6-rosalind": {
-        # Source: https://developers.openai.com/api/docs/pricing (#989), the
-        # life-sciences table; access is limited to OpenAI's trusted-access
-        # program. $15.00/M input, $1.50/M cached input, $75.00/M output;
-        # long context $30.00 / $3.00 / $112.50.
-        "input_cost_per_token": 1.5e-05,
-        "cache_read_input_token_cost": 1.5e-06,
-        "output_cost_per_token": 7.5e-05,
-        "input_cost_per_token_above_272k_tokens": 3e-05,
-        "cache_read_input_token_cost_above_272k_tokens": 3e-06,
-        "output_cost_per_token_above_272k_tokens": 1.125e-04,
+        "input_cost_per_token": 1e-05,
+        "cache_read_input_token_cost": 1e-06,
+        "output_cost_per_token": 5e-05,
+        "input_cost_per_token_above_272k_tokens": 2e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-06,
+        "output_cost_per_token_above_272k_tokens": 7.5e-05,
     },
     "gpt-6-astra-law": {
         # Source: https://developers.openai.com/api/docs/pricing (#989), the
@@ -1194,6 +1223,96 @@ CODEX_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "input_cost_per_token_above_272k_tokens": 4e-05,
         "cache_read_input_token_cost_above_272k_tokens": 4e-06,
         "output_cost_per_token_above_272k_tokens": 1.5e-04,
+    },
+    "gpt-6.3-astra": {
+        # Source: https://developers.openai.com/api/docs/models/gpt-6.3-astra
+        # and /api/docs/pricing (2026-12-12). Standard $8.00/M input, $0.40/M
+        # cached input (5% of input), $40.00/M output; above 272K input,
+        # $16.00 / $0.80 / $60.00 for the full request. Fast is 2x the
+        # Standard rate for the same context length.
+        "input_cost_per_token": 8e-06,
+        "cache_read_input_token_cost": 4e-07,
+        "output_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+    },
+    # https://developers.openai.com/api/docs/pricing (2026-12-26).
+    # Specialized Standard cards are independent even where rates match.
+    # Healthcare publishes Fast at 2x. Cyber and Law use the compatibility
+    # multiplier only. Law is promotional through 2027-03-31 and Healthcare
+    # at least through 2026-12-31. No successor rates were published.
+    "gpt-6.2-cyber": {
+        "input_cost_per_token": 4e-05,
+        "cache_read_input_token_cost": 2e-06,
+        "output_cost_per_token": 0.0002,
+        "input_cost_per_token_above_272k_tokens": 8e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 4e-06,
+        "output_cost_per_token_above_272k_tokens": 0.0003,
+    },
+    "gpt-6.3-astra-law": {
+        "input_cost_per_token": 8e-06,
+        "cache_read_input_token_cost": 4e-07,
+        "output_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+    },
+    "gpt-6.3-astra-healthcare": {
+        "input_cost_per_token": 8e-06,
+        "cache_read_input_token_cost": 4e-07,
+        "output_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+    },
+    "gpt-6.2-astra-healthcare": {
+        "input_cost_per_token": 8e-06,
+        "cache_read_input_token_cost": 4e-07,
+        "output_cost_per_token": 4e-05,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+    },
+    "gpt-6.2-sol-healthcare": {
+        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 1e-05,
+        "input_cost_per_token_above_272k_tokens": 4e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-07,
+        "output_cost_per_token_above_272k_tokens": 1.5e-05,
+    },
+    "gpt-6-astra-healthcare": {
+        "input_cost_per_token": 1e-05,
+        "cache_read_input_token_cost": 1e-06,
+        "output_cost_per_token": 5e-05,
+        "input_cost_per_token_above_272k_tokens": 2e-05,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-06,
+        "output_cost_per_token_above_272k_tokens": 7.5e-05,
+    },
+    "gpt-6.1-sol-healthcare": {
+        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 1e-05,
+        "input_cost_per_token_above_272k_tokens": 4e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-07,
+        "output_cost_per_token_above_272k_tokens": 1.5e-05,
+    },
+    "gpt-6.1-terra-healthcare": {
+        "input_cost_per_token": 1e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "output_cost_per_token": 5e-06,
+        "input_cost_per_token_above_272k_tokens": 2e-06,
+        "cache_read_input_token_cost_above_272k_tokens": 1e-07,
+        "output_cost_per_token_above_272k_tokens": 7.5e-06,
+    },
+    "gpt-6-luna-healthcare": {
+        "input_cost_per_token": 1e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "output_cost_per_token": 5e-07,
+        "input_cost_per_token_above_272k_tokens": 2e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-08,
+        "output_cost_per_token_above_272k_tokens": 7.5e-07,
     },
     # ── Issue #123: full gpt-5.x LiteLLM sync (2026-05-30 snapshot) ──
     # Exact model_prices_and_context_window.json values for every
@@ -1428,24 +1547,18 @@ def _canonical_codex_model(model: str) -> str:
     return current_pricing_snapshot().aliases.get(model, model)
 
 
-def _codex_config_requests_fast_service_tier(content: str) -> bool:
-    """True iff any line sets ``service_tier = "fast"|"priority"``.
+def codex_entry_speed(selector: str, service_tier: str | None) -> str:
+    """Resolve a report selector against this request's normalized evidence."""
+    if selector == "auto":
+        return "fast" if service_tier == "fast" else "standard"
+    if selector not in ("standard", "fast"):
+        raise ValueError(f"invalid Codex speed selector {selector!r}")
+    return selector
 
-    Naive line-scan ported from ryoppippi/ccusage adapter/codex/speed.rs
-    (NOT a TOML parse): strip the trailing ``#``-comment, split on the first
-    ``=``, the key must be exactly ``service_tier``, and the quote-stripped
-    value must be ``fast`` or ``priority``. Matches a ``service_tier`` line in
-    ANY table; ignores ``service_tier_override`` and substrings like
-    ``"breakfast"``.
-    """
-    for line in content.splitlines():
-        setting = line.split("#", 1)[0].strip()
-        key, sep, value = setting.partition("=")
-        if not sep or key.strip() != "service_tier":
-            continue
-        if value.strip().strip("\"'") in ("fast", "priority"):
-            return True
-    return False
+
+def _require_codex_speed(speed: str) -> None:
+    if speed not in ("standard", "fast"):
+        raise ValueError("Codex pricing requires a resolved standard or fast speed")
 
 
 def _resolve_codex_pricing(model: str) -> tuple[dict[str, Any] | None, bool]:
@@ -1529,54 +1642,103 @@ def _finite_positive_rate(value) -> bool:
 
 
 def _is_whole_request_card(card) -> bool:
-    """True when ``card`` declares (or half-declares) a whole-request tier:
-    it carries the marker or one of the four recognised tier fields. This is
-    on every Claude request's pricing path, so it is one set operation; the
-    scan for unrecognised ``_above_100k_tokens`` fields lives in
-    ``claude_whole_request_declaration_problems``."""
-    return not _CLAUDE_WHOLE_REQUEST_KEYS.isdisjoint(card)
+    """True when ``card`` declares (or half-declares) a whole-request tier: it
+    carries the marker or any ``_above_`` field, recognised or not. This is on
+    every Claude request's pricing path, so a flat card costs one set
+    operation and only a card that fails it is scanned."""
+    if CLAUDE_FLAT_CARD_FIELDS.issuperset(card):
+        return False
+    return (CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY in card
+            or any(_CLAUDE_TIER_FIELD_MARK in k for k in card))
+
+
+def _whole_request_marker_tier(card) -> "int | None":
+    """The tier the card's marker names, or None when it names none."""
+    marker = card.get(CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY)
+    if (isinstance(marker, int) and not isinstance(marker, bool)
+            and marker in CLAUDE_WHOLE_REQUEST_TIERS):
+        return marker
+    return None
 
 
 def _unrecognised_whole_request_fields(card) -> list:
+    return sorted(k for k in card if _CLAUDE_TIER_FIELD_MARK in k
+                  and k not in _CLAUDE_PREMIUM_RATE_FIELDS)
+
+
+def _declared_whole_request_tier(card) -> "int | None":
+    """The tier a (possibly malformed) declaration is judged against.
+
+    The marker's when it names one; otherwise the lowest tier one of whose
+    premium rates is present; otherwise the tier whose suffix an unrecognised
+    field ends with; otherwise None.
+    """
+    tier = _whole_request_marker_tier(card)
+    if tier is not None:
+        return tier
+    for threshold, (_suffix, fields) in sorted(
+            CLAUDE_WHOLE_REQUEST_TIERS.items()):
+        if any(premium in card for _base, premium in fields):
+            return threshold
+    unrecognised = _unrecognised_whole_request_fields(card)
+    for threshold, (suffix, _fields) in sorted(
+            CLAUDE_WHOLE_REQUEST_TIERS.items()):
+        if any(k.endswith(suffix) for k in unrecognised):
+            return threshold
+    return None
+
+
+def _mixed_whole_request_fields(card, tier) -> list:
+    """The premium rates ``card`` carries that belong to another tier."""
+    own = ({premium for _base, premium in CLAUDE_WHOLE_REQUEST_TIERS[tier][1]}
+           if tier is not None else set())
     return sorted(k for k in card
-                  if k.endswith(CLAUDE_WHOLE_REQUEST_TIER_SUFFIX)
-                  and k not in _CLAUDE_WHOLE_REQUEST_KEYS)
+                  if k in _CLAUDE_PREMIUM_RATE_FIELDS and k not in own)
 
 
 def claude_whole_request_declaration_problems(card) -> list:
     """Every reason ``card``'s whole-request declaration is malformed (#929).
 
-    ``[]`` for a legacy card (neither the marker nor any
-    ``_above_100k_tokens`` field) and for a well-formed declaration. Shared by
-    the selector and ``check_table_shapes`` so the two can never disagree
-    about what is well formed. Any ``_above_100k_tokens`` field other than the
-    four recognised ones is a problem, with or without the marker.
+    ``[]`` for a card with neither the marker nor any ``_above_`` field and for
+    a well-formed declaration. Shared by the selector and
+    ``check_table_shapes`` so the two can never disagree about what is well
+    formed: an integer marker that names a tier, the four base rates, that
+    tier's four premium rates, each finite and positive, and no other
+    ``_above_`` field. A base rate that is present but zero is not a problem
+    here; provenance judges it per entry.
     """
-    unrecognised = _unrecognised_whole_request_fields(card)
-    if not unrecognised and not _is_whole_request_card(card):
+    if not _is_whole_request_card(card):
         return []
     problems = []
     key = CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY
-    threshold = card.get(key)
+    tier = _declared_whole_request_tier(card)
     if key not in card:
         problems.append(f"missing {key}")
-    elif (isinstance(threshold, bool) or not isinstance(threshold, int)
-          or threshold != CLAUDE_WHOLE_REQUEST_THRESHOLD):
-        problems.append(
-            f"{key} must be the integer {CLAUDE_WHOLE_REQUEST_THRESHOLD} the "
-            f"_above_100k_tokens fields name (got {threshold!r})")
-    for _, tier in CLAUDE_WHOLE_REQUEST_TIER_FIELDS:
-        if tier not in card:
-            problems.append(f"missing {tier}")
-        elif not _finite_positive_rate(card[tier]):
-            problems.append(
-                f"{tier} not a finite positive number ({card[tier]!r})")
-    mixed = sorted(k for k in card if k.endswith("_above_200k_tokens"))
+    elif _whole_request_marker_tier(card) is None:
+        if tier is None:
+            wanted = "one of " + ", ".join(
+                str(t) for t in sorted(CLAUDE_WHOLE_REQUEST_TIERS))
+        else:
+            wanted = (f"the integer {tier} the "
+                      f"{CLAUDE_WHOLE_REQUEST_TIERS[tier][0]} fields name")
+        problems.append(f"{key} must be {wanted} (got {card[key]!r})")
+    for base in _CLAUDE_BASE_RATE_FIELDS:
+        if base not in card:
+            problems.append(f"missing {base}")
+    if tier is not None:
+        for _base, premium in CLAUDE_WHOLE_REQUEST_TIERS[tier][1]:
+            if premium not in card:
+                problems.append(f"missing {premium}")
+            elif not _finite_positive_rate(card[premium]):
+                problems.append(
+                    f"{premium} not a finite positive number "
+                    f"({card[premium]!r})")
+    mixed = _mixed_whole_request_fields(card, tier)
     if mixed:
-        problems.append("mixes whole-request and marginal tiers: "
-                        + ", ".join(mixed))
+        problems.append("mixes whole-request tiers: " + ", ".join(mixed))
+    unrecognised = _unrecognised_whole_request_fields(card)
     if unrecognised:
-        problems.append("unrecognised _above_100k_tokens fields: "
+        problems.append("unrecognised tier fields: "
                         + ", ".join(unrecognised))
     return problems
 
@@ -1585,16 +1747,14 @@ def _select_claude_request_card(card, *, input_tokens, cache_creation_tokens,
                                 cache_read_tokens, prompt_tokens_for_tier=None):
     """The card that prices ONE request (#929). Pure: never writes ``card``.
 
-    A legacy card (neither the marker nor any of the four recognised tier
-    fields) is returned unchanged (the same object) without reading a count.
-    A whole-request card must be well formed, which includes carrying no
-    unrecognised ``_above_100k_tokens`` field, or this raises
-    ``ValueError``. Its prompt is ``prompt_tokens_for_tier`` when given (a
-    caller pricing a synthetic subset of a real request), else input + FLAT
-    cache creation + cache read; output and the 1h sub-split never count. At or
-    under the threshold the stored card itself is returned; over it, a NEW dict
-    whose four base slots hold the higher rates and which carries neither the
-    marker nor any tier field.
+    A flat card (neither the marker nor any ``_above_`` field) is returned
+    unchanged (the same object) without reading a count. Any other card must be
+    a well-formed declaration, or this raises ``ValueError``. Its prompt is
+    ``prompt_tokens_for_tier`` when given (a caller pricing a synthetic subset
+    of a real request), else input + FLAT cache creation + cache read; output
+    and the 1h sub-split never count. At or under the threshold the stored card
+    itself is returned; over it, a NEW dict whose four base slots hold the
+    premium rates and which carries neither the marker nor any tier field.
     """
     if not _is_whole_request_card(card):
         return card
@@ -1607,23 +1767,21 @@ def _select_claude_request_card(card, *, input_tokens, cache_creation_tokens,
                   + (cache_read_tokens or 0))
     else:
         prompt = prompt_tokens_for_tier
-    if prompt <= card[CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY]:
+    threshold = card[CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY]
+    if prompt <= threshold:
         return card
-    # No marker and no `_above_100k_tokens` field survives into the selected
-    # card (a well-formed card carries no unrecognised one, but the filter
-    # does not rely on that).
     selected = {k: v for k, v in card.items()
                 if k != CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY
-                and not k.endswith(CLAUDE_WHOLE_REQUEST_TIER_SUFFIX)}
-    for base, tier in CLAUDE_WHOLE_REQUEST_TIER_FIELDS:
-        selected[base] = card[tier]
+                and _CLAUDE_TIER_FIELD_MARK not in k}
+    for base, premium in CLAUDE_WHOLE_REQUEST_TIERS[threshold][1]:
+        selected[base] = card[premium]
     return selected
 
 
 def _whole_request_cache_create_cost(card, flat, h_raw) -> float:
-    """Cache-creation USD on a whole-request card: direct flat arithmetic
-    (#929 spec §5), never the legacy 200K band partition, which is not
-    float-identical to it."""
+    """Cache-creation USD by the direct form: flat arithmetic on the selected
+    card (#929 spec §5), never the band partition of `_cache_create_cost`,
+    which is not float-identical to it."""
     if flat <= 0:
         return 0.0
     rate_5m = card.get("cache_creation_input_token_cost", 0.0)
@@ -1635,8 +1793,9 @@ def _whole_request_cache_create_cost(card, flat, h_raw) -> float:
     return (flat - h) * rate_5m + h * rate_1h
 
 
-def _cache_create_cost(pricing: dict, flat: int, h_raw, tiered) -> float:
-    """USD for one entry's cache-CREATION tokens, priced by TTL (#195).
+def _cache_create_cost(pricing: dict, flat: int, h_raw) -> float:
+    """USD for one entry's cache-CREATION tokens, priced by TTL (#195): the
+    compatibility form, for a request billed at its card's base rates.
 
     `flat` is the authoritative total (`cache_creation_input_tokens`); `h_raw`
     is the 1-hour portion or None when the split is unknown. The 5-minute
@@ -1644,36 +1803,30 @@ def _cache_create_cost(pricing: dict, flat: int, h_raw, tiered) -> float:
     priced tokens always equal `cache_create_tokens` and a breakdown that
     disagrees with the flat total cannot bill tokens at $0.
 
-    `tiered` is the caller's `_tiered` closure, reused verbatim for the
-    h == 0 path so that path is byte-identical to pre-#195 behavior.
+    Both sides of the band edge price at the same rate (#930). The partition
+    stays only because it is not float-identical to the direct form, and every
+    amount already reported from a flat card came from it.
     """
     if flat <= 0:
-        return tiered(flat, "cache_creation_input_token_cost",
-                      "cache_creation_input_token_cost_above_200k_tokens")
+        return 0.0
+    r5m = pricing.get("cache_creation_input_token_cost", 0.0)
     h = 0 if h_raw is None else max(0, min(int(h_raw), flat))
     if h == 0:
         # Split unknown (pre-#195 row / no breakdown) OR genuinely all-5m.
-        # BOTH execute the pre-change expression VERBATIM. This early return
-        # is the byte-stability guarantee, not an optimization: the
-        # proportional form below is NOT float-identical to `_tiered` for a
-        # model with no above-200k cache-write rate (#195 gate P1-2).
-        return tiered(flat, "cache_creation_input_token_cost",
-                      "cache_creation_input_token_cost_above_200k_tokens")
+        # This early return is the byte-stability guarantee, not an
+        # optimization: the proportional form below is NOT float-identical to
+        # the single multiplication (#195 gate P1-2).
+        return flat * r5m
 
     snapshot = current_pricing_snapshot()
     threshold = snapshot.tier_thresholds["claude"]
-    multiplier_1h = snapshot.cache_write_1h_multiplier
     below = min(flat, threshold)
     above = max(0, flat - threshold)
     frac = h / flat
-    base = pricing.get("input_cost_per_token", 0.0)
-    r1h = base * multiplier_1h
-    r1h_200k = pricing.get("input_cost_per_token_above_200k_tokens", base) \
-        * multiplier_1h
-    r5m = pricing.get("cache_creation_input_token_cost", 0.0)
-    r5m_200k = pricing.get("cache_creation_input_token_cost_above_200k_tokens", r5m)
-    return ((below * frac) * r1h + (above * frac) * r1h_200k
-            + (below * (1 - frac)) * r5m + (above * (1 - frac)) * r5m_200k)
+    r1h = (pricing.get("input_cost_per_token", 0.0)
+           * snapshot.cache_write_1h_multiplier)
+    return ((below * frac) * r1h + (above * frac) * r1h
+            + (below * (1 - frac)) * r5m + (above * (1 - frac)) * r5m)
 
 
 def _calculate_entry_cost(
@@ -1698,70 +1851,51 @@ def _calculate_entry_cost(
     pricing = _resolve_model_pricing(model)
     if pricing is None:
         return 0.0
-    # #929: a whole-request card selects ONE card for this request. A legacy
-    # card skips selection entirely and runs the pre-#929 expressions below
-    # byte-for-byte (the selector would return it unchanged anyway).
-    whole_request = _is_whole_request_card(pricing)
-    if whole_request:
+    # #929 / #930: a whole-request card selects ONE card for this request, and
+    # every class below bills at that card's rates. A flat card skips selection
+    # (the selector would return it unchanged anyway).
+    direct_creation = False
+    if _is_whole_request_card(pricing):
+        stored = pricing
         pricing = _select_claude_request_card(
-            pricing,
+            stored,
             input_tokens=usage.get("input_tokens", 0),
             cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
             cache_read_tokens=usage.get("cache_read_input_tokens", 0),
             prompt_tokens_for_tier=prompt_tokens_for_tier,
         )
+        # The two cache-creation forms can differ by an ULP or two. A premium
+        # card and Haiku 5.5's base card take the direct one; a request on a
+        # Sonnet 4/4.5 base card keeps the form its reported amounts came from.
+        direct_creation = (
+            pricing is not stored
+            or stored[CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY]
+            == _CLAUDE_DIRECT_BASE_CREATION_THRESHOLD)
 
-    def _tiered(tokens: int, base_key: str, tiered_key: str) -> float:
-        base_rate = pricing.get(base_key, 0.0)
-        tiered_rate = pricing.get(tiered_key)
+    def _priced(tokens: int, rate_key: str) -> float:
         if tokens <= 0:
             return 0.0
-        threshold = current_pricing_snapshot().tier_thresholds["claude"]
-        if tokens > threshold and tiered_rate is not None:
-            below = min(tokens, threshold)
-            above = tokens - threshold
-            return below * base_rate + above * tiered_rate
-        return tokens * base_rate
+        return tokens * pricing.get(rate_key, 0.0)
 
-    input_cost = _tiered(
-        usage.get("input_tokens", 0),
-        "input_cost_per_token",
-        "input_cost_per_token_above_200k_tokens",
+    input_cost = _priced(usage.get("input_tokens", 0), "input_cost_per_token")
+    output_cost = _priced(
+        usage.get("output_tokens", 0), "output_cost_per_token")
+    # The flat count is passed RAW, as the pre-#195 code passed it. Coercing it
+    # here would be an unflagged behavior change in both directions: `int()`
+    # truncates a fractional count, and it would newly ACCEPT a numeric string
+    # that the `<= 0` guard used to reject. Neither form needs it — every use
+    # of `flat` is arithmetic or comparison, and the `h_raw` side does its own
+    # `int()` inside the clamp (which IS load-bearing there:
+    # `min(int(h_raw), flat)` is what pins the 1h portion to whole tokens).
+    create_cost = (_whole_request_cache_create_cost if direct_creation
+                   else _cache_create_cost)
+    cache_create_cost = create_cost(
+        pricing,
+        usage.get("cache_creation_input_tokens", 0),
+        usage.get("cache_creation_1h_input_tokens"),
     )
-    output_cost = _tiered(
-        usage.get("output_tokens", 0),
-        "output_cost_per_token",
-        "output_cost_per_token_above_200k_tokens",
-    )
-    # `flat` is passed RAW, exactly as the pre-#195 `_tiered(...)` call did.
-    # Coercing it here would be an unflagged behavior change in both
-    # directions: `int()` truncates a fractional count, and it would newly
-    # ACCEPT a numeric string that `_tiered`'s `tokens <= 0` used to reject.
-    # `_cache_create_cost` needs no coercion — every use of `flat` is
-    # arithmetic or comparison, and the `h_raw` side does its own `int()`
-    # inside the clamp (which IS load-bearing there: `min(int(h_raw), flat)`
-    # is what pins the 1h portion to whole tokens).
-    if not whole_request:
-        cache_create_cost = _cache_create_cost(
-            pricing,
-            usage.get("cache_creation_input_tokens", 0),
-            usage.get("cache_creation_1h_input_tokens"),
-            _tiered,
-        )
-    else:
-        # The selected card has no `_above_200k_tokens` key, so `_tiered`
-        # prices input, output and cache read as tokens x selected rate; cache
-        # creation takes the direct flat form, not the 200K band partition.
-        cache_create_cost = _whole_request_cache_create_cost(
-            pricing,
-            usage.get("cache_creation_input_tokens", 0),
-            usage.get("cache_creation_1h_input_tokens"),
-        )
-    cache_read_cost = _tiered(
-        usage.get("cache_read_input_tokens", 0),
-        "cache_read_input_token_cost",
-        "cache_read_input_token_cost_above_200k_tokens",
-    )
+    cache_read_cost = _priced(
+        usage.get("cache_read_input_tokens", 0), "cache_read_input_token_cost")
     total = input_cost + output_cost + cache_create_cost + cache_read_cost
     if usage.get("speed") == "fast":
         multiplier = _claude_fast_multiplier(model)
@@ -1803,6 +1937,7 @@ def _calculate_codex_entry_cost(
     rates for its entire request, including cached input and output. The
     corresponding _above_272k_tokens key must be present in the pricing entry.
     """
+    _require_codex_speed(speed)
     del reasoning_output_tokens  # already billed inside output_tokens
     pricing, is_fallback = _resolve_codex_pricing(model)
     if pricing is None:
@@ -1861,6 +1996,7 @@ def codex_cache_saved_usd(
     projector's per-entry kernel share; ``model`` is the report's spelling
     (``"unknown"`` for an empty model).
     """
+    _require_codex_speed(speed)
     cached_tokens = min(input_tokens, cached_input_tokens)
     long_context = input_tokens > int(CODEX_TIERED_THRESHOLD)
     pricing, _is_fallback = _resolve_codex_pricing(model)
@@ -1898,6 +2034,523 @@ def _short_model_name(model: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Antigravity (#1144 S1, spec §6.9): dated API-equivalent cards.
+#
+# Antigravity cost is a dated API-equivalent LIST price, never a subscription
+# charge. Every card is an immutable, time-bounded rate set in USD per 1M
+# tokens, held as an exact ``Decimal`` with at most three decimals, so a
+# call's cost is the exact integer nano-USD sum Σ tokens × (rate × 1000).
+#
+# Boundaries are UTC instants. A boundary the evidence states only as a
+# calendar date D (no time zone) becomes the ambiguity window
+# [D−1 10:00Z, D 12:00Z): every instant at which D begins in SOME civil
+# zone, UTC+14 to UTC−12. No zone is assumed; a call inside a window is
+# unpriced (``no_dated_price``, detail ``ambiguous_effective_time``). A
+# change bracketed only by two snapshots keeps each evidence instant on its
+# own card. The table is transcribed from spec §6.9.2; its tests transcribe
+# the same literal values independently and never import this table.
+#
+# `price_antigravity_attempt` is the ONLY pricing path: reports, analytics,
+# share, Cache Report, explain, the projector and `pricing-check` all call
+# it, and none normalizes a model or checks a relation itself.
+
+from decimal import Decimal
+from typing import NamedTuple
+
+ANTIGRAVITY_PRICING_SNAPSHOT_DATE = "2026-12-06"
+#: Open-ended cards are admitted strictly before this instant:
+#: ANTIGRAVITY_PRICING_SNAPSHOT_DATE at 00:00Z plus 45 days (§6.9.1).
+ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF = dt.datetime(
+    2027, 1, 20, tzinfo=dt.timezone.utc)
+#: One trailing effort suffix is stripped only when the remainder is a card
+#: model (§6.9.1 step 2).
+ANTIGRAVITY_EFFORT_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
+
+AG_REASON_UNRESOLVED = "unresolved_model"
+AG_REASON_THIRD_PARTY = "third_party_token_relation_unverified"
+AG_REASON_UNKNOWN = "unknown_model"
+AG_REASON_UNVERIFIED = "token_relation_unverified"
+AG_REASON_NO_DATED_PRICE = "no_dated_price"
+AG_REASON_INCOMPLETE = "incomplete_usage"
+AG_REASON_CACHE_WRITE = "cache_write_price_unavailable"
+#: Every unpriced reason, in the order the Q1 footnote names them.
+ANTIGRAVITY_UNPRICED_REASONS = (
+    AG_REASON_UNKNOWN, AG_REASON_NO_DATED_PRICE, AG_REASON_UNRESOLVED,
+    AG_REASON_THIRD_PARTY, AG_REASON_UNVERIFIED, AG_REASON_INCOMPLETE,
+    AG_REASON_CACHE_WRITE,
+)
+AG_DETAIL_AMBIGUOUS = "ambiguous_effective_time"
+AG_DETAIL_GAP = "unevidenced_gap"
+AG_DETAIL_STALE = "stale_table"
+AG_DETAIL_NO_CARD = "no_card"
+AG_DETAIL_NO_TIME = "missing_timestamp"
+
+# Lane bits of a persisted ``lane_presence`` / ``lane_conflict`` mask, in
+# `_lib_antigravity_wire.LANES` order (input, output, cache write, cache
+# read, thinking, visible). Kept literal so this pure layer imports no
+# sibling; tests/test_pricing_check.py pins the agreement.
+_AG_PRICED_LANE_BITS = 0b1111  # input | output | cache write | cache read
+
+
+class AntigravityCard(NamedTuple):
+    """One immutable Antigravity price card (§6.9.1).
+
+    A rate card carries ``input``/``output``/``cache_read`` (and optionally
+    ``cache_write``); a redirect card carries only ``redirect``, the target
+    model priced at the same instant. ``tier`` is the whole-request card used
+    when input + cache read exceeds ``tier_threshold`` strictly.
+    ``effective_until`` is exclusive; ``None`` is open-ended.
+    """
+
+    effective_from: dt.datetime
+    effective_until: "dt.datetime | None"
+    input: "Decimal | None"
+    output: "Decimal | None"
+    cache_read: "Decimal | None"
+    cache_write: "Decimal | None"
+    tier_threshold: "int | None"
+    tier: "AntigravityCard | None"
+    redirect: "str | None"
+    source: str
+
+
+class AntigravityPrice(NamedTuple):
+    """One attempt's price: ``nano_usd`` when priced, else ``reason``.
+    ``detail`` carries finer evidence through JSON (such as
+    ``ambiguous_effective_time`` or ``stale_table``)."""
+
+    nano_usd: "int | None"
+    reason: "str | None"
+    detail: "str | None"
+    card_id: "str | None"
+
+
+class ShapeFinding(NamedTuple):
+    """One `check_antigravity_table_shapes` violation."""
+
+    model: str
+    problem: str
+
+
+def _ag_utc(text: str) -> dt.datetime:
+    value = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return value.astimezone(dt.timezone.utc)
+
+
+def _ag_card(start, until, rates, source, *, tier=None, threshold=None):
+    i, o, cr = (Decimal(r) for r in rates)
+    tier_card = None
+    if tier is not None:
+        ti, to, tcr = (Decimal(r) for r in tier)
+        tier_card = AntigravityCard(
+            _ag_utc(start), None if until is None else _ag_utc(until),
+            ti, to, tcr, None, None, None, None, source)
+    return AntigravityCard(
+        _ag_utc(start), None if until is None else _ag_utc(until),
+        i, o, cr, None, threshold, tier_card, None, source)
+
+
+def _ag_redirect(start, until, target, source):
+    return AntigravityCard(
+        _ag_utc(start), None if until is None else _ag_utc(until),
+        None, None, None, None, None, None, target, source)
+
+
+_AG_CHANGELOG = "aistudio.google.com/docs/changelog snapshot 20261206173217"
+_AG_PRO_TIER = ("4.00", "18.00", "0.40")
+
+#: Spec §6.9.2, card by card. Rates are input / output / cache read in USD
+#: per 1M tokens; no card has a cache-write rate.
+ANTIGRAVITY_MODEL_PRICING: dict = {
+    "gemini-4-hydrogen": (
+        _ag_card("2026-11-12T12:00Z", None, ("1.50", "7.50", "0.075"),
+                 f"{_AG_CHANGELOG} (2026-11-12 GA); pricing snapshots "
+                 "20261114101224, 20261118203248, 20261205115020; LiteLLM 8ba416ab2e"),
+    ),
+    "gemini-4-neon": (
+        _ag_card("2026-11-18T12:00Z", None, ("3.00", "15.00", "0.15"),
+                 f"{_AG_CHANGELOG} (2026-11-18 GA); pricing snapshots "
+                 "20261118203248 through 20261205115020; LiteLLM bfeaf183ab"),
+    ),
+    "gemini-4-carbon": (
+        _ag_card("2026-11-10T12:00Z", "2026-11-30T10:00Z", ("2.00", "10.00", "0.10"),
+                 f"{_AG_CHANGELOG} (2026-11-10 introductory through 2026-11-30); "
+                 "pricing snapshots 20261111103953 to 20261126130246; LiteLLM a6b61a2c3b"),
+        _ag_card("2026-12-01T05:31:23Z", None, ("4.00", "20.00", "0.20"),
+                 f"{_AG_CHANGELOG} (2026-12-01); pricing snapshot 20261201053123; "
+                 "LiteLLM 33ed295bd6"),
+    ),
+    "gemini-4-argon": (
+        _ag_card("2026-10-13T12:00Z", "2026-11-30T10:00Z", ("2.00", "10.00", "0.10"),
+                 f"{_AG_CHANGELOG} (2026-10-13 GA); pricing snapshots "
+                 "20261013161636 to 20261126130246; LiteLLM 9dc6d9a3ee"),
+        _ag_card("2026-12-01T12:00Z", "2026-12-14T10:00Z", ("4.00", "20.00", "0.20"),
+                 f"{_AG_CHANGELOG} (2026-12-01); pricing snapshot 20261205115020; "
+                 "LiteLLM 33ed295bd6"),
+        _ag_redirect("2026-12-15T12:00Z", None, "gemini-4-carbon",
+                     f"{_AG_CHANGELOG} (2026-12-01: effective 2026-12-15 routes to "
+                     "gemini-4-carbon)"),
+    ),
+    "gemini-3.6-flash": (
+        _ag_card("2026-07-21T12:00Z", "2026-08-12T04:23:35.000001Z",
+                 ("1.50", "7.50", "0.15"),
+                 f"{_AG_CHANGELOG} (2026-07-21 GA); pricing snapshots "
+                 "20260722024041 to 20260812042335"),
+        _ag_card("2026-08-13T18:11:24Z", "2026-12-31T10:00Z",
+                 ("0.75", "3.75", "0.075"),
+                 "pricing snapshot 20260813181124 ($0.75 through 2026-12-31), "
+                 "20260902163710 onward; LiteLLM main 2026-12-06"),
+        _ag_card("2027-01-01T12:00Z", None, ("1.50", "7.50", "0.15"),
+                 "pricing snapshot 20260813181124 ($1.50 starting 2027-01-01)"),
+    ),
+    "gemini-3.7-flash": (
+        _ag_card("2026-08-13T12:00Z", "2026-10-07T10:00Z", ("0.75", "3.75", "0.075"),
+                 f"{_AG_CHANGELOG} (2026-08-13 GA); pricing snapshot 20260813181124"),
+        _ag_redirect("2026-10-08T12:00Z", "2026-12-31T10:00Z", "gemini-3.8-flash",
+                     f"{_AG_CHANGELOG} (2026-10-08: routed to gemini-3.8-flash)"),
+        _ag_redirect("2027-01-01T12:00Z", None, "gemini-3.8-flash",
+                     f"{_AG_CHANGELOG} (2026-10-08: routed to gemini-3.8-flash)"),
+    ),
+    "gemini-3.8-flash": (
+        _ag_card("2026-09-02T12:00Z", "2026-12-31T10:00Z", ("0.75", "3.75", "0.075"),
+                 f"{_AG_CHANGELOG} (2026-09-02 GA); pricing snapshot 20260902163710 onward"),
+        _ag_card("2027-01-01T12:00Z", None, ("1.50", "7.50", "0.15"),
+                 "pricing snapshot 20260902163710 onward ($1.50 starting 2027-01-01)"),
+    ),
+    "gemini-3.1-pro-preview": (
+        _ag_card("2026-02-19T12:00Z", "2026-02-20T11:10:02.000001Z",
+                 ("2.00", "12.00", "0.20"),
+                 f"{_AG_CHANGELOG} (2026-02-19 release); pricing snapshot 20260220111002",
+                 tier=_AG_PRO_TIER, threshold=200_000),
+        _ag_card("2026-11-20T10:33:00Z", None, ("2.00", "12.00", "0.20"),
+                 "aistudio pricing snapshot 20261120103300",
+                 tier=_AG_PRO_TIER, threshold=200_000),
+    ),
+}
+
+
+def _ag_amb(start, until, reason=AG_DETAIL_AMBIGUOUS):
+    return (_ag_utc(start), _ag_utc(until), reason)
+
+
+#: Spec §6.9.2's ambiguity intervals ``(from, until, detail)``, ``[from,
+#: until)`` in UTC. A call inside one is ``no_dated_price``.
+ANTIGRAVITY_PRICING_AMBIGUITY: dict = {
+    "gemini-4-hydrogen": (_ag_amb("2026-11-11T10:00Z", "2026-11-12T12:00Z"),),
+    "gemini-4-neon": (_ag_amb("2026-11-17T10:00Z", "2026-11-18T12:00Z"),),
+    "gemini-4-carbon": (
+        _ag_amb("2026-11-09T10:00Z", "2026-11-10T12:00Z"),
+        _ag_amb("2026-11-30T10:00Z", "2026-12-01T05:31:23Z"),
+    ),
+    "gemini-4-argon": (
+        _ag_amb("2026-10-12T10:00Z", "2026-10-13T12:00Z"),
+        _ag_amb("2026-11-30T10:00Z", "2026-12-01T12:00Z"),
+        _ag_amb("2026-12-14T10:00Z", "2026-12-15T12:00Z"),
+    ),
+    "gemini-3.6-flash": (
+        _ag_amb("2026-07-20T10:00Z", "2026-07-21T12:00Z"),
+        _ag_amb("2026-08-12T04:23:35.000001Z", "2026-08-13T18:11:24Z"),
+        _ag_amb("2026-12-31T10:00Z", "2027-01-01T12:00Z"),
+    ),
+    "gemini-3.7-flash": (
+        _ag_amb("2026-08-12T10:00Z", "2026-08-13T12:00Z"),
+        _ag_amb("2026-10-07T10:00Z", "2026-10-08T12:00Z"),
+        # The target's (gemini-3.8-flash) own window: the redirect spans are
+        # split at it, so the call gets the target's no_dated_price.
+        _ag_amb("2026-12-31T10:00Z", "2027-01-01T12:00Z"),
+    ),
+    "gemini-3.8-flash": (
+        _ag_amb("2026-09-01T10:00Z", "2026-09-02T12:00Z"),
+        _ag_amb("2026-12-31T10:00Z", "2027-01-01T12:00Z"),
+    ),
+    "gemini-3.1-pro-preview": (
+        _ag_amb("2026-02-18T10:00Z", "2026-02-19T12:00Z"),
+        _ag_amb("2026-02-20T11:10:02.000001Z", "2026-11-20T10:33:00Z", AG_DETAIL_GAP),
+    ),
+}
+
+
+def _ag_verified_models() -> "frozenset[str]":
+    # The relation allowlist lives in `_lib_antigravity_report` (spec §6.8),
+    # independent of this table; imported lazily so the two pure layers carry
+    # no import-time cycle.
+    import _lib_antigravity_report
+    return frozenset(_lib_antigravity_report.ANTIGRAVITY_VERIFIED_RELATION_MODELS)
+
+
+def normalize_antigravity_model(model, *, pricing=None) -> "str | None":
+    """§6.9.1 step 2: lowercase, strip a leading ``models/``, and strip one
+    trailing effort suffix only when the remainder is a card model. ``None``
+    for no model string."""
+    if model is None:
+        return None
+    text = str(model).strip().lower()
+    if not text:
+        return None
+    if text.startswith("models/"):
+        text = text[len("models/"):]
+    table = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
+    for suffix in ANTIGRAVITY_EFFORT_SUFFIXES:
+        if text.endswith(suffix) and text[:-len(suffix)] in table:
+            return text[:-len(suffix)]
+    return text
+
+
+def is_antigravity_third_party(model: "str | None") -> bool:
+    """§6.9.1 step 3: ``claude-*`` and ``gpt-oss*`` are third-party models."""
+    return bool(model) and (model.startswith("claude-") or model.startswith("gpt-oss"))
+
+
+def _ag_attr(attempt, name, default=None):
+    if isinstance(attempt, dict):
+        return attempt.get(name, default)
+    return getattr(attempt, name, default)
+
+
+def _ag_instant(value) -> "dt.datetime | None":
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+                ).astimezone(dt.timezone.utc)
+    return _ag_utc(str(value))
+
+
+def _ag_card_id(model: str, card: AntigravityCard) -> str:
+    return f"{model}@{card.effective_from.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}"
+
+
+def _ag_resolve_card(model, when, pricing, ambiguity, depth=0):
+    """``(model, card, None)`` for the rate card pricing ``model`` at
+    ``when`` (redirects followed), or ``(None, None, detail)``."""
+    for start, until, detail in ambiguity.get(model, ()):
+        if start <= when < until:
+            return None, None, detail
+    for card in pricing.get(model, ()):
+        if card.effective_from <= when and (
+                card.effective_until is None or when < card.effective_until):
+            if card.redirect is not None:
+                if depth >= 4:
+                    return None, None, AG_DETAIL_NO_CARD
+                return _ag_resolve_card(card.redirect, when, pricing, ambiguity,
+                                        depth + 1)
+            if (card.effective_until is None
+                    and when >= ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF):
+                return None, None, AG_DETAIL_STALE
+            return model, card, None
+    return None, None, AG_DETAIL_NO_CARD
+
+
+def _ag_nano(tokens: int, rate: "Decimal | None") -> int:
+    if not tokens:
+        return 0
+    return int(tokens) * int(rate * 1000)
+
+
+def price_antigravity_attempt(attempt, *, pricing=None, ambiguity=None,
+                              verified=None) -> AntigravityPrice:
+    """Price one Antigravity attempt (spec §6.9.1, steps 1–11).
+
+    ``attempt`` is an attempt row (``AttemptRow``) or a mapping with its
+    fields: ``model``, ``timestamp_utc``, the four priced counters,
+    ``lane_conflict`` and ``vector_state``. Absent lanes count as 0 (§6.8
+    implicit presence); output is charged once and includes thinking. The
+    keyword overrides exist for the shape and table tests only.
+    """
+    return _ag_price(attempt, pricing=pricing, ambiguity=ambiguity,
+                     verified=verified)[0]
+
+
+def antigravity_cache_read_savings_nano(attempt, *, pricing=None, ambiguity=None,
+                                        verified=None) -> "int | None":
+    """The §6.11.3 cache-read saving of one attempt in exact nano-USD:
+    ``cache_read × (input rate − cache-read rate)`` under the card and tier
+    ``price_antigravity_attempt`` charged it, or ``None`` when the attempt is
+    unpriced (it has no saving to report). #1144 S1 §6.12 projects it as the
+    ``read_savings_nano`` lane; the Cache Report reads the same kernel."""
+    price, rates = _ag_price(attempt, pricing=pricing, ambiguity=ambiguity,
+                             verified=verified)
+    if price.nano_usd is None:
+        return None
+    tokens_cr = int(_ag_attr(attempt, "cache_read_tokens") or 0)
+    if not tokens_cr:
+        return 0
+    return tokens_cr * (int(rates.input * 1000) - int(rates.cache_read * 1000))
+
+
+def _ag_price(attempt, *, pricing=None, ambiguity=None, verified=None):
+    """``(AntigravityPrice, rates)``: the price and, for a priced attempt,
+    the card or tier rates it was charged at (``None`` otherwise)."""
+    pricing = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
+    ambiguity = ANTIGRAVITY_PRICING_AMBIGUITY if ambiguity is None else ambiguity
+    verified = _ag_verified_models() if verified is None else verified
+    # 1. No accepted response-model string. The numeric enum is evidence only.
+    model = normalize_antigravity_model(_ag_attr(attempt, "model"), pricing=pricing)
+    if model is None:
+        return AntigravityPrice(None, AG_REASON_UNRESOLVED, None, None), None
+    # 3. Third-party models carry an unverified token relation.
+    if is_antigravity_third_party(model):
+        return AntigravityPrice(None, AG_REASON_THIRD_PARTY, None, None), None
+    # 4. No card at all.
+    if model not in pricing:
+        return AntigravityPrice(None, AG_REASON_UNKNOWN, None, None), None
+    # 5. A card alone never makes a call priceable.
+    revision = _ag_attr(attempt, "decoder_revision", 1)
+    if model not in verified or (revision is not None and int(revision) != 1):
+        return AntigravityPrice(None, AG_REASON_UNVERIFIED, None, None), None
+    # 6–7. A dated card at the call's instant, redirects followed.
+    when = _ag_instant(_ag_attr(attempt, "timestamp_utc"))
+    if when is None:
+        return AntigravityPrice(None, AG_REASON_NO_DATED_PRICE, AG_DETAIL_NO_TIME, None), None
+    priced_model, card, detail = _ag_resolve_card(model, when, pricing, ambiguity)
+    if card is None:
+        return AntigravityPrice(None, AG_REASON_NO_DATED_PRICE, detail, None), None
+    # 8. A withheld priced lane or an incompatible vector.
+    conflict = int(_ag_attr(attempt, "lane_conflict", 0) or 0)
+    if (conflict & _AG_PRICED_LANE_BITS
+            or _ag_attr(attempt, "vector_state") == "incompatible"):
+        return AntigravityPrice(None, AG_REASON_INCOMPLETE, None, None), None
+    tokens_in = int(_ag_attr(attempt, "input_tokens") or 0)
+    tokens_out = int(_ag_attr(attempt, "output_tokens") or 0)
+    tokens_cr = int(_ag_attr(attempt, "cache_read_tokens") or 0)
+    tokens_cw = int(_ag_attr(attempt, "cache_write_tokens") or 0)
+    # 10. The whole-request tier (strictly above the threshold).
+    rates = card
+    if card.tier_threshold is not None and tokens_in + tokens_cr > card.tier_threshold:
+        rates = card.tier
+    # 9. A non-zero cache write needs a write price.
+    if tokens_cw and rates.cache_write is None:
+        return AntigravityPrice(None, AG_REASON_CACHE_WRITE, None,
+                                _ag_card_id(priced_model, card)), None
+    # 11. Exact integer nano-USD.
+    nano = (_ag_nano(tokens_in, rates.input) + _ag_nano(tokens_out, rates.output)
+            + _ag_nano(tokens_cr, rates.cache_read))
+    if tokens_cw:
+        nano += _ag_nano(tokens_cw, rates.cache_write)
+    return AntigravityPrice(nano, None, None, _ag_card_id(priced_model, card)), rates
+
+
+def antigravity_ambiguity_detail(model, when, *, pricing=None, ambiguity=None):
+    """The ambiguity detail covering ``model`` at ``when`` (after the same
+    normalization and redirects as pricing), or ``None``: `pricing-check`
+    uses it to tell a declared window or gap from a missing card."""
+    pricing = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
+    ambiguity = ANTIGRAVITY_PRICING_AMBIGUITY if ambiguity is None else ambiguity
+    when = _ag_instant(when)
+    if model is None or when is None:
+        return None
+    _model, _card, detail = _ag_resolve_card(model, when, pricing, ambiguity)
+    return detail if detail in (AG_DETAIL_AMBIGUOUS, AG_DETAIL_GAP) else None
+
+
+def antigravity_active_card(model: str, when, *, pricing=None):
+    """The non-redirect card of ``model`` whose span contains ``when`` (no
+    ambiguity or cutoff test), or ``None``: the drift leg's card."""
+    pricing = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
+    when = _ag_instant(when)
+    for card in pricing.get(model, ()):
+        if card.effective_from <= when and (
+                card.effective_until is None or when < card.effective_until):
+            return None if card.redirect is not None else card
+    return None
+
+
+def _ag_rate_ok(value) -> bool:
+    if value is None or not isinstance(value, Decimal) or not value.is_finite():
+        return False
+    return value >= 0 and value.as_tuple().exponent >= -3
+
+
+def _ag_spans_cover(cards, start, until) -> bool:
+    """Whether the rate-or-redirect spans of ``cards`` cover [start, until)."""
+    cursor = start
+    for card in sorted(cards, key=lambda c: c.effective_from):
+        if card.effective_from > cursor:
+            break
+        end = card.effective_until
+        if end is None or end > cursor:
+            cursor = end if end is not None else None
+        if cursor is None or cursor >= until:
+            return True
+    return cursor is None or cursor >= until
+
+
+def check_antigravity_table_shapes(pricing=None, ambiguity=None,
+                                   verified=None) -> "list[ShapeFinding]":
+    """The Antigravity table's shape check (§6.9.3), called by
+    `pricing-check`. Empty when the table is well formed."""
+    pricing = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
+    ambiguity = ANTIGRAVITY_PRICING_AMBIGUITY if ambiguity is None else ambiguity
+    verified = _ag_verified_models() if verified is None else verified
+    cutoff = ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF
+    out: "list[ShapeFinding]" = []
+
+    def bad(model, problem):
+        out.append(ShapeFinding(model, problem))
+
+    for model in sorted(set(pricing) | set(ambiguity)):
+        cards = tuple(pricing.get(model, ()))
+        windows = tuple(ambiguity.get(model, ()))
+        if cards and model not in verified:
+            bad(model, "card model missing from ANTIGRAVITY_VERIFIED_RELATION_MODELS")
+        spans = []
+        for card in cards:
+            if not isinstance(card.source, str) or not card.source.strip():
+                bad(model, "card has an empty source")
+            if card.effective_until is not None and card.effective_until <= card.effective_from:
+                bad(model, "card ends at or before it starts")
+            if card.redirect is not None:
+                if any(v is not None for v in (card.input, card.output,
+                                               card.cache_read, card.cache_write)):
+                    bad(model, "redirect card carries rates")
+            else:
+                for name in ("input", "output", "cache_read"):
+                    if not _ag_rate_ok(getattr(card, name)):
+                        bad(model, f"card {name} rate is missing, negative or has"
+                                   " more than three decimals")
+                if card.cache_write is not None and not _ag_rate_ok(card.cache_write):
+                    bad(model, "card cache_write rate is negative or has more than"
+                               " three decimals")
+                if (card.tier_threshold is None) != (card.tier is None):
+                    bad(model, "incomplete tier declaration")
+                elif card.tier is not None:
+                    for name in ("input", "output", "cache_read"):
+                        if not _ag_rate_ok(getattr(card.tier, name)):
+                            bad(model, f"tier {name} rate is missing, negative or has"
+                                       " more than three decimals")
+            spans.append((card.effective_from, card.effective_until, "card"))
+        for start, until, detail in windows:
+            if until <= start:
+                bad(model, "ambiguity interval ends at or before it starts")
+            if detail not in (AG_DETAIL_AMBIGUOUS, AG_DETAIL_GAP):
+                bad(model, f"unknown ambiguity detail {detail!r}")
+            spans.append((start, until, "ambiguity"))
+        ordered = sorted(spans, key=lambda s: s[0])
+        if [c.effective_from for c in cards] != sorted(c.effective_from for c in cards):
+            bad(model, "cards are not in time order")
+        for (s1, u1, k1), (s2, _u2, k2) in zip(ordered, ordered[1:]):
+            if u1 is None or u1 > s2:
+                bad(model, f"{k1} overlaps a following {k2}")
+        # Redirects: an existing target that covers the whole span, with no
+        # target ambiguity boundary inside the span (it must be split there).
+        for card in cards:
+            if card.redirect is None:
+                continue
+            target = card.redirect
+            if target not in pricing:
+                bad(model, f"redirect target {target} has no cards")
+                continue
+            span_end = card.effective_until or max(cutoff, card.effective_from)
+            if not _ag_spans_cover(pricing[target], card.effective_from, span_end):
+                bad(model, f"redirect target {target} does not cover the redirect span")
+            for start, until, _detail in ambiguity.get(target, ()):
+                if start < span_end and until > card.effective_from:
+                    bad(model, f"redirect span is not split at {target}'s ambiguity"
+                               " boundaries")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # The pricing snapshot every cost kernel reads.
 #
 # Built once at import from the module globals above and never replaced. A
@@ -1925,11 +2578,19 @@ class PricingSnapshot:
 
     __slots__ = ("snapshot_date", "claude_pricing", "codex_pricing",
                  "aliases", "tier_thresholds", "fallback_model",
-                 "cache_write_1h_multiplier", "fast_multipliers")
+                 "cache_write_1h_multiplier", "fast_multipliers",
+                 "antigravity_pricing", "antigravity_ambiguity",
+                 "antigravity_snapshot_date", "antigravity_effort_suffixes")
 
     def __init__(self, *, snapshot_date, claude_pricing, codex_pricing,
                  aliases, tier_thresholds, fallback_model,
-                 cache_write_1h_multiplier, fast_multipliers):
+                 cache_write_1h_multiplier, fast_multipliers,
+                 antigravity_pricing=None, antigravity_ambiguity=None,
+                 antigravity_snapshot_date=None,
+                 antigravity_effort_suffixes=None):
+        # The four Antigravity slots (#1144 S1 §6.9.1) default to the live
+        # tables, so a Claude/Codex snapshot built by keyword elsewhere keeps
+        # its meaning and still carries a complete revision.
         for name, value in (
             ("snapshot_date", snapshot_date),
             ("claude_pricing", claude_pricing),
@@ -1939,6 +2600,15 @@ class PricingSnapshot:
             ("fallback_model", fallback_model),
             ("cache_write_1h_multiplier", cache_write_1h_multiplier),
             ("fast_multipliers", fast_multipliers),
+            ("antigravity_pricing", ANTIGRAVITY_MODEL_PRICING
+             if antigravity_pricing is None else antigravity_pricing),
+            ("antigravity_ambiguity", ANTIGRAVITY_PRICING_AMBIGUITY
+             if antigravity_ambiguity is None else antigravity_ambiguity),
+            ("antigravity_snapshot_date", ANTIGRAVITY_PRICING_SNAPSHOT_DATE
+             if antigravity_snapshot_date is None else antigravity_snapshot_date),
+            ("antigravity_effort_suffixes", ANTIGRAVITY_EFFORT_SUFFIXES
+             if antigravity_effort_suffixes is None
+             else antigravity_effort_suffixes),
         ):
             object.__setattr__(self, name, value)
 
@@ -2025,7 +2695,8 @@ def live_codex_pricing_identity() -> str:
     return _LIVE_CODEX_PRICING_IDENTITY
 
 
-def pricing_revision_identity(snapshot: PricingSnapshot) -> str:
+def pricing_revision_identity(snapshot: PricingSnapshot, *,
+                              include_antigravity: bool = False) -> str:
     """A short hash of every pricing input a served cost reads (#1118 D7).
 
     The dashboard appends it to the wire ``data_version`` so an open detail
@@ -2044,6 +2715,10 @@ def pricing_revision_identity(snapshot: PricingSnapshot) -> str:
         "cache_write_1h_multiplier": snapshot.cache_write_1h_multiplier,
         "claude_fast_multipliers": snapshot.fast_multipliers.get("claude"),
     }
+    # The default bytes feed the dashboard `data_version` and are unchanged
+    # (#1144 S1 §6.9.1); S3 opts into the Antigravity revision explicitly.
+    if include_antigravity:
+        payload["antigravity"] = antigravity_pricing_identity(snapshot)
     return hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode("utf-8")).hexdigest()[:12]
@@ -2060,3 +2735,58 @@ def live_pricing_revision_identity() -> str:
         _LIVE_PRICING_REVISION_IDENTITY = pricing_revision_identity(
             current_pricing_snapshot())
     return _LIVE_PRICING_REVISION_IDENTITY
+
+
+def _ag_card_payload(card) -> "dict | None":
+    if card is None:
+        return None
+    return {
+        "from": card.effective_from.isoformat(),
+        "until": None if card.effective_until is None else card.effective_until.isoformat(),
+        "input": None if card.input is None else str(card.input),
+        "output": None if card.output is None else str(card.output),
+        "cache_read": None if card.cache_read is None else str(card.cache_read),
+        "cache_write": None if card.cache_write is None else str(card.cache_write),
+        "tier_threshold": card.tier_threshold,
+        "tier": _ag_card_payload(card.tier),
+        "redirect": card.redirect,
+    }
+
+
+def antigravity_pricing_identity(snapshot: "PricingSnapshot | None" = None) -> str:
+    """A hash of every Antigravity pricing semantic (#1144 S1 §6.9.1): the
+    cards, the ambiguity intervals, the snapshot date (and with it the open
+    card cutoff) and the effort-suffix set. Canonical JSON, as in
+    ``codex_pricing_identity``; a card's provenance text is not a pricing
+    semantic and is excluded."""
+    snapshot = current_pricing_snapshot() if snapshot is None else snapshot
+    payload = {
+        "cards": {model: [_ag_card_payload(c) for c in cards]
+                  for model, cards in snapshot.antigravity_pricing.items()},
+        "ambiguity": {model: [[s.isoformat(), u.isoformat(), d] for s, u, d in spans]
+                      for model, spans in snapshot.antigravity_ambiguity.items()},
+        "snapshot_date": snapshot.antigravity_snapshot_date,
+        "open_card_cutoff": ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF.isoformat(),
+        "effort_suffixes": list(snapshot.antigravity_effort_suffixes),
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()[:16]
+
+
+def antigravity_accounting_identity(snapshot: "PricingSnapshot | None" = None) -> str:
+    """``pricing_digest('antigravity')`` (#1144 S1 §6.9.1, §6.12): the
+    pricing identity plus the verified-relation allowlist and the
+    supported-vector rule revision, each of which changes an accounted
+    Total Tokens or cost without touching a card."""
+    import _lib_antigravity_report
+    payload = {
+        "pricing": antigravity_pricing_identity(snapshot),
+        "verified_relation_models": sorted(
+            _lib_antigravity_report.ANTIGRAVITY_VERIFIED_RELATION_MODELS),
+        "supported_vector_rule_revision":
+            _lib_antigravity_report.SUPPORTED_VECTOR_RULE_REVISION,
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()[:16]

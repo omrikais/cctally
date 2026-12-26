@@ -3,8 +3,7 @@
 
 Holds the four codex commands — `cmd_codex_daily`, `cmd_codex_monthly`,
 `cmd_codex_weekly`, `cmd_codex_session` — their speed/tz resolvers
-(`_detect_codex_fast_service_tier`, `_resolve_codex_speed`,
-`_resolve_codex_tz_name`) and the cost-stats/debug cluster
+(`_resolve_codex_speed`, `_resolve_codex_tz_name`) and the cost-stats/debug cluster
 (`_CodexCostSample`, `_CodexCostStats`, `_compute_codex_cost_stats`,
 `_render_codex_cost_report`, `_emit_codex_debug_samples_if_set`).
 
@@ -25,8 +24,7 @@ declaration here (spec §3.3).
 
 bin/cctally re-exports EVERY moved symbol (eager): the parser resolves
 `c.cmd_codex_*`; tests reach `mod._compute_codex_cost_stats` /
-`mod._render_codex_cost_report` / `cc._resolve_codex_speed` /
-`cc._detect_codex_fast_service_tier` off the `cctally` namespace.
+`mod._render_codex_cost_report` / `cc._resolve_codex_speed` off the `cctally` namespace.
 
 Spec: docs/superpowers/specs/2026-05-31-extract-codex-reporting-cmd-design.md
 """
@@ -76,7 +74,7 @@ class _CodexCostStats:
     samples: list = field(default_factory=list)
 
 
-def _compute_codex_cost_stats(entries, speed: str = "standard"):
+def _compute_codex_cost_stats(entries, speed: str = "auto"):
     """Walk ``entries: Iterable[CodexEntry]`` and compute the totals +
     per-entry computed-cost samples that ``_render_codex_cost_report``
     consumes (issue #92).
@@ -108,7 +106,7 @@ def _compute_codex_cost_stats(entries, speed: str = "standard"):
             entry.cached_input_tokens,
             entry.output_tokens,
             entry.reasoning_output_tokens,
-            speed=speed,
+            speed=c.codex_entry_speed(speed, entry.service_tier),
         )
         stats.total_cost += cost
         stats.samples.append(_CodexCostSample(
@@ -196,7 +194,7 @@ def _emit_codex_debug_samples_if_set(
     entries,
     *,
     command_label: str,
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> None:
     """Emit the codex --debug report once per process when ``args.debug``
     is True (issue #92).
@@ -219,6 +217,18 @@ def _emit_codex_debug_samples_if_set(
     for line in _render_codex_cost_report(stats, sample_limit):
         eprint(line)
     c._DEBUG_REPORT_EMITTED = True
+
+
+def _codex_report_entries(c, range_start, range_end, *, speed):
+    """A Codex report's ``get_codex_entries`` read (#1106 6.7): an ingest that
+    found cache.db write-locked past the busy timeout becomes
+    ``CodexTotalsBusy`` (exit 3 with the busy sentence), before any debug
+    sample or render."""
+    # #1195 6.14: also a Claude busy met by the sync's own post-unlock quota
+    # reconciliation (a replayed Claude operation), raised directly or
+    # wrapped by the correction-recovery retry; the reads are report-owned.
+    with c.codex_busy_boundary(c.CodexTotalsBusy):
+        return c.get_codex_entries(range_start, range_end, speed=speed)
 
 
 def _resolve_codex_tz_name(args: argparse.Namespace,
@@ -252,37 +262,8 @@ def _resolve_codex_tz_name(args: argparse.Namespace,
     return getattr(args, "timezone", None)
 
 
-def _detect_codex_fast_service_tier() -> bool:
-    """True iff any $CODEX_HOME root's config.toml requests fast/priority tier.
-
-    Reads <root>/config.toml for EVERY entry in _codex_home_roots() (comma-
-    separated $CODEX_HOME, else ~/.codex) — including direct-JSONL entries,
-    which usually have no config.toml (read → absent → skipped) but DO count
-    if one is present. Returns on the first root that requests it (any-root
-    semantics, matching upstream ccusage). Tolerates absent/unreadable config
-    (→ that root contributes nothing).
-    """
-    c = _cctally()
-    for root in c._codex_home_roots():
-        cfg = root / "config.toml"
-        try:
-            content = cfg.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if c._codex_config_requests_fast_service_tier(content):
-            return True
-    return False
-
-
 def _resolve_codex_speed(requested: str) -> str:
-    """Resolve a ``--speed`` value to an effective tier.
-
-    ``auto`` → ``fast`` iff any ``$CODEX_HOME`` root's ``config.toml``
-    requests it, else ``standard``. ``fast``/``standard`` pass through
-    unchanged.
-    """
-    if requested == "auto":
-        return "fast" if _detect_codex_fast_service_tier() else "standard"
+    """Retain the selector until the pricing boundary sees each request."""
     return requested
 
 
@@ -479,8 +460,8 @@ def cmd_codex_daily(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
-    entries = c.get_codex_entries(range_start, range_end)
     speed = _resolve_codex_speed(args.speed)
+    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-daily", speed=speed)
     # Route through ``build_codex_daily_view`` (issue #58). The View
     # wraps ``_aggregate_codex_daily`` without changing it — preserves
@@ -548,8 +529,8 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
-    entries = c.get_codex_entries(range_start, range_end)
     speed = _resolve_codex_speed(args.speed)
+    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-monthly", speed=speed)
     # Route through ``build_codex_monthly_view`` (issue #58).
     view = c.build_codex_monthly_view(
@@ -746,8 +727,8 @@ def cmd_codex_weekly(args: argparse.Namespace) -> int:
     week_start_name = get_week_start_name(config)
     week_start_idx = WEEKDAY_MAP[week_start_name]
 
-    entries = c.get_codex_entries(range_start, range_end)
     speed = _resolve_codex_speed(args.speed)
+    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-weekly", speed=speed)
     # Route through ``build_codex_weekly_view`` (issue #58).
     view = c.build_codex_weekly_view(
@@ -816,8 +797,8 @@ def cmd_codex_session(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
-    entries = c.get_codex_entries(range_start, range_end)
     speed = _resolve_codex_speed(args.speed)
+    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-session", speed=speed)
     # Route through ``build_codex_session_view`` (issue #58). View rows
     # come descending by last_activity (aggregator default + upstream

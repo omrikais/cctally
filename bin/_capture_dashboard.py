@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -105,6 +106,26 @@ def _settle_conversation_reader(page) -> None:
         "}"
     )
     page.wait_for_timeout(600)
+
+
+# What the dashboard renders while a panel has no data yet: the cold-start
+# grid (`.panel.is-skeleton`), one panel's first-paint skeleton
+# (`.panel-skeleton`), and the header sync chip mid-sync (`aria-busy`).
+_LOADING_SELECTOR = '.panel.is-skeleton, .panel-skeleton, [aria-busy="true"]'
+# The dashboard builds its panel projections in the background after it
+# starts (1.125.0), so the hero strip renders well before the panels have
+# data. The v1.125.1 README refresh captured that window and published
+# skeleton panels; a capture now waits for the data and fails closed.
+DATA_TIMEOUT_MS = int(os.environ.get("README_SCREENSHOTS_DATA_TIMEOUT_MS", "180000"))
+
+
+def _wait_for_dashboard_data(page) -> None:
+    """Block until no panel is loading and the sync chip is idle; raise
+    (failing the pipeline, so nothing is published) after DATA_TIMEOUT_MS."""
+    page.wait_for_function(
+        "(sel) => !document.querySelector(sel)", arg=_LOADING_SELECTOR,
+        timeout=DATA_TIMEOUT_MS, polling=250)
+    page.wait_for_timeout(500)  # let the last panel's first paint settle
 
 
 def _shots() -> list[Shot]:
@@ -239,6 +260,8 @@ def capture_all(*, dashboard_url: str, out_dir: Path) -> None:
                     # the actual readiness signal.
                     page.goto(dashboard_url + shot.hash_route, wait_until="domcontentloaded")
                     page.wait_for_selector(shot.wait_for_selector, timeout=10_000)
+                    if shot.wait_for_selector == ".hero-strip":
+                        _wait_for_dashboard_data(page)
                     # Disable first-mount stagger animations. The Daily
                     # panel staggers cell fade-in by 30ms × index across
                     # 30 cells (~900ms total); screenshotting before the

@@ -689,3 +689,35 @@ def test_s6_title_wrapper_window_pushes_meaningful_prompt_past_physical_row_12()
                       or r.get("payload", {}).get("type") == "user_message")]
     # More than 12 physical user prose rows (mirror pairs are 2 physical each).
     assert len(user_prose) > 12
+
+
+def test_cache_report_vocabulary_antigravity_column_matches_cli():
+    """#1144 S1 §6.11.3: an Antigravity Cache Report that borrows Claude's
+    hit rate or premium, or Codex's inclusive-input reuse, states a measure
+    the provider cannot support. The normative vocabulary table must carry
+    an Antigravity column naming exactly the CLI's measures, and every
+    concept it marks not applicable must be in the CLI's `notApplicable`."""
+    import sys
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import _lib_source_analytics as analytics
+
+    text = PUBLIC_DOC.read_text(encoding="utf-8")
+    section = text.split("### Cache Report vocabulary", 1)[1]
+    rows = [line for line in section.splitlines() if line.startswith("| ")]
+    header = [cell.strip() for cell in rows[0].strip("|").split("|")]
+    assert header == ["Concept", "Claude", "Codex", "Antigravity"]
+    table = {}
+    for line in rows[1:]:
+        cells = [cell.strip() for cell in line.replace("\\|", "¦").strip("|").split("|")]
+        if len(cells) == 4:
+            table[cells[0]] = cells[3]
+    assert "`cacheReadPercent`" in table["Percent"] and "Cache read share" in table["Percent"]
+    assert "`cacheReadSavingsUsd`" in table["Saved"] and "Cache read savings" in table["Saved"]
+    named_na = {"Wasted": "cacheWritePremiumUsd", "Net": "netCacheUsd",
+                "Efficiency": "cacheEfficiency", "Predicates": "cachePredicates"}
+    for concept, field in named_na.items():
+        assert table[concept].startswith("not applicable"), concept
+        assert f"`{field}`" in table[concept]
+        assert field in analytics.ANTIGRAVITY_CACHE_NOT_APPLICABLE, field
+    for codex_field in ("cachedInputPercent", "cachedInputTokens", "cacheHitPercent"):
+        assert codex_field in analytics.ANTIGRAVITY_CACHE_NOT_APPLICABLE

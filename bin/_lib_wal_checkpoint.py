@@ -90,7 +90,10 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   store keeps revision 12's close-time checkpoints. Only the finalizer, for an
   unchanged and unfenced store, restores normal close behaviour.
 * The #297 end-of-sync ``TRUNCATE`` shrink stays; a failed shrink is not
-  retried for ``SHRINK_RETRY_SECONDS``.
+  retried for ``SHRINK_RETRY_SECONDS``. Since #1176 S2 it checkpoints on its
+  own short-lived connection (``connect_for_checkpoint``): a PASSIVE admitted
+  as ``"shrink"``, then one TRUNCATE only after a complete PASSIVE, both with
+  no busy wait, so the backfill happens outside the writer lock.
 
 Reclaim's and the deletion connection's settings are not touched here (§5.4).
 ``CCTALLY_TEST_W9_DISABLE=1`` is a test-only seam that leaves every connection
@@ -108,7 +111,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 
 #: Frames appended since the last attempt that trigger a checkpoint after a
 #: commit, in bytes of WAL frames (page plus the 24-byte frame header).
@@ -193,6 +196,33 @@ def _connection_handle(conn: sqlite3.Connection) -> "int | None":
     return int(handle) if handle else None
 
 
+def _handle_of(conn) -> "int | None":
+    """The shared resolver: ``_connection_handle``, None on a resolver
+    error."""
+    try:
+        return _connection_handle(conn)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _status_call(conn, verb: int, reset: bool) -> "tuple[int, int] | None":
+    """``(rc, current)`` of one ``sqlite3_db_status`` call on ``conn``'s
+    handle, or None when the call cannot be made."""
+    function = _db_status_function()
+    if function is None:
+        return None
+    import ctypes
+
+    handle = _handle_of(conn)
+    if handle is None:
+        return None
+    current, highwater = ctypes.c_int(), ctypes.c_int()
+    rc = function(ctypes.c_void_p(handle), int(verb),
+                  ctypes.byref(current), ctypes.byref(highwater),
+                  1 if reset else 0)
+    return int(rc), int(current.value)
+
+
 def take_frames(conn: sqlite3.Connection, *,
                 reset: bool = True) -> "int | None":
     """WAL frames this connection appended since the previous call.
@@ -204,24 +234,198 @@ def take_frames(conn: sqlite3.Connection, *,
     its main one). None when the count cannot be read on this runtime.
     ``reset=False`` reads without consuming.
     """
-    function = _db_status_function()
+    answer = _status_call(conn, SQLITE_DBSTATUS_CACHE_WRITE, reset)
+    if answer is None:
+        return None
+    rc, current = answer
+    if rc != 0 or current < 0:
+        return None
+    return current
+
+
+# ── the retention settlement's reads (#1136 spec §4.4, §13.6) ────────────────
+#
+# The deletion operation reads its own connection's `CACHE_WRITE` count: reset
+# immediately before its `BEGIN IMMEDIATE`, read without reset immediately
+# after its `COMMIT`. The handle is the W9 offset-based one, checked by the
+# caller before use (`handle_filename`) and after (`handle_total_changes`).
+
+#: `SQLITE_FCNTL_VFSNAME` from sqlite3.h.
+SQLITE_FCNTL_VFSNAME = 12
+
+_STATUS64 = None
+_STATUS64_RESOLVED = False
+
+
+def _unwrap(conn):
+    """The `sqlite3.Connection` behind test wrappers that delegate through
+    ``_conn`` (at most four levels), else ``conn`` itself."""
+    real = conn
+    for _ in range(4):
+        if isinstance(real, sqlite3.Connection):
+            return real
+        real = getattr(real, "_conn", None)
+    return conn
+
+
+def _library():
+    """The stdlib extension's own SQLite library (the W9 ABI's), or None."""
+    if _db_status_function() is None:
+        return None
+    try:
+        import _sqlite3
+        import ctypes
+
+        return ctypes.CDLL(_sqlite3.__file__)
+    except (ImportError, OSError, AttributeError):
+        return None
+
+
+def _status64_function():
+    """``sqlite3_db_status64`` when the library exports it, else None."""
+    global _STATUS64, _STATUS64_RESOLVED
+    if _STATUS64_RESOLVED:
+        return _STATUS64
+    _STATUS64_RESOLVED = True
+    lib = _library()
+    if lib is None or not hasattr(lib, "sqlite3_db_status64"):
+        return None
+    import ctypes
+
+    function = lib.sqlite3_db_status64
+    function.argtypes = (
+        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64), ctypes.c_int)
+    function.restype = ctypes.c_int
+    _STATUS64 = function
+    return _STATUS64
+
+
+def cache_write_reader_admitted() -> bool:
+    """The W9 ABI checks (CPython, not free-threaded, the extension's own
+    SQLite) plus a two-word object header: not a ``Py_TRACE_REFS`` build,
+    whose header carries two more pointers (#1136 §4.3)."""
+    return _db_status_function() is not None and not hasattr(sys, "getobjects")
+
+
+def _admitted_handle(conn) -> "int | None":
+    if not cache_write_reader_admitted():
+        return None
+    return _handle_of(_unwrap(conn))
+
+
+def reset_cache_writes(conn) -> bool:
+    """Read ``CACHE_WRITE`` with the reset flag; True iff the call returned
+    ``SQLITE_OK``."""
+    if _admitted_handle(conn) is None:
+        return False
+    answer = _status_call(_unwrap(conn), SQLITE_DBSTATUS_CACHE_WRITE, True)
+    return answer is not None and answer[0] == 0
+
+
+def read_cache_writes(conn) -> "int | None":
+    """``CACHE_WRITE`` without reset, through ``sqlite3_db_status64`` when it
+    is exported; None on any failure or when the reader is not admitted."""
+    handle = _admitted_handle(conn)
+    if handle is None:
+        return None
+    function = _status64_function()
     if function is None:
+        answer = _status_call(_unwrap(conn), SQLITE_DBSTATUS_CACHE_WRITE,
+                              False)
+        if answer is None or answer[0] != 0 or answer[1] < 0:
+            return None
+        return answer[1]
+    import ctypes
+
+    current, highwater = ctypes.c_int64(), ctypes.c_int64()
+    rc = function(ctypes.c_void_p(handle), SQLITE_DBSTATUS_CACHE_WRITE,
+                  ctypes.byref(current), ctypes.byref(highwater), 0)
+    if rc != 0 or current.value < 0:
+        return None
+    return int(current.value)
+
+
+def handle_total_changes(conn) -> "int | None":
+    """``sqlite3_total_changes64`` (else ``sqlite3_total_changes``) on the
+    resolved handle, or None."""
+    handle = _admitted_handle(conn)
+    lib = _library() if handle is not None else None
+    if lib is None:
         return None
     import ctypes
 
     try:
-        handle = _connection_handle(conn)
-    except (ValueError, OverflowError):
+        if hasattr(lib, "sqlite3_total_changes64"):
+            function = lib.sqlite3_total_changes64
+            function.restype = ctypes.c_int64
+        else:
+            function = lib.sqlite3_total_changes
+            function.restype = ctypes.c_int
+        function.argtypes = (ctypes.c_void_p,)
+        return int(function(ctypes.c_void_p(handle)))
+    except (AttributeError, OSError):
         return None
-    if handle is None:
+
+
+def handle_filename(conn) -> "str | None":
+    """``sqlite3_db_filename(handle, "main")`` on the resolved handle, or
+    None when it cannot be read."""
+    handle = _admitted_handle(conn)
+    lib = _library() if handle is not None else None
+    if lib is None:
         return None
-    current, highwater = ctypes.c_int(), ctypes.c_int()
-    rc = function(ctypes.c_void_p(handle), SQLITE_DBSTATUS_CACHE_WRITE,
-                  ctypes.byref(current), ctypes.byref(highwater),
-                  1 if reset else 0)
-    if rc != 0 or current.value < 0:
+    import ctypes
+
+    try:
+        function = lib.sqlite3_db_filename
+        function.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+        function.restype = ctypes.c_char_p
+        value = function(ctypes.c_void_p(handle), b"main")
+    except (AttributeError, OSError):
         return None
-    return int(current.value)
+    if value is None:
+        return None
+    try:
+        return os.fsdecode(value)
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def handle_vfs_name(conn) -> "str | None":
+    """``SQLITE_FCNTL_VFSNAME`` of ``main`` on the resolved handle (the
+    returned string is freed with ``sqlite3_free``), or None."""
+    handle = _admitted_handle(conn)
+    lib = _library() if handle is not None else None
+    if lib is None:
+        return None
+    import ctypes
+
+    try:
+        control = lib.sqlite3_file_control
+        control.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+                            ctypes.c_void_p)
+        control.restype = ctypes.c_int
+        free = lib.sqlite3_free
+        free.argtypes = (ctypes.c_void_p,)
+        free.restype = None
+    except (AttributeError, OSError):
+        return None
+    pointer = ctypes.c_void_p()
+    rc = control(ctypes.c_void_p(handle), b"main", SQLITE_FCNTL_VFSNAME,
+                 ctypes.byref(pointer))
+    if not pointer.value:
+        return None
+    try:
+        raw = ctypes.string_at(pointer.value)
+    finally:
+        free(pointer)
+    if rc != 0:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def frame_source_available(conn: sqlite3.Connection) -> bool:
@@ -233,6 +437,21 @@ def frame_source_available(conn: sqlite3.Connection) -> bool:
 
 
 # ── the per-process, per-database policy ─────────────────────────────────────
+
+#: The admission kinds (#1176 S2 spec §5.1). Each ordinary kind's due
+#: predicate is evaluated again under the policy lock at admission;
+#: ``"terminal"`` (the finalizers' exit PASSIVE) is always admitted.
+ATTEMPT_KINDS = frozenset(("size", "timer", "boundary", "shrink", "terminal"))
+
+
+class AttemptToken(NamedTuple):
+    """One admitted attempt (#1176 S2): its kind, the frame generation at
+    admission and its grant sequence. Settled exactly once, through
+    ``finish_attempt`` or ``release_attempt``."""
+
+    kind: str
+    gen: int
+    seq: int
 
 
 class WalCheckpointPolicy:
@@ -259,8 +478,15 @@ class WalCheckpointPolicy:
         self.page_size = 4096
         self.attempts = 0
         self.completions = 0
-        #: The last attempt's result row, for tests and telemetry.
+        #: The last published attempt's result row, for tests and telemetry.
         self.last_result: "tuple | None" = None
+        #: #1176 S2 token admission: attempts admitted and not yet settled;
+        #: a counter every nonzero ``record_frames`` advances; the sequence
+        #: of the last grant, and of the last grant whose result published.
+        self._inflight = 0
+        self.frames_gen = 0
+        self._grant_seq = 0
+        self._published_seq = 0
 
     def now(self) -> float:
         return float((self._clock or CLOCK)())
@@ -286,18 +512,32 @@ class WalCheckpointPolicy:
                 self.pending = True
                 self.pending_since = self.now()
             self.frames_since_attempt += int(frames)
+            # A complete attempt admitted before these frames must not clear
+            # the flag they set (#1176 S2, finish_attempt).
+            self.frames_gen += 1
+
+    def _size_due_locked(self) -> bool:
+        if not (self.pending and self.frames_since_attempt
+                * self.frame_bytes >= SIZE_TRIGGER_BYTES):
+            return False
+        return (not self.last_attempt_unsuccessful
+                or self.last_attempt is None
+                or self.now() - self.last_attempt >= TIMER_SECONDS)
+
+    def _timer_due_locked(self) -> bool:
+        reference = self.last_attempt
+        if reference is None:
+            reference = (self.armed_at if self.armed_at is not None
+                         else self.pending_since)
+        return reference is not None and (
+            self.now() - reference >= TIMER_SECONDS)
 
     def size_due(self) -> bool:
         """16 MiB of this process's frames since its last attempt; after an
         unsuccessful attempt, also ``TIMER_SECONDS`` since that attempt, so a
         pinned reader or a competing checkpoint is not retried sooner."""
         with self._lock:
-            if not (self.pending and self.frames_since_attempt
-                    * self.frame_bytes >= SIZE_TRIGGER_BYTES):
-                return False
-            return (not self.last_attempt_unsuccessful
-                    or self.last_attempt is None
-                    or self.now() - self.last_attempt >= TIMER_SECONDS)
+            return self._size_due_locked()
 
     def timer_due(self) -> bool:
         """``TIMER_SECONDS`` since the last attempt, or since the arm when
@@ -305,42 +545,103 @@ class WalCheckpointPolicy:
         never armed (a test standing for another process) counts from its
         own first commit, as revision 12 did."""
         with self._lock:
-            reference = self.last_attempt
-            if reference is None:
-                reference = (self.armed_at if self.armed_at is not None
-                             else self.pending_since)
-            return reference is not None and (
-                self.now() - reference >= TIMER_SECONDS)
+            return self._timer_due_locked()
 
-    def checkpoint_completed(self) -> None:
-        """Clear the flag: every committed frame reached the database file."""
+    # -- admission and settlement (#1176 S2 spec §5.1) -----------------------
+
+    def begin_attempt(self, kind: str) -> "AttemptToken | None":
+        """Admit one attempt of ``kind``, or refuse it (None).
+
+        Under the lock, an ordinary kind is refused while another attempt is
+        in flight, when its due predicate, evaluated again here, is false
+        (``"size"``: size-due; ``"timer"``: timer-due; ``"boundary"``:
+        either; ``"shrink"``: none), and, for ``"shrink"``, while the last
+        attempt was unsuccessful less than ``TIMER_SECONDS`` ago.
+        ``"terminal"`` is always admitted. A grant applies the attempt's
+        accounting and returns a token that must be settled exactly once."""
+        if kind not in ATTEMPT_KINDS:
+            raise ValueError(f"unknown W9 attempt kind {kind!r}")
         with self._lock:
-            self.pending = False
-            self.pending_since = None
-            self.last_attempt_unsuccessful = False
-            self.completions += 1
-
-    # -- the attempt -------------------------------------------------------
-
-    def attempt(self, conn: sqlite3.Connection) -> bool:
-        """One ``PRAGMA main.wal_checkpoint(PASSIVE)``; True when complete."""
-        if conn.in_transaction:
-            return False
-        with self._lock:
+            if kind != "terminal":
+                if self._inflight > 0:
+                    return None
+                if kind == "size" and not self._size_due_locked():
+                    return None
+                if kind == "timer" and not self._timer_due_locked():
+                    return None
+                if kind == "boundary" and not (
+                        self._size_due_locked() or self._timer_due_locked()):
+                    return None
+                if kind == "shrink" and (
+                        self.last_attempt_unsuccessful
+                        and self.last_attempt is not None
+                        and self.now() - self.last_attempt < TIMER_SECONDS):
+                    return None
             self.last_attempt = self.now()
             self.frames_since_attempt = 0
             self.attempts += 1
-        try:
-            row = run_passive_checkpoint(conn)
-        except sqlite3.DatabaseError:
-            row = None
-        self.last_result = row
-        if checkpoint_complete(row):
-            self.checkpoint_completed()
-            return True
+            self._inflight += 1
+            self._grant_seq += 1
+            return AttemptToken(kind, self.frames_gen, self._grant_seq)
+
+    def finish_attempt(self, token: AttemptToken, row) -> bool:
+        """Settle an admitted attempt with its PASSIVE row (None for a
+        ``DatabaseError``); True when the row is complete.
+
+        A complete row counts a completion, and clears the pending flag only
+        when no frames were recorded since the token's admission. The result
+        publishes (``last_result`` and the failure cooldown) only when the
+        token is newer than the last published one, so an older settlement
+        never overwrites a newer result."""
+        complete = checkpoint_complete(row)
         with self._lock:
-            self.last_attempt_unsuccessful = True
-        return False
+            self._inflight = max(0, self._inflight - 1)
+            if complete:
+                self.completions += 1
+                if self.frames_gen == token.gen:
+                    self.pending = False
+                    self.pending_since = None
+            if token.seq > self._published_seq:
+                self.last_result = row
+                self._published_seq = token.seq
+                self.last_attempt_unsuccessful = not complete
+        return complete
+
+    def release_attempt(self, token: AttemptToken) -> None:
+        """Settle an admitted attempt that produced no row (an exception
+        other than ``DatabaseError``): it publishes nothing."""
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+
+    # -- the attempt -------------------------------------------------------
+
+    def attempt(self, conn: sqlite3.Connection, *,
+                kind: str = "terminal") -> bool:
+        """One ``PRAGMA main.wal_checkpoint(PASSIVE)``; True when complete.
+
+        Nothing is recorded for a connection in a transaction or a refused
+        admission. A ``DatabaseError`` settles as an incomplete row; any
+        other exception releases the admission and propagates."""
+        if conn.in_transaction:
+            return False
+        token = None
+        settled = False
+        try:
+            # Granted inside the try, so an exception right after the grant
+            # still releases it and ``_inflight`` cannot be stranded.
+            token = self.begin_attempt(kind)
+            if token is None:
+                return False
+            try:
+                row = run_passive_checkpoint(conn)
+            except sqlite3.DatabaseError:
+                row = None
+            complete = self.finish_attempt(token, row)
+            settled = True
+            return complete
+        finally:
+            if token is not None and not settled:
+                self.release_attempt(token)
 
     # -- the shrink's rate limit ---------------------------------------------
 
@@ -351,13 +652,10 @@ class WalCheckpointPolicy:
                     >= SHRINK_RETRY_SECONDS)
 
     def record_shrink(self, truncated: bool) -> None:
-        if truncated:
-            with self._lock:
-                self.last_failed_shrink = None
-            self.checkpoint_completed()
-        else:
-            with self._lock:
-                self.last_failed_shrink = self.now()
+        """The shrink's own cooldown only; its PASSIVE settled the
+        completion through ``finish_attempt`` (#1176 S2)."""
+        with self._lock:
+            self.last_failed_shrink = None if truncated else self.now()
 
 
 def run_passive_checkpoint(conn: sqlite3.Connection) -> "tuple | None":
@@ -613,6 +911,73 @@ def _close_quietly(conn: sqlite3.Connection) -> None:
         pass
 
 
+def connect_for_checkpoint(
+        db_path, key: str, identity: "tuple[int, int]",
+) -> "tuple[str, sqlite3.Connection | None]":
+    """The automatic shrink's own connection to the store (#1176 S2 §5.1).
+
+    The finalizer's purpose-open pattern, except that close control is
+    applied on every open and the keeper's process latch ``_CLOSE_CONTROL``
+    is neither read nor set. ``db_path`` is the configured spelling, used
+    for fence lookups; ``key`` its canonical absolute path, used to open;
+    ``identity`` the store's ``(st_dev, st_ino)`` the caller checked before
+    calling. Returns ``("ok", conn)`` with a prepared connection
+    (``busy_timeout=0``, ``synchronous=NORMAL``, the WAL index opened, no
+    read transaction) after a last identity and fence check, or
+    ``("unsupported" | "fenced" | "error", None)``; every non-ok path closes
+    what it opened, quietly, and a never-read connection touches nothing."""
+    try:
+        conn = _connect_keeper(key)
+    except (sqlite3.Error, OSError, ValueError):
+        return "error", None
+    try:
+        import _lib_sqlite_close
+
+        _lib_sqlite_close.set_no_checkpoint_on_close(
+            conn, True, purpose="W9 shrink")
+        if _lib_sqlite_close.no_checkpoint_on_close_enabled(conn) is False:
+            raise sqlite3.NotSupportedError(
+                "W9 shrink could not verify SQLite close checkpointing")
+    except sqlite3.NotSupportedError:
+        _close_quietly(conn)
+        return "unsupported", None
+    except Exception:  # noqa: BLE001 — any other failure is retryable
+        _close_quietly(conn)
+        return "error", None
+    except BaseException:
+        _close_quietly(conn)
+        raise
+    try:
+        # Never read yet: a fence or a replacement closes it untouched.
+        if _identity(key) != identity or live_fence(db_path) is not None:
+            _close_quietly(conn)
+            return "fenced", None
+        conn.execute("PRAGMA busy_timeout=0")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        # Fully consumed, so the WAL index is open and no read transaction
+        # stays open.
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        if conn.in_transaction:
+            _close_quietly(conn)
+            return "error", None
+        if _identity(key) != identity or live_fence(db_path) is not None:
+            _close_quietly(conn)
+            return "fenced", None
+    except (sqlite3.Error, OSError):
+        _close_quietly(conn)
+        return "error", None
+    except BaseException:
+        _close_quietly(conn)
+        raise
+    return "ok", conn
+
+
+def close_checkpoint_connection(conn: sqlite3.Connection) -> None:
+    """Close a ``connect_for_checkpoint`` connection without SQLite's
+    close-time checkpoint (#1176 S2)."""
+    _close_quietly(conn)
+
+
 def _admit_locked(key: str) -> None:
     """Open the store's keeper, or reopen it on a new file, unless a fence is
     live. Caller holds the lock and, for `arm`, the arming connection is still
@@ -770,13 +1135,15 @@ def _timer_round(stop: "threading.Event | None" = None) -> None:
             policy = policy_for_path(key)
             if not policy.timer_due():
                 continue
-            _keeper_attempt_locked(key, policy, fenced=False)
+            _keeper_attempt_locked(key, policy, fenced=False, kind="timer")
 
 
 def _keeper_attempt_locked(key: str, policy: "WalCheckpointPolicy", *,
-                           fenced: bool = True) -> None:
+                           fenced: bool = True, kind: str) -> None:
     """One attempt through the store's keeper, as the keeper's own path
-    makes it. Caller holds the lock. ``fenced``: the fence check runs first
+    makes it, admitted as ``kind`` (#1176 S2: ``"size"`` from
+    ``checkpoint_if_size_due``, ``"timer"`` from the timer round). Caller
+    holds the lock. ``fenced``: the fence check runs first
     (a timer round has already made it for every kept store); on a live
     fence the keeper yields with no PASSIVE. A keeper on a replaced file is
     dropped (the next arm opens one on the new file)."""
@@ -795,7 +1162,7 @@ def _keeper_attempt_locked(key: str, policy: "WalCheckpointPolicy", *,
         _close_quietly(keeper.conn)
         return
     try:
-        policy.attempt(keeper.conn)
+        policy.attempt(keeper.conn, kind=kind)
     except sqlite3.Error:
         pass
 
@@ -831,7 +1198,8 @@ def finalize() -> None:
             if same and fence is None:
                 if not disabled():
                     try:
-                        policy_for_path(key).attempt(keeper.conn)
+                        policy_for_path(key).attempt(
+                            keeper.conn, kind="terminal")
                     except sqlite3.Error:
                         pass
                 try:
@@ -898,7 +1266,7 @@ def _finalize_unkept_locked(key: str,
         _close_quietly(conn)
         return
     try:
-        policy_for_path(key).attempt(conn)
+        policy_for_path(key).attempt(conn, kind="terminal")
     except sqlite3.Error:
         pass
     if _identity(key) != identity or live_fence(key) is not None:
@@ -1098,7 +1466,7 @@ def after_commit(conn: sqlite3.Connection, *,
             return
         policy.record_frames(frames)
         if policy.size_due():
-            policy.attempt(conn)
+            policy.attempt(conn, kind="size")
     except sqlite3.Error:
         pass  # checkpoint policy must never fail a sync
 
@@ -1143,7 +1511,7 @@ def checkpoint_if_size_due(db_path) -> None:
         if not policy.size_due():
             return
         with _KEEPER_LOCK:
-            _keeper_attempt_locked(key, policy)
+            _keeper_attempt_locked(key, policy, kind="size")
     except sqlite3.Error:
         pass  # checkpoint policy must never fail a sync
 
@@ -1160,6 +1528,6 @@ def at_boundary(conn: sqlite3.Connection, *,
             return
         policy.record_frames(frames)
         if policy.size_due() or policy.timer_due():
-            policy.attempt(conn)
+            policy.attempt(conn, kind="boundary")
     except sqlite3.Error:
         pass  # checkpoint policy must never fail a sync

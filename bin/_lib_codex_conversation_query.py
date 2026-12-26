@@ -65,6 +65,7 @@ from _lib_conversation_query import (
     plain_snippet_parts)
 from _lib_pricing import (
     _calculate_codex_entry_cost,
+    codex_entry_speed,
     codex_pricing_identity,
     current_pricing_snapshot,
 )
@@ -1487,6 +1488,14 @@ def _file_turn_map(conn: sqlite3.Connection, source_path: str) -> dict[int, str 
     return kern.fold_codex_event_turns(_codex_file_events(conn, source_path))
 
 
+def _require_pricing(conn: sqlite3.Connection, speed: str) -> None:
+    """Check cache.db in this snapshot before reusing even a memoized cost."""
+    import _cctally_cache
+    attached = any(row[1] == "cache_db" for row in conn.execute("PRAGMA database_list"))
+    _cctally_cache._require_codex_service_tier(
+        conn, schema="cache_db" if attached else "main", speed=speed)
+
+
 def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_speed: str):
     """Attribute each ``codex_session_entries`` row (selected by
     ``conversation_key``) to its nearest-preceding turn, priced unrounded under
@@ -1496,7 +1505,7 @@ def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_
     """
     entries = conn.execute(
         "SELECT source_path, line_offset, model, input_tokens, cached_input_tokens, "
-        "output_tokens, reasoning_output_tokens FROM codex_session_entries "
+        "output_tokens, reasoning_output_tokens, service_tier FROM codex_session_entries "
         "WHERE conversation_key = ? ORDER BY source_path, line_offset",
         (conversation_key,),
     ).fetchall()
@@ -1509,9 +1518,10 @@ def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_
     unattr_tokens = _zero_tokens()
     total = 0.0
     conv_tokens = _zero_tokens()
-    for source_path, offset, model, inp, cin, out, rout in entries:
+    for source_path, offset, model, inp, cin, out, rout, tier in entries:
         priced = _calculate_codex_entry_cost(
-            model or "", inp or 0, cin or 0, out or 0, rout or 0, speed=effective_speed)
+            model or "", inp or 0, cin or 0, out or 0, rout or 0,
+            speed=codex_entry_speed(effective_speed, tier))
         total += priced
         _add_tokens(conv_tokens, inp, out, cin, rout)
         turn = turn_maps.get(source_path, {}).get(offset)
@@ -1536,14 +1546,15 @@ def _conversation_totals(
     """
     total = 0.0
     tokens = _zero_tokens()
-    for model, inp, cin, out, rout in conn.execute(
+    for model, inp, cin, out, rout, tier in conn.execute(
         "SELECT model, input_tokens, cached_input_tokens, output_tokens, "
-        "reasoning_output_tokens FROM codex_session_entries WHERE conversation_key = ? "
+        "reasoning_output_tokens, service_tier FROM codex_session_entries WHERE conversation_key = ? "
         "ORDER BY source_path, line_offset",
         (conversation_key,),
     ):
         total += _calculate_codex_entry_cost(
-            model or "", inp or 0, cin or 0, out or 0, rout or 0, speed=effective_speed)
+            model or "", inp or 0, cin or 0, out or 0, rout or 0,
+            speed=codex_entry_speed(effective_speed, tier))
         _add_tokens(tokens, inp, out, cin, rout)
     return total, _tokens_union(tokens)
 
@@ -1551,13 +1562,14 @@ def _conversation_totals(
 def _conversation_total_cost(conn: sqlite3.Connection, conversation_key: str, effective_speed: str) -> float:
     """Lean priced total for browse rows and child summaries (§5.4)."""
     total = 0.0
-    for model, inp, cin, out, rout in conn.execute(
+    for model, inp, cin, out, rout, tier in conn.execute(
         "SELECT model, input_tokens, cached_input_tokens, output_tokens, "
-        "reasoning_output_tokens FROM codex_session_entries WHERE conversation_key = ?",
+        "reasoning_output_tokens, service_tier FROM codex_session_entries WHERE conversation_key = ?",
         (conversation_key,),
     ):
         total += _calculate_codex_entry_cost(
-            model or "", inp or 0, cin or 0, out or 0, rout or 0, speed=effective_speed)
+            model or "", inp or 0, cin or 0, out or 0, rout or 0,
+            speed=codex_entry_speed(effective_speed, tier))
     return total
 
 
@@ -2523,6 +2535,7 @@ def get_codex_conversation(
     kept, _suppressed = kern.pair_mirrors(rows)
     items = kern.canonical_items(
         kept, fold_patch_completions=not legacy_export)
+    _require_pricing(conn, effective_speed)
     turn_cost, turn_tokens, unattr_cost, unattr_tokens, total, conv_tokens = _attribute_costs(
         conn, conversation_key, effective_speed)
     # Carrier item per turn: prefer the response item, else the first item of the
@@ -3043,6 +3056,7 @@ def _codex_outline_memo_key(
     if not codex_normalization_authoritative(conn):
         _codex_outline_memo_clear()
         return None
+    _require_pricing(conn, effective_speed)
     try:
         row = conn.execute(
             "SELECT render_revision FROM codex_conversation_rollups "
@@ -3105,6 +3119,7 @@ def _codex_outline_memo_key(
         event_max_id,
         accounting_revision,
         effective_speed,
+        codex_pricing_identity(current_pricing_snapshot()),
         undecodable_digest,
     )
 
@@ -3746,9 +3761,9 @@ def _priced_page_costs(conn, conversation_keys, effective_speed):
     placeholders = ",".join("?" for _ in conversation_keys)
     totals = {key: 0.0 for key in conversation_keys}
     paths: dict[str, set] = {key: set() for key in conversation_keys}
-    for ck, model, inp, cin, out, rout, root, path in conn.execute(
+    for ck, model, inp, cin, out, rout, tier, root, path in conn.execute(
         "SELECT conversation_key, model, input_tokens, cached_input_tokens, "
-        "output_tokens, reasoning_output_tokens, "
+        "output_tokens, reasoning_output_tokens, service_tier, "
         "COALESCE(source_root_key, ''), source_path FROM codex_session_entries "
         f"WHERE conversation_key IN ({placeholders}) "
         "ORDER BY conversation_key, id",
@@ -3756,7 +3771,7 @@ def _priced_page_costs(conn, conversation_keys, effective_speed):
     ):
         totals[ck] += _calculate_codex_entry_cost(
             model or "", inp or 0, cin or 0, out or 0, rout or 0,
-            speed=effective_speed)
+            speed=codex_entry_speed(effective_speed, tier))
         paths[ck].add((root, path))
     return totals, paths
 
@@ -4058,6 +4073,7 @@ def list_codex_conversations(
     if not codex_normalization_authoritative(conn):
         return {"status": "normalization_pending", "rows": [],
                 "facets": {"projects": [], "models": []}, "page": {"total": 0}}
+    _require_pricing(conn, effective_speed)
     undecodable_keys = undecodable_codex_conversation_keys(conn)
     if _stored_rollups_present(conn):
         facets = _stored_browse_facets(conn, undecodable_keys=undecodable_keys)

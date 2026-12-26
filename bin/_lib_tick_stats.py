@@ -193,6 +193,17 @@ MAINTENANCE_SKIP_REASONS = (
     "wal_checksum_mismatch", "wal_endpoint_mismatch", "read_budget_exhausted",
     "unsupported_geometry", "malformed_page", "cyclic_freelist",
     "identity_changed", "sqlite_unaudited")
+#: #1136: a deletion's settlement, from closed sets (pinned equal to
+#: `_lib_conversation_retention.CHARGE_BASES`, `.SETTLEMENTS` and
+#: `.SETTLEMENT_REASONS` by `tests/test_tick_stats_write_io.py`); anything
+#: else is published as "unknown", None stays None.
+MAINTENANCE_CHARGE_BASES = ("measured", "bounded", "reserved")
+MAINTENANCE_SETTLEMENTS = ("settled", "unchanged", "record_changed",
+                           "settle_failed", "unresolved")
+MAINTENANCE_SETTLEMENT_REASONS = (
+    "fallback", "unaudited_sqlite", "counter_unavailable", "counter_owned",
+    "unaudited_vfs", "sync_mode", "attached", "temp_not_memory",
+    "counter_range")
 SQLITE_SOURCE_ID_MAX_CHARS = 96
 PLAN_DIGEST_MAX_CHARS = 16
 #: One shared object per distinct SQLite source id, so sixteen records of
@@ -209,8 +220,9 @@ class MaintenancePhaseRecord:
     `ConversationSyncRecord.status` is: a frozen field typed `str` would
     accept `str(exc)` or a filesystem path and publish it through the debug
     endpoint. The operation fields default so a legacy phase record stays
-    constructible; `charged_bytes` is the operation's reservation and
-    `process_write_bytes` is telemetry only.
+    constructible. `charged_bytes` is the operation's durable charge (None
+    when a deletion's settlement left it unknown, #1136), `reserved_bytes`
+    its reservation R, and `process_write_bytes` is telemetry only.
     """
 
     seq: int
@@ -224,12 +236,8 @@ class MaintenancePhaseRecord:
     op_id: int = 0
     started_at: str = ""
     rows: int = 0
-    charged_bytes: int = 0
-    process_write_bytes: "int | None" = None
     write_status: str = "not_sampled"
     write_overlap: bool = False
-    balance_before_bytes: "int | None" = None
-    balance_after_bytes: "int | None" = None
     mode: str = ""
     # #901 Q9: a reclaim chunk's skip, its plan's identity and its reader.
     skip_reason: "str | None" = None
@@ -242,11 +250,21 @@ class MaintenancePhaseRecord:
     # separate int objects do not fit the frozen 73,728-byte budget. Read
     # them by name (`record.page_count`); `as_wire` publishes them by name.
     numbers: "array.array | None" = None   # typecode "i"
+    # #1136 §13.7: `OPERATION_BYTE_FIELDS`, lossless signed 64-bit in ONE
+    # array (`_BYTES_NONE` for None), read by name like `numbers`.
+    byte_numbers: "array.array | None" = None   # typecode "q"
+    # #1136: the settlement's closed sets, and T1's duration stored like
+    # `duration_ns` (None when not recorded).
+    charge_basis: "str | None" = None
+    settlement: "str | None" = None
+    settlement_reason: "str | None" = None
+    t1_ns: "int | None" = None
 
     def as_wire(self) -> dict:
         wire = {f.name: getattr(self, f.name)
-                for f in dataclasses.fields(self) if f.name != "numbers"}
-        for name in OPERATION_INT_FIELDS:
+                for f in dataclasses.fields(self)
+                if f.name not in ("numbers", "byte_numbers")}
+        for name in OPERATION_BYTE_FIELDS + OPERATION_INT_FIELDS:
             wire[name] = getattr(self, name)
         return wire
 
@@ -262,7 +280,17 @@ OPERATION_INT_FIELDS = (
     "kind_free", "kind_overflow", "kind_leaf", "kind_interior",
     "identified_pages", "unidentified_pages", "fixed_bytes",
     "inspected_bytes", "inspection_ms", "freelist_reduction",
-    "page_count_reduction")
+    "page_count_reduction", "frames_written")
+#: #1136 §13.7, §14.5: the byte-valued operation fields, packed losslessly
+#: as signed 64-bit integers (a fallback reservation above 3 GB, a deep
+#: negative balance), in their fixed array order.
+OPERATION_BYTE_FIELDS = (
+    "charged_bytes", "reserved_bytes", "interval_write_bytes",
+    "process_write_bytes", "balance_before_bytes", "balance_after_bytes",
+    "excluded_bytes")
+#: The int64 slot that means None; real values are clamped above it.
+_BYTES_NONE = -(2 ** 63)
+_BYTES_MIN, _BYTES_MAX = -(2 ** 63) + 1, 2 ** 63 - 1
 
 
 def _packed_field(index: int):
@@ -277,6 +305,23 @@ def _packed_field(index: int):
 
 for _index, _name in enumerate(OPERATION_INT_FIELDS):
     setattr(MaintenancePhaseRecord, _name, _packed_field(_index))
+
+
+def _byte_field(index: int, default):
+    def read(record):
+        numbers = record.byte_numbers
+        if numbers is None:
+            return default   # a legacy phase record: no operation fields
+        value = numbers[index]
+        return None if value == _BYTES_NONE else value
+    return property(read)
+
+
+for _index, _name in enumerate(OPERATION_BYTE_FIELDS):
+    # A phase record that is not an operation keeps its old `charged_bytes`
+    # of 0; an operation's unknown charge is None.
+    setattr(MaintenancePhaseRecord, _name,
+            _byte_field(_index, 0 if _name == "charged_bytes" else None))
 del _index, _name
 
 
@@ -865,6 +910,29 @@ def record_maintenance_phase(phase: str, payload: "dict | None" = None) -> None:
         return array.array("i", [
             -1 if v is None else min(v, _PACKED_MAX) for v in values])
 
+    def _packed_bytes(values):
+        return array.array("q", [
+            _BYTES_NONE if v is None else max(_BYTES_MIN, min(v, _BYTES_MAX))
+            for v in values])
+
+    def _closed(value, allowed):
+        """The canonical member of a closed set (one shared object per
+        value), "unknown" for anything else, None for None."""
+        if value is None:
+            return None
+        for member in allowed:
+            if value == member and isinstance(value, str):
+                return member
+        return "unknown"
+
+    def _seconds_ns(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return max(0, int(float(value) * 1_000_000_000))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
     def _digest(value):
         if not isinstance(value, str):
             return None
@@ -884,20 +952,30 @@ def record_maintenance_phase(phase: str, payload: "dict | None" = None) -> None:
             op_id=_as_int(data.get("op_id")),
             started_at=str(data.get("started_at") or "")[:STARTED_AT_MAX_CHARS],
             rows=_as_int(data.get("rows")),
-            charged_bytes=_as_int(data.get("charged_bytes")),
-            process_write_bytes=written,
             write_status=written_status,
             write_overlap=bool(data.get("write_overlap")),
-            balance_before_bytes=_signed_or_none(
-                data.get("balance_before_bytes")),
-            balance_after_bytes=_signed_or_none(
-                data.get("balance_after_bytes")),
             mode=mode if mode in MAINTENANCE_MODES else "",
             skip_reason=_reason_or_none(data.get("skip_reason")),
             sqlite_source_id=_source_id(data.get("sqlite_source_id")),
             plan_digest=_digest(data.get("plan_digest")),
             reader_status=_status_or_none(data.get("reader_status")),
             numbers=_packed(data),
+            # #1136 §13.7: None stays None (an unknown charge is never 0).
+            byte_numbers=_packed_bytes((
+                _signed_or_none(data.get("charged_bytes")),
+                _count_or_none(data.get("reserved_bytes")),
+                _count_or_none(data.get("interval_write_bytes")),
+                written,
+                _signed_or_none(data.get("balance_before_bytes")),
+                _signed_or_none(data.get("balance_after_bytes")),
+                _count_or_none(data.get("excluded_bytes")))),
+            charge_basis=_closed(data.get("charge_basis"),
+                                 MAINTENANCE_CHARGE_BASES),
+            settlement=_closed(data.get("settlement"),
+                               MAINTENANCE_SETTLEMENTS),
+            settlement_reason=_closed(data.get("settlement_reason"),
+                                      MAINTENANCE_SETTLEMENT_REASONS),
+            t1_ns=_seconds_ns(data.get("t1_seconds")),
         )
     elif safe_phase == "reclaim":
         pending = bool(data.get("deadline_hit")) or not bool(

@@ -29,6 +29,16 @@ UTC = dt.timezone.utc
 _CORPUS = Path(__file__).resolve().parent / "fixtures" / "codex-parity" / "v1" / "rollouts"
 
 
+@pytest.fixture(autouse=True)
+def _fresh_write_io():
+    """#1136 §13.9: a deletion starts only while the process's exclusion ring
+    has room, on the real monotonic clock, so one test's marks must not
+    exhaust the next test's ring (each visit here would otherwise stop
+    before its first group once 15 earlier marks are under 305 s old)."""
+    importlib.import_module("_lib_write_io").reset_for_tests()
+    yield
+
+
 def _env(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -356,7 +366,8 @@ def test_orchestrator_commits_each_pruned_conversation_separately(
     assert stats is not None and stats.complete
     assert stats.claude_sessions == 3
     assert stats.codex_conversations == 2
-    assert [proxy.commit_calls for proxy in opened] == [6]  # 5 groups + stamp
+    # #1136: each group commits T1 and then its settlement T2.
+    assert [proxy.commit_calls for proxy in opened] == [11]  # 5 x 2 + stamp
     assert conn.execute(
         "SELECT COUNT(*) FROM cache_meta "
         "WHERE key='conversation_retention_last_prune_at'"
@@ -494,6 +505,10 @@ def test_prune_pass_does_not_starve_shared_maintenance_readers(
     for session_id in ("old1", "old2", "old3"):
         _seed_msg(conn, session_id, OLD)
     conn.commit()
+    # The schema and seed can put the WAL just below SQLite's automatic
+    # checkpoint. Charge this visit only for its own writes, so the first
+    # deletion cannot exhaust the visit budget checkpointing setup pages.
+    assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     probes = []
     real_open = retention._open_deletion_connection
 
@@ -1440,6 +1455,11 @@ def test_a_held_cursor_from_before_the_arming_is_discarded(
     transcript kept forever behind a held cursor by a visit that still
     settles the debt."""
     ns, conn, retention = _conversations_env(tmp_path, monkeypatch)
+    # #1136: X unavailable, so each deletion keeps its reservation R and the
+    # 400-row group puts the first visit in debt (a measured charge would
+    # let it complete, and there would be no held cursor to test).
+    wio = importlib.import_module("_lib_write_io")
+    wio.reset_for_tests(counter=wio.ProcessWriteCounter(platform="win32"))
     _seed_claude_rows(conn, "s-m", 400)
     _seed_claude_rows(conn, "s-z", 1)
     _set_debt(conn, retention, "gen-1")

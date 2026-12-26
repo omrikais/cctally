@@ -1,4 +1,6 @@
-"""Port-selection regression tests for bin/build-readme-screenshots.sh (#367).
+"""Regression tests for the README screenshot pipeline: port selection in
+bin/build-readme-screenshots.sh (#367), and bin/_capture_dashboard.py's wait
+for panel data (end of file).
 
 Drives the pipeline through its README_SCREENSHOTS_SELFTEST dev hook, so no
 `freeze`, Playwright, or marketing fixture is needed. Every subprocess call
@@ -9,11 +11,15 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import importlib.util
+import re
 import http.server
 import os
 import socket
+import socketserver
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -39,7 +45,7 @@ class _Ok200Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class _QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+class _QuietThreadingHTTPServer(socketserver.ThreadingTCPServer):
     """Keep expected probe disconnects out of process-global stderr."""
 
     daemon_threads = True
@@ -221,7 +227,7 @@ if mode == "nobanner":
     print("STUB-DIAGNOSTIC: no banner for you", flush=True)
     sys.exit(0)
 
-import argparse, http.server, pathlib, threading, time
+import argparse, http.server, pathlib, socketserver, time
 
 p = argparse.ArgumentParser()
 p.add_argument("command")
@@ -242,7 +248,10 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 
 
-srv = http.server.ThreadingHTTPServer((args.host, args.port), H)
+# Like the dashboard (#1021), bind without HTTPServer's reverse DNS
+# lookup. A stalled resolver can outlast the entire banner poll.
+srv = socketserver.ThreadingTCPServer((args.host, args.port), H)
+srv.daemon_threads = True
 bound = srv.server_address[1]
 
 rec = os.environ.get("CCTALLY_STUB_RECORD")
@@ -400,3 +409,90 @@ def test_real_dashboard_banner_is_parseable(tmp_path):
     port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
     assert 1024 < port < 65536, urls[0]
     assert port != 8789, "auto path must not land on the hardcoded default"
+
+
+# --- The dashboard capture waits for panel data ------------------------------
+
+CAPTURE = REPO_ROOT / "bin" / "_capture_dashboard.py"
+
+
+def _load_capture(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "_capture_dashboard_under_test", CAPTURE)
+    module = importlib.util.module_from_spec(spec)
+    # Its dataclasses resolve their annotations through sys.modules.
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _StillLoading(Exception):
+    pass
+
+
+class _LoadingPage:
+    """A dashboard page whose panels never finish loading: the data wait
+    raises, and every other page call is a no-op."""
+
+    def __init__(self, written):
+        self._written = written
+
+    def wait_for_function(self, *_args, **_kwargs):
+        raise _StillLoading()
+
+    def screenshot(self, **_kwargs):
+        self._written.append("page")
+
+    def locator(self, _selector):
+        return types.SimpleNamespace(
+            screenshot=lambda **_kwargs: self._written.append("element"))
+
+    def __getattr__(self, _name):  # goto, wait_for_selector, add_style_tag, ...
+        return lambda *_args, **_kwargs: None
+
+
+def test_dashboard_capture_never_screenshots_a_page_whose_panels_are_loading(
+        monkeypatch, tmp_path):
+    """Detects: README dashboard shots taken while the panels still show their
+    loading skeletons, as the v1.125.1 README refresh published. A dashboard
+    whose panel data never arrives must fail the capture (which fails the
+    pipeline, so readme-refresh publishes nothing) without writing an image."""
+    capture = _load_capture(monkeypatch)
+    written = []
+    page = _LoadingPage(written)
+    context = types.SimpleNamespace(
+        add_init_script=lambda _script: None, new_page=lambda: page,
+        close=lambda: None)
+    browser = types.SimpleNamespace(
+        new_context=lambda **_kwargs: context, close=lambda: None)
+    playwright = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch=lambda **_kwargs: browser))
+
+    @contextlib.contextmanager
+    def sync_playwright():
+        yield playwright
+
+    api = types.ModuleType("playwright.sync_api")
+    api.sync_playwright = sync_playwright
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+    with pytest.raises(_StillLoading):
+        capture.capture_all(dashboard_url="http://127.0.0.1:9/", out_dir=tmp_path)
+    assert written == []
+
+
+def test_the_capture_waits_on_loading_markers_the_client_renders(monkeypatch):
+    """Detects: a client rename of a loading marker, which would let the data
+    wait pass while the panels still load and publish skeletons again."""
+    capture = _load_capture(monkeypatch)
+    sources = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (REPO_ROOT / "dashboard" / "web" / "src").rglob("*.tsx")
+        if ".test." not in path.name)
+    classes = re.findall(r"\.([A-Za-z][\w-]*)", capture._LOADING_SELECTOR)
+    attributes = re.findall(r"\[([\w-]+=\"[^\"]*\")\]", capture._LOADING_SELECTOR)
+    assert classes and attributes
+    for name in classes:
+        assert re.search(r'className="[^"]*\b' + re.escape(name) + r'\b', sources), name
+    for attribute in attributes:
+        assert attribute in sources, attribute

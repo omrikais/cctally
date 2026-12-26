@@ -405,6 +405,9 @@ import _cctally_store
 import _cctally_cache
 ''' + _STATUS_CLOCK_SOURCE + r'''
 _cctally_cache._record_codex_container_status = _fixed_container_status_recorder(_cctally_cache)
+# #1187: the writer hold splits on elapsed time; a frozen clock keeps both
+# children's commit shapes identical whatever the runner's load.
+_cctally_cache._CODEX_HOLD_CLOCK = lambda: 0.0
 
 if mode == "control":
     # The policy disabled: SQLite's default (file) temp store.

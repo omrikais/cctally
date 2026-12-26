@@ -52,7 +52,7 @@
           "label": "Overall",
           "status": "changed",
           "a": {
-            "cost_usd": 9.404,
+            "cost_usd": 11.333,
             "tokens_input": 1400000,
             "tokens_output": 140000,
             "tokens_cache_read": 280000,
@@ -70,8 +70,8 @@
             "used_pct": 35.0
           },
           "delta": {
-            "cost_usd": -4.54,
-            "cost_usd_pct": -48.277,
+            "cost_usd": -6.469,
+            "cost_usd_pct": -57.081,
             "tokens_input": 200000,
             "tokens_input_pct": 14.286,
             "tokens_output": 20000,
@@ -83,7 +83,7 @@
             "cache_hit_pct_pp": 0.0,
             "used_pct_pp": -20.0
           },
-          "sort_key": 4.54
+          "sort_key": 6.4689999999999985
         }
       ],
       "hidden_count": 0,
@@ -123,7 +123,7 @@
           "label": "claude-sonnet-4-5",
           "status": "dropped",
           "a": {
-            "cost_usd": 5.604,
+            "cost_usd": 7.533,
             "tokens_input": 900000,
             "tokens_output": 90000,
             "tokens_cache_read": 180000,
@@ -133,7 +133,7 @@
           },
           "b": null,
           "delta": {
-            "cost_usd": -5.604,
+            "cost_usd": -7.533,
             "cost_usd_pct": null,
             "tokens_input": -900000,
             "tokens_input_pct": null,
@@ -146,7 +146,7 @@
             "cache_hit_pct_pp": null,
             "used_pct_pp": null
           },
-          "sort_key": 5.604
+          "sort_key": 7.533
         },
         {
           "key": "models:claude-haiku-4-5",
@@ -248,7 +248,7 @@
           "label": "alpha",
           "status": "changed",
           "a": {
-            "cost_usd": 9.404,
+            "cost_usd": 11.333,
             "tokens_input": 1400000,
             "tokens_output": 140000,
             "tokens_cache_read": 280000,
@@ -266,8 +266,8 @@
             "used_pct": null
           },
           "delta": {
-            "cost_usd": -4.54,
-            "cost_usd_pct": -48.277,
+            "cost_usd": -6.469,
+            "cost_usd_pct": -57.081,
             "tokens_input": 200000,
             "tokens_input_pct": 14.286,
             "tokens_output": 20000,
@@ -279,7 +279,7 @@
             "cache_hit_pct_pp": 0.0,
             "used_pct_pp": null
           },
-          "sort_key": 4.54
+          "sort_key": 6.4689999999999985
         }
       ],
       "hidden_count": 0,
@@ -313,7 +313,7 @@
           "label": "cache:claude",
           "status": "changed",
           "a": {
-            "cost_usd": 9.404,
+            "cost_usd": 11.333,
             "tokens_input": 1400000,
             "tokens_output": null,
             "tokens_cache_read": 280000,
@@ -331,8 +331,8 @@
             "used_pct": null
           },
           "delta": {
-            "cost_usd": -4.54,
-            "cost_usd_pct": -48.277,
+            "cost_usd": -6.469,
+            "cost_usd_pct": -57.081,
             "tokens_input": 200000,
             "tokens_input_pct": 14.286,
             "tokens_output": null,
@@ -344,14 +344,14 @@
             "cache_hit_pct_pp": 0.0,
             "used_pct_pp": null
           },
-          "sort_key": 4.54
+          "sort_key": 6.4689999999999985
         },
         {
           "key": "cache:overall",
           "label": "cache:overall",
           "status": "changed",
           "a": {
-            "cost_usd": 9.404,
+            "cost_usd": 11.333,
             "tokens_input": 1400000,
             "tokens_output": null,
             "tokens_cache_read": 280000,
@@ -369,8 +369,8 @@
             "used_pct": null
           },
           "delta": {
-            "cost_usd": -4.54,
-            "cost_usd_pct": -48.277,
+            "cost_usd": -6.469,
+            "cost_usd_pct": -57.081,
             "tokens_input": 200000,
             "tokens_input_pct": 14.286,
             "tokens_output": null,
@@ -382,7 +382,7 @@
             "cache_hit_pct_pp": 0.0,
             "used_pct_pp": null
           },
-          "sort_key": 4.54
+          "sort_key": 6.4689999999999985
         }
       ],
       "hidden_count": 0,

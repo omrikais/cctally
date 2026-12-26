@@ -148,7 +148,7 @@ explicitly per window in `windows.{a,b}.used_pct_mode`.
 | `--tz TZ` | config | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 | `--json` | off | Emit structured JSON envelope. |
 | `--no-color` | off | Disable ANSI color. |
-| `--source {claude,codex,all}` | `claude` | Analytics provider. The fixed forms are `cctally claude diff` and `cctally codex diff`; they omit `--source`. |
+| `--source {claude,codex,antigravity,all}` | `claude` | Analytics provider. The fixed forms are `cctally claude diff`, `cctally codex diff` and `cctally antigravity diff`; they omit `--source`. |
 | `--speed {auto,standard,fast}` | `auto` | Codex pricing tier. A non-`auto` value is rejected for Claude-only requests and applies only to the Codex leg of `all`. |
 
 ## Provider-aware sections
@@ -183,6 +183,12 @@ source/status envelope. A qualified project join can leave only the Codex
 Projects section `unavailable` while its overall/models/token-reuse sections
 remain truthful (`partial`); the all-source envelope keeps that Codex block
 beside the Claude block.
+
+## Antigravity
+
+`--source antigravity` (or the fixed form `cctally antigravity diff`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "diff: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--only token-reuse` is refused.
+
+With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
 ## Exit codes
 
@@ -269,7 +275,9 @@ top-level keys:
 - **`--sync` is opt-in**, unlike some other subcommands. By default
   `diff` reads the existing cache; pass `--sync` if you want the
   command to refresh the selected providers' cached usage data before
-  computing.
+  computing. If the Codex cache still needs its first sync after the tier
+  history upgrade, run `cctally cache-sync --source codex` before requesting
+  [automatic pricing](codex-daily.md#pricing-tier---speed).
 
 ## See also
 

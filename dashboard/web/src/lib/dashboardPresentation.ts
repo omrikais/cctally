@@ -10,12 +10,15 @@ import type {
   CodexBudgetDomain,
   CodexPeriodBucket,
   CodexQuotaBlockRow,
+  CodexQuotaActiveRow,
   CodexQuotaDomain,
+  CodexQuotaHistoryRow,
   CodexSourceData,
   DailyPanelRow,
   DashboardSelection,
   Envelope,
   ModelCostRow,
+  PanelReadId,
   PeriodRow,
   SourceName,
   SourceEntry,
@@ -25,6 +28,8 @@ import type {
 } from '../types/envelope';
 import { modelChipClass } from './model';
 import { sourceDomainFreshness } from './sourceGating';
+import { selectClaudeAccountWeek } from '../store/claudeWeek';
+import { accountScopesOf } from '../store/accountScope';
 
 // Provider-neutral presentation adapters.  The dashboard cards consume these
 // shapes; provider-specific wire vocabulary ends here.  Claude remains the
@@ -66,6 +71,177 @@ function providerEntry(
   source: SourceName,
 ): SourceEntry<unknown> | null {
   return env?.sources?.[source] ?? null;
+}
+
+// #1179 — whether the input behind a surface could be read. This is the only
+// reader of `panel_read_failures` and, for this purpose, of the two warnings
+// that state a whole-provider failure.
+//
+// The rule: the input that supplies the displayed value, after account focus,
+// decides the state. `status` describes that input and nothing else. A caller
+// applies the precedence with its own rows: rows, then failed, then loading,
+// then its withheld and empty copy.
+export type PanelReadSurface =
+  | PanelReadId
+  | 'session-detail'
+  | 'block-detail'
+  | 'project-detail';
+
+export interface ProviderReadState {
+  source: SourceName;
+  status: 'ok' | 'loading' | 'failed';
+  retrying: boolean;
+}
+
+const PROVIDER_FAILURE_WARNINGS = ['source_build_failed', 'source_ingest_failed'];
+
+const CLAUDE_CYCLE_READS: readonly PanelReadSurface[] = [
+  'current-week', 'milestones', 'five-hour-milestones', 'week-index',
+];
+
+// The IDs that decide a Claude surface, by the input they describe: `legacy` is
+// the top-level envelope, `source` the published projection.
+function claudeReads(
+  env: Envelope | null,
+  selection: DashboardSelection,
+  panel: PanelReadSurface,
+): { legacy: PanelReadId[]; source: PanelReadId[] } {
+  switch (panel) {
+    case 'session-detail': return { legacy: [], source: ['sessions'] };
+    case 'block-detail': return { legacy: [], source: ['blocks'] };
+    // The route looks the row up in the projection and reads the legacy list.
+    case 'project-detail': return { legacy: ['projects'], source: ['projects'] };
+    case 'alerts': return { legacy: [], source: ['alerts'] };
+    case 'sessions':
+    case 'weekly':
+    case 'monthly':
+    case 'blocks':
+      return selection === 'all'
+        ? { legacy: [], source: [panel] }
+        : { legacy: [panel], source: [] };
+    case 'trend':
+      // Without a Trend input the All view shows the Weekly rows instead, so
+      // that input answers for them.
+      return {
+        legacy: selection === 'all' && env?.trend == null ? ['trend', 'weekly'] : ['trend'],
+        source: [],
+      };
+    default: return { legacy: [panel], source: [] };
+  }
+}
+
+// The Codex surfaces that show another surface's read. Weekly, Blocks, Alerts and
+// the cycle history are recorded one by one; the rest are listed only when
+// nothing could be read and nobody is rebuilding the store.
+const CODEX_READS: Partial<Record<PanelReadSurface, PanelReadId>> = {
+  trend: 'weekly',
+  'trend-history': 'weekly',
+  'block-detail': 'blocks',
+  'session-detail': 'sessions',
+  'project-detail': 'projects',
+};
+
+// Which Codex list applies; the server's `source_read_failures` is the same
+// rule. A focused account with a published child answers for itself, plus the
+// provider's `alerts`, the one read the children share. The unfocused Blocks
+// list is the union of the children's.
+function codexReadFailed(
+  env: Envelope | null,
+  read: PanelReadId,
+  accountKey: string | null,
+): boolean {
+  const failures = env?.panel_read_failures?.codex;
+  const own = failures?.source?.includes(read) ?? false;
+  const accounts = failures?.accounts ?? {};
+  const scopes = accountScopesOf(providerEntry(env, 'codex'));
+  if (accountKey != null && scopes != null && Object.hasOwn(scopes, accountKey)) {
+    return (accounts[accountKey]?.includes(read) ?? false) || (read === 'alerts' && own);
+  }
+  return own
+    || (read === 'blocks' && Object.values(accounts).some((reads) => reads.includes(read)));
+}
+
+export function panelReadState(
+  env: Envelope | null,
+  selection: DashboardSelection,
+  panel: PanelReadSurface,
+  // The focused account of the provider the view can scope: Claude's on the
+  // Claude tab, Codex's elsewhere.
+  accountKey: string | null = null,
+): ProviderReadState[] {
+  // One read answers for both providers' rate changes, whatever the view.
+  const sources = panel === 'meter-rate-changes'
+    ? ['claude' as const]
+    : compositionSources(selection);
+  return sources.map((source) => {
+    const failures = env?.panel_read_failures?.[source];
+    const state = (status: ProviderReadState['status']): ProviderReadState => ({
+      source, status, retrying: failures?.retrying ?? false,
+    });
+    // Under All the published aggregate states its own outcome.
+    if (selection === 'all' && panel === 'daily') return state('ok');
+
+    const entry = providerEntry(env, source);
+    const hydrating = env == null || env.hydrating === true;
+    const wholeFailed = entry?.data == null
+      && (entry?.warnings ?? []).some((w) => PROVIDER_FAILURE_WARNINGS.includes(w.code));
+    // Not built yet, or its ingest is busy: nothing has failed.
+    const pending = hydrating || (entry != null && entry.data == null && (
+      entry.warnings.some((w) => w.code === 'source_ingest_contended')
+        || (entry.last_success_at == null && entry.warnings.length === 0)));
+
+    if (source === 'codex') {
+      const read = CODEX_READS[panel] ?? (panel as PanelReadId);
+      if (wholeFailed || codexReadFailed(env, read, accountKey)) {
+        return state('failed');
+      }
+      return state(pending ? 'loading' : 'ok');
+    }
+
+    if (selection === 'claude' && accountKey != null && CLAUDE_CYCLE_READS.includes(panel)) {
+      if (selectClaudeAccountWeek(env, accountKey).state === 'failed') return state('failed');
+      return state(hydrating ? 'loading' : 'ok');
+    }
+    const reads = claudeReads(env, selection, panel);
+    if (reads.legacy.some((id) => failures?.legacy?.includes(id))
+      || reads.source.some((id) => failures?.source?.includes(id))
+      || (reads.source.length > 0 && wholeFailed)) {
+      return state('failed');
+    }
+    return state((reads.source.length > 0 ? pending : hydrating) ? 'loading' : 'ok');
+  });
+}
+
+export function failedSources(states: readonly ProviderReadState[]): SourceName[] {
+  return states.filter((state) => state.status === 'failed').map((state) => state.source);
+}
+
+// Every ID on the wire: the keys of a full record, so a new one cannot be
+// missed here.
+const PANEL_READ_IDS = Object.keys({
+  'current-week': 0, milestones: 0, 'five-hour-milestones': 0, 'week-index': 0,
+  trend: 0, 'trend-history': 0, forecast: 0, daily: 0, weekly: 0, monthly: 0,
+  blocks: 0, sessions: 0, projects: 0, 'cache-report': 0, alerts: 0,
+  'meter-rate-changes': 0,
+} satisfies Record<PanelReadId, 0>) as PanelReadId[];
+
+// Whether any panel of the view, as focused, holds a failed read, for the status
+// chip. Claude's cycle surfaces follow Claude's own focus in every view that
+// shows them; with no focus the hero shows every account's cycle.
+export function hasFailedRead(
+  env: Envelope | null, selection: DashboardSelection,
+  focus: Record<SourceName, string | null>,
+): boolean {
+  const failed = (view: DashboardSelection, id: PanelReadId, accountKey: string | null) =>
+    failedSources(panelReadState(env, view, id, accountKey));
+  const cardFailed = selection !== 'codex' && focus.claude == null
+    && Object.keys(env?.claude_current_weeks ?? {}).some(
+      (key) => selectClaudeAccountWeek(env, key).state === 'failed');
+  return cardFailed || PANEL_READ_IDS.some((id) => {
+    const claudeCycle = selection !== 'codex' && CLAUDE_CYCLE_READS.includes(id);
+    return failed(selection, id, focus.codex).some((source) => !claudeCycle || source === 'codex')
+      || (claudeCycle && failed('claude', id, focus.claude).length > 0);
+  });
 }
 
 function providerSection<T>(
@@ -463,14 +639,26 @@ export function presentationDailyRows(
     };
   }
   if (selection === 'codex') {
+    // Shaping an unread list to the calendar would state 30 days of $0 (#1179).
+    if (codexRows.length === 0
+      && panelReadState(env, 'codex', 'daily')[0].status !== 'ok') {
+      return { state: 'available', range: null, qualifications: [], rows: [] };
+    }
     // The Codex tab keeps reading the legacy top-level panel for its canonical
-    // shape (§6.3a leaves this branch alone); only the All path stops.
+    // shape (§6.3a leaves this branch alone); only the All path stops. When that
+    // Claude list could not be read, its All projection states the same days, so
+    // a Claude failure does not drop the idle days from the Codex calendar.
+    const legacyShape = env?.daily?.rows ?? [];
+    const shape = legacyShape.length === 0
+      && panelReadState(env, 'claude', 'daily')[0].status === 'failed'
+      ? env?.sources?.claude?.data?.periods.daily_aggregate?.rows ?? []
+      : legacyShape;
     return {
       state: 'available',
       range: null,
       qualifications: [],
       rows: intensityRows(
-        gapFillDailyRows(codexRows, env?.daily?.rows ?? [], 'codex'),
+        gapFillDailyRows(codexRows, shape, 'codex'),
       ).slice(0, DAILY_HISTORY_CAP),
     };
   }
@@ -637,8 +825,14 @@ export function presentationTrend(env: Envelope | null, selection: DashboardSele
     };
   }
   if (selection === 'all') {
+    // A failed Trend stays without rows: Weekly rows in its place would read
+    // as a measured $/1% history (#1179).
+    const trendRead = panelReadState(env, 'all', 'trend')
+      .find((state) => state.source === 'claude');
     const claudeRows = env?.trend?.weeks
-      ?? periodRowsToTrend(presentationPeriodRows(env, 'claude', 'weekly'), 'claude');
+      ?? (trendRead?.status === 'failed'
+        ? []
+        : periodRowsToTrend(presentationPeriodRows(env, 'claude', 'weekly'), 'claude'));
     const claudeHistory = env?.trend?.history ?? claudeRows;
     const codexRows = periodRowsToTrend(
       presentationPeriodRows(env, 'codex', 'weekly'),
@@ -723,6 +917,95 @@ export function codexLiveQuotaKeys(
   return new Set((quota?.summary.active ?? []).map((row) => row.key));
 }
 
+export type CodexWeeklySelection =
+  | { kind: 'live'; history: CodexQuotaHistoryRow; active: CodexQuotaActiveRow }
+  // The server resolved no cycle, or the one it resolved is no longer live. The
+  // site shows its blank, never another row.
+  | { kind: 'none' }
+  // Nothing published and no single live weekly row: the site's own fallback.
+  | { kind: 'legacy' };
+
+const isAccountWeekly = (row: CodexQuotaHistoryRow) =>
+  row.window_minutes === 10_080 && !row.model_scoped;
+
+const weeklyWinnerMarked = (quota: CodexQuotaDomain) =>
+  quota.histories.some((row) => isAccountWeekly(row) && row.current_weekly === true)
+  || quota.summary.active.some((row) => row.current_weekly === true);
+
+// #1222 — whether the server said which weekly window it resolved. It says so
+// only when a client could pick another one.
+export function codexWeeklyChoicePublished(
+  quota: CodexQuotaDomain | null | undefined,
+): boolean {
+  return quota != null
+    && (quota.current_weekly_key !== undefined || weeklyWinnerMarked(quota));
+}
+
+// #1222 — the ONE place the client chooses a scope's current weekly window, so
+// every surface agrees with the account card. Pass the scope's own quota; both
+// rows come from it, so no caller joins them by key again. A key carries no
+// account and can also belong to a closed row, hence the mark and the
+// `(account_key, key)` match.
+export function codexCurrentWeekly(
+  quota: CodexQuotaDomain | null | undefined,
+): CodexWeeklySelection {
+  if (quota == null) return { kind: 'legacy' };
+  const live = quota.histories.filter(isAccountWeekly).flatMap((history) =>
+    quota.summary.active
+      .filter((active) => active.key === history.key
+        && (active.account_key ?? null) === (history.account_key ?? null))
+      .map((active) => ({ kind: 'live' as const, history, active })));
+  if (weeklyWinnerMarked(quota)) {
+    return live.find((pair) => pair.history.current_weekly && pair.active.current_weekly)
+      ?? { kind: 'none' };
+  }
+  const published = quota.current_weekly_key;
+  const candidates = published === undefined
+    ? live
+    : live.filter((pair) => pair.history.key === published);
+  if (candidates.length === 1) return candidates[0];
+  return published !== undefined && candidates.length === 0
+    ? { kind: 'none' }
+    : { kind: 'legacy' };
+}
+
+// The weekly choice as the forecast surfaces need it: which history row carries
+// the forecast, and whether its window is live. `none` and `legacy` are told
+// apart HERE, so no forecast surface can fall back past a published answer.
+export function codexForecastWindow(
+  quota: CodexQuotaDomain | null | undefined,
+): { selection: CodexWeeklySelection; history: CodexQuotaHistoryRow | null; live: boolean } {
+  const selection = codexCurrentWeekly(quota);
+  if (selection.kind === 'live') return { selection, history: selection.history, live: true };
+  if (selection.kind === 'none') return { selection, history: null, live: false };
+  // #373: a separate model pool must never become the account's forecast,
+  // through the primary lookup or the fallback.
+  const histories = (quota?.histories ?? []).filter((row) => !row.model_scoped);
+  const history = histories.find(isAccountWeekly) ?? histories[0] ?? null;
+  return {
+    selection,
+    history,
+    live: history != null && codexLiveQuotaKeys(quota).has(history.key),
+  };
+}
+
+// #1222 — `$ / 1%` of a scope's weekly window, the one rule for the hero, the
+// current-cycle modal and the forecast. The hero's spend covers the window only
+// when the hero carries a cycle: with none (the Unattributed bucket) it is the
+// trailing seven days, so the period that ends at the window's reset prices it.
+export function codexDollarsPerPercent(
+  data: Pick<CodexSourceData, 'hero' | 'periods'> | null | undefined,
+  percent: number | null,
+  window: { resets_at: string } | null | undefined,
+): number | null {
+  // A pending hero withholds its spend, and a rate must not appear beside it.
+  if (data?.hero.cost_usd == null || percent == null || percent <= 0) return null;
+  if (data.hero.cycle != null) return data.hero.cost_usd / percent;
+  const reset = Date.parse(window?.resets_at ?? '');
+  return data.periods.weekly.rows
+    .find((row) => Date.parse(row.end_at ?? '') === reset)?.dollar_per_pct ?? null;
+}
+
 export function presentationForecast(env: Envelope | null, selection: SourceName): ForecastPresentation {
   if (selection === 'claude') {
     const fc = env?.forecast ?? env?.sources?.claude?.data?.hero.forecast ?? null;
@@ -739,14 +1022,6 @@ export function presentationForecast(env: Envelope | null, selection: SourceName
     };
   }
   const codex = presentationProviders(env, selection).codex;
-  // #373: exclude windows outside account-level standard quota from BOTH the
-  // primary lookup and the fallback — a separate model pool must never become
-  // the account's forecast.
-  const accountHistories = (codex?.quota.histories ?? [])
-    .filter((row) => !row.model_scoped);
-  const weekly = accountHistories.find((row) => row.window_minutes === 10_080)
-    ?? accountHistories[0];
-  const forecast = weekly?.forecast;
   // #416 QA P1: an already-reset window is not a current quota. `status` is a
   // forecast-QUALITY axis, so it gates the projection independently.
   //
@@ -756,7 +1031,8 @@ export function presentationForecast(env: Envelope | null, selection: SourceName
   // child; unfocused-and-decorated, this branch is not the surface that
   // publishes a per-account number (`presentationCodexAccountForecasts` is);
   // undecorated, the parent has exactly one account.
-  const live = weekly != null && codexLiveQuotaKeys(codex?.quota).has(weekly.key);
+  const { history: weekly, live } = codexForecastWindow(codex?.quota);
+  const forecast = weekly?.forecast;
   const projected = live && forecast?.status === 'ok' ? forecast.projected_percent : null;
   return {
     projected,
@@ -809,14 +1085,14 @@ export function presentationCodexAccountForecasts(
   const codex = (env?.sources?.codex?.data ?? null) as CodexSourceData | null;
   const cards = codex?.accounts;
   if (cards == null || cards.length === 0) return null;
-  // #373: a window outside account-level standard quota is never the account's
-  // forecast — the same exclusion every other forecast read applies.
-  const histories = (codex?.quota.histories ?? []).filter((row) => !row.model_scoped);
   // #416 QA P1: the same server-side liveness decision the focused panel reads.
   // Without it this table published a nine-day-dead window's `41.0% / medium`
   // under CURRENT QUOTA while the sibling per-account Current Cycle table, the
   // account card, the hero and the alerts gauge all rendered `—` for the same
   // account, from the same envelope.
+  //
+  // #1222: the histories come from the child too, because only the child says
+  // which of an account's weekly windows is current.
   //
   // #416 QA P2-1: taken from the CARD'S OWN child, never the merged parent. The
   // window key excludes the account, so two accounts under one `$CODEX_HOME`
@@ -829,11 +1105,8 @@ export function presentationCodexAccountForecasts(
   // `_codex_account_scopes_wire`, so a missing child is drift, not a shape.
   const scopes = codex?.account_scopes;
   return cards.map((card) => {
-    const own = histories.filter((row) => row.account_key === card.accountKey);
-    const weekly = own.find((row) => row.window_minutes === 10_080) ?? own[0];
+    const { history: weekly, live } = codexForecastWindow(scopes?.[card.accountKey]?.quota);
     const forecast = weekly?.forecast;
-    const live = weekly != null
-      && codexLiveQuotaKeys(scopes?.[card.accountKey]?.quota).has(weekly.key);
     const projected = live && forecast?.status === 'ok' ? forecast.projected_percent : null;
     return {
       accountKey: card.accountKey,
@@ -934,16 +1207,13 @@ export function presentationForecastComposition(
     sections: compositionSources(selection).map((source) => {
       const value = presentationForecast(env, source);
       const codex = source === 'codex' ? presentationProviders(env, source).codex : null;
-      // #373: the same account-level exclusion `presentationForecast` applies,
-      // over the SAME three reads — the primary lookup, the `[0]` fallback and
-      // the capability probe. A foreign pool's stale forecast must not degrade
-      // the account's section, and its presence must not stand in for the
-      // account having a forecast at all.
+      // #373: the same account-level exclusion `codexForecastWindow` applies,
+      // here for the capability probe. A foreign pool's stale forecast must not
+      // degrade the account's section, and its presence must not stand in for
+      // the account having a forecast at all.
       const accountHistories = (codex?.quota.histories ?? [])
         .filter((row) => !row.model_scoped);
-      const nativeForecast = accountHistories.find(
-        (row) => row.window_minutes === 10_080,
-      )?.forecast ?? accountHistories[0]?.forecast;
+      const nativeForecast = codexForecastWindow(codex?.quota).history?.forecast;
       const hasForecast = source === 'claude'
         ? (env?.forecast ?? env?.sources?.claude?.data?.hero.forecast) != null
         : accountHistories.some((row) => row.forecast != null);
@@ -1095,6 +1365,11 @@ export interface BlockPresentationRow extends BlocksPanelRow {
   valueLabel: string;
   // Present only on a decorated Codex row (#416); `null` everywhere else.
   accountKey?: string | null;
+  // #1074 — a Codex row's own limit: its percentage, and the model pool the
+  // row belongs to when it is that pool's limit and not the account's. Absent
+  // on a Claude row.
+  usedPct?: number | null;
+  modelPool?: string | null;
 }
 
 function codexBlock(row: CodexQuotaBlockRow): BlockPresentationRow {
@@ -1115,6 +1390,8 @@ function codexBlock(row: CodexQuotaBlockRow): BlockPresentationRow {
     label: row.label,
     value: row.cost_usd,
     valueLabel: `$${row.cost_usd.toFixed(2)}`,
+    usedPct: row.current_percent,
+    modelPool: row.model_scoped ? row.model_pool ?? null : null,
   };
 }
 
@@ -1167,17 +1444,23 @@ export interface BlocksFooterLeg {
   source: SourceName;
   label: 'Claude' | 'Codex';
   count: number;
-  cost: number;
+  // Null when the provider's read failed and left no rows (see `ProviderLeg`).
+  cost: number | null;
 }
 
-export function blocksFooterLegs(rows: BlockPresentationRow[]): BlocksFooterLeg[] {
+export function blocksFooterLegs(
+  rows: BlockPresentationRow[],
+  failed: readonly SourceName[] = [],
+): BlocksFooterLeg[] {
   return (['claude', 'codex'] as const).map((source) => {
     const own = rows.filter((row) => row.source === source);
     return {
       source,
       label: providerLabel(source),
       count: own.length,
-      cost: own.reduce((sum, row) => sum + row.value, 0),
+      cost: own.length === 0 && failed.includes(source)
+        ? null
+        : own.reduce((sum, row) => sum + row.value, 0),
     };
   });
 }

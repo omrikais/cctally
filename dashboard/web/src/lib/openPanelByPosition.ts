@@ -38,7 +38,20 @@ export function openPanelByPosition(position: number): void {
     if (row?.source === 'claude') {
       dispatch({ type: 'OPEN_MODAL', kind: 'block', blockStartAt: row.start_at });
     } else if (row) {
-      dispatch({ type: 'OPEN_SOURCE_DETAIL', source: row.source, resource: 'block', key: row.key });
+      // #1198 — the selected row names its OWN account, exactly as the row
+      // click and ⤢ do (`openBlockDetail`, #769 S9 QA P2). Two accounts that
+      // observed one physical quota window publish two rows under one opaque
+      // key; without the row's account the server answered from the first
+      // published row, so the digit could open the other account's block. The
+      // account is captured here, once, at open (#790 §5.9). `null` when the
+      // wire published none; never synthesised.
+      dispatch({
+        type: 'OPEN_SOURCE_DETAIL',
+        source: row.source,
+        resource: 'block',
+        key: row.key,
+        accountKey: row.accountKey ?? null,
+      });
     }
     return;
   }

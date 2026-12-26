@@ -95,6 +95,9 @@ FAMILY_ALIASES: dict[str, str] = {
     "claude-opus-5-5": "claude-opus-5-5",
     "claude-sonnet-5-5": "claude-sonnet-5-5",
     "claude-haiku-5-5": "claude-haiku-5-5",
+    # The 5.6 generation, each its own canonical family on the same grounds.
+    "claude-opus-5-6": "claude-opus-5-6",
+    "claude-sonnet-5-6": "claude-sonnet-5-6",
 }
 
 #: Whether a canonical family drains the general weekly quota, drains a
@@ -127,6 +130,8 @@ FAMILY_PARTICIPATION: dict[str, str] = {
     "claude-opus-5-5": "general",
     "claude-sonnet-5-5": "general",
     "claude-haiku-5-5": "general",
+    "claude-opus-5-6": "general",
+    "claude-sonnet-5-6": "general",
 }
 
 #: Where each classification came from, so a later reader can re-test it
@@ -138,6 +143,12 @@ _PROVENANCE_55: str = (
     "operator-supplied in #978 (2026-10-18), confirmed by the 2026-10-20 "
     "handoff: participates in the general weekly meter; modelled with the "
     "selected coefficient era's shared token-class coefficients"
+)
+
+_PROVENANCE_56: str = (
+    "operator-supplied 2026-12-21: participates in the general weekly meter "
+    "in the same way as the 5.5 families; modelled with the selected "
+    "coefficient era's shared token-class coefficients"
 )
 
 _PROVENANCE_52: str = (
@@ -174,6 +185,8 @@ FAMILY_PROVENANCE: dict[str, str] = {
     "claude-opus-5-5": _PROVENANCE_55,
     "claude-sonnet-5-5": _PROVENANCE_55,
     "claude-haiku-5-5": _PROVENANCE_55,
+    "claude-opus-5-6": _PROVENANCE_56,
+    "claude-sonnet-5-6": _PROVENANCE_56,
 }
 
 #: Eligibility fence parameters (section 5).
@@ -466,7 +479,7 @@ def constants_fingerprint() -> str:
 #: constant above without re-pinning this line is caught rather than silently
 #: invalidating every persisted calibration.
 QUOTA_MODEL_CONSTANTS_FINGERPRINT: str = (
-    "b5dc8dfece0f2b25a9734629bb11b22dee6f6a4d87ab3bf75951b567da134086"
+    "6710d0c1b6215efc0ee719d17a4d696b44ffd38c2766622db45ec87bd0799d76"
 )
 
 

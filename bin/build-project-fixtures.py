@@ -88,7 +88,7 @@ def build_two_projects_current_week():
         )
 
     # cache.db — token counts chosen per the plan. Actual dollar amounts under
-    # current CLAUDE_MODEL_PRICING (tiered above 200k) are documented in the
+    # current CLAUDE_MODEL_PRICING are documented in the
     # commit message; the attribution formula (spent_i / spent_total × week_pct)
     # is ratio-based, so exact round-dollar targets are not required for the
     # downstream Used%/$-per-1% math to be deterministic.

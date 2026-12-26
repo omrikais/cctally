@@ -1,5 +1,5 @@
 Codex quota breakdown · primary · 168h · root=root-attributed · limit=limit-weekly
-reset 2026-07-15T15:00:00Z · speed standard
+reset 2026-07-15T15:00:00Z · speed auto
  12%      1100 tokens  $0.002250  Δ$0.002250
  13%      1100 tokens  $0.002250  Δ$0.000000
  14%      1100 tokens  $0.002250  Δ$0.000000

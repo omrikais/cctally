@@ -232,7 +232,12 @@ def resolve_account_filter(args, provider: str = "claude", *,
     conn = _session.conn
     try:
         try:
-            key = _lib_accounts.resolve_account_ref(conn, ref, provider)
+            if provider == "antigravity":
+                # #1145 S2 §6.8: a reference matching accounts of more than
+                # one provider is ambiguous for Antigravity.
+                key = _lib_accounts.resolve_registry_wide_ref(conn, ref, provider)
+            else:
+                key = _lib_accounts.resolve_account_ref(conn, ref, provider)
         except _lib_accounts.AccountRefError as exc:
             eprint(f"account: --account {ref!r} is ambiguous or unknown")
             print_ref_candidates(conn, exc.candidates)
@@ -349,6 +354,10 @@ def _cmd_account_list(args: argparse.Namespace) -> int:
                     "firstSeenUtc": a["first_seen_utc"],
                     "lastSeenUtc": a["last_seen_utc"],
                     "active": a["account_key"] in active,
+                    # #1145 S2 §6.8: an Antigravity account is last
+                    # observed, never active (additive key).
+                    **({"lastObservedUtc": a["last_seen_utc"]}
+                       if a["provider"] == "antigravity" else {}),
                 }
                 for a in accounts
             ]
@@ -379,10 +388,18 @@ def _cmd_account_list(args: argparse.Namespace) -> int:
             _dash(a["plan_type"]),
             _date_only(a["first_seen_utc"]),
             _date_only(a["last_seen_utc"]),
-            "*" if a["account_key"] in active else "",
+            _active_cell(a, active),
         ])
     print(_render_table(headers, rows))
     return 0
+
+
+def _active_cell(a: dict, active: "set[str]") -> str:
+    """``*`` for an active Claude or Codex account; an Antigravity account
+    has no credential state, so it reads ``last observed <time>`` (§6.8)."""
+    if a["provider"] == "antigravity":
+        return f"last observed {_dash(a['last_seen_utc'])}"
+    return "*" if a["account_key"] in active else ""
 
 
 def account_label_from_row(a: dict) -> str:
@@ -450,14 +467,23 @@ def _cmd_account_show(args: argparse.Namespace) -> int:
         # #824). This is an inventory of the rows the account actually
         # wrote, not a reading of its weekly level, and a held row is a
         # real write by a real tick.
-        snap_count = _count_scoped(conn, "weekly_usage_snapshots", key)
-        milestone_count = _count_scoped(conn, "percent_milestones", key)
+        antigravity = a is not None and a["provider"] == "antigravity"
+        if antigravity:
+            # #1145 S2 §6.8: none of Claude's counters; the quota frames
+            # the account's receipts recorded.
+            snap_count = milestone_count = 0
+            frame_count = _count_antigravity_frames(conn, key)
+        else:
+            snap_count = _count_scoped(conn, "weekly_usage_snapshots", key)
+            milestone_count = _count_scoped(conn, "percent_milestones", key)
         # Resolved while the connection is still open — the map is
         # population-aware and therefore needs the registry, unlike the scalar
         # `account_label_from_row` it replaces.
         display = display_account_label(conn, key) if a is not None else None
     finally:
         _phase.close()
+    if antigravity:
+        return _show_antigravity_account(args, key, a, display, frame_count)
     active = resolve_active_account_keys()
     is_active = key in active
     if getattr(args, "emit_json", False):
@@ -495,6 +521,46 @@ def _cmd_account_show(args: argparse.Namespace) -> int:
         f"Active:     {'yes' if is_active else 'no'}",
         f"Attribution: {snap_count} usage snapshot(s), "
         f"{milestone_count} percent milestone(s)",
+    ]
+    print("\n".join(lines))
+    return 0
+
+
+def _count_antigravity_frames(conn, account_key: str) -> int:
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM antigravity_quota_frames WHERE account_key = ?",
+            (account_key,)).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.DatabaseError:
+        return 0
+
+
+def _show_antigravity_account(args, key: str, a: dict, display, frames: int) -> int:
+    """`account show` for an Antigravity account (#1145 S2 §6.8): last
+    observed instead of an active marker, and its own quota frames instead
+    of Claude's counters."""
+    if getattr(args, "emit_json", False):
+        payload = {
+            "accountKey": key, "provider": a["provider"], "label": a["label"],
+            "email": a["email"], "planType": a["plan_type"],
+            "labelSource": a["label_source"], "firstSeenUtc": a["first_seen_utc"],
+            "lastSeenUtc": a["last_seen_utc"], "active": False,
+            "lastObservedUtc": a["last_seen_utc"],
+            "attribution": {"quotaFrames": frames},
+        }
+        print(json.dumps(_cctally().stamp_schema_version(payload)))
+        return 0
+    lines = [
+        f"Account:    {display or key[:8]}",
+        f"Key:        {key}",
+        f"Provider:   {_dash(a['provider'])}",
+        f"Email:      {_dash(a['email'])}",
+        f"Plan:       {_dash(a['plan_type'])}",
+        f"Label from: {_dash(a['label_source'])}",
+        f"First seen: {_dash(a['first_seen_utc'])}",
+        f"Last observed: {_dash(a['last_seen_utc'])}",
+        f"Attribution: {frames} quota reading(s)",
     ]
     print("\n".join(lines))
     return 0
@@ -1320,9 +1386,14 @@ def _attribute_apply(planned, *, account_key, mode, since, until, at,
                 # read defers until a later settlement repeats it. Kept while
                 # adoption items remain: the reconcile runs after them (D4).
                 # A later failure rolls this back with everything else.
+                # #973 A2-4: under a held quota recovery obligation the
+                # reconcile stamped nothing; the debt stays for the
+                # settlement after the obligation clears.
                 debt = _cache_mod.load_codex_finalization_debt(conn)
                 if (debt.attribution and not debt.malformed
-                        and not debt.full and debt.first_item() is None):
+                        and not debt.full and debt.first_item() is None
+                        and not _cache_mod.codex_spend_adoption_withheld(
+                            conn)):
                     debt.attribution = False
                     debt.strikes = 0
                     _cache_mod._store_codex_finalization_debt(conn, debt)

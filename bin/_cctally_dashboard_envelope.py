@@ -1122,6 +1122,13 @@ def _rate_change_supersessions(conn: sqlite3.Connection) -> dict:
     }
 
 
+def _stats_epoch_below(conn: sqlite3.Connection, epoch: int) -> bool:
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0]) < epoch
+    except sqlite3.Error:
+        return False
+
+
 def _build_meter_rate_change_array(
     conn: sqlite3.Connection, limit: int = METER_RATE_CHANGE_LIMIT,
 ) -> list:
@@ -1172,14 +1179,20 @@ def _build_meter_rate_change_array(
             "  FROM meter_rate_change_events"
             " ORDER BY unixepoch(effective_from) DESC, id DESC"
             " LIMIT ?", (int(limit),)).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
         # A store predating epoch 1012 does not have the shape this SELECT
         # asks for: below 1011 there is no `meter_rate_change_events` table at
         # all, and at 1011 the table exists but the four #690 disclosure
-        # columns do not. Both raise `sqlite3.Error` and both are answered the
-        # same way, because the rebuild that supplies either is deferred to a
-        # background worker. An empty array renders as "no change recorded",
-        # which is the truth on that store, rather than emptying the envelope.
+        # columns do not. Both are answered the same way, because the rebuild
+        # that supplies either is deferred to a background worker. An empty
+        # array renders as "no change recorded", which is the truth on that
+        # store, rather than emptying the envelope.
+        #
+        # Every other error is a failed read, not an answer (#1179): the build
+        # leg records it. That includes a missing column on a current store.
+        if not (str(exc).startswith(("no such table", "no such column"))
+                and _stats_epoch_below(conn, 1012)):
+            raise
         return []
     supersessions = _rate_change_supersessions(conn) if rows else {}
     out: list[dict] = []
@@ -1400,11 +1413,62 @@ def _sync_failure_envelope(
                 "action": None,
             }
 
-    if attributed("stats"):
+    # #1199 §4.4: only an explicit deferral has a rebuild running. Every other
+    # stats failure is named by its own cause, and one with no known cause
+    # claims none: neither a rebuild, nor another command, nor a cache repair
+    # (the text rules below would read its "maintenance is in progress" so).
+    stats_failures = [item for item in attributions or ()
+                      if field(item, "database") == "stats"]
+    if any(field(item, "leg") == "stats-open"
+           and field(item, "deferred", False)
+           and field(item, "deferral_outcome") in ("spawned", "pending")
+           for item in stats_failures):
         return {
             "kind": "maintenance_active",
             "label": "stats index rebuilding",
             "detail": "The dashboard statistics index is rebuilding in the background.",
+            "action": None,
+        }
+    if any(field(item, "refusal") == "maintenance"
+           and field(item, "refusal_source") == "lock"
+           for item in stats_failures):
+        # Neutral on purpose: vacuum, rederive, skip and unskip hold the same
+        # lock as a rebuild.
+        return {
+            "kind": "maintenance_active",
+            "label": "stats maintenance in progress",
+            "detail": (
+                "Another cctally command is maintaining the statistics "
+                "database."
+            ),
+            "action": None,
+        }
+    if any(field(item, "refusal") == "busy" for item in stats_failures):
+        return {
+            "kind": "server_sync",
+            "label": "⚠ stats database busy",
+            "detail": (
+                "Another cctally process kept the statistics database "
+                "locked. The next refresh tries again."
+            ),
+            "action": None,
+        }
+    if any(field(item, "refusal_source") == "rollback_required"
+           for item in stats_failures):
+        return {
+            "kind": "server_sync",
+            "label": "⚠ stats recovery pending",
+            "detail": (
+                "An interrupted write to the statistics database has to be "
+                "rolled back. The next refresh does it."
+            ),
+            "action": None,
+        }
+    if stats_failures:
+        return {
+            "kind": "server_sync",
+            "label": "⚠ server sync error",
+            "detail": "The server could not complete its background sync.",
             "action": None,
         }
 
@@ -1833,6 +1897,160 @@ def current_week_freshness(captured, *, now_utc: "dt.datetime",
     }
 
 
+def _week_label(cw, tz) -> "str | None":
+    """``header.week_label`` of a Current Week card, in the display zone."""
+    ws = getattr(cw, "week_start_at", None)
+    we = getattr(cw, "week_end_at", None)
+    if ws is None:
+        return None
+    label = format_display_dt(ws, tz, fmt='%b %d', suffix=False)
+    if we is None:
+        return label
+    # Full window "Apr 13–20" so the dashboard matches the TUI/report
+    # headers and doesn't hide month crossings (e.g. "Apr 27–May 03").
+    # En-dash U+2013 matches the TUI format at cmd_tui.
+    return f"{label}–{format_display_dt(we, tz, fmt='%b %d', suffix=False)}"
+
+
+def _current_week_wire(cw, *, percent_milestones, five_hour_milestones,
+                       week_index, now_utc: "dt.datetime",
+                       oauth_usage_cfg: "dict | None",
+                       delivery_slots: bool) -> dict:
+    """The `current_week` object of one card and its three legs: the top-level
+    card's, and each focused account's (#960)."""
+    # Freshness (spec §3.4) is derived from cw.latest_weekly_reading_at, the
+    # newest genuine reading confirming the displayed value (#1018 twin spec
+    # 5.4). None without a resolvable confirmation; the React client renders a
+    # placeholder then. `last_snapshot_age_sec` below keeps the stored row's
+    # capture.
+    captured = getattr(cw, "latest_weekly_reading_at", None)
+    if delivery_slots and isinstance(captured, dt.datetime):
+        freshness = _FreshnessSlot(captured)
+    else:
+        freshness = current_week_freshness(
+            captured, now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg)
+    reset_at_utc = getattr(cw, "week_end_at", None)
+    return {
+        "used_pct":                 cw.used_pct,
+        "five_hour_pct":            cw.five_hour_pct,
+        "five_hour_resets_in_sec":
+            None if cw.five_hour_resets_at is None
+            else _ClockSlot("until", cw.five_hour_resets_at)
+            if delivery_slots
+            else max(0, int((cw.five_hour_resets_at - now_utc).total_seconds())),
+        "spent_usd":                cw.spent_usd,
+        # #556 S1 §3.3 — the token half of the same accumulation pass
+        # that produced `spent_usd`. `getattr` keeps legacy fixture
+        # modules that construct `TuiCurrentWeek` without the field
+        # serializing, the same way `five_hour_block` does.
+        "total_tokens":             getattr(cw, "total_tokens", 0),
+        "dollar_per_pct":           cw.dollars_per_percent,
+        # #556 S1 §3.5 — the effective cycle start, the companion of
+        # the already-published `reset_at_utc` end. Composition needs
+        # BOTH bounds to label the Claude leg's period, and the source
+        # version needs them to detect a nominal rollover (§3.6).
+        # Effective, not nominal: `_tui_build_current_week` stores this
+        # AFTER `_apply_midweek_reset_override`.
+        "week_start_at":            _iso_z(getattr(cw, "week_start_at", None)),
+        "reset_at_utc":             _iso_z(reset_at_utc),
+        "reset_in_sec":
+            None if reset_at_utc is None
+            else _ClockSlot("until", reset_at_utc)
+            if delivery_slots
+            else max(0, int((reset_at_utc - now_utc).total_seconds())),
+        "last_snapshot_age_sec":
+            None if cw.latest_snapshot_at is None
+            else _ClockSlot("since", cw.latest_snapshot_at)
+            if delivery_slots
+            else max(0, int((now_utc - cw.latest_snapshot_at).total_seconds())),
+        "freshness":                freshness,
+        # Current 5h block (spec §4.1) — populated upstream by
+        # `_tui_build_current_week`. `getattr` with default keeps
+        # legacy fixture modules that construct TuiCurrentWeek
+        # directly (without the new field) compatible.
+        # #834 S1 (#836): the ONE publication site, so
+        # `_five_hour_block_wire` is where the internal selector fields
+        # are dropped and the wire shape stays byte-unchanged.
+        "five_hour_block":          _five_hour_block_wire(
+            getattr(cw, "five_hour_block", None)),
+        "milestones": [
+            {
+                "percent":                m.percent,
+                "crossed_at_utc":         _iso_z(m.crossed_at),
+                "cumulative_usd":         round(m.cumulative_cost_usd, 4),
+                "marginal_usd":
+                    None if m.marginal_cost_usd is None
+                    else round(m.marginal_cost_usd, 4),
+                "five_hour_pct_at_cross": m.five_hour_pct_at_crossing,
+            }
+            for m in _checked(percent_milestones)
+        ],
+        # Spec §5.3 (Codex r1 finding 3) — NEW envelope key
+        # parallel to ``milestones`` (which carries the WEEKLY
+        # timeline). 5h-block milestones for the active block,
+        # in capture-time order, both pre- and post-credit
+        # segments included (bucket B per §3.2 — no
+        # ``reset_event_id`` filter; the React layer renders
+        # repeated thresholds as distinct rows keyed on
+        # ``reset_event_id``). Empty list when no 5h block is
+        # bound or the data source crashed during sync
+        # (recorded on ``last_sync_error``).
+        "five_hour_milestones":     five_hour_milestones,
+        # Hero-modal historical-milestone navigation index (spec §3).
+        # Additive/optional: newest-first per-week entries built on the
+        # non-idle rebuild and stored on the snapshot; ``getattr``
+        # default keeps legacy/positional fixture snapshots serializing
+        # (they emit ``[]``). Historical rows never ride the envelope.
+        "week_index":               week_index,
+    }
+
+
+def _claude_current_weeks_wire(snap, *, tz, now_utc: "dt.datetime",
+                               oauth_usage_cfg: "dict | None",
+                               delivery_slots: bool) -> "dict | None":
+    """``claude_current_weeks`` (#960): each Claude account's own week, keyed
+    by account in roster order, or None below the R8 threshold.
+
+    Judged against this envelope's clock, because a published snapshot can
+    outlive what it describes: a child whose cycle has ended is
+    ``no_current_reading``, and a five-hour reading past its expiry is null.
+    """
+    children = getattr(snap, "claude_account_weeks", ())
+    if not children:
+        return None
+    weeks: dict = {}
+    for child in children:
+        cw = child.current_week
+        state = child.state
+        if state == "available" and cw.week_end_at <= now_utc:
+            state = "no_current_reading"
+        entry: dict = {
+            "state":         state,
+            "account_label": child.account_label,
+            "week_label":    None,
+            "current_week":  None,
+        }
+        weeks[child.account_key] = entry
+        if state == "no_current_reading":
+            entry["week_index"] = [
+                item for item in child.week_index if not item["is_current"]]
+        if state != "available":
+            continue
+        entry["week_label"] = _week_label(cw, tz)
+        entry["current_week"] = wire = _current_week_wire(
+            cw, percent_milestones=child.percent_milestones,
+            five_hour_milestones=list(child.five_hour_milestones),
+            week_index=list(child.week_index), now_utc=now_utc,
+            oauth_usage_cfg=oauth_usage_cfg, delivery_slots=delivery_slots)
+        expires_at = cw.five_hour_expires_at
+        if expires_at is not None and expires_at <= now_utc:
+            wire["five_hour_pct"] = None
+            wire["five_hour_resets_in_sec"] = None
+        wire["account_key"] = cw.account_key
+        wire["account_label"] = cw.account_label
+    return weeks
+
+
 # #1156 spec §5.7: whether this process runs the periodic publisher, which is
 # what retries a failed panel read by itself. `cmd_dashboard` sets it once at
 # startup, and only without `--no-sync`; every other caller (share builders,
@@ -1853,6 +2071,49 @@ def _projects_retry_pending(snap: "DataSnapshot") -> bool:
     rec = getattr(snap, "panel_retry", None)
     return (_PANEL_RETRY_SCHEDULED and rec is not None
             and "projects-envelope" in rec.legs)
+
+
+#: The warnings of a provider whose whole build or ingest failed (#1179): with
+#: no data beside one, everything the provider supplies is unread.
+_PROVIDER_FAILURE_WARNINGS = frozenset({
+    "source_build_failed", "source_ingest_failed"})
+
+
+def _panel_read_failures(snap: "DataSnapshot") -> "dict | None":
+    """The envelope's ``panel_read_failures`` (#1179 spec §5.1): the reads
+    whose failure would otherwise look like an empty panel, or None. Names
+    only: no exception text and no path. This is the key's one assembler."""
+    legacy = sorted(getattr(snap, "panel_read_failures", ()))
+    sources = getattr(
+        getattr(snap, "source_bundle", None), "sources", None) or {}
+    # A failed Codex read is rebuilt on the next eligible tick. A Claude one
+    # is retried only by #1156's record or by the next rebuild admission.
+    retrying = {
+        "claude": _PANEL_RETRY_SCHEDULED and (
+            getattr(snap, "panel_retry", None) is not None
+            or sys.modules["_cctally_tui"]._tui_snapshot_rebuild_unadmitted(
+                snap)),
+        "codex": _PANEL_RETRY_SCHEDULED,
+    }
+    out: dict = {}
+    for provider in ("claude", "codex"):
+        entry: dict = {}
+        if provider == "claude" and legacy:
+            entry["legacy"] = legacy
+        state = sources.get(provider)
+        whole = state is not None and state.data is None and any(
+            warning.code in _PROVIDER_FAILURE_WARNINGS
+            for warning in state.warnings)
+        # A whole-provider failure is stated by its warning, not repeated here.
+        if state is not None and not whole:
+            own, accounts = getattr(state, "panel_read_failures", ((), ()))
+            if own:
+                entry["source"] = list(own)
+            if accounts:
+                entry["accounts"] = {key: list(ids) for key, ids in accounts}
+        if entry or whole:
+            out[provider] = {"retrying": retrying[provider], **entry}
+    return out or None
 
 
 def snapshot_to_envelope(snap: "DataSnapshot", *,
@@ -2052,38 +2313,10 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
             elif tp == 90:
                 budget_90 = dpd
 
-    # Freshness envelope for current_week (spec §3.4) — derived from
-    # cw.latest_weekly_reading_at, the newest genuine reading confirming the
-    # displayed value (#1018 twin spec 5.4). None when cw is absent or has no
-    # resolvable confirmation; the React client renders a placeholder then.
-    # `last_snapshot_age_sec` below keeps the stored row's capture.
-    _captured = (None if cw is None
-                 else getattr(cw, "latest_weekly_reading_at", None))
-    if delivery_slots and isinstance(_captured, dt.datetime):
-        cw_freshness = _FreshnessSlot(_captured)
-    else:
-        cw_freshness = current_week_freshness(
-            _captured, now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg)
-
-    week_lbl: "str | None" = None
-    reset_at_utc: "dt.datetime | None" = None
-    week_start_at_utc: "dt.datetime | None" = None
-    if cw is not None:
-        ws = getattr(cw, "week_start_at", None)
-        we = getattr(cw, "week_end_at", None)
-        # Full window "Apr 13–20" so the dashboard matches the TUI/report
-        # headers and doesn't hide month crossings (e.g. "Apr 27–May 03").
-        # En-dash U+2013 matches the TUI format at cmd_tui.
-        if ws is not None and we is not None:
-            week_lbl = (
-                f"{format_display_dt(ws, resolved_tz_obj, fmt='%b %d', suffix=False)}"
-                f"–"
-                f"{format_display_dt(we, resolved_tz_obj, fmt='%b %d', suffix=False)}"
-            )
-        elif ws is not None:
-            week_lbl = format_display_dt(ws, resolved_tz_obj, fmt='%b %d', suffix=False)
-        reset_at_utc = we
-        week_start_at_utc = ws
+    week_lbl: "str | None" = None if cw is None else _week_label(
+        cw, resolved_tz_obj)
+    week_start_at_utc: "dt.datetime | None" = getattr(
+        cw, "week_start_at", None)
 
     # Header forecast_pct should match the projection that drove the
     # verdict pill next to it. The View (issue #57) carries the
@@ -2151,6 +2384,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         # computed, preserving the pre-existing computed-row wire shape.
         if r.facts_source == "retained":
             row["facts_source"] = "retained"
+            row["cost_basis"] = r.cost_basis
+            row["last_observed_at"] = r.last_observed_at
         return row
 
     def _daily_row_to_dict(r: "DailyPanelRow") -> dict:
@@ -2526,79 +2761,14 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         },
 
         "current_week":
-            None if cw is None else {
-                "used_pct":                 cw.used_pct,
-                "five_hour_pct":            cw.five_hour_pct,
-                "five_hour_resets_in_sec":
-                    None if cw.five_hour_resets_at is None
-                    else _ClockSlot("until", cw.five_hour_resets_at)
-                    if delivery_slots
-                    else max(0, int((cw.five_hour_resets_at - now_utc).total_seconds())),
-                "spent_usd":                cw.spent_usd,
-                # #556 S1 §3.3 — the token half of the same accumulation pass
-                # that produced `spent_usd`. `getattr` keeps legacy fixture
-                # modules that construct `TuiCurrentWeek` without the field
-                # serializing, the same way `five_hour_block` does.
-                "total_tokens":             getattr(cw, "total_tokens", 0),
-                "dollar_per_pct":           cw.dollars_per_percent,
-                # #556 S1 §3.5 — the effective cycle start, the companion of
-                # the already-published `reset_at_utc` end. Composition needs
-                # BOTH bounds to label the Claude leg's period, and the source
-                # version needs them to detect a nominal rollover (§3.6).
-                # Effective, not nominal: `_tui_build_current_week` stores this
-                # AFTER `_apply_midweek_reset_override`.
-                "week_start_at":            _iso_z(week_start_at_utc),
-                "reset_at_utc":             _iso_z(reset_at_utc),
-                "reset_in_sec":
-                    None if reset_at_utc is None
-                    else _ClockSlot("until", reset_at_utc)
-                    if delivery_slots
-                    else max(0, int((reset_at_utc - now_utc).total_seconds())),
-                "last_snapshot_age_sec":
-                    None if cw.latest_snapshot_at is None
-                    else _ClockSlot("since", cw.latest_snapshot_at)
-                    if delivery_slots
-                    else max(0, int((now_utc - cw.latest_snapshot_at).total_seconds())),
-                "freshness":                cw_freshness,
-                # Current 5h block (spec §4.1) — populated upstream by
-                # `_tui_build_current_week`. `getattr` with default keeps
-                # legacy fixture modules that construct TuiCurrentWeek
-                # directly (without the new field) compatible.
-                # #834 S1 (#836): the ONE publication site, so
-                # `_five_hour_block_wire` is where the internal selector fields
-                # are dropped and the wire shape stays byte-unchanged.
-                "five_hour_block":          _five_hour_block_wire(
-                    getattr(cw, "five_hour_block", None)),
-                "milestones": [
-                    {
-                        "percent":                m.percent,
-                        "crossed_at_utc":         _iso_z(m.crossed_at),
-                        "cumulative_usd":         round(m.cumulative_cost_usd, 4),
-                        "marginal_usd":
-                            None if m.marginal_cost_usd is None
-                            else round(m.marginal_cost_usd, 4),
-                        "five_hour_pct_at_cross": m.five_hour_pct_at_crossing,
-                    }
-                    for m in _checked(snap.percent_milestones or [])
-                ],
-                # Spec §5.3 (Codex r1 finding 3) — NEW envelope key
-                # parallel to ``milestones`` (which carries the WEEKLY
-                # timeline). 5h-block milestones for the active block,
-                # in capture-time order, both pre- and post-credit
-                # segments included (bucket B per §3.2 — no
-                # ``reset_event_id`` filter; the React layer renders
-                # repeated thresholds as distinct rows keyed on
-                # ``reset_event_id``). Empty list when no 5h block is
-                # bound or the data source crashed during sync
-                # (recorded on ``last_sync_error``).
-                "five_hour_milestones":     getattr(snap, "five_hour_milestones", []) or [],
-                # Hero-modal historical-milestone navigation index (spec §3).
-                # Additive/optional: newest-first per-week entries built on the
-                # non-idle rebuild and stored on the snapshot; ``getattr``
-                # default keeps legacy/positional fixture snapshots serializing
-                # (they emit ``[]``). Historical rows never ride the envelope.
-                "week_index":               getattr(snap, "week_index", []) or [],
-            },
+            None if cw is None else _current_week_wire(
+                cw,
+                percent_milestones=snap.percent_milestones or [],
+                five_hour_milestones=(
+                    getattr(snap, "five_hour_milestones", []) or []),
+                week_index=getattr(snap, "week_index", []) or [],
+                now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg,
+                delivery_slots=delivery_slots),
 
         "forecast":
             None if fc is None else {
@@ -2625,7 +2795,12 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
             },
 
         "trend":
-            None if not snap.trend else {
+            # #1179: the history is a read of its own, so it is still published
+            # beside a compact series that failed (never beside an empty one).
+            None if not (snap.trend or (
+                snap.weekly_history
+                and "trend" in getattr(snap, "panel_read_failures", ())))
+            else {
                 "weeks": [
                     {
                         "label":          w.week_label,
@@ -2797,8 +2972,18 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     # advising a restart.
     if _projects_retry_pending(snap):
         envelope["projects_retry_pending"] = True
+    read_failures = _panel_read_failures(snap)
+    if read_failures is not None:
+        envelope["panel_read_failures"] = read_failures
     envelope.update(_source_bundle_to_envelope(
         getattr(snap, "source_bundle", None), lazy=lazy_sources))
+    # #960: the last key, and only on a decorated store, so every other
+    # envelope keeps its bytes.
+    account_weeks = _claude_current_weeks_wire(
+        snap, tz=resolved_tz_obj, now_utc=now_utc,
+        oauth_usage_cfg=oauth_usage_cfg, delivery_slots=delivery_slots)
+    if account_weeks is not None:
+        envelope["claude_current_weeks"] = account_weeks
     if delivery_slots:
         _overlay_claude_source_session_titles(envelope, snap, True,
                                               wrap=VisibleOverlay)

@@ -373,26 +373,18 @@ def test_real_record_usage_retry_preserves_durable_frozen_block(
     successor_window = successor_reset // 600 * 600
     third_window = third_reset // 600 * 600
 
-    # Queue the first real command observation without allowing its opportunistic
-    # ingest attempt to run. The authoritative post-reset observation then
-    # processes both retained observations and naturally expires the block in
-    # one production cycle.
-    held = jr._acquire_ingest_lock("authoritative", 1.0)
-    assert held is not None
-    try:
-        assert record.cmd_record_usage(
-            _record_args(
-                percent=30.0,
-                weekly_reset=weekly_reset,
-                five_hour_percent=40.0,
-                five_hour_reset=first_reset,
-            ),
-            ingest_mode="opportunistic",
-        ) == 0
-    finally:
-        jr._release_ingest_lock(held)
+    # The first observation opens the block. The one ten minutes past the
+    # block's end closes it (#876 spec 4.2), in the cycle that loses its commit.
+    assert record.cmd_record_usage(
+        _record_args(
+            percent=30.0,
+            weekly_reset=weekly_reset,
+            five_hour_percent=40.0,
+            five_hour_reset=first_reset,
+        ),
+    ) == 0
 
-    clock["now"] = "2026-07-27T12:05:00Z"
+    clock["now"] = "2026-07-27T12:10:00Z"
     real_write_cursor = jr._write_cursor
 
     def lose_commit(conn, segment, offset):
@@ -430,7 +422,7 @@ def test_real_record_usage_retry_preserves_durable_frozen_block(
         output_tokens=20,
     )
 
-    clock["now"] = "2026-07-27T12:06:00Z"
+    clock["now"] = "2026-07-27T12:11:00Z"
     assert record.cmd_record_usage(
         _record_args(
             percent=32.0,
@@ -480,16 +472,17 @@ def test_real_record_usage_retry_preserves_durable_frozen_block(
         assert tuple(successor) == (0, 6.0), "the open successor stays mutable"
     finally:
         conn.close()
-    assert len(candidates) >= 2, "the lost-close retry must re-emit its duplicate"
+    # #876 spec 4.3: the retry folds the retained close and counts nothing again.
+    assert len(candidates) == 1
 
     # Several later observations mutate only the open successor. The complete
     # deep conflict inventory must stay at its pre-loop baseline, not merely
     # happen to be empty immediately after one retry.
     conflict_baseline = _same_rev_conflicts(_journal_lines())
     for minute, weekly_pct, block_pct in (
-        (7, 33.0, 7.0),
-        (8, 34.0, 8.0),
-        (9, 35.0, 9.0),
+        (12, 33.0, 7.0),
+        (13, 34.0, 8.0),
+        (14, 35.0, 9.0),
     ):
         clock["now"] = f"2026-07-27T12:{minute:02d}:00Z"
         assert record.cmd_record_usage(
@@ -515,22 +508,26 @@ def test_real_record_usage_retry_preserves_durable_frozen_block(
     finally:
         conn.close()
 
-    # A retained observation for a strictly newer key closes the successor even
-    # before its natural reset. The close clock is that retained observation's
-    # capture time, not the later ingest/retry wall clock.
-    clock["now"] = "2026-07-27T16:55:00Z"
-    assert record.cmd_record_usage(
-        _record_args(
-            percent=36.0,
-            weekly_reset=weekly_reset,
-            five_hour_percent=3.0,
-            five_hour_reset=third_reset,
+    # A retained observation for a strictly newer key leaves the successor open
+    # until its own window has settled (#876 spec 4.2). The close clock is the
+    # retained closing observation's capture time, not the later ingest/retry
+    # wall clock.
+    for clock["now"], weekly_pct, closes in (
+        ("2026-07-27T16:55:00Z", 36.0, 0),
+        ("2026-07-27T17:10:00Z", 37.0, 1),
+    ):
+        assert record.cmd_record_usage(
+            _record_args(
+                percent=weekly_pct,
+                weekly_reset=weekly_reset,
+                five_hour_percent=3.0,
+                five_hour_reset=third_reset,
+            )
+        ) == 0
+        successor_close = _evts(
+            _journal_lines(), f"fhbc:{ACCOUNT}:{successor_window}"
         )
-    ) == 0
-    successor_close = _evts(
-        _journal_lines(), f"fhbc:{ACCOUNT}:{successor_window}"
-    )
-    assert len(successor_close) == 1
+        assert len(successor_close) == closes
     assert successor_close[0]["at"] == clock["now"]
     assert successor_close[0]["payload"]["last_updated_at_utc"] == clock["now"]
     conn = jr._cctally_core.open_db()

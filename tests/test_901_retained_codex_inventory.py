@@ -991,3 +991,189 @@ def test_bootstrap_resumes_after_interruption_and_yields_to_a_rebuild(
         assert _inventory(conn) == _legacy_identities(conn, relative=True)
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("placement", [True, False])
+def test_quota_only_identity_never_refuses_the_clear_or_plans_a_prune(
+    tmp_path, monkeypatch, placement,
+):
+    """#973 C15. Detects two failures of a quota-only identity (journal-
+    replayable quota rows, no cursor, entries or threads) under a configured
+    root that cannot witness its deletion (an unrecognized configured root):
+    the destructive clear's preflight refusing on it forever, and the walk
+    refusing or planning a prune for it. With placement skipped (062),
+    main's operational refusal holds."""
+    store = _Store(tmp_path, monkeypatch)
+    ns, cache_mod = store.load()
+    path = str(store.unrec / "sessions" / "quota-only.jsonl")
+    conn = ns["open_cache_db"]()
+    try:
+        _quota(conn, "codex", path, store.unrec_key, 1)
+        if not placement:
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations_skipped "
+                "(name, skipped_at_utc, reason) VALUES "
+                "('062_codex_quota_occurrences', ?, 'test')", (NOW,))
+        conn.commit()
+        assert cache_mod.codex_quota_placement_active(conn) is placement
+        stats = ns["sync_codex_cache"](conn, maintenance="caller")
+        assert bool(stats.prune_refused) is not placement
+        assert conn.execute(
+            "SELECT COUNT(*) FROM codex_prune_debt").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM quota_window_snapshots "
+            "WHERE source_path=?", (path,)).fetchone()[0] == 1
+        stats = ns["sync_codex_cache"](
+            conn, rebuild=True, maintenance="caller")
+        # The preflight's refusal is reported as `prune_refused` (#485).
+        assert bool(stats.prune_refused) is not placement, stats
+    finally:
+        conn.close()
+
+
+# ── #1218 §5.2: one statement for a large set of identities ────────────────
+
+
+def _quota_only_store(ns, count):
+    """``count`` identities of every membership the exclusion tells apart.
+    Returns the connection, not yet committed for a further change."""
+    conn = ns["open_cache_db"]()
+    quota_only = [(f"/r/only-{i}.jsonl", LIVE) for i in range(count - 8)]
+    for path, root in quota_only:
+        _quota(conn, "codex", path, root, 1)
+    others = []
+    for kind in ("file", "entry", "thread"):       # operational and quota
+        path = f"/r/{kind}.jsonl"
+        _quota(conn, "codex", path, LIVE, 1)
+        if kind == "file":
+            _file(conn, path, LIVE)
+        elif kind == "entry":
+            _entry(conn, path, LIVE, 1)
+        else:
+            _thread(conn, path, LIVE, "conv-1218")
+        others.append((path, LIVE))
+    # One path under the NULL and the empty root (Codex quota rows always
+    # carry a root). Here the empty one is operational ...
+    _quota(conn, "codex", "/r/both.jsonl", "", 1)
+    _entry(conn, "/r/both.jsonl", "", 1)
+    _entry(conn, "/r/both.jsonl", None, 2)
+    others += [("/r/both.jsonl", ""), ("/r/both.jsonl", None)]
+    # ... and here it is quota-only: the entry belongs to the NULL one.
+    _quota(conn, "codex", "/r/swap.jsonl", "", 1)
+    _entry(conn, "/r/swap.jsonl", None, 1)
+    others += [("/r/swap.jsonl", None), ("/r/swap.jsonl", "")]
+    # A stale inventory row: no family carries it.
+    conn.execute("INSERT INTO codex_retained_identities VALUES (?, ?)",
+                 ("/r/stale.jsonl", LIVE))
+    others.append(("/r/stale.jsonl", LIVE))
+    conn.commit()
+    identities = quota_only + others
+    assert len(identities) == count
+    return conn, identities
+
+
+@pytest.mark.parametrize("case, count, one_statement", [
+    ("ready", 65, True),
+    ("ready", 64, False),
+    ("pending", 65, False),
+    ("deadline", 65, False),
+    ("inactive", 65, None),
+])
+def test_quota_only_identities_are_excluded_in_one_statement(
+        tmp_path, monkeypatch, case, count, one_statement):
+    """#1218. Detects the walk's 12,220 per-identity probes returning (237 ms
+    without a pause), and the set statement running where it may not: under
+    a hook's deadline, which it could not check between two identities, or
+    over an incomplete inventory, whose missing rows would leave quota-only
+    history planned as orphans. Its answer equals the probes' for every
+    membership, NULL and empty roots apart, whatever the row factory."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache_mod
+    conn, identities = _quota_only_store(ns, count)
+    try:
+        if case == "pending":
+            conn.execute("UPDATE cache_meta SET value='bootstrap:files:0' "
+                         "WHERE key='codex_identity_inventory'")
+            conn.execute("DELETE FROM codex_retained_identities")
+        if case == "inactive":
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations_skipped "
+                "(name, skipped_at_utc, reason) VALUES "
+                "('062_codex_quota_occurrences', ?, 'test')", (NOW,))
+        conn.commit()
+        # The probes, one identity at a time: a budgeted caller's path.
+        probed = cache_mod._codex_without_quota_only_identities(
+            conn, identities, deadline=float("inf"))
+        conn.row_factory = sqlite3.Row
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            kept = cache_mod._codex_without_quota_only_identities(
+                conn, identities,
+                deadline=float("inf") if case == "deadline" else None)
+        finally:
+            conn.set_trace_callback(None)
+        reads = sum("quota_window_snapshots" in sql for sql in statements)
+        assert kept == probed
+        if one_statement is None:           # placement inactive: no read
+            assert (kept, reads) == (identities, 0)
+            return
+        assert set(identities) - set(kept) == {
+            i for i in identities if i[0].startswith("/r/only-")
+        } | {("/r/swap.jsonl", "")}
+        if one_statement:
+            assert reads == 1, reads
+        else:
+            assert reads >= count - 8, reads
+    finally:
+        conn.close()
+
+
+def test_an_expired_deadline_stops_a_large_quota_only_check(
+        tmp_path, monkeypatch):
+    """#1218. Guards an equality with the replaced code: a budgeted caller's
+    deadline still stops the check, however large the set. Detects a hook
+    that overruns its budget inside the set statement."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache_mod
+    conn, identities = _quota_only_store(ns, 65)
+    try:
+        with pytest.raises(cache_mod._CodexInventoryProbeDeadline):
+            cache_mod._codex_without_quota_only_identities(
+                conn, identities, deadline=0.0)
+    finally:
+        conn.close()
+
+
+def test_the_rebuild_preflight_refuses_the_same_large_set(
+        tmp_path, monkeypatch):
+    """#1218. Guards an equality with the probes: the destructive clear's
+    preflight, the other caller, refuses the same sources and roots through
+    the set statement. Detects quota-only history that refuses the clear
+    forever, or an operational identity that no longer does."""
+    store = _Store(tmp_path, monkeypatch)
+    ns, cache_mod = store.load()
+    conn = ns["open_cache_db"]()
+    try:
+        base = store.unrec / "sessions"
+        for index in range(70):
+            _quota(conn, "codex", str(base / f"only-{index}.jsonl"),
+                   store.unrec_key, 1)
+        kept = str(base / "kept.jsonl")
+        _file(conn, kept, store.unrec_key)
+        conn.commit()
+
+        def refused():
+            result = cache_mod._codex_rebuild_preflight(
+                conn, "codex_session_files")
+            return result.refused_sources, result.refused_root_keys
+
+        shipped = refused()
+        monkeypatch.setattr(cache_mod, "_QUOTA_ONLY_SET_MIN_IDENTITIES",
+                            10 ** 9, raising=False)
+        assert shipped == refused()
+        assert shipped == ([(kept, store.unrec_key)], {store.unrec_key})
+    finally:
+        conn.close()

@@ -1,4 +1,4 @@
-"""#929 S1 A4: every existing Claude card prices float-identically.
+"""#929 S1 A4, #930 A7: every unaffected Claude amount is float-identical.
 
 Adding the Haiku 5.5 whole-request (100K prompt-length) card must not move a
 single ULP for any card already in ``CLAUDE_MODEL_PRICING``. The literals below
@@ -8,15 +8,17 @@ and the cache-report kernel (``_compute_entry_cache_dollars``), and are
 compared by ``float.hex()`` — exact equality, never approx.
 
 The cases cover the shapes the #929 change could plausibly perturb: a card
-with ``*_above_200k_tokens`` marginal tiers (Sonnet 4.5 at 555,205 creation
-tokens, with and without a 1h split), a card with NO tier on the ``h == 0``
-early return and on the mixed-TTL proportional form (Fable 5), the fast
-multiplier (Opus 5.5) and a just-under-100K legacy Haiku 4.5 request that a
-mis-scoped whole-request selector would wrongly reprice.
+with NO tier on the ``h == 0`` early return and on the mixed-TTL proportional
+form (Fable 5), the fast multiplier (Opus 5.5) and a just-under-100K flat
+Haiku 4.5 request that a mis-scoped whole-request selector would wrongly
+reprice. The two Sonnet 4.5 rows are the exception: #930 corrected that card to
+bill the WHOLE request at its premium rates over 200,000 prompt tokens, so
+their values are the written-out vendor arithmetic of ``_sonnet_premium``, not
+a capture.
 
 ``CARD_DIGESTS`` extends that to EVERY card that existed at the merge base
-(all 37 keys of ``CLAUDE_MODEL_PRICING`` except ``claude-haiku-5-5``). For each
-card the test walks ``_grid()`` (2,880 points: input x output x cache creation
+except ``claude-haiku-5-5`` and the four Sonnet 4/4.5 identifiers #930
+corrected. For each card the test walks ``_grid()`` (2,880 points: input x output x cache creation
 x cache read x 1h split x speed, covering the 100,000/100,001 and
 200,000/200,001 boundaries, ``h`` in {None, 0, 1, 123,456} and both speeds) and
 hashes the canonical serialization ``_canonical_line``: one UTF-8 line per grid
@@ -42,6 +44,14 @@ pricing difference, then evaluate ``_card_digest(model)`` from this module on
 that tree and paste the new value for that one card with a comment naming
 the change. Never regenerate every digest from the head code as a matter of
 course: that would pin whatever the head computes, including a regression.
+
+``SONNET_AT_OR_UNDER_200K_DIGEST`` is the same serialization for the four
+Sonnet 4/4.5 cards, restricted to the grid points #930 must not move: prompt
+(input + creation + read) at or under 200,000 AND output at or under 200,000
+(528 points; output over 200,000 used to take the marginal premium). It was
+captured the same way, from ``bin/`` as exported from the base commit
+12c0c722f, never from the changed code: that run also reproduced each card's
+former full digest, and all four restricted digests were equal.
 """
 from __future__ import annotations
 
@@ -58,19 +68,34 @@ import _lib_cache_report as cache_report  # noqa: E402
 import _lib_cost_provenance as prov  # noqa: E402
 
 HAIKU55 = "claude-haiku-5-5"
+SONNETS = ("claude-sonnet-4-20250514", "claude-4-sonnet-20250514",
+           "claude-sonnet-4-5", "claude-sonnet-4-5-20250929")
+
+
+def _sonnet_premium(*, i, o, cc, cr, h=0):
+    """(kernel, saved, wasted, net) hex of one Sonnet 4.5 request over 200,000
+    prompt tokens, from the vendor's $6 / $22.50 / $7.50 / $0.60 per MTok."""
+    inp, out, write_5m, read = 6e-06, 2.25e-05, 7.5e-06, 6e-07
+    kernel = (i * inp + o * out + ((cc - h) * write_5m + h * (inp * 2.0))
+              + cr * read)
+    saved = cr * (inp - read)
+    wasted = h * (inp * 2.0 - inp) + (cc - h) * (write_5m - inp)
+    return tuple(v.hex() for v in (kernel, saved, wasted, saved - wasted))
 
 # (model, usage kwargs, kernel hex, cache-report saved hex, wasted hex, net hex)
 EXPECTED = [
     ("claude-sonnet-4-5",
      {"input_tokens": 300000, "output_tokens": 250000,
       "cache_creation_tokens": 555205, "cache_read_tokens": 300000},
-     "0x1.1b7d3c3611340p+3", "0x1.147ae147ae147p+0",
-     "0x1.5d98f1d3ed529p-1", "0x1.96b9a176ddacap-2"),
+     # $11.7690375; saved 1.62, wasted 0.8328075, net 0.7871925 (#930).
+     "0x1.789bf487fcb92p+3", "0x1.9eb851eb851ebp+0",
+     "0x1.aa65bea0ba1f5p-1", "0x1.930ae536501e1p-1"),
     ("claude-sonnet-4-5",
      {"input_tokens": 1000, "output_tokens": 2000,
       "cache_creation_tokens": 555205, "cache_read_tokens": 10, "h": 123456},
-     "0x1.f3861a6209c4fp+1", "0x1.c4fc1df3300dep-16",
-     "0x1.23676ea68d674p+0", "-0x1.2365a9aa6f741p+0"),
+     # $4.7705955; saved 0.000054, wasted 1.3883595, net -1.3883055 (#930).
+     "0x1.31516fc9bc771p+2", "0x1.c4fc1df3300dep-15",
+     "0x1.636b873797460p+0", "-0x1.6367fd3f5b5fap+0"),
     ("claude-fable-5",
      {"input_tokens": 7, "output_tokens": 11,
       "cache_creation_tokens": 555205, "cache_read_tokens": 13},
@@ -120,8 +145,6 @@ CARD_DIGESTS = {
         "4a0c54c339ebbcb97b69565d914e36f657f74290cfb75cec5ff261fedc97f0a3",
     "claude-4-opus-20250514":
         "4a0c54c339ebbcb97b69565d914e36f657f74290cfb75cec5ff261fedc97f0a3",
-    "claude-4-sonnet-20250514":
-        "fc64ec6aabe50a7610f9d473629702a188fdf9617252318b5833af2b745fc749",
     "claude-fable-5":
         "c2f6aca72cb687577f209286ffb33fd2e0feca717f630c5227e9e77d7e8abc24",
     "claude-fable-5-1":
@@ -160,12 +183,6 @@ CARD_DIGESTS = {
         "1494d7e92dad79e1b9e701884908319f60ee461be7cf691f55753e414f572930",
     "claude-opus-5-5":
         "eace45a71fec4f6eabe18924f00990f784170c24ab29ffb5524d0ea577ed6176",
-    "claude-sonnet-4-20250514":
-        "fc64ec6aabe50a7610f9d473629702a188fdf9617252318b5833af2b745fc749",
-    "claude-sonnet-4-5":
-        "fc64ec6aabe50a7610f9d473629702a188fdf9617252318b5833af2b745fc749",
-    "claude-sonnet-4-5-20250929":
-        "fc64ec6aabe50a7610f9d473629702a188fdf9617252318b5833af2b745fc749",
     "claude-sonnet-4-6":
         "ef95798310e0b63b252a5600ad3528228b98f9e2bb4f75195424e4e557ec5ecd",
     "claude-sonnet-5":
@@ -176,6 +193,10 @@ CARD_DIGESTS = {
         # every other card and the complete grid remain unchanged.
         "9f787b76753dbf9ef74acc3fe6c8358737a270500206c62b54e9a27137910f6a",
 }
+
+# Captured from the base commit 12c0c722f; see the module docstring.
+SONNET_AT_OR_UNDER_200K_DIGEST = (
+    "bc79d0f86b34fdbd7d9cb67648f10e6b10c39ecbda026f12c3deee1d79599d45")
 
 _INPUTS = (0, 7, 300_000)
 _OUTPUTS = (0, 11, 250_000)
@@ -209,11 +230,19 @@ def _canonical_line(model, i, o, cc, cr, h, speed):
             f"{wasted.hex()}|{net.hex()}\n")
 
 
-def _card_digest(model):
+def _card_digest(model, points=None):
     digest = hashlib.sha256()
-    for point in _grid():
+    for point in _grid() if points is None else points:
         digest.update(_canonical_line(model, *point).encode("utf-8"))
     return digest.hexdigest()
+
+
+def _at_or_under_200k():
+    for point in _grid():
+        i, o, cc, cr, _h, _speed = point
+        if i + cc + cr <= 200_000 and o <= 200_000:
+            yield point
+
 
 def _usage(kw):
     kw = dict(kw)
@@ -225,6 +254,39 @@ def test_kernel_cost_is_byte_stable():
     for model, kw, kernel_hex, _s, _w, _n in EXPECTED:
         got = pricing._calculate_entry_cost(model, _usage(kw), mode="calculate")
         assert got.hex() == kernel_hex, (model, kw, got.hex(), kernel_hex)
+
+
+def _creation_only(model, creation, one_hour):
+    return pricing._calculate_entry_cost(model, pricing.claude_usage_dict(
+        cache_1h_tokens=one_hour, speed=None,
+        cache_creation_tokens=creation), mode="calculate").hex()
+
+
+def test_creation_forms_keep_their_base_card_bits():
+    """Detects one cache-creation form replacing the other at a base card, which
+    moves retained costs by an ULP: a Sonnet request at exactly 200,000 keeps
+    the proportional form, Haiku 5.5 at exactly 100,000 the direct one."""
+    assert _creation_only(
+        "claude-sonnet-4-5", 200_000, 50_001) == "0x1.b999e518f3eccp-1"
+    assert _creation_only(HAIKU55, 100_000, 50_001) == "0x1.0a3dc12baeda7p-6"
+
+
+def test_sonnet_premium_creation_uses_the_direct_form():
+    """Detects a selected Sonnet premium card priced through the proportional
+    form (0x1.f333b1077468ap+0) or the retired marginal split."""
+    assert _creation_only(
+        "claude-sonnet-4-5", 200_001, 100_000) == "0x1.f333b10774688p+0"
+
+
+def test_sonnet_rows_are_the_vendor_premium_arithmetic():
+    """Detects an EXPECTED Sonnet row pinned from the code under test instead
+    of from the vendor's rates."""
+    for model, kw, *pinned in EXPECTED:
+        if model == "claude-sonnet-4-5":
+            assert tuple(pinned) == _sonnet_premium(
+                i=kw["input_tokens"], o=kw["output_tokens"],
+                cc=kw["cache_creation_tokens"], cr=kw["cache_read_tokens"],
+                h=kw.get("h", 0))
 
 
 def test_cache_report_is_byte_stable():
@@ -241,19 +303,20 @@ def test_cache_report_is_byte_stable():
             model, kw)
 
 
-def test_legacy_cards_have_no_provenance_violations():
+def test_other_cards_have_no_provenance_violations():
     violations = prov.claude_card_rate_violations(
         pricing.current_pricing_snapshot())
-    legacy = set(pricing.CLAUDE_MODEL_PRICING) - {HAIKU55}
-    assert legacy, "precondition: the live table has legacy cards"
-    offending = [v for v in violations if v[0] in legacy]
+    others = set(pricing.CLAUDE_MODEL_PRICING) - {HAIKU55}
+    assert others, "precondition: the live table has other cards"
+    offending = [v for v in violations if v[0] in others]
     assert offending == []
 
 
 def test_every_merge_base_card_is_still_priced():
-    assert len(CARD_DIGESTS) == 37
-    assert HAIKU55 not in CARD_DIGESTS
-    missing = sorted(set(CARD_DIGESTS) - set(pricing.CLAUDE_MODEL_PRICING))
+    pinned = set(CARD_DIGESTS) | set(SONNETS)
+    assert len(CARD_DIGESTS) + len(SONNETS) == len(pinned) == 37
+    assert HAIKU55 not in pinned
+    missing = sorted(pinned - set(pricing.CLAUDE_MODEL_PRICING))
     assert missing == []
     # Cards added after the merge base (Haiku 5.5 and any later model) are
     # outside this pin: a future pricing sync must not have to edit it.
@@ -265,3 +328,11 @@ def test_every_merge_base_card_digest_is_byte_stable():
     moved = {model: got for model, got in moved.items()
              if got != CARD_DIGESTS[model]}
     assert moved == {}, sorted(moved)
+
+
+def test_sonnet_requests_at_or_under_200k_are_byte_stable():
+    """Detects #930 moving a Sonnet 4/4.5 amount outside its exemption: a
+    request whose prompt and output are both at or under 200,000."""
+    got = {model: _card_digest(model, _at_or_under_200k())
+           for model in SONNETS}
+    assert got == dict.fromkeys(SONNETS, SONNET_AT_OR_UNDER_200K_DIGEST)

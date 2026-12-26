@@ -30,10 +30,13 @@ from pathlib import Path
 from typing import ClassVar
 
 import _cctally_core
+import _cctally_five_hour_close
 import _cctally_journal as _journal
 import _cctally_record as _record
 import _lib_account_protocol
+import _lib_blocks
 import _lib_clone_copy
+import _lib_five_hour_close
 import _lib_journal
 import _lib_json_envelope
 import _lib_rebuild_progress
@@ -133,12 +136,18 @@ def _cache_contract(cache_conn: sqlite3.Connection) -> dict[str, set[str]]:
     }
 
 
-def _cache_fingerprint(cache_conn: sqlite3.Connection, *, include_codex=False) -> str:
+def _cache_fingerprint(cache_conn: sqlite3.Connection, *, include_codex=False,
+                       include_requests=False) -> str:
     """Hash every cost-bearing Claude cache row and its project metadata.
 
     The caller must have validated the cache contract first, including
     ``validate_codex_cache_contract`` when ``include_codex`` is set (#874):
     a missing column here is a raw sqlite error, not a typed data gap.
+
+    ``include_requests`` adds each row's request identity, which a plan reads
+    only through a window-end close's membership (#876). Without such a close
+    the digest, and so the plan hash and batch id an older release retries,
+    stay as they were.
 
     #997 D16: the digest is `_fingerprint` of
     ``{"codexEntries"?, "sessionEntries", "sessionFiles"}`` (each a list of
@@ -153,7 +162,7 @@ def _cache_fingerprint(cache_conn: sqlite3.Connection, *, include_codex=False) -
         "source_path", "line_offset", "timestamp_utc", "model", "input_tokens",
         "output_tokens", "cache_create_tokens", "cache_read_tokens",
         "cache_create_1h_tokens", "cost_usd_raw", "speed", "account_key",
-    )
+    ) + (("msg_id", "req_id") if include_requests else ())
     file_columns = ("path", "session_id", "project_path")
     sections = {
         "sessionEntries": (
@@ -167,7 +176,7 @@ def _cache_fingerprint(cache_conn: sqlite3.Connection, *, include_codex=False) -
         sections["codexEntries"] = (
             "SELECT source_path,line_offset,timestamp_utc,session_id,model,"
             "input_tokens,cached_input_tokens,output_tokens,"
-            "reasoning_output_tokens,account_key "
+            "reasoning_output_tokens,account_key,service_tier "
             "FROM codex_session_entries ORDER BY source_path,line_offset"
         )
     encode = json.JSONEncoder(
@@ -221,7 +230,7 @@ def _desired_codex_budget_costs(selection, cache_conn, *, uncertain=None):
         if payload.get("kind") != "budget" or payload.get("vendor") != "codex":
             continue
         old = payload.get("_pricing") or {}
-        if old.get("version") != 1:
+        if old.get("version") not in (1, 2):
             continue  # legacy evidence is insufficient for automatic repricing
         missing = old.get("fallbackModels") or []
         if not missing:
@@ -244,7 +253,8 @@ def _desired_codex_budget_costs(selection, cache_conn, *, uncertain=None):
             or not isinstance(old.get("directCostUsd"), (int, float))
             or not math.isfinite(old["directCostUsd"])
             or old["directCostUsd"] < 0
-            or old.get("speed") not in ("standard", "fast")
+            or (old["version"], old.get("speed")) not in (
+                (1, "standard"), (1, "fast"), (2, "auto"))
             or not isinstance(spent_value, (int, float))
             or not math.isfinite(spent_value)
             or not _split_matches(old_model_costs.values(), spent_value)
@@ -281,7 +291,7 @@ def _desired_codex_budget_costs(selection, cache_conn, *, uncertain=None):
             if scope == "*":
                 scope = None
             source = _cctally_cache.iter_codex_entries(
-                cache_conn, start, end, account_key=scope,
+                cache_conn, start, end, account_key=scope, speed=speed,
             )
             cost, newer = _lib_cost_provenance.codex_cost_with_provenance(
                 source, end=end, speed=speed,
@@ -499,11 +509,7 @@ def _joined_entries(cache_conn, range_start, range_end, *,
     start_iso = range_start.astimezone(dt.timezone.utc).isoformat()
     end_iso = range_end.astimezone(dt.timezone.utc).isoformat()
     sql = (
-        "SELECT se.timestamp_utc, se.model, se.input_tokens, se.output_tokens, "
-        "se.cache_create_tokens, se.cache_read_tokens, se.source_path, "
-        "sf.session_id, sf.project_path, se.cost_usd_raw, se.speed, "
-        "se.cache_create_1h_tokens, se.line_offset, se.account_key "
-        "FROM session_entries se "
+        f"SELECT {_JOINED_ENTRY_COLUMNS} FROM session_entries se "
         "LEFT JOIN session_files sf ON sf.path = se.source_path "
         "WHERE se.timestamp_utc >= ? AND se.timestamp_utc <= ?"
     )
@@ -514,17 +520,23 @@ def _joined_entries(cache_conn, range_start, range_end, *,
         )
         sql += r" AND se.source_path LIKE ? ESCAPE '\'"
         params.append(f"%/projects/{escaped}/%")
-    if account_key is not None:
-        import _lib_accounts
-        if account_key == _lib_accounts.UNATTRIBUTED:
-            sql += " AND (se.account_key IS NULL OR se.account_key = ?)"
-            params.append(_lib_accounts.UNATTRIBUTED)
-        else:
-            sql += " AND se.account_key = ?"
-            params.append(account_key)
-    sql += " ORDER BY se.timestamp_utc ASC, se.id ASC"
+    account_sql, account_params = _entry_account_filter(account_key)
+    sql += account_sql + " ORDER BY se.timestamp_utc ASC, se.id ASC"
+    params += account_params
     return [_joined_entry_from_row(cache, row)
             for row in cache_conn.execute(sql, params)]
+
+
+def _entry_account_filter(account_key) -> "tuple[str, list]":
+    """The SQL and parameters that keep one account's entries (NULL is
+    ``unattributed``), or nothing for ``None``: everyone's."""
+    if account_key is None:
+        return "", []
+    import _lib_accounts
+    if account_key == _lib_accounts.UNATTRIBUTED:
+        return (" AND (se.account_key IS NULL OR se.account_key = ?)",
+                [account_key])
+    return " AND se.account_key = ?", [account_key]
 
 
 #: The columns `_joined_entry_from_row` reads, in its row order.
@@ -532,7 +544,8 @@ _JOINED_ENTRY_COLUMNS = (
     "se.timestamp_utc, se.model, se.input_tokens, se.output_tokens, "
     "se.cache_create_tokens, se.cache_read_tokens, se.source_path, "
     "sf.session_id, sf.project_path, se.cost_usd_raw, se.speed, "
-    "se.cache_create_1h_tokens, se.line_offset, se.account_key"
+    "se.cache_create_1h_tokens, se.line_offset, se.account_key, "
+    "se.msg_id, se.req_id"
 )
 
 
@@ -553,6 +566,8 @@ def _joined_entry_from_row(cache, row):
         cost_usd=row[9],
         usage_extra=({"speed": row[10]} if row[10] else None),
         cache_1h_tokens=(None if row[11] is None else int(row[11])),
+        msg_id=row[14],
+        req_id=row[15],
     )
     # #869: the retained source identity and account of the entry. The
     # cost path never reads these; the historical-close proof fingerprints
@@ -567,7 +582,8 @@ _UNPRICED = object()
 
 
 class _EntryRun:
-    """The cached entries of one load range start (spec D1 *Entry cache*):
+    """The cached entries of one load range start and account filter, the
+    run's key (spec D1 *Entry cache*):
     the entries in SQL order, their raw `timestamp_utc` texts, each entry's
     memoized cost, and ``through``, the largest end text fetched."""
 
@@ -614,7 +630,9 @@ class BlockTotalsEngine:
     open block owns on every tick, so a replay's cost grows with each block's
     age. The engine caches each load range's entries and extends them with a
     delta fetch, keeps one fold per (range start, owner, window set) that it
-    extends by the new entries only, and prices each cached entry once. Its
+    extends by the new entries only, and prices each cached entry once. A
+    run belongs to one account filter and a fold also to the requests held
+    elsewhere (#876). Its
     answer equals the full re-price's: the same entries in the same order
     (text comparisons and the delta predicate reproduce SQLite's byte order),
     the same pure ownership rule, and the same `BlockTotals.add_priced`
@@ -636,7 +654,7 @@ class BlockTotalsEngine:
         import collections
         self._conn = cache_conn
         self._cache = sys.modules["_cctally_cache"]
-        self._runs: "collections.OrderedDict[str, _EntryRun]" = (
+        self._runs: "collections.OrderedDict[tuple, _EntryRun]" = (
             collections.OrderedDict())
         self._states: "collections.OrderedDict[tuple, _FoldState]" = (
             collections.OrderedDict())
@@ -646,7 +664,8 @@ class BlockTotalsEngine:
 
     # -- entry cache ---------------------------------------------------------
 
-    def _fetch(self, start_iso: str, end_iso: str, through: "str | None"):
+    def _fetch(self, run_key: tuple, end_iso: str, through: "str | None"):
+        start_iso, account_key = run_key
         sql = (
             f"SELECT {_JOINED_ENTRY_COLUMNS} FROM session_entries se "
             "LEFT JOIN session_files sf ON sf.path = se.source_path "
@@ -656,38 +675,42 @@ class BlockTotalsEngine:
         if through is not None:
             sql += " AND se.timestamp_utc > ?"
             params.append(through)
+        account_sql, account_params = _entry_account_filter(account_key)
+        sql += account_sql
+        params += account_params
         sql += (" AND se.timestamp_utc <= ?"
                 " ORDER BY se.timestamp_utc ASC, se.id ASC")
         params.append(end_iso)
         return self._conn.execute(sql, params).fetchall()
 
-    def _drop_run(self, start_iso: str) -> None:
-        run = self._runs.pop(start_iso)
+    def _drop_run(self, run_key: tuple) -> None:
+        run = self._runs.pop(run_key)
         self._cached_entries -= len(run.entries)
         for key in run.state_keys:
             self._states.pop(key, None)
 
-    def _run_for(self, start_iso: str, end_iso: str) -> "_EntryRun | None":
-        """The run holding every entry of ``[start_iso, end_iso]`` (by text),
-        or None when that run alone would exceed the entry budget."""
-        run = self._runs.get(start_iso)
+    def _run_for(self, run_key: tuple, end_iso: str) -> "_EntryRun | None":
+        """The run holding every entry of ``run_key``'s start and account up
+        to ``end_iso`` (by text), or None when that run alone would exceed the
+        entry budget."""
+        run = self._runs.get(run_key)
         if run is not None:
-            self._runs.move_to_end(start_iso)
+            self._runs.move_to_end(run_key)
             if end_iso <= run.through:
                 return run
-            rows = self._fetch(start_iso, end_iso, run.through)
+            rows = self._fetch(run_key, end_iso, run.through)
             self.counts["delta_fetches"] += 1
         else:
-            rows = self._fetch(start_iso, end_iso, None)
+            rows = self._fetch(run_key, end_iso, None)
             self.counts["fetches"] += 1
         held = 0 if run is None else len(run.entries)
         if held + len(rows) > self.ENTRY_BUDGET:
             if run is not None:
-                self._drop_run(start_iso)
+                self._drop_run(run_key)
             return None
         if run is None:
             run = _EntryRun(end_iso)
-            self._runs[start_iso] = run
+            self._runs[run_key] = run
         for row in rows:
             run.entries.append(_joined_entry_from_row(self._cache, row))
             run.texts.append(row[0])
@@ -697,7 +720,7 @@ class BlockTotalsEngine:
         while (self._cached_entries > self.ENTRY_BUDGET
                or len(self._runs) > self.MAX_RUNS):
             oldest = next(iter(self._runs))
-            if oldest == start_iso:
+            if oldest == run_key:
                 break
             self._drop_run(oldest)
             self.counts["runs_evicted"] += 1
@@ -733,16 +756,19 @@ class BlockTotalsEngine:
         return cost
 
     def _extend(self, state: _FoldState, run: _EntryRun, n: int, owner_key,
-                windows, owned_entries) -> None:
-        """Fold ``run.entries[state.consumed:n]``: each owned entry, in order,
-        is appended to ``owned_entries``, records its evidence, is priced
-        (once per run) and is folded, exactly as the full re-price does."""
+                windows, held, owned_entries) -> None:
+        """Fold ``run.entries[state.consumed:n]``: each owned entry
+        ``held`` leaves, in order, is appended to ``owned_entries``, records
+        its evidence, is priced (once per run) and is folded, exactly as the
+        full re-price does."""
         import _lib_blocks
         start = state.consumed
         new = run.entries[start:n]
         position = {id(entry): start + i for i, entry in enumerate(new)}
         owned, _unowned = _lib_blocks.partition_entries_by_owner(new, windows)
         for entry in owned[owner_key]:
+            if held is not None and held.holds(entry.msg_id, entry.req_id):
+                continue
             index = position[id(entry)]
             if owned_entries is not None:
                 owned_entries.append(entry)
@@ -760,7 +786,8 @@ class BlockTotalsEngine:
             state.owned.append(index)
         state.consumed = n
 
-    def _state_key(self, start_iso: str, owner_key, windows) -> "tuple | None":
+    def _state_key(self, run_key: tuple, owner_key, windows,
+                   held) -> "tuple | None":
         signature = []
         for window in windows:
             if not dataclasses.is_dataclass(window):
@@ -768,28 +795,31 @@ class BlockTotalsEngine:
             signature.append(tuple(
                 _typed(getattr(window, field.name))
                 for field in dataclasses.fields(window)))
-        return (start_iso, _typed(owner_key), tuple(signature))
+        return (run_key, _typed(owner_key), tuple(signature),
+                None if held is None else held.key)
 
     # -- the answer ----------------------------------------------------------
 
     def totals(self, block_start_at, range_end, *, owner_key, windows: list,
+               account_key: "str | None", held,
                pricing_evidence: "dict | None",
                owned_entries: "list | None") -> dict:
         """`_compute_block_totals`' answer for this call, with the same
         side effects on ``pricing_evidence`` and ``owned_entries``."""
         if not self.verify:
             return self._totals(block_start_at, range_end, owner_key,
-                                windows, pricing_evidence, owned_entries)
+                                windows, account_key, held, pricing_evidence,
+                                owned_entries)
         evidence: dict = {}
         owned: list = []
         result = self._totals(block_start_at, range_end, owner_key, windows,
-                              evidence, owned)
+                              account_key, held, evidence, owned)
         shadow_evidence: dict = {}
         shadow_owned: list = []
         shadow = _record._block_totals_reprice(
             block_start_at, range_end, owner_key=owner_key,
-            ownership_windows=windows, pricing_evidence=shadow_evidence,
-            owned_entries=shadow_owned)
+            ownership_windows=windows, account_key=account_key, held=held,
+            pricing_evidence=shadow_evidence, owned_entries=shadow_owned)
         if (_float_exact(result) != _float_exact(shadow)
                 or evidence != shadow_evidence
                 or [vars(e) for e in owned]
@@ -804,16 +834,18 @@ class BlockTotalsEngine:
         return result
 
     def _totals(self, block_start_at, range_end, owner_key, windows,
-                pricing_evidence, owned_entries) -> dict:
+                account_key, held, pricing_evidence, owned_entries) -> dict:
         start_iso = block_start_at.astimezone(dt.timezone.utc).isoformat()
         end_iso = range_end.astimezone(dt.timezone.utc).isoformat()
-        key = self._state_key(start_iso, owner_key, windows)
-        run = None if key is None else self._run_for(start_iso, end_iso)
+        run_key = (start_iso, account_key)
+        key = self._state_key(run_key, owner_key, windows, held)
+        run = None if key is None else self._run_for(run_key, end_iso)
         if run is None:
             self.counts["uncached"] += 1
             return _record._block_totals_reprice(
                 block_start_at, range_end, owner_key=owner_key,
-                ownership_windows=windows, pricing_evidence=pricing_evidence,
+                ownership_windows=windows, account_key=account_key, held=held,
+                pricing_evidence=pricing_evidence,
                 owned_entries=owned_entries)
         n = bisect.bisect_right(run.texts, end_iso)
         state = self._states.get(key)
@@ -837,7 +869,8 @@ class BlockTotalsEngine:
             owned_entries.extend(run.entries[i] for i in state.owned)
         if n > state.consumed:
             try:
-                self._extend(state, run, n, owner_key, windows, owned_entries)
+                self._extend(state, run, n, owner_key, windows, held,
+                             owned_entries)
             except BaseException:
                 # A half-folded state must never answer a later call.
                 self._states.pop(key, None)
@@ -878,8 +911,8 @@ def _scratch_read_adapters(cache_conn: sqlite3.Connection):
             account_key=None: cache.iter_entries(
                 cache_conn, start, end, project=project, account_key=account_key),
         "get_claude_session_entries": (
-            lambda start, end, *, project=None, skip_sync=False, account_key=None:
-            _joined_entries(
+            lambda start, end, *, project=None, skip_sync=False,
+            account_key=None, for_block_totals=False: _joined_entries(
                 cache_conn, start, end, project=project, account_key=account_key)
         ),
         # No historical alert/budget config exists in the journal. The family
@@ -1481,6 +1514,9 @@ class _PlanningView(collections.abc.Sequence):
     def is_streamed(self, index) -> bool:
         return self._source.is_streamed(index)
 
+    def record_start(self, index):
+        return self._source.record_start(index)
+
     def subset(self, positions):
         return self._derived(self._source.subset(positions))
 
@@ -1531,10 +1567,30 @@ def _normalized_planning_view(records, cutover_claude=None):
     return view
 
 
+class _ProjectedBlocks:
+    """What the planner reads from the finished scratch projection (#876):
+    the blocks it holds, by ``(account_key, window key)``, and whether the
+    journal reached the window-end rule."""
+
+    def __init__(self) -> None:
+        self.windows: dict = {}
+        self.window_end_rule = False
+
+    def read(self, conn) -> None:
+        self.window_end_rule = _cctally_five_hour_close.close_rule_active(conn)
+        self.windows = {
+            (row[0], int(row[1])): (row[2], row[3]) for row in conn.execute(
+                "SELECT account_key, five_hour_window_key, block_start_at, "
+                "       five_hour_resets_at FROM five_hour_blocks")}
+
+
 def _derive_desired_events(records: list[dict], cache_conn: sqlite3.Connection,
                            scratch_dir: Path, *,
                            held_weekly_observation_ids=frozenset(),
-                           block_sources: "dict | None" = None) -> list[dict]:
+                           block_sources: "dict | None" = None,
+                           retained_closes=None,
+                           projected: "_ProjectedBlocks | None" = None,
+                           ) -> list[dict]:
     # #386: this replays the whole ingest pipeline into a PRIVATE scratch index
     # and is reached from `db rederive`'s PREVIEW, which takes no locks by
     # design (its contract is zero persistent writes to the live family). The
@@ -1549,13 +1605,15 @@ def _derive_desired_events(records: list[dict], cache_conn: sqlite3.Connection,
         return _derive_desired_events_into(
             records, cache_conn, str(scratch_path),
             held_weekly_observation_ids=held_weekly_observation_ids,
-            block_sources=block_sources)
+            block_sources=block_sources, retained_closes=retained_closes,
+            projected=projected)
 
 
 def _derive_desired_events_into(
     records, cache_conn, scratch_path, *,
     held_weekly_observation_ids=frozenset(),
-    block_sources: "dict | None" = None,
+    block_sources: "dict | None" = None, retained_closes=None,
+    projected: "_ProjectedBlocks | None" = None,
 ) -> list[dict]:
     held_ids = frozenset(held_weekly_observation_ids)
     # #1004 D4: only the held ids found, not one id per raw observation,
@@ -1587,10 +1645,17 @@ def _derive_desired_events_into(
         # caller, so the replay prepares a private copy of each record.
         # #1004 D4: a streamed record's decode is already private, so the
         # coordinate-backed view copies only the retained ones.
-        return replay_scratch_records(
+        # `record_start` stays apart from `coordinates`, which would also
+        # change what the quarantine fold sees.
+        events = replay_scratch_records(
             conn, records, cache_conn, fold=fold, held_ids=held_ids,
             block_sources=block_sources,
-            prepare=getattr(records, "prepare_for_replay", copy.deepcopy))
+            prepare=getattr(records, "prepare_for_replay", copy.deepcopy),
+            retained_closes=retained_closes,
+            record_start=getattr(records, "record_start", None))
+        if projected is not None:
+            projected.read(conn)
+        return events
     finally:
         conn.close()
 
@@ -1606,6 +1671,8 @@ def replay_scratch_records(
     block_sources: "dict | None" = None, coordinates=None,
     skip_indexes=frozenset(), on_input=None, read_adapters=None,
     retention=None, prepare: "Callable[[dict], dict] | None" = None,
+    retained_closes=None,
+    record_start: "Callable[[int], tuple | None] | None" = None,
 ) -> list[dict]:
     """THE scratch derivation: run every rederivable raw record of
     ``records`` through the live pipeline hooks and harvest, in journal
@@ -1629,8 +1696,14 @@ def replay_scratch_records(
     position. ``prepare`` (#997 spec D5) maps each record to the one the
     fold, the retention and the hooks see, immediately before it is offered
     (a per-record copy instead of a whole-list one); the raw-input test runs
-    on the prepared record. Returns every candidate in derivation order."""
+    on the prepared record. ``retained_closes`` (#876, a
+    `_cctally_five_hour_close.RetainedCloses`) are the window-end closes the
+    replay applies, and ``record_start(index)`` is where a record's line
+    starts (by default its ``coordinates``), which tells a close's own trigger
+    from an identical copy. Returns every candidate in derivation order."""
     events: list[dict] = []
+    if record_start is None and coordinates is not None:
+        record_start = coordinates.__getitem__
     reviewed_weekly_basis_by_account = {}
     hooks = (
         _journal._pipeline_op_fold,
@@ -1638,6 +1711,7 @@ def replay_scratch_records(
         _record._pipeline_record_credit,
         _record._pipeline_sync_week,
     )
+    import _cctally_record
     import _lib_account_protocol as _protocol
     adapters = (_scratch_read_adapters(cache_conn) if read_adapters is None
                 else read_adapters)
@@ -1654,6 +1728,38 @@ def replay_scratch_records(
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
 
+    memberships = _cctally_five_hour_close.MembershipIndex()
+
+    def _context(record, gate=None):
+        return _journal.IngestContext(
+            conn=conn,
+            batch=[record],
+            config={},
+            event_sink=events,
+            projection_writes=False,
+            held_weekly_observation_ids=held_ids,
+            reviewed_weekly_basis_by_account=reviewed_weekly_basis_by_account,
+            block_source_evidence=block_sources,
+            quarantine=fold,
+            outcome_gate=gate,
+            scratch_retention=retention,
+            retained_closes=retained_closes,
+            memberships=memberships,
+        )
+
+    def _apply_close(ctx, close, *, at_own_position=False):
+        """Land one retained close; at its own position it is settled even
+        when the replay holds no block for it to close."""
+        applied = _cctally_five_hour_close.apply_retained_close(ctx, close)
+        if applied or at_own_position:
+            retained_closes.settle(close)
+        if not applied and at_own_position and retention is not None:
+            # A completion materializes it from the journal line (its block
+            # is not one this window opened), so it stays a candidate and is
+            # never retired as one the gap removed.
+            events.append(close)
+
+    rule_projected = False
     inputs = 0
     commits = 0
 
@@ -1685,8 +1791,18 @@ def replay_scratch_records(
                         segment=carried.get("segment"),
                         offset=carried.get("offset"))
                     continue
-                if (retention is not None
-                        and record.get("t") in ("evt", "correction")):
+                journaled = record.get("t") in ("evt", "correction")
+                close = (retained_closes.pending(record.get("id"))
+                         if journaled and retained_closes is not None
+                         else None)
+                if close is not None:
+                    _open_batch()
+                    ctx = _context(record)
+                    _apply_close(ctx, close, at_own_position=True)
+                    _cctally_record.flush_five_hour_dirty_windows(
+                        conn, ctx, as_of=ctx.as_of_for(record))
+                    _count_input()
+                if retention is not None and journaled:
                     _open_batch()
                     retention.on_journaled(conn, record)
                     _count_input()
@@ -1697,32 +1813,31 @@ def replay_scratch_records(
                 else:
                     gate = fold.on_record(
                         record, segment=coordinate[0], offset=coordinate[1])
+                if (not rule_projected and _cctally_five_hour_close
+                        .marked_observation_id(record) is not None):
+                    # #876 spec 4.1: before the skip, so a skipped first
+                    # marked observation still dates the rule change.
+                    _open_batch()
+                    _cctally_five_hour_close.project_close_rule(conn, record)
+                    rule_projected = True
                 if not _is_rederivable_raw(record) or index in skip_indexes:
                     continue
                 before = len(events)
-                ctx = _journal.IngestContext(
-                    conn=conn,
-                    batch=[record],
-                    config={},
-                    event_sink=events,
-                    projection_writes=False,
-                    held_weekly_observation_ids=held_ids,
-                    reviewed_weekly_basis_by_account=(
-                        reviewed_weekly_basis_by_account),
-                    block_source_evidence=block_sources,
-                    quarantine=fold,
-                    outcome_gate=gate,
-                    scratch_retention=retention,
-                )
+                ctx = _context(record, gate)
                 if retention is not None:
                     retention.current_input = index
                 _open_batch()
                 try:
                     for hook in hooks:
                         hook(ctx, record)
+                    if (retained_closes is not None
+                            and record_start is not None
+                            and retained_closes.names(record.get("id"))):
+                        for close in retained_closes.closed_by(
+                                record, record_start(index)):
+                            _apply_close(ctx, close)
                     # Flush point (b), #956 class 1: the end of a complete
                     # observation or op, before its harvest.
-                    import _cctally_record
                     _cctally_record.flush_five_hour_dirty_windows(
                         conn, ctx, as_of=ctx.as_of_for(record))
                     _journal._harvest(ctx)
@@ -1806,6 +1921,10 @@ def plan_claude_usage(
     _validate_cache_rows(cache_conn, raw_records)
     cache_fingerprint = _cache_fingerprint(
         cache_conn, include_codex=codex_pricing_records,
+        include_requests=any(
+            _lib_five_hour_close.is_window_end_close(
+                record.get("payload") or {})
+            for record in records if record.get("t") in ("evt", "correction")),
     )
     held_ids, _accepted_ids, identity_pairs, reviewed_ops = (
         _reviewed_weekly_state(records)
@@ -1873,14 +1992,23 @@ def plan_claude_usage(
     # proof, so the scratch replay keeps retained entries for those blocks
     # alone rather than for every block in the journal.
     block_sources = dict.fromkeys(_historical_close_candidates(selection))
+    projected = _ProjectedBlocks()
     with tempfile.TemporaryDirectory(prefix="cctally-rederive-") as tmp:
         desired = _derive_desired_events(
             records, cache_conn, Path(tmp),
             held_weekly_observation_ids=held_ids,
             block_sources=block_sources,
+            retained_closes=_cctally_five_hour_close.RetainedCloses(
+                item.record for item in selection.by_id.values()
+                if item.status == "active"),
+            projected=projected,
         )
     historical_markers = _historical_close_markers(
         selection, desired, block_sources)
+    kept_closes = _closes_replay_does_not_reach(
+        selection, desired, projected, records)
+    repriced_closes, unprovable_closes = _window_end_repricings(
+        selection, projected, cache_conn)
     codex_uncertain: set = set()
     desired.extend(_desired_codex_budget_costs(
         selection, cache_conn, uncertain=codex_uncertain))
@@ -1911,10 +2039,160 @@ def plan_claude_usage(
         reviewed_weekly_hold_ids=held_ids - retracted_ids,
         reviewed_weekly_retraction_ids=retracted_ids,
         uncertain_cost_fact_ids=(
-            _uncertain_cost_facts(selection) | codex_uncertain),
+            _uncertain_cost_facts(selection) | codex_uncertain
+            | unprovable_closes),
         historical_close_markers=historical_markers,
+        kept_close_ids=kept_closes,
+        repriced_closes=repriced_closes,
+        keep_recorded_crossings=projected.window_end_rule,
         enforce_guard=enforce_guard,
     )
+
+
+def _closes_replay_does_not_reach(selection, desired, projected,
+                                  records) -> frozenset:
+    """The current closes the replay did not derive although it holds their
+    block (#876 spec 4.9): a window-end close always, and a historical one
+    only when an older binary made it after the journal changed rule, since
+    the replay no longer closes a block that way there."""
+    derived = {event.get("id") for event in desired}
+    kept, historical = set(), set()
+    for event_id, item in selection.by_id.items():
+        payload = (item.record or {}).get("payload") or {}
+        if (item.status != "active" or event_id in derived
+                or payload.get("kind") != "five_hour_block_close"
+                or payload.get("is_closed") != 1
+                or (payload.get("account_key"),
+                    payload.get("five_hour_window_key"))
+                not in projected.windows):
+            continue
+        if _lib_five_hour_close.is_window_end_close(payload):
+            kept.add(event_id)
+        elif projected.window_end_rule:
+            historical.add(event_id)
+    if historical:
+        changed = False
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            event_id = record.get("id")
+            if (not changed and _cctally_five_hour_close
+                    .marked_observation_id(record) is not None):
+                changed = True
+            elif (event_id in historical
+                    and record.get("t") in ("evt", "correction")):
+                historical.discard(event_id)  # its first line decides
+                if changed:
+                    kept.add(event_id)
+    return frozenset(kept)
+
+
+def _window_end_repricings(selection, projected, cache_conn):
+    """``(event id -> money, unprovable ids)`` of the window-end closes whose
+    models had no card when they closed and have one now (#876 spec 4.9).
+
+    Each is priced from the requests the close itself names, plus the unkeyed
+    entries its window owns, and only when those still are exactly what the
+    close counted. A close whose retained entries no longer match is kept and
+    disclosed."""
+    import _cctally_cache
+    import _lib_pricing
+
+    by_account: dict = {}
+    for event_id, item in selection.by_id.items():
+        payload = (item.record or {}).get("payload") or {}
+        if (item.status != "active"
+                or not _lib_five_hour_close.is_window_end_close(payload)):
+            continue
+        missing = payload["_pricing"].get("unpricedModels") or []
+        if (not missing or payload["_pricing"].get("uncertainModels")
+                or set(missing) != _lib_rederive._positive_token_models(payload)
+                or any(_lib_pricing._resolve_model_pricing(model, warn=False)
+                       is None for model in missing)):
+            continue
+        by_account.setdefault(payload["account_key"], []).append(
+            (event_id, payload))
+    repriced: dict = {}
+    unprovable = set()
+    for account_key, closes in by_account.items():
+        windows = [
+            _lib_blocks.OwnedWindow(key, *(
+                dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                for value in bounds))
+            for (owner, key), bounds in projected.windows.items()
+            if owner == account_key]
+        wanted = []
+        for event_id, payload in closes:
+            members = _lib_five_hour_close.decode_members(
+                payload["_pricing"].get("members"))
+            if members is None or not members.complete:
+                unprovable.add(event_id)
+            else:
+                wanted.append((event_id, payload, members, []))
+        if not wanted:
+            continue
+        for entry in _cctally_cache._iter_claude_session_entries(
+                cache_conn, _ALL_TIME.start, _ALL_TIME.reset,
+                account_key=account_key, with_request_ids=True):
+            digest = _lib_five_hour_close.member_digest(
+                entry.msg_id, entry.req_id)
+            owner = (_lib_blocks.resolve_owning_window(entry, windows)
+                     if digest is None else None)
+            for _event_id, payload, members, entries in wanted:
+                if (members.holds(digest) if digest is not None
+                        else owner is not None and owner.key
+                        == payload["five_hour_window_key"]):
+                    entries.append(entry)
+        for event_id, payload, _members, entries in wanted:
+            money = _repriced_close(payload, entries)
+            if money is None:
+                unprovable.add(event_id)
+            else:
+                repriced[event_id] = money
+    return repriced, unprovable
+
+
+#: The one owner of a close's own entries, wherever a later final moved them.
+_ALL_TIME = _lib_blocks.OwnedWindow(
+    "close", dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+    dt.datetime.max.replace(tzinfo=dt.timezone.utc))
+
+
+def _repriced_close(payload, entries) -> "dict | None":
+    """``payload``'s money group at the present cards, or None when
+    ``entries`` are not exactly the usage it counted."""
+    evidence: dict = {}
+    totals = _record._block_totals_reprice(
+        _ALL_TIME.start, _ALL_TIME.reset, owner_key=_ALL_TIME.key,
+        ownership_windows=[_ALL_TIME], account_key=None, held=None,
+        entries=entries, pricing_evidence=evidence)
+    if (evidence["unpricedModels"] or evidence.get("uncertainModels")
+            or any(payload.get(f"total_{name}") != totals[name]
+                   for name in _lib_rederive._BLOCK_TOKEN_KEYS)):
+        return None
+    money = {f"total_{name}": totals[name]
+             for name in (*_lib_rederive._BLOCK_TOKEN_KEYS, "cost_usd")}
+    for key, name, group in (("_models", "model", "by_model"),
+                             ("_projects", "project_path", "by_project")):
+        fresh, children = totals[group], payload.get(key) or []
+        if ({child.get(name) for child in children} != set(fresh)
+                or any(child.get(count) != fresh[child[name]][count]
+                       for child in children
+                       for count in (*_lib_rederive._BLOCK_TOKEN_KEYS,
+                                     "entry_count"))):
+            return None
+        money[key] = [{**child, "cost_usd": fresh[child[name]]["cost_usd"]}
+                      for child in children]
+    marker = {
+        **json.loads(_record._block_pricing_provenance_json(
+            evidence, cost_basis=payload["_pricing"]["costBasis"])),
+        "basis": _lib_rederive.RECORDED_CLOSE_CORRECTION_BASIS}
+    money["pricing_provenance_json"] = json.dumps(
+        marker, sort_keys=True, separators=(",", ":"))
+    money["_pricing"] = {**marker, **{
+        name: payload["_pricing"][name] for name in ("members", "closedBy")
+        if name in payload["_pricing"]}}
+    return money
 
 
 def _excluded_physical_revisions(records) -> dict:
@@ -3601,6 +3879,21 @@ def cmd_db_rederive(args) -> int:
             else:
                 print(f"cctally: db rederive: {message}", file=sys.stderr)
             return 2
+        try:
+            # #1220: before the first append below; the rebuild repeats it.
+            _cctally_db.refuse_active_stats_controls()
+        except _cctally_db.StatsDbMaintenanceError as exc:
+            payload = _command_payload(
+                status="failed",
+                family=family,
+                journal_high_water=journal_high_water,
+                errors=(str(exc),),
+            )
+            if as_json:
+                _emit_command_payload(payload, as_json=True)
+            else:
+                print(f"cctally: db rederive failed: {exc}", file=sys.stderr)
+            return 3
     if apply and _journal.account_bound_cutover_enforced():
         # #825/#832 spec 5.5: a prefix-bound administrative operation
         # establishes the account-bound cutover before mutable planning, so

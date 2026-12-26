@@ -918,7 +918,7 @@
       "denominator": {
         "accountKey": null,
         "identity": "totalExplainedRetainedCost",
-        "populationDigest": "7d0f5d591eaaea7dd21dc4171d2ec250",
+        "populationDigest": "b469c007270d7ee04a4551f3345983da",
         "source": "codex",
         "usd": {
           "population": {
@@ -943,9 +943,9 @@
       },
       "effectiveSpeed": null,
       "generation": {
-        "cache": "dc119063fbf553d240e22dde1b982970737d5b5b274146d305bdd8abd2267b2c",
+        "cache": "bbbdad9a4c099a750b63fc3ece513c64093d70be52f7b119c1ddfe498daece70",
         "configuration": "da5f89c8c63549782b2c4680396250ec10ef5a8f6e017a19e0c93a14ee79accd",
-        "generationId": "f4de050a85311c8fc51e97a2e6c56d1cb6198ec22630832f28845c4e7512110d",
+        "generationId": "d842d8af9a0d97e66bb16e5482fbdaa09772163e885d24a6451e1fc31c4daf85",
         "stats": "650fd68dabc966c6e9cae5f171645cba20fca0d8b46b672ad02beff3b0e35f99"
       },
       "source": "codex",

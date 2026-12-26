@@ -202,8 +202,11 @@ def test_codex_physical_mutation_sequence_tracks_root_prune_and_rebuild(
 
         ns["sync_codex_cache"](conn, rebuild=True)
         # Rebuild clears the old physical families and then commits the
-        # reingested file batch in its own transaction.
-        assert _physical_seq(conn) == 7
+        # reingested file batch in its own transaction; the quota recovery
+        # obligation the clear armed clears in a transaction of its own,
+        # which advances it once more: what every quota reader returns
+        # changes there (#973 A2-4).
+        assert _physical_seq(conn) == 8
     finally:
         conn.close()
 
@@ -758,7 +761,7 @@ def test_real_dispatch_keeps_the_unchanged_provider_object_across_owned_changes(
         sc.reset_dispatch_state()
 
 
-def test_source_bundle_threads_the_canonical_fast_tier_and_week_start(
+def test_source_bundle_ignores_fast_preference_and_uses_week_start(
     tmp_path, monkeypatch,
 ):
     ns, provider_root, _rollout, cache = _sync_setup(tmp_path, monkeypatch)
@@ -797,7 +800,7 @@ def test_source_bundle_threads_the_canonical_fast_tier_and_week_start(
 
         assert bundle.sources["codex"].availability == "ok"
         assert len(seen) == 1
-        assert seen[0].speed == "fast"
+        assert seen[0].speed == "auto"
         assert seen[0].week_start_idx == 6
         assert bundle.sources["codex"].data["hero"]["cycle"] == {
             "window_minutes": 10_080,
@@ -810,7 +813,7 @@ def test_source_bundle_threads_the_canonical_fast_tier_and_week_start(
             now,
         )
         expected = ns["build_codex_daily_view"](
-            entries, now_utc=now, tz_name="UTC", speed="fast",
+            entries, now_utc=now, tz_name="UTC", speed="standard",
         )
         assert bundle.sources["codex"].data["hero"]["cost_usd"] == pytest.approx(
             expected.total_cost_usd,
@@ -1944,24 +1947,34 @@ def test_dashboard_source_scale_gate_reuses_idle_provider_state_without_rollout_
               f"/fixture/codex/{index}.jsonl", f'{{"project": {index}}}', timestamp, timestamp)
              for index in range(project_count)),
         )
+        # Give each overlapping five-hour window activity before the next
+        # one starts. With a common start and capture time the same entries
+        # used to be counted in every block, but each has one owner (#1074).
+        windows = []
+        for index in range(quota_count):
+            start = now - ns["dt"].timedelta(minutes=5 + 10 * index)
+            windows.append((
+                start.isoformat(),
+                (start + ns["dt"].timedelta(minutes=4)).isoformat(),
+                (start + ns["dt"].timedelta(hours=5)).isoformat(),
+            ))
         cache.executemany(
             "INSERT INTO codex_session_entries "
             "(source_path, line_offset, timestamp_utc, session_id, model, "
             "input_tokens, output_tokens, total_tokens, source_root_key, conversation_key) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ((f"/fixture/codex/{index % codex_file_count}.jsonl", index, timestamp,
-              f"session-{index % project_count}", "gpt-5", 100, 10, 110,
-              root_key, f"conversation-{index % project_count}")
+            ((f"/fixture/codex/{index % codex_file_count}.jsonl", index,
+              windows[index % quota_count][1], f"session-{index % project_count}",
+              "gpt-5", 100, 10, 110, root_key, f"conversation-{index % project_count}")
              for index in range(codex_entry_count)),
         )
         quota_rows = []
-        for index in range(quota_count):
+        for index, (_start, captured, resets_at) in enumerate(windows):
             logical_limit = f"limit-{index}"
             slot = f"slot-{index}"
-            resets_at = (now + ns["dt"].timedelta(hours=5 + index)).isoformat()
             quota_rows.append((
                 "codex", root_key, f"/fixture/quota/{index}.jsonl", index,
-                timestamp, slot, logical_limit, f"limit-id-{index}", "Scale quota",
+                captured, slot, logical_limit, f"limit-id-{index}", "Scale quota",
                 300, 25.0, resets_at,
             ))
         weekly_resets_at = (now + ns["dt"].timedelta(days=1)).isoformat()
@@ -1988,10 +2001,9 @@ def test_dashboard_source_scale_gate_reuses_idle_provider_state_without_rollout_
         physical_signature = quota._signature(observations, root_key)
         quota_block_rows = [
             ("codex", root_key, f"limit-{index}", f"slot-{index}", 300,
-             "Scale quota", (now + ns["dt"].timedelta(hours=5 + index)).isoformat(),
-             timestamp, timestamp, timestamp, 25.0, 25.0,
+             "Scale quota", resets_at, start, captured, captured, 25.0, 25.0,
              f"/fixture/quota/{index}.jsonl", index, "scale")
-            for index in range(24)
+            for index, (start, captured, resets_at) in enumerate(windows)
         ]
         quota_block_rows.append((
             "codex", root_key, "weekly-limit", "weekly-slot", 10_080,
@@ -2080,6 +2092,8 @@ def test_dashboard_source_scale_gate_reuses_idle_provider_state_without_rollout_
         assert len(blocks) == quota_count
         assert all(block["window_minutes"] == 300 for block in blocks)
         assert all(block["model_breakdowns"] for block in blocks)
+        assert sum(model["totalTokens"] for block in blocks
+                   for model in block["model_breakdowns"]) == codex_entry_count * 110
         assert not any(block["label"] == "Scale weekly quota" for block in blocks)
         assert calls == {"claude": 4, "codex": 4}
         assert all(idle.source_bundle.sources["claude"] is first.source_bundle.sources["claude"]
@@ -2774,8 +2788,15 @@ def test_857_a_settled_cycle_unavailable_codex_generation_idles_without_rebuildi
     first = _857_tick(ns, _857_AFTER)
     settled = first.source_bundle.sources["codex"]
     _857_assert_settled(settled)
-    # Nothing about this generation can change by time alone.
-    assert settled.clock_data["codex_next_decision_at"] is None
+    # Nothing about this generation's cycle can change by time alone; its only
+    # deadline is the first retained observation leaving the 35-day quota
+    # population (#888 S2 item 3), about a month away.
+    assert settled.clock_data["codex_next_decision_at"] == (
+        _888_first_quota_exit(_handle["cache"]))
+    assert (
+        _857_AFTER + dt.timedelta(days=30)
+        < settled.clock_data["codex_next_decision_at"]
+        < _857_AFTER + dt.timedelta(days=34))
 
     calls = _857_spy(monkeypatch, tui)
     steps = int(PARTIAL_RETRY_INTERVAL / _857_TICK) + 6
@@ -2800,6 +2821,73 @@ def test_857_a_settled_cycle_unavailable_codex_generation_idles_without_rebuildi
         assert codex.data_version == settled.data_version
         assert codex.data["periods"] is settled.data["periods"]
         assert snapshot.sessions is first.sessions
+
+
+def _888_first_quota_exit(cache):
+    """The earliest precise exit from the dashboard's 35-day quota population
+    among a store's retained Codex rows: ``max(reset, capture + 35 d + 1 µs)``.
+    Every row here is far below the cap, and a whole-second SQL boundary never
+    precedes the microsecond-exact one, so this is the selection deadline."""
+    exits = []
+    for captured, resets in cache.execute(
+        "SELECT captured_at_utc, resets_at_utc FROM quota_window_snapshots "
+        "WHERE source='codex'"
+    ):
+        captured_at = dt.datetime.fromisoformat(
+            str(captured).replace("Z", "+00:00"))
+        resets_at = dt.datetime.fromisoformat(str(resets).replace("Z", "+00:00"))
+        exits.append(max(
+            resets_at, captured_at + dt.timedelta(days=35, microseconds=1)))
+    assert exits, "precondition: the store retains Codex quota rows"
+    return min(exits)
+
+
+def test_888_a_selection_deadline_rebuilds_once_and_publishes_its_successor(
+    settled_store, monkeypatch,
+):
+    """#888 S2 item 3, L4, through real dashboard ticks: the settled generation
+    idles up to its selection deadline, the first tick at it rebuilds Codex
+    once and publishes the next transition, and one tick after several elapsed
+    transitions rebuilds once more. Detects a deadline that never fires, one
+    that fires on every tick past it, and a rebuild that publishes an instant
+    already passed."""
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    first = _857_tick(ns, _857_AFTER)
+    deadline = first.source_bundle.sources["codex"].clock_data[
+        "codex_next_decision_at"]
+    assert deadline is not None and deadline > _857_AFTER
+
+    # The month-long jump itself moves the day and the accounting window, so
+    # it may rebuild; the deadline is an absolute instant and survives that.
+    warmed = _857_tick(ns, deadline - 2 * _857_TICK)
+    assert warmed.source_bundle.sources["codex"].clock_data[
+        "codex_next_decision_at"] == deadline
+
+    calls = _857_spy(monkeypatch, tui)
+    _857_tick(ns, deadline - _857_TICK)
+    assert (calls["capture"], calls["build"]) == (0, 0), (
+        "the settled generation rebuilt before its deadline")
+    fired = _857_tick(ns, deadline)
+    assert calls["build"] == 1, (
+        f"the tick at the selection deadline built Codex {calls['build']} times")
+    successor = fired.source_bundle.sources["codex"].clock_data[
+        "codex_next_decision_at"]
+    assert successor is not None and successor > deadline, successor
+    _857_tick(ns, deadline + _857_TICK)
+    assert calls["build"] == 1, "a tick after the deadline rebuilt again"
+
+    # One tick after several elapsed transitions (the successor among them)
+    # rebuilds once and dates only what is still ahead of it.
+    far = successor + dt.timedelta(days=400)
+    jumped = _857_tick(ns, far)
+    assert calls["build"] == 2, (
+        f"elapsed transitions cost {calls['build'] - 1} rebuilds, not one")
+    remaining = jumped.source_bundle.sources["codex"].clock_data[
+        "codex_next_decision_at"]
+    assert remaining is None or remaining > far, remaining
+    _857_tick(ns, far + _857_TICK)
+    assert calls["build"] == 2
 
 
 def test_857_a_claude_only_advance_rebuilds_claude_and_only_reclocks_the_settled_codex(
@@ -2838,8 +2926,11 @@ def test_857_a_claude_only_advance_rebuilds_claude_and_only_reclocks_the_settled
 def test_857_codex_evidence_or_pending_accounting_still_rebuilds_the_settled_codex(
     settled_store, monkeypatch, change,
 ):
-    import _lib_snapshot_cache as sc
-
+    """Detects a settled Codex generation served over moved Codex evidence or
+    over accounting the process has not consumed. #888 S2 §7: the pending
+    case is driven by a REAL in-place ledger move, because an evicted (reset)
+    carrier alone is no longer pending once the consumed record names the
+    current ledger head."""
     ns, handle = settled_store
     tui = ns["_cctally_tui"]
     cache = handle["cache"]
@@ -2852,9 +2943,11 @@ def test_857_codex_evidence_or_pending_accounting_still_rebuilds_the_settled_cod
             "WHERE key='codex_physical_mutation_seq'"
         )
     else:
-        # The process accounting memo no longer names the durable ledger head;
-        # a Claude advance takes the tick onto the full path where it is read.
-        sc.reset_codex_accounting_cache_state()
+        # The accounting ledger moves in place, with no id, counter or quota
+        # input moving, so the process memo no longer names the durable
+        # ledger head; a Claude advance takes the tick onto the full path
+        # where it is read.
+        _857_rewrite_accounting_in_place(cache)
         cache.execute(
             "INSERT OR REPLACE INTO cache_meta(key, value) "
             "VALUES ('session_entries_mutation_seq', '1')"
@@ -3104,6 +3197,328 @@ def test_857_an_unreadable_codex_quota_identity_rebuilds_every_tick(
             .source_bundle.sources["codex"])
 
     assert (calls["capture"], calls["build"]) == (3, 3)
+
+
+def test_888_a_persistently_unreadable_codex_quota_identity_is_reported_once(
+    settled_store, monkeypatch, capsys,
+):
+    """#888 S2 item 4: an identity leg that fails on every read makes the
+    dashboard rebuild Codex on every tick (pinned above), and nothing says
+    why: the kernel returns None silently and the TUI reader swallows the
+    error. Detects a silent per-tick rebuild the operator cannot diagnose: the
+    diagnostic follows the second eligible tick, as one line naming the quota
+    identity, and the persisting condition must not repeat it every tick."""
+    import _lib_snapshot_cache as sc
+
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    tui._tui_reset_quota_identity_diagnostics_for_tests()
+    _857_assert_settled(
+        _857_tick(ns, _857_AFTER).source_bundle.sources["codex"])
+    capsys.readouterr()
+    calls = _857_spy(monkeypatch, tui)
+
+    def broken(_conn):
+        raise sqlite3.OperationalError("888 unreadable certificate leg")
+
+    monkeypatch.setattr(sc, "_codex_projection_certificate_digest", broken)
+    assert _857_current_identity(ns) is None, (
+        "precondition: the real kernel reads no identity")
+    for step in (1, 2, 3, 4):
+        _857_tick(ns, _857_AFTER + _857_TICK * step)
+    assert (calls["capture"], calls["build"]) == (4, 4), (
+        "precondition: the unreadable identity rebuilt every tick")
+
+    err = capsys.readouterr().err
+    lines = [
+        line for line in err.splitlines()
+        if "quota" in line.lower() and "identit" in line.lower()
+    ]
+    assert len(lines) == 1, (
+        f"expected one diagnostic naming the unreadable Codex quota "
+        f"identity, got {len(lines)}; stderr was: {err!r}")
+
+
+#: #888 S2 §5.5 (L5): each case is a run of outer refresh ticks. A tick is
+#: ``(eligible, reads)``: ``reads`` lists ``(site, reason)`` in the order the
+#: tick exercised them, ``None`` for a successful read; a site absent from the
+#: list is skipped that tick. The expected warnings are ``(site, reason)``.
+_888_OK = None
+_888_DIAG_CASES = (
+    # Detects a warning on a transient failure: one failing tick says nothing.
+    ("one_failing_tick",
+     [(True, [("dispatch", "sqlite_error"), ("build", "sqlite_error")])],
+     []),
+    # Detects a silent persistent failure, or one warning per tick.
+    ("sustained_failure",
+     [(True, [("dispatch", _888_OK), ("build", "ledger_unreadable")])] * 5,
+     [("build", "ledger_unreadable")]),
+    # Detects one warning per site when sites fail together.
+    ("dispatch_and_build_together",
+     [(True, [("dispatch", "sqlite_error"), ("build", "sqlite_error"),
+              ("release", "sqlite_error")])] * 4,
+     [("dispatch", "sqlite_error")]),
+    # Detects a dispatch-only failure going unreported.
+    ("dispatch_only",
+     [(True, [("dispatch", "file_changed"), ("build", _888_OK)])] * 3,
+     [("dispatch", "file_changed")]),
+    # Detects an episode that never closes, or a recurrence never reported.
+    ("recovery_then_recurrence",
+     [(True, [("dispatch", "sqlite_error")])] * 2
+     + [(True, [("dispatch", _888_OK), ("build", _888_OK)])]
+     + [(True, [("dispatch", "unobserved_file")])] * 2,
+     [("dispatch", "sqlite_error"), ("dispatch", "unobserved_file")]),
+    # Detects a partial recovery closing the episode: dispatch reads again
+    # while build still fails, so the renewed dispatch failure stays silent.
+    ("partial_recovery",
+     [(True, [("dispatch", "sqlite_error"), ("build", "sqlite_error")])] * 2
+     + [(True, [("dispatch", _888_OK), ("build", "sqlite_error")])]
+     + [(True, [("dispatch", "sqlite_error"), ("build", "sqlite_error")])] * 2,
+     [("dispatch", "sqlite_error")]),
+    # Detects the wrong site named (V6): build reaches two checks first.
+    ("build_first_then_both",
+     [(True, [("dispatch", _888_OK), ("build", "sqlite_error")]),
+      (True, [("dispatch", "exception"), ("build", "sqlite_error")])],
+     [("build", "sqlite_error")]),
+    # Detects a skipped site closing the episode (V6): build is skipped while
+    # dispatch reads, so its further failures stay silent; it closes only
+    # when build reads ok, and the next two failures open a new one.
+    ("skipped_site_keeps_the_episode",
+     [(True, [("dispatch", _888_OK), ("build", "sqlite_error")])] * 2
+     + [(True, [("dispatch", _888_OK)])]
+     + [(True, [("dispatch", _888_OK), ("build", "sqlite_error")])]
+     + [(True, [("dispatch", _888_OK), ("build", _888_OK)])]
+     + [(True, [("dispatch", _888_OK), ("build", "sqlite_error")])] * 2,
+     [("build", "sqlite_error"), ("build", "sqlite_error")]),
+    # Detects nested attempts in one tick counting twice.
+    ("nested_attempts_count_once",
+     [(True, [("dispatch", "sqlite_error"), ("dispatch", "sqlite_error"),
+              ("build", "sqlite_error"), ("build", _888_OK)])],
+     []),
+    # Detects a tick with an unreadable dispatch signature (already recorded
+    # by `capture_failure`) counting toward or resetting a streak.
+    ("ineligible_ticks_do_not_count",
+     [(True, [("dispatch", "sqlite_error")]),
+      (False, [("dispatch", "sqlite_error")]),
+      (False, [("dispatch", _888_OK)])],
+     []),
+)
+
+
+def _888_diagnostic_lines(err):
+    return [
+        line for line in err.splitlines()
+        if "quota-dependency identity unreadable" in line
+    ]
+
+
+@pytest.mark.parametrize(
+    "ticks, expected",
+    [(ticks, expected) for _id, ticks, expected in _888_DIAG_CASES],
+    ids=[case[0] for case in _888_DIAG_CASES],
+)
+def test_888_an_unreadable_identity_warns_once_per_episode(
+    capsys, ticks, expected,
+):
+    """#888 S2 §5.5 (L5): per-site streaks over eligible ticks, at most one
+    open episode, the first qualifying site in the order dispatch, build,
+    release, and closure only when every streak is zero."""
+    tui = load_script()["_cctally_tui"]
+    tui._tui_reset_quota_identity_diagnostics_for_tests()
+    latch = tui._TUI_QUOTA_IDENTITY_DIAGNOSTICS
+    capsys.readouterr()
+    try:
+        for eligible, reads in ticks:
+            latch.begin_tick()
+            for site, reason in reads:
+                latch.note(site, reason)
+            latch.end_tick(eligible=eligible)
+        lines = _888_diagnostic_lines(capsys.readouterr().err)
+    finally:
+        tui._tui_reset_quota_identity_diagnostics_for_tests()
+    assert len(lines) == len(expected), lines
+    for line, (site, reason) in zip(lines, expected):
+        assert line.endswith(
+            f"dashboard: Codex quota-dependency identity unreadable at the "
+            f"{site} check on 2 consecutive checks there ({reason}); Codex "
+            f"data cannot be confirmed current until it reads again. Not "
+            f"logged again until it recovers."), line
+
+
+def test_888_an_identity_read_outside_a_tick_is_not_counted(
+    settled_store, monkeypatch, capsys,
+):
+    """#888 S2 §5.5 (L5): a wrapper call with no outer refresh tick open (a
+    standalone helper, a share route, a test) is ignored. Detects stray reads
+    opening an episode, or pre-loading a streak a single tick then completes."""
+    import _lib_snapshot_cache as sc
+
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    tui._tui_reset_quota_identity_diagnostics_for_tests()
+
+    def broken(_conn):
+        raise sqlite3.OperationalError("888 unreadable certificate leg")
+
+    monkeypatch.setattr(sc, "_codex_projection_certificate_digest", broken)
+    capsys.readouterr()
+    try:
+        for _ in range(3):
+            assert _857_current_identity(ns) is None
+        latch = tui._TUI_QUOTA_IDENTITY_DIAGNOSTICS
+        latch.begin_tick()
+        latch.note("dispatch", "sqlite_error")
+        latch.end_tick(eligible=True)
+        assert _888_diagnostic_lines(capsys.readouterr().err) == []
+    finally:
+        tui._tui_reset_quota_identity_diagnostics_for_tests()
+
+
+def test_888_unreadable_identity_reads_are_attributed_to_their_site(
+    settled_store, monkeypatch,
+):
+    """#888 S2 §5.5: through a real refresh tick, the dispatch-signature read
+    and source construction's read each report their own site, with the
+    kernel's typed reason, inside one tick. Detects a site that never reports
+    (its failures would never open an episode) or a reason lost on the way."""
+    import _lib_snapshot_cache as sc
+
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    tui._tui_reset_quota_identity_diagnostics_for_tests()
+    _857_assert_settled(
+        _857_tick(ns, _857_AFTER).source_bundle.sources["codex"])
+    latch = tui._TUI_QUOTA_IDENTITY_DIAGNOSTICS
+    noted = []
+    ends = []
+    real_note, real_end = latch.note, latch.end_tick
+
+    def note(site, reason):
+        noted.append((site, reason))
+        return real_note(site, reason)
+
+    def end_tick(*, eligible):
+        ends.append(eligible)
+        return real_end(eligible=eligible)
+
+    def broken(_conn):
+        raise sqlite3.OperationalError("888 unreadable certificate leg")
+
+    monkeypatch.setattr(latch, "note", note)
+    monkeypatch.setattr(latch, "end_tick", end_tick)
+    monkeypatch.setattr(sc, "_codex_projection_certificate_digest", broken)
+    try:
+        _857_tick(ns, _857_AFTER + _857_TICK)
+    finally:
+        tui._tui_reset_quota_identity_diagnostics_for_tests()
+    assert ("dispatch", "sqlite_error") in noted, noted
+    assert ("build", "sqlite_error") in noted, noted
+    assert {site for site, _reason in noted} <= {"dispatch", "build", "release"}
+    assert ends == [True], "one eligible outer tick brackets every read"
+
+
+def _888_cache_path(cache):
+    return pathlib.Path(next(
+        str(row[2]) for row in cache.execute("PRAGMA database_list")
+        if str(row[1]) == "main"))
+
+
+def _888_commit_with_stamps_stepped_back(ns, cache, monkeypatch):
+    """An in-place quota commit whose file stamps are then forced back to the
+    whole second before the pre-commit stamp: a timestamp key would miss it."""
+    path = _888_cache_path(cache)
+    files = [path] + [
+        path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+    before = {f: f.stat() for f in files if f.exists()}
+    cache = _857_insert_raw_quota_row(ns, cache, monkeypatch)
+    for f in files:
+        if not f.exists():
+            continue
+        prior = before.get(f, f.stat())
+        stepped = (prior.st_mtime_ns // 10 ** 9 - 1) * 10 ** 9
+        os.utime(f, ns=(stepped, stepped))
+    assert path.stat().st_ino == before[path].st_ino, (
+        "precondition: the commit was in place")
+    return cache
+
+
+def _888_forge_the_file_identity(ns, cache, monkeypatch):
+    """A replacement file whose ``(st_dev, st_ino)`` is forged to the
+    original's, with a moved ledger leg."""
+    import _lib_snapshot_cache as sc
+
+    path = _888_cache_path(cache)
+    original = sc.codex_cache_file_identity(path)
+    cache = _857_replace_cache_file(ns, cache, monkeypatch)
+    cache = _857_insert_raw_quota_row(ns, cache, monkeypatch)
+    real = sc.codex_cache_file_identity
+    target = os.path.realpath(path)
+
+    def forged(candidate):
+        if os.path.realpath(str(candidate)) == target:
+            return original if real(candidate) is not None else None
+        return real(candidate)
+
+    monkeypatch.setattr(sc, "codex_cache_file_identity", forged)
+    assert sc.codex_cache_file_identity(path) == original
+    return cache
+
+
+def _888_renumber_the_device(ns, cache, monkeypatch):
+    """The same file, observed under a stably renumbered ``st_dev``."""
+    import _lib_snapshot_cache as sc
+
+    path = _888_cache_path(cache)
+    real = sc.codex_cache_file_identity
+    target = os.path.realpath(path)
+
+    def renumbered(candidate):
+        found = real(candidate)
+        if found is not None and os.path.realpath(str(candidate)) == target:
+            return (found[0] + 1, found[1])
+        return found
+
+    monkeypatch.setattr(sc, "codex_cache_file_identity", renumbered)
+    return cache
+
+
+_888_BOUND_CASES = (
+    ("in_place_commit_stamps_stepped_back",
+     _888_commit_with_stamps_stepped_back),
+    ("forged_file_identity_moved_legs", _888_forge_the_file_identity),
+    ("device_renumbered", _888_renumber_the_device),
+)
+
+
+@pytest.mark.parametrize(
+    "mutate", [case[1] for case in _888_BOUND_CASES],
+    ids=[case[0] for case in _888_BOUND_CASES])
+def test_888_the_quota_identity_bound_rebuilds_once_then_idles(
+    settled_store, monkeypatch, mutate,
+):
+    """#888 S2 §5.7 (L8): the supported-filesystem behaviour the documented
+    quota-identity bound relies on. The identity reads no timestamps, so a
+    commit whose stamps step back is still seen; a matching ``(st_dev,
+    st_ino)`` certifies nothing when a mutation-count leg moved; a stable
+    device renumber costs one rebuild. Detects a stale Codex generation served
+    after a real move, or a renumber that rebuilds on every tick."""
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    _857_assert_settled(
+        _857_tick(ns, _857_AFTER).source_bundle.sources["codex"])
+    calls = _857_spy(monkeypatch, tui)
+    _857_tick(ns, _857_AFTER + _857_TICK)
+    assert (calls["capture"], calls["build"]) == (0, 0), (
+        "precondition: the unchanged settled generation idles")
+
+    handle["cache"] = mutate(ns, handle["cache"], monkeypatch)
+    _857_tick(ns, _857_AFTER + 2 * _857_TICK)
+    assert (calls["capture"], calls["build"]) == (1, 1), (
+        "the moved identity must rebuild exactly once")
+    for step in (3, 4):
+        _857_tick(ns, _857_AFTER + step * _857_TICK)
+    assert (calls["capture"], calls["build"]) == (1, 1), (
+        "the rebuilt generation must idle again")
 
 
 def test_857_ingest_contention_bypasses_the_settled_idle(settled_store, monkeypatch):
@@ -3436,6 +3851,295 @@ def test_857_a_failed_rebuild_cannot_leave_the_generation_idling(
     assert (calls["capture"], calls["build"]) == (1, 1)
 
 
+def _888_serve_codex_frozen(monkeypatch, tui, codex):
+    """The read-model serving owner serves ``codex`` in place, as it does while
+    the Codex base rows are being refilled (a rebuild freeze): the build reads
+    no Codex and `finish` restores this state, stamps intact."""
+    import _cctally_read_model_serving as serving
+
+    decisions = serving.Decisions(
+        {}, {"codex": serving.Freeze("codex", "t888", codex)})
+    monkeypatch.setattr(tui, "_tui_serving_owner_phase", lambda _now: decisions)
+
+
+def _888_add_claude_entry(cache, at, k=0):
+    """One priced Claude entry at ``at``, stamped as the cache writer stamps an
+    insert and committed: the Claude content (cost, daily rows) moves, and the
+    dispatch key with it."""
+    seq = cache.execute(
+        "INSERT INTO cache_meta(key, value)"
+        " VALUES ('session_entries_mutation_seq', '1')"
+        " ON CONFLICT(key) DO UPDATE SET"
+        " value = CAST(cache_meta.value AS INTEGER) + 1"
+        " RETURNING value").fetchone()[0]
+    stamp = at.astimezone(_857_UTC).isoformat().replace("+00:00", "Z")
+    cache.execute(
+        "INSERT INTO session_entries (source_path, line_offset,"
+        " timestamp_utc, model, msg_id, req_id, input_tokens,"
+        " output_tokens, cache_read_tokens, cache_create_tokens,"
+        " mutation_seq, mutation_min_ts)"
+        " VALUES ('/claude/888.jsonl', ?, ?, 'claude-sonnet-4-6', ?, ?,"
+        " ?, 900, 0, 0, ?, ?)",
+        (888_000 + k, stamp, f"m-888-{k}", f"r-888-{k}", 40_000 + k,
+         int(seq), stamp))
+    cache.commit()
+
+
+@pytest.mark.parametrize("frozen", (False, True), ids=("plain", "codex_frozen"))
+@pytest.mark.parametrize("phase", ("settled", "ok"))
+def test_888_a_failed_build_cannot_leave_the_old_claude_generation_idling(
+    settled_store, monkeypatch, phase, frozen,
+):
+    """#888 S2 item 1: the Claude analogue of the #857 C1 retained-generation
+    idle. Only Claude evidence moves; the full path's source build raises and
+    retains the prior bundle, and the snapshot is memoized under the NEW
+    dispatch key. The retained Claude generation was built from the OLD
+    evidence, so the next tick must not read the unchanged key as proof that
+    it is current: it has to rebuild Claude. Detects the stale-Claude serve
+    when Codex is served frozen by the read-model serving owner, whose `finish`
+    restores the frozen Codex with its stamps intact, so both providers pass
+    the idle gate and the old Claude is re-clocked for the life of the key
+    (the plain case is closed only because the failure withdraws the Codex
+    stamp)."""
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    start = _857_PHASE_START[phase]
+    first = _857_tick(ns, start)
+    codex0 = first.source_bundle.sources["codex"]
+    _857_assert_phase(codex0, phase)
+    assert codex0.clock_data["codex_quota_dependency"] == (
+        _857_current_identity(ns)), "precondition: codex0 is current"
+    if frozen:
+        _888_serve_codex_frozen(monkeypatch, tui, codex0)
+    second = _857_tick(ns, start + _857_TICK)
+    claude2 = second.source_bundle.sources["claude"]
+    all2 = second.source_bundle.sources["all"]
+    assert (second.source_bundle.sources["codex"].data_version
+            == codex0.data_version)
+
+    # Real Claude content moves (a priced entry), not only a dispatch leg.
+    _888_add_claude_entry(handle["cache"], start - dt.timedelta(minutes=5))
+    original = tui._tui_build_source_bundle
+    remaining = {"failures": 1}
+
+    def fail_once(**kwargs):
+        if remaining["failures"]:
+            remaining["failures"] -= 1
+            raise RuntimeError("888 transient source build failure")
+        return original(**kwargs)
+
+    monkeypatch.setattr(tui, "_tui_build_source_bundle", fail_once)
+    failed = _857_tick(ns, start + 2 * _857_TICK)
+    assert remaining["failures"] == 0, (
+        "precondition: the Claude advance took the full path, which attempted "
+        "the rebuild")
+    retained = failed.source_bundle.sources["claude"]
+    assert retained.data_version == claude2.data_version, (
+        "precondition: the failed build retained the prior Claude generation")
+    assert retained.last_success_at == claude2.last_success_at, (
+        "the failed build advanced the retained Claude's last-success time")
+
+    calls = _857_spy(monkeypatch, tui)
+    recovered = _857_tick(ns, start + 3 * _857_TICK)
+    claude = recovered.source_bundle.sources["claude"]
+    combined = recovered.source_bundle.sources["all"]
+
+    assert calls["forecast"] == 0, (
+        "precondition: the key the failure memoized is unchanged, so the idle "
+        "dispatch decided this tick")
+    assert claude.data_version != claude2.data_version, (
+        "the tick after a failed build re-served the Claude generation built "
+        "from the old evidence under the new key: "
+        f"source_bundle={calls['source_bundle']} forecast={calls['forecast']}")
+    assert claude.data["periods"] != claude2.data["periods"], (
+        "the rebuilt Claude generation does not carry the moved content")
+    assert (combined.data_version != all2.data_version
+            and combined.data["aggregates"] != all2.data["aggregates"]), (
+        "the combined projection still composes the old Claude content")
+    assert calls["source_bundle"] == 1, (
+        "the recovery is one source rebuild, not one per tick")
+
+
+def _888_failing_source_builds(monkeypatch, tui, count):
+    """The next ``count`` source builds raise, whichever path calls them."""
+    original = tui._tui_build_source_bundle
+    left = {"left": count}
+
+    def failing(**kwargs):
+        if left["left"]:
+            left["left"] -= 1
+            raise RuntimeError("888 persistent source build failure")
+        return original(**kwargs)
+
+    monkeypatch.setattr(tui, "_tui_build_source_bundle", failing)
+    return left
+
+
+@pytest.mark.parametrize("variant", (
+    "plain", "codex_frozen", "after_consumption", "expired_deadline",
+    "evidence_change",
+))
+def test_888_a_retained_failed_build_retries_through_the_adapter_until_it_recovers(
+    settled_store, monkeypatch, variant,
+):
+    """#888 S2 item 1 (L1): a keyed full build that fails retains the prior
+    bundle under the NEW dispatch key. Every unchanged tick after it must run
+    the bounded source adapter (one per tick, never a full build), keep the
+    last successful sync time and advertise no Projects failure while the
+    failure persists, and idle again once a replacement validates. Detects a
+    stale Claude served after a failed build (frozen or not, after a Codex
+    consumption, across an expired Codex deadline), a full rebuild on every
+    tick of a persistent failure, and a marker that never clears, so the
+    dashboard stops idling for good."""
+    import _cctally_dashboard_envelope as envelope
+
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    cache = handle["cache"]
+    start = _857_PHASE_START["ok"]
+    first = _857_tick(ns, start)
+    codex0 = first.source_bundle.sources["codex"]
+    _857_assert_phase(codex0, "ok")
+    if variant == "codex_frozen":
+        _888_serve_codex_frozen(monkeypatch, tui, codex0)
+    second = _857_tick(ns, start + _857_TICK)
+    claude2 = second.source_bundle.sources["claude"]
+    assert not second.retained_failure, "precondition: a validated frame"
+
+    _888_add_claude_entry(cache, start - dt.timedelta(minutes=5), k=1)
+    persistent = 1 if variant == "evidence_change" else 2
+    if variant == "after_consumption":
+        # Codex accounting moves too: the failing build schedules the Codex
+        # pass, consumes the accounting, and only then fails.
+        _857_add_accounting_row(cache)
+        armed = _857_fail_after_the_codex_decision(
+            monkeypatch, tui, sqlite3.OperationalError("888 after consumption"))
+        failed = _857_tick(ns, start + 2 * _857_TICK)
+        assert armed["decided"] and armed["failures"] == 0, (
+            "precondition: the build scheduled the Codex pass, then failed")
+        left = _888_failing_source_builds(monkeypatch, tui, persistent)
+    else:
+        left = _888_failing_source_builds(monkeypatch, tui, persistent + 1)
+        failed = _857_tick(ns, start + 2 * _857_TICK)
+        assert left["left"] == persistent, (
+            "precondition: the moved Claude evidence took the full path, "
+            "which attempted the rebuild")
+    assert (failed.source_bundle.sources["claude"].data_version
+            == claude2.data_version), (
+        "precondition: the failed build retained the prior Claude generation")
+    assert failed.retained_failure is True, (
+        "a keyed failed build did not mark its retained bundle")
+    assert failed.panel_retry is None and not (
+        envelope._projects_retry_pending(failed)), (
+        "a source-only failure advertised a Projects failure")
+
+    calls = _857_spy(monkeypatch, tui)
+    instant = start + 2 * _857_TICK
+    for step in range(persistent):
+        instant += _857_TICK
+        retry = _857_tick(ns, instant)
+        assert (calls["forecast"], calls["source_bundle"]) == (0, step + 1), (
+            "a persistent failure must cost one bounded adapter per unchanged "
+            f"tick and never a full build: {calls}")
+        assert retry.retained_failure is True, (
+            "the marker did not survive a failed adapter")
+        assert retry.last_sync_at == failed.last_sync_at, (
+            "a failed source-only retry advanced the successful sync time")
+        assert retry.panel_retry is None
+        if variant == "evidence_change":
+            break
+    assert left["left"] == 0
+
+    if variant == "evidence_change":
+        # New evidence moves the key while the failure stands: the full
+        # path's successful build replaces the retained bundle and clears it.
+        _888_add_claude_entry(cache, start - dt.timedelta(minutes=4), k=2)
+        before = calls["forecast"]
+        instant += _857_TICK
+        recovered = _857_tick(ns, instant)
+        assert calls["forecast"] > before, "precondition: the full path ran"
+    else:
+        if variant == "expired_deadline":
+            assert codex0.clock_data["codex_next_decision_at"] == _857_RESET
+            instant = _857_RESET + _857_TICK
+        before = dict(calls)
+        recovered = _857_tick(ns, instant)
+        assert calls["forecast"] == before["forecast"], (
+            "the recovery was a full build, not the bounded adapter")
+        assert calls["source_bundle"] == before["source_bundle"] + 1
+        if variant == "expired_deadline":
+            assert calls["capture"] > before["capture"], (
+                "the adapter past the Codex deadline did not rebuild Codex")
+    claude = recovered.source_bundle.sources["claude"]
+    assert claude.data_version != claude2.data_version
+    assert claude.data["periods"] != claude2.data["periods"], (
+        "the recovery did not publish the moved Claude content")
+    assert recovered.retained_failure is False, (
+        "a validated replacement did not clear the marker")
+
+    # Recovered: unchanged ticks idle again, with no source work at all.
+    settled = dict(calls)
+    _857_tick(ns, instant + _857_TICK)
+    _857_tick(ns, instant + 2 * _857_TICK)
+    assert (calls["source_bundle"], calls["forecast"]) == (
+        settled["source_bundle"], settled["forecast"]), (
+        "the dashboard kept rebuilding after the recovery", calls)
+
+
+@pytest.mark.parametrize("control", ("keyless", "no_consumption_idle"))
+def test_888_a_keyless_or_non_consuming_failure_marks_nothing(
+    settled_store, monkeypatch, control,
+):
+    """#888 S2 item 1 (L1 controls): a failure that memoizes nothing (no
+    dispatch key) and a failed idle adapter that reused Codex without
+    consuming accounting leave the memoized generation exactly as current as
+    it was. Detects a retained-failure marker set on either, which would cost
+    an adapter run on every unchanged tick for nothing."""
+    import _lib_snapshot_cache as sc
+
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    start = _857_PHASE_START["ok"]
+    _857_tick(ns, start)
+    _857_tick(ns, start + _857_TICK)
+    memo_key, memo = sc.dispatch_state()
+    if control == "keyless":
+        _888_add_claude_entry(handle["cache"], start - dt.timedelta(minutes=5))
+        real_dispatch = tui._tui_compute_dispatch_signature
+        keyless = {"left": 1}
+
+        def dispatch(*args, **kwargs):
+            if keyless["left"]:
+                keyless["left"] -= 1
+                raise tui.QuotaProjectionIncomplete("888 keyless")
+            return real_dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(tui, "_tui_compute_dispatch_signature", dispatch)
+        left = _888_failing_source_builds(monkeypatch, tui, 1)
+        failed = _857_tick(ns, start + 2 * _857_TICK)
+        assert keyless["left"] == 0 and left["left"] == 0, (
+            "precondition: a keyless tick whose source build failed")
+        assert failed.data_version == "", "precondition: no dispatch key"
+        assert sc.dispatch_state()[0] == memo_key, (
+            "precondition: a keyless tick memoizes nothing")
+    else:
+        armed = _857_fail_the_next_idle_adapter(
+            monkeypatch, tui, sqlite3.OperationalError("888 idle adapter"))
+        calls = _857_spy(monkeypatch, tui)
+        failed = _857_tick(ns, start + 2 * _857_TICK)
+        assert armed["failures"] == 0 and calls["forecast"] == 0, (
+            "precondition: the idle adapter ran and failed")
+        assert calls["regimes"] == ["idle"] and calls["capture"] == 0, (
+            "precondition: the adapter reused Codex, consuming nothing")
+    assert failed.retained_failure is False, (
+        f"a {control} failure set the retained-failure marker")
+    if control == "no_consumption_idle":
+        _857_tick(ns, start + 3 * _857_TICK)
+        assert calls["source_bundle"] == 1, (
+            "the tick after a non-consuming idle failure did not idle")
+    assert memo is not None
+
+
 def _857_rewrite_accounting_in_place(cache):
     """Accounting moves with no id, counter or quota input moving.
 
@@ -3645,7 +4349,10 @@ def _857_adapter_failure(tui, failure):
     """One exception per idle-adapter handler: the quota-projection refusal
     has its own, ahead of the generic one a transient SQLite error reaches."""
     if failure == "quota_projection":
-        return tui.QuotaProjectionIncomplete("857 quota projection incomplete")
+        exc = tui.QuotaProjectionIncomplete("857 quota projection incomplete")
+        exc.__cause__ = tui._tui_store_access()._unavailable(
+            "stats", "unavailable")
+        return exc
     return sqlite3.OperationalError("database is locked")
 
 
@@ -3695,6 +4402,10 @@ def test_857_a_failed_idle_adapter_cannot_leave_consumed_accounting_current(
         "Codex pass")
     assert armed["failures"] == 0, (
         "precondition: the adapter failed after its Codex pass")
+    if failure == "quota_projection":
+        # #1199 §4.4: named by the store that refused the projection check.
+        assert [(f.leg, f.database, f.refusal) for f in failed.sync_failures
+                ] == [("quota-projection", "stats", "unavailable")]
     codex = failed.source_bundle.sources["codex"]
     assert codex.data_version == stale.data_version
     assert codex.data["periods"] == stale.data["periods"], (
@@ -3951,6 +4662,127 @@ def test_857_memory_eviction_of_the_accounting_cache_never_forces_a_codex_rebuil
     assert (calls["source_bundle"], calls["capture"], calls["build"]) == (
         0, 0, 0), "an eviction alone forced a Codex rebuild"
     assert sc.codex_accounting_consumed_provenance() == stamped
+
+
+@pytest.mark.parametrize("phase", ("settled", "ok"))
+def test_888_memory_eviction_never_forces_a_codex_rebuild_on_the_active_path(
+    settled_store, monkeypatch, phase,
+):
+    """#888 S2 item 5: the active-path twin of the eviction test above. On a
+    store over the snapshot-memory cap every publisher build empties the
+    Codex accounting cache, and on the non-projected path an empty cache
+    reads as pending accounting. Detects the cold Codex capture and build that
+    then runs on EVERY active tick (here: each Claude-only advance) of an
+    oversized store whose Codex evidence never moved."""
+    import _lib_snapshot_cache as sc
+
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    cache = handle["cache"]
+    start = _857_PHASE_START[phase]
+    built = _857_tick(ns, start).source_bundle.sources["codex"]
+    _857_assert_phase(built, phase)
+    assert sys.modules["_cctally_dashboard_sources"]._CODEX_BUDGET_PROJECTED_KEY \
+        not in built.clock_data, "precondition: the non-projected path"
+
+    monkeypatch.setattr(sc, "_SNAPSHOT_ACCELERATOR_MAX_ENTRIES", 0)
+    sc.enforce_snapshot_accelerator_bounds(data_version="dashboard-publisher")
+    assert sc.checkpoint_codex_accounting_cache_state() == {}, (
+        "precondition: enforcement evicted the accounting cache")
+
+    calls = _857_spy(monkeypatch, tui)
+    steps = 5
+    for step in range(1, steps + 1):
+        cache.execute(
+            "INSERT OR REPLACE INTO cache_meta(key, value) "
+            "VALUES ('session_entries_mutation_seq', ?)", (str(step),))
+        cache.commit()
+        snapshot = _857_tick(ns, start + _857_TICK * step)
+        sc.enforce_snapshot_accelerator_bounds(
+            data_version="dashboard-publisher")
+        codex = snapshot.source_bundle.sources["codex"]
+        _857_assert_phase(codex, phase)
+    assert calls["source_bundle"] == steps, (
+        "precondition: every Claude advance took the full path")
+    assert (calls["capture"], calls["build"]) == (0, 0), (
+        f"an eviction forced {calls['capture']} Codex captures and "
+        f"{calls['build']} builds over {steps} Claude-only ticks")
+    assert codex.data_version == built.data_version
+
+
+@pytest.mark.parametrize("phase", ("settled", "ok"))
+def test_888_an_eviction_never_hides_a_real_accounting_advance(
+    settled_store, monkeypatch, phase,
+):
+    """#888 S2 L6: with the accounting cache evicted after every publisher
+    build, only a REAL ledger advance may rebuild Codex — exactly one cold
+    capture, then reuse again — and a consumption whose publication failed
+    can never certify the generation published before it. Detects an
+    eviction that hides an advance, a rebuild per evicted tick, and an
+    unpublished consumption validating the preceding generation."""
+    import _lib_snapshot_cache as sc
+
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    cache = handle["cache"]
+    start = _857_PHASE_START[phase]
+    built = _857_tick(ns, start).source_bundle.sources["codex"]
+    _857_assert_phase(built, phase)
+    monkeypatch.setattr(sc, "_SNAPSHOT_ACCELERATOR_MAX_ENTRIES", 0)
+    sc.enforce_snapshot_accelerator_bounds(data_version="dashboard-publisher")
+    calls = _857_spy(monkeypatch, tui)
+    step = {"n": 0}
+
+    def tick(*, claude=True):
+        step["n"] += 1
+        if claude:
+            cache.execute(
+                "INSERT OR REPLACE INTO cache_meta(key, value) "
+                "VALUES ('session_entries_mutation_seq', ?)",
+                (str(step["n"]),))
+            cache.commit()
+        snapshot = _857_tick(ns, start + _857_TICK * step["n"])
+        sc.enforce_snapshot_accelerator_bounds(
+            data_version="dashboard-publisher")
+        assert sc.checkpoint_codex_accounting_cache_state() == {}, (
+            "precondition: every build was evicted")
+        return snapshot.source_bundle.sources["codex"]
+
+    tick()
+    assert (calls["capture"], calls["build"]) == (0, 0), (
+        "precondition: eviction alone forces nothing")
+
+    _857_rewrite_accounting_in_place(cache)
+    advanced = tick()
+    assert (calls["capture"], calls["build"]) == (1, 1), (
+        "an evicted carrier hid a real ledger advance")
+    record = sc.codex_accounting_consumed_record()
+    assert record is not None and record.kind == "cold", record
+    assert advanced.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] == (
+        record.token)
+    tick()
+    assert (calls["capture"], calls["build"]) == (1, 1), (
+        "the evicted generation after the advance was rebuilt again")
+
+    # A consumption whose publication fails: the accounting moves again and
+    # the build raises after the Codex pass consumed it.
+    _857_rewrite_accounting_in_place(cache)
+    armed = _857_fail_after_the_codex_decision(
+        monkeypatch, tui, sqlite3.OperationalError("database is locked"))
+    failed = tick()
+    assert armed["failures"] == 0 and calls["capture"] == 2, (
+        "precondition: the build consumed the advance and then failed")
+    consumed = sc.codex_accounting_consumed_record()
+    assert consumed.token != record.token
+    assert failed.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] != (
+        consumed.token), "precondition: the consuming build did not publish"
+    recovered = tick()
+    assert calls["capture"] == 3, (
+        "an unpublished consumption validated the preceding generation")
+    assert recovered.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] == (
+        sc.codex_accounting_consumed_provenance())
+    tick()
+    assert calls["capture"] == 3
 
 
 _857_OK_INVALIDATIONS = tuple(
@@ -4277,6 +5109,182 @@ def test_857_the_settled_generation_idles_with_the_per_tick_ingest_on(
         "the per-tick ingest took the settled generation off the idle path")
     assert calls["clock"] >= steps
     assert _857_current_identity(ns) == identity
+
+
+def _888_add_token_only_rollout():
+    """A UUID-named rollout holding only a turn context and a token count, no
+    `session_meta` (the shape `bin/build-e2e-fixtures.py` writes): its
+    accounting rows carry no project metadata. Its rate limits are stripped,
+    so it adds no live cycle."""
+    day = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "07" / "16"
+    token = next(
+        value for value in (
+            json.loads(line) for line in
+            (CORPUS / "modern-full.jsonl").read_text().splitlines())
+        if value.get("payload", {}).get("type") == "token_count")
+    token["timestamp"] = "2026-07-16T11:02:00Z"
+    token["payload"]["info"].pop("rate_limits")
+    lines = [
+        {"timestamp": "2026-07-16T11:01:00Z", "type": "turn_context",
+         "payload": {"model": "gpt-synthetic-codex", "turn_id": "issue-888"}},
+        token,
+    ]
+    path = day / (
+        "rollout-2026-07-16T11-00-00-88800000-0000-4000-8000-000000000002.jsonl")
+    path.write_text("".join(
+        json.dumps(value, sort_keys=True) + "\n" for value in lines))
+    return path
+
+
+def test_888_a_settled_metadata_incomplete_generation_is_not_rebuilt_every_tick(
+    settled_store, monkeypatch,
+):
+    """#888 S2 item 2: a fresh, data-present Codex generation whose only causes
+    are rows with no project metadata (non-retryable: nothing transient to
+    retry) and no live weekly cycle. Nothing about it can change until its
+    evidence moves, yet the idle gate refuses it (the settled predicate wants
+    exactly the cycle warning) and the active path's retention normalizes the
+    composite cause to one that is not retainable, so every production tick
+    pays a full Codex capture and build. Detects that per-tick rebuild on the
+    projected path: over more than one partial-retry interval, a correct
+    implementation captures at most once per retry interval."""
+    from _lib_source_retry import PARTIAL_RETRY_INTERVAL
+
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    projected_key = sys.modules[
+        "_cctally_dashboard_sources"]._CODEX_BUDGET_PROJECTED_KEY
+    _888_add_token_only_rollout()
+    first = _857_tick(ns, _857_AFTER, skip_sync=False)
+    codex = first.source_bundle.sources["codex"]
+    assert {warning.code for warning in codex.warnings} == {
+        "codex_metadata_incomplete", "codex_cycle_unavailable"}, (
+        "precondition: the metadata-incomplete settled composite",
+        [w.code for w in codex.warnings], codex.metadata_health)
+    assert codex.availability == "partial" and codex.freshness == "fresh"
+    assert codex.data is not None
+    assert not (codex.metadata_health or {}).get("retryable"), (
+        "precondition: a non-retryable carrier")
+    assert projected_key in codex.clock_data, (
+        "precondition: the projected path served this generation",
+        sorted(codex.clock_data))
+
+    calls = _857_spy(monkeypatch, tui)
+    steps = int(PARTIAL_RETRY_INTERVAL / _857_TICK) + 6
+    captured_at: list[int] = []
+    for step in range(1, steps + 1):
+        before = calls["capture"]
+        snapshot = _857_tick(
+            ns, _857_AFTER + _857_TICK * step, skip_sync=False)
+        assert {w.code for w in
+                snapshot.source_bundle.sources["codex"].warnings} == {
+            "codex_metadata_incomplete", "codex_cycle_unavailable"}
+        if calls["capture"] != before:
+            captured_at.append(step)
+    span = (_857_TICK * steps).total_seconds()
+    bound = math.ceil(span / PARTIAL_RETRY_INTERVAL.total_seconds()) + 1
+    assert calls["capture"] <= bound, (
+        f"the unchanged metadata-incomplete generation was captured "
+        f"{calls['capture']} times (builds {calls['build']}) over {steps} "
+        f"ticks; at most {bound} expected")
+    # #888 S2 (§7, lower bound): the first planner admission rebuilds and
+    # arms, and every expiry of the 120 s key captures exactly once more, so
+    # the throttle is never "zero rebuilds forever".
+    stride = int(PARTIAL_RETRY_INTERVAL / _857_TICK)
+    assert captured_at == list(range(1, steps + 1, stride)), (
+        f"captures at ticks {captured_at}; expected one at the first "
+        f"admission and one at each {PARTIAL_RETRY_INTERVAL} expiry")
+    entry = tui._PARTIAL_RETRY_STATE["codex"]
+    assert entry.cause == "metadata_incomplete", (
+        "the composite generation must retry on the metadata cause alone")
+
+
+def _888_metadata_partial(ns, at):
+    """Build the projected metadata-incomplete settled composite at ``at``
+    (P2's state) and return it."""
+    projected_key = sys.modules[
+        "_cctally_dashboard_sources"]._CODEX_BUDGET_PROJECTED_KEY
+    _888_add_token_only_rollout()
+    codex = _857_tick(ns, at, skip_sync=False).source_bundle.sources["codex"]
+    assert {w.code for w in codex.warnings} == {
+        "codex_metadata_incomplete", "codex_cycle_unavailable"}, (
+        "precondition: the metadata-incomplete settled composite")
+    assert projected_key in codex.clock_data, (
+        "precondition: the projected path served this generation")
+    return codex
+
+
+def test_888_a_retained_metadata_partial_still_rebuilds_on_evidence_or_failure(
+    settled_store, monkeypatch,
+):
+    """#888 S2 L3, projected path: the 120 s retention of the settled
+    metadata composite must not hide what still invalidates it. Detects a
+    same-version accounting-ledger move served from the retained generation,
+    a transient metadata failure retained instead of retried every tick, a
+    recovery that keeps the failed generation, and a retention that touches
+    the other provider's key."""
+    import _lib_snapshot_cache as sc
+
+    ns, handle = settled_store
+    tui = ns["_cctally_tui"]
+    sources = sys.modules["_cctally_dashboard_sources"]
+    built = _888_metadata_partial(ns, _857_AFTER)
+    calls = _857_spy(monkeypatch, tui)
+    step = {"n": 0}
+
+    def tick():
+        step["n"] += 1
+        before = calls["capture"]
+        snapshot = _857_tick(
+            ns, _857_AFTER + _857_TICK * step["n"], skip_sync=False)
+        return snapshot.source_bundle.sources["codex"], (
+            calls["capture"] - before)
+
+    _codex, captured = tick()
+    assert captured == 1, "the first planner admission rebuilds and arms"
+    claude_key = tui._PARTIAL_RETRY_STATE.get("claude")
+    retained, captured = tick()
+    assert captured == 0, "a repeat inside the interval is retained"
+    assert retained.data_version == built.data_version
+    assert tui._PARTIAL_RETRY_STATE["codex"].cause == "metadata_incomplete"
+    assert tui._PARTIAL_RETRY_STATE.get("claude") == claude_key, (
+        "arming the Codex key moved the Claude key")
+
+    # Accounting moves in place: no version or quota leg moves, only the
+    # ledger the projected population consumed.
+    _857_rewrite_accounting_in_place(handle["cache"])
+    _codex, captured = tick()
+    assert captured == 1, (
+        "a same-version ledger move was served from the retained generation")
+    assert not sources.codex_accounting_pending(handle["cache"])
+
+    real = sources._codex_conversation_metadata
+
+    def failing(*args, **kwargs):
+        return sources._CodexConversationMetadataRead(
+            {}, {}, sqlite3.OperationalError("database is locked"))
+
+    _codex, captured = tick()
+    assert captured == 0, "the rebuilt generation is retained again"
+
+    # The next evidence move meets a transient metadata failure.
+    monkeypatch.setattr(sources, "_codex_conversation_metadata", failing)
+    _857_rewrite_accounting_in_place(handle["cache"])
+    for _ in range(2):
+        transient, captured = tick()
+        assert transient.metadata_health["retryable"] is True
+        assert captured == 1, "a transient metadata failure was retained"
+    assert "codex" not in tui._PARTIAL_RETRY_STATE, (
+        "a retryable carrier left the Codex key armed")
+    monkeypatch.setattr(sources, "_codex_conversation_metadata", real)
+    recovered, captured = tick()
+    assert captured == 1 and not recovered.metadata_health["retryable"]
+    _codex, captured = tick()
+    assert captured == 1, "the recurrence's first admission re-arms"
+    _codex, captured = tick()
+    assert captured == 0, "the recurrence is throttled again"
+    assert sc.codex_accounting_consumed_provenance() == (
+        recovered.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY])
 
 
 def test_857_a_stats_rebuild_never_publishes_a_generation_a_cold_build_disagrees_with(
@@ -6884,9 +7892,8 @@ def test_1050_codex_cycle_detail_refreshes(tmp_path, monkeypatch, variant):
     (key, distinct-threshold count, block count, max capture) omits what the
     detail publishes — a block's `current_percent`, a cycle or nested-block
     milestone's accounting boundary, an account/value swap, a late cache
-    entry, the resolved service tier, the first physical boundary — so a
-    reopened detail is served from the client cache with stale figures, and
-    a tier change on a quiet dashboard never leaves the idle path. (c) pins
+    entry or the first physical boundary. A preference change alone leaves
+    the detail and the idle dashboard unchanged (#1201). (c) pins
     the stamp's count as distinct thresholds and its capture leg as the raw
     maximum across jitter siblings."""
     monkeypatch.setenv("TZ", "Etc/UTC")
@@ -6954,12 +7961,12 @@ def test_1050_codex_cycle_detail_refreshes(tmp_path, monkeypatch, variant):
         if variant == "f_speed_idle":
             quiet = _1050_tick(ns, _1050_C_NOW + dt.timedelta(seconds=30))
             assert not quiet.rebuilt, "the dashboard is genuinely idle"
-            assert ns["_resolve_codex_speed"]("auto") == "standard"
+            assert ns["_resolve_codex_speed"]("auto") == "auto"
             files = _1050_file_state(
                 _1050_stats_path(), _1050_cache_path())
             (codex_home / "config.toml").write_text(
                 'service_tier = "fast"\n', encoding="utf-8")
-            assert ns["_resolve_codex_speed"]("auto") == "fast"
+            assert ns["_resolve_codex_speed"]("auto") == "auto"
             assert _1050_file_state(
                 _1050_stats_path(), _1050_cache_path()) == files, (
                 "both database files are unchanged")
@@ -6976,10 +7983,11 @@ def test_1050_codex_cycle_detail_refreshes(tmp_path, monkeypatch, variant):
         assert key in _1050_codex_index(second), _1050_codex_index(second)
 
         if variant == "f_speed_idle":
-            green.check(second.rebuilt, "the second tick is non-idle")
+            green.check(not second.rebuilt, "a config preference leaves accounting idle")
+            green.check(detail_before == detail_after, "no earlier money changed")
         _1050_check_stamps(
             green, ns, "codex", first, second, {key: detail_before},
-            {key: detail_after}, affected={key})
+            {key: detail_after}, affected=set() if variant == "f_speed_idle" else {key})
         if variant in ("b_cycle_boundary", "b_nested_boundary",
                        "d_account_swap"):
             green.check(
@@ -7148,8 +8156,8 @@ def test_1050_codex_detail_stamp_equals_index_stamp(
             _1050_c_write(ns, cache, variant)
         after = _1050_c_assert_coherent(ns, accounts)
         key = _1050_c_current_key(after[None])
-        assert after[None][key]["detail_stamp"] != before[None][key][
-            "detail_stamp"], "the writer moves the current cycle's stamp"
+        changed = after[None][key]["detail_stamp"] != before[None][key]["detail_stamp"]
+        assert changed == (variant != "f_speed_idle")
     finally:
         cache.close()
 
@@ -7269,8 +8277,8 @@ def _1050_c_input_change(ns, cache, codex_home, monkeypatch, change):
             "UPDATE codex_session_entries SET session_id = 'session-1050b' "
             "WHERE line_offset = 2")
     elif change == "speed":
-        (codex_home / "config.toml").write_text(
-            'service_tier = "fast"\n', encoding="utf-8")
+        cache.execute("UPDATE codex_session_entries SET service_tier = 'fast' "
+                      "WHERE line_offset = 2")
     elif change == "pricing":
         import _lib_pricing as lp
         monkeypatch.setattr(lp, "live_codex_pricing_identity",
@@ -7287,7 +8295,7 @@ def test_1050_codex_reuse_refused_per_input(tmp_path, monkeypatch, change):
     """#1050 §4.7. Detects: the index memo reusing a cycle's memoized stamp
     after one of its cost inputs moved with stats.db unchanged — a first
     boundary (appended or rewritten), an entry selection, the accounting
-    counter, the resolved speed or the pricing identity — so the published
+    counter, the recorded tier or the pricing identity — so the published
     stamp stays put while the detail route's moves."""
     ns, codex_home = _1050_c_env(tmp_path, monkeypatch)
     cache = ns["open_cache_db"]()
@@ -7821,3 +8829,398 @@ def test_1108_request_paths_read_the_published_scope_and_never_discover(
     unscoped = dataclasses.replace(snap, codex_root_scope=None)
     for context in dashboard._codex_detail_context(unscoped):
         assert context.codex_root_scope is None
+
+
+# --- #960: the per-account Current Week children between full builds -------
+#
+# A child carries absolute instants (its week end, its five-hour expiry, its
+# confirming reading) that pass with no store change, and it must never be
+# served beside the panels of another generation.
+
+_960_END = dt.datetime(2026, 4, 30, 18, 0, tzinfo=dt.timezone.utc)
+_960_EXPIRY = dt.datetime(2026, 4, 30, 15, 45, tzinfo=dt.timezone.utc)
+_960_SEC = dt.timedelta(seconds=1)
+
+
+def _960_store(ns, *, bob_confirmed=False):
+    """Alice owns the card; her five-hour window resets at 15:30 and her week
+    ends in May. Bob's five-hour reading has no stored reset, so it expires at
+    15:45, and his week ends at 18:00 today — or, ``bob_confirmed``, he holds
+    Alice's windows and a confirming reading of 10:45."""
+    import test_five_hour_block_envelope as seeds
+    conn = ns["open_db"]()
+    try:
+        seeds._register_839_accounts(conn)
+        seeds._seed_960_alice(conn)
+        if bob_confirmed:
+            seeds._seed_960_bob(conn)
+        else:
+            seeds._960_raw_snapshot(
+                conn, "zbob", percent=41.0, five=50.0,
+                week=("2026-04-23T18:00:00+00:00",
+                      "2026-04-30T18:00:00+00:00"),
+                captured="2026-04-30T10:45:00Z")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _960_bob(snap_or_env):
+    weeks = getattr(snap_or_env, "claude_account_weeks", None)
+    if weeks is None:
+        return snap_or_env["claude_current_weeks"]["zbob"]
+    return {c.account_key: c for c in weeks}["zbob"]
+
+
+def test_960_a_focused_accounts_boundaries_schedule_and_force_one_build(
+        ns836):
+    """#960 A6. Detects: Bob's expired five-hour percentage or ended week
+    served until some unrelated change, because only the owner's instants
+    were boundaries; and an instant already past at the last build refusing
+    every later idle tick."""
+    import _cctally_dashboard as dash
+    _960_store(ns836)
+
+    def due(snap):
+        got = dash._snapshot_next_due_at(
+            snap, snap.generated_at.timestamp(),
+            display_tz=dt.timezone.utc, freshness={})
+        return dt.datetime.fromtimestamp(got, dt.timezone.utc)
+
+    snap, env, rebuilt = _836_tick(ns836, _836_T)
+    assert rebuilt and _960_bob(env)["current_week"]["five_hour_pct"] == 50.0
+    after_alice = dt.datetime(2026, 4, 30, 15, 31, tzinfo=dt.timezone.utc)
+    snap, env, rebuilt = _836_tick(ns836, after_alice)
+    assert rebuilt, "precondition: Alice's own reset"
+    assert due(snap) == _960_EXPIRY
+    snap, env, rebuilt = _836_tick(ns836, _960_EXPIRY - _960_SEC)
+    assert not rebuilt
+    assert _960_bob(env)["current_week"]["five_hour_pct"] == 50.0
+    snap, env, rebuilt = _836_tick(ns836, _960_EXPIRY)
+    assert rebuilt
+    assert _960_bob(env)["current_week"]["five_hour_pct"] is None
+    assert due(snap) == _960_END
+    snap, env, rebuilt = _836_tick(ns836, _960_EXPIRY + _960_SEC)
+    assert not rebuilt, "a boundary already past at the build is not due again"
+    snap, env, rebuilt = _836_tick(ns836, _960_END)
+    assert rebuilt
+    assert _960_bob(env)["state"] == "no_current_reading"
+    assert [e["end_at_utc"] for e in _960_bob(env)["week_index"]] == [
+        "2026-04-30T18:00:00Z"]
+    _snap, _env, rebuilt = _836_tick(ns836, _960_END + _960_SEC)
+    assert not rebuilt
+
+
+def test_960_an_idle_tick_refreshes_each_childs_freshness_only(
+        ns836, monkeypatch):
+    """#960 A6. Detects: Bob's freshness frozen at the last full build while
+    his confirming readings keep arriving, a card disagreeing with its
+    account's child, an idle tick that rebuilds an index, a threshold nobody
+    schedules, and a failed lookup dropping the child."""
+    import sqlite3 as _sqlite3
+    import _cctally_dashboard as dash
+    import _cctally_milestone_history as mh
+    import _cctally_oauth_samples
+    _960_store(ns836, bob_confirmed=True)
+    first, env, _ = _836_tick(ns836, _836_T)
+    reading = dt.datetime(2026, 4, 30, 10, 45, tzinfo=dt.timezone.utc)
+    assert _960_bob(first).current_week.latest_weekly_reading_at == reading
+    wake = reading + dt.timedelta(minutes=50)
+    assert dash._snapshot_next_due_at(
+        first, first.generated_at.timestamp(), display_tz=dt.timezone.utc,
+        freshness={"fresh_threshold_seconds": 60,
+                   "stale_after_seconds": 3000}) == wake.timestamp()
+
+    conn = ns836["open_db"]()
+    try:
+        conn.execute(
+            "INSERT INTO claude_weekly_observation_index (observation_id,"
+            " account_key, captured_at_utc, weekly_percent,"
+            " weekly_resets_at_utc, weekly_reading_genuine,"
+            " weekly_freshness_eligible) SELECT 'obs-960-b2', account_key,"
+            " REPLACE(captured_at_utc, 'T10:45', 'T11:31'), weekly_percent,"
+            " weekly_resets_at_utc, 1, 1 FROM claude_weekly_observation_index"
+            " WHERE account_key = 'zbob'")
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setitem(ns836, "build_claude_week_index",
+                        lambda *_a, **_k: pytest.fail("an index was built"))
+    monkeypatch.setattr(mh, "_scoped_refs",
+                        lambda *_a, **_k: pytest.fail("an index was read"))
+    now = dt.datetime(2026, 4, 30, 11, 31, 10, tzinfo=dt.timezone.utc)
+    second, env, rebuilt = _836_tick(ns836, now)
+    assert not rebuilt
+    bob = _960_bob(second).current_week
+    assert bob.latest_weekly_reading_at == now - dt.timedelta(seconds=10)
+    assert (bob.freshness_label, bob.freshness_age) == ("fresh", 10)
+    assert second.claude_account_weeks[0].current_week is second.current_week
+    assert _960_bob(first).current_week.latest_weekly_reading_at == reading, (
+        "a published child is replaced, never mutated")
+
+    real = _cctally_oauth_samples.latest_weekly_reading_at
+
+    def boom(conn, scope, now_utc):
+        if scope.account_key == "zbob":
+            raise _sqlite3.OperationalError("disk I/O error")
+        return real(conn, scope, now_utc)
+
+    monkeypatch.setattr(_cctally_oauth_samples, "latest_weekly_reading_at",
+                        boom)
+    third, _env, rebuilt = _836_tick(ns836, now + _960_SEC)
+    assert not rebuilt
+    assert _960_bob(third) is _960_bob(second)
+    assert [f.leg for f in third.sync_failures] == ["current-week-refresh"]
+
+
+def test_960_a_template_is_not_used_past_a_childs_boundary(
+        ns836, monkeypatch):
+    """#960 A6, spec 4.6. The publication's bytes are fixed when it is encoded.
+    Detects: a figure that expired after (or while) they were encoded served
+    from them to a poll or to a reconnecting stream, and a live figure
+    withheld from a request whose clock is before the encoding (a clock
+    stepped back)."""
+    import test_dashboard_json_wire as wire
+    import _cctally_dashboard as dash
+    _960_store(ns836)
+    before = _960_EXPIRY - _960_SEC
+    snap, _env, _ = _836_tick(ns836, before)
+    clocks = {"delivery": before, "request": before}
+    monkeypatch.setattr(dash, "_delivery_clock",
+                        lambda: (clocks["delivery"], 2000.0))
+    monkeypatch.setattr(dash, "_now_utc", lambda: clocks["request"])
+    real_template = dash._publication_template
+
+    def slow_encoding(*args):
+        template = real_template(*args)
+        clocks["delivery"] = _960_EXPIRY
+        return template
+
+    monkeypatch.setattr(dash, "_publication_template", slow_encoding)
+    eager = []
+    real_envelope = dash.snapshot_to_envelope
+    monkeypatch.setattr(dash, "snapshot_to_envelope", lambda *a, **k: (
+        eager.append(k["now_utc"]), real_envelope(*a, **k))[1])
+    wire._gate_transcripts_on_header(ns836, monkeypatch)
+    wire.shorten_sse_keepalive(ns836, monkeypatch)
+    hub, srv, thread = wire._serve_hub(ns836, snap)
+    held = []
+    try:
+        port = srv.server_address[1]
+        hub.publish(snap)
+        assert hub.latest().template is not None, "non-vacuity"
+        assert hub.latest().template_window == (before, _960_EXPIRY)
+
+        def poll(at):
+            clocks["request"] = at
+            return _960_bob(json.loads(wire._get_api_data(
+                port, visible=True)))["current_week"]["five_hour_pct"]
+
+        assert poll(before) == 50.0
+        assert eager == [], "non-vacuity: the template served it"
+        assert poll(_960_EXPIRY) is None
+        conn, response, frames = wire._open_events(port, visible=True)
+        held += [conn, response]
+        frame = frames.update().decode("utf-8")
+        assert _960_bob(json.loads(frame.split("data: ", 1)[1]))[
+            "current_week"]["five_hour_pct"] is None
+        assert eager == [_960_EXPIRY, _960_EXPIRY]
+
+        hub.publish(snap)
+        assert hub.latest().template is not None, "non-vacuity"
+        assert poll(_960_EXPIRY) is None
+        assert len(eager) == 2, "non-vacuity: the template served it"
+        assert poll(before) == 50.0
+    finally:
+        wire.stop(srv, thread, connections=held)
+
+
+def test_960_a_freeze_serves_whole_children_of_one_generation(
+        ns836, monkeypatch):
+    """#960 A6, spec 4.6. Detects: children of a refilling (or failed) store
+    mixed into the frozen panels, a child class the persisted payload cannot
+    carry, and a payload written by an older binary leaving the build's own
+    children beside its older panels."""
+    import _cctally_read_model_serving as serving
+    tui = ns836["_cctally_tui"]
+    _960_store(ns836, bob_confirmed=True)
+    held, _env, _ = _836_tick(ns836, _836_T)
+    assert _960_bob(held).percent_milestones, "non-vacuity: nested records"
+    state = held.source_bundle.sources["claude"]
+    panels = {name: getattr(held, name) for name in serving.CLAUDE_FIELDS}
+    state, panels, _legs = serving.decode_payload(
+        "claude", serving.encode_payload("claude", state, panels))
+    assert panels["claude_account_weeks"] == held.claude_account_weeks
+
+    conn = ns836["open_db"]()
+    try:
+        conn.execute("UPDATE weekly_usage_snapshots SET weekly_percent = 77.0"
+                     " WHERE account_key = 'zbob'")
+        conn.commit()
+    finally:
+        conn.close()
+    later, _env, rebuilt = _836_tick(ns836, _836_T + _960_SEC)
+    assert rebuilt and _960_bob(later).current_week.used_pct == 77.0
+
+    def serve(served):
+        return serving._apply(later, {"claude": serving.Freeze(
+            "claude", "t960", state, served)})
+
+    assert serve(panels).claude_account_weeks == held.claude_account_weeks
+    old = {k: v for k, v in panels.items() if k != "claude_account_weeks"}
+    assert serve(old).claude_account_weeks == ()
+    assert serve(old).current_week == held.current_week
+
+    try:
+        serving.note_walk_failed("claude", held, sync_error="e",
+                                 prior_sync_at=None, coherent=True)
+        assert (serving.retain_failed(later).claude_account_weeks
+                is held.claude_account_weeks)
+    finally:
+        serving.reset_process_state()
+
+    # Frozen from the start of the build: nothing is read for the children.
+    decisions = serving.Decisions(
+        {}, {"claude": serving.Freeze("claude", "t960", state, panels)})
+    monkeypatch.setattr(tui, "_tui_serving_owner_phase", lambda _now: decisions)
+    monkeypatch.setattr(tui, "_tui_build_account_current_week",
+                        lambda *_a, **_k: pytest.fail("a child was built"))
+    frozen, _env, _ = _836_tick(ns836, _836_T + 2 * _960_SEC)
+    assert frozen.claude_account_weeks == held.claude_account_weeks
+
+
+# --- #1179: failed panel reads across an account child -------------------
+
+
+def _1179_seed_accounts(ns):
+    """The #960 store with one crossed percent for each account."""
+    _960_store(ns, bob_confirmed=True)
+
+
+def _1179_account_fault(monkeypatch, tui, name, accounts):
+    """Fail ``tui.name`` for the calls naming an account in ``accounts``
+    (None is the card's own read); returns the mutable record."""
+    real = getattr(tui, name)
+    fault = {"accounts": set(accounts), "failed": []}
+
+    def reading(conn, *args, **kwargs):
+        key = kwargs.get("account_key", args[1] if len(args) > 1 else None)
+        if key in fault["accounts"]:
+            fault["failed"].append(key)
+            raise sqlite3.OperationalError("1179 read")
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(tui, name, reading)
+    return fault
+
+
+def test_1179_an_account_childs_failure_never_flags_the_card(
+        ns836, monkeypatch):
+    """Detects: the card and its milestones reported as unread because one
+    other account's week could not be read (both use the same leg names)."""
+    tui = ns836["_cctally_tui"]
+    _1179_seed_accounts(ns836)
+    good, _env, _ = _836_tick(ns836, _836_T)
+    assert _960_bob(good).state == "available"
+    fault = _1179_account_fault(
+        monkeypatch, tui, "_tui_build_account_current_week", {"zbob"})
+    import _lib_snapshot_cache as sc
+    sc.reset_dispatch_state()
+    failed, env, _ = _836_tick(ns836, _836_T + _960_SEC)
+    assert fault["failed"] == ["zbob"]
+    assert _960_bob(failed).state == "build_failed"
+    assert [f.leg for f in failed.sync_failures if f.database != "other"] == [
+        "current-week"]
+    assert failed.current_week is not None
+    assert failed.panel_read_failures == ()
+    assert "legacy" not in env.get("panel_read_failures", {}).get("claude", {})
+
+
+def test_1179_a_recovered_card_read_rebuilds_the_claude_source(
+        ns836, monkeypatch):
+    """Detects: the Claude view keeping the empty milestones of a failed
+    build. While an account child still fails the same leg, the failed-leg
+    part of the version does not move, so only the state's own IDs do."""
+    tui = ns836["_cctally_tui"]
+    _1179_seed_accounts(ns836)
+
+    def crossings(snap):
+        return _836_claude(snap).data["quota"]["milestones"]
+
+    good, _env, _ = _836_tick(ns836, _836_T)
+    assert crossings(good)
+    fault = _1179_account_fault(
+        monkeypatch, tui, "_tui_build_percent_milestones", {"alice", "zbob"})
+    import _lib_snapshot_cache as sc
+    sc.reset_dispatch_state()
+    broken, _env, _ = _836_tick(ns836, _836_T + _960_SEC)
+    assert set(fault["failed"]) == {"alice", "zbob"}
+    assert broken.panel_read_failures == ("milestones",)
+    assert _836_claude(broken).panel_read_failures == (("milestones",), ())
+    assert not crossings(broken)
+
+    fault["accounts"] = {"zbob"}
+    fault["failed"].clear()
+    # The panel retry record forces this build; the prior bundle is kept.
+    recovered, _env, _ = _836_tick(ns836, _836_T + 2 * _960_SEC)
+    assert fault["failed"] == ["zbob"], "precondition: the child still fails"
+    assert recovered.panel_read_failures == ()
+    assert _836_claude(recovered).panel_read_failures == ((), ())
+    assert crossings(recovered) == crossings(good)
+
+
+def test_1179_a_flagged_codex_state_is_rebuilt_on_the_next_tick(
+        settled_store, monkeypatch):
+    """Detects: one failed Codex read served for as long as the store stays
+    unchanged. Injected into the settled generation, whose own exception
+    admits it past the ordinary idle gate."""
+    ns, _handle = settled_store
+    tui = ns["_cctally_tui"]
+    module = sys.modules["_cctally_dashboard_sources"]
+    stats = ns["open_db"]()
+    try:
+        stats.execute(
+            "INSERT INTO quota_threshold_events (source, source_root_key, "
+            "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
+            "threshold, qualifying_kind, qualifying_percent, "
+            "projected_percent, severity, created_at_utc, disposition, "
+            "alerted_at, account_key) VALUES ('codex', 'root', 'limit', "
+            "'primary', 10080, ?, 90, 'actual', 92.5, NULL, 'warn', ?, "
+            "'alerted', ?, 'unattributed')",
+            (_857_RESET.isoformat(), _857_T0.isoformat(), _857_T0.isoformat()))
+        stats.commit()
+    finally:
+        stats.close()
+    from test_codex_account_read_model import _alert_read, _FaultyStats
+    fault = {"on": True, "failed": 0}
+    real = module._alerts_wire
+
+    def alerts(conn, **kwargs):
+        stats = _FaultyStats(
+            conn, lambda *stmt: fault["on"] and _alert_read(*stmt))
+        rows = real(stats, **kwargs)
+        fault["failed"] += stats.failed
+        return rows
+
+    monkeypatch.setattr(module, "_alerts_wire", alerts)
+
+    def codex(step):
+        return _857_tick(
+            ns, _857_AFTER + step * _857_TICK).source_bundle.sources["codex"]
+
+    first = codex(0)
+    _857_assert_settled(first)
+    assert fault["failed"] == 1
+    assert first.panel_read_failures == (("alerts",), ())
+    assert not first.data["alerts"]["rows"]
+    calls = _857_spy(monkeypatch, tui)
+    assert codex(1).panel_read_failures == (("alerts",), ())
+    assert (calls["build"], fault["failed"]) == (1, 2), "the read was not retried"
+
+    fault["on"] = False
+    recovered = codex(2)
+    assert recovered.panel_read_failures == ((), ())
+    assert [row["threshold"] for row in recovered.data["alerts"]["rows"]] == [90]
+    assert calls["build"] == 2
+    codex(3)
+    assert calls["build"] == 2, "a healthy generation must idle again"

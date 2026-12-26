@@ -365,13 +365,33 @@ def test_c_conditions_without_the_required_operations_are_invalid():
     assert workload.c_conditions(ops, START, END, _reservation)["valid"] is False
 
 
+def test_workload_allowance_exact_seconds():
+    """#1136 §4.7: C's allowance is the kernel's exact-seconds integer,
+    rate x (elapsed_us + 60 s) // 60 s + the largest charge, with the
+    window's whole microseconds. Detects the float minutes the verdict used,
+    which admit a byte more than the product's allowance over a window of
+    25,000,391 us."""
+    workload = _load("workload")
+    start, end = 1759492858.031, 1759492883.031391
+    # The float formula: one byte above 4 MiB x 85,000,391 // 60,000,000.
+    assert int(4 * MiB * ((end - start) / 60 + 1)) == 5_941_958
+    assert workload.maintenance_allowance(start, end, 5) == 5_941_957 + 5
+    assert workload.maintenance_allowance(START, START + 90.5, 0) == (
+        4 * MiB * 150_500_000 // 60_000_000)
+    ops = [_op("delete", 1, 1, 1000, written=9000 * 1000)] + [
+        _op("reclaim", n, 2 + n, 16) for n in range(2, 7)]
+    result = workload.c_conditions(ops, START, END, _reservation)
+    assert result["allowanceBytes"] == workload.maintenance_allowance(
+        START, END, max(o["charged_bytes"] for o in ops))
+
+
 def test_c_conditions_reject_a_wrong_charge_and_debt():
     workload = _load("workload")
     ops = [_op("delete", 1, 1, 100, charge=1, before=-5,
                written=100 * 13 * KiB)] + [
         _op("reclaim", n, 2 + n, 16) for n in range(2, 7)]
     problems = workload.c_conditions(ops, START, END, _reservation)["problems"]
-    assert any("!= its reservation" in p for p in problems)
+    assert any("!= its recomputed charge" in p for p in problems)
     assert any("started in debt" in p for p in problems)
     # Revision 6: the per-row process counter is no longer a write bound.
     assert not any("for 100 rows" in p for p in problems)
@@ -683,18 +703,155 @@ def test_scratch_proof_fails_a_dropped_file_that_is_still_on_disk(tmp_path):
 
 # ── C: complete capture, completeness and receipts (#901 D4/D5) ─────────
 
+_H = "2026-10-03T12:00:00Z"
+
+
+def _endpoint(seq, buckets, *, quiescent=True, t=0.0):
+    return {"t": t, "opSeq": seq, "charged": sum(buckets.values()),
+            "buckets": dict(buckets), "quiescent": quiescent}
+
+
+def _receipt_op(op_id, charge=100, *, minute=5, outcome="ok", **kw):
+    return {"op_id": op_id, "outcome": outcome, "charged_bytes": charge,
+            "phase": "delete", "started_at": f"2026-10-03T12:{minute:02d}:00Z",
+            "ended": 50.0 + op_id, **kw}
+
+
 def test_c_completeness_binds_to_the_committed_operations():
     workload = _load("workload")
-    ops = [{"op_id": i, "outcome": "ok", "charged_bytes": 100, "ended": 50.0 + i}
-           for i in range(1, 4)]
-    start = {"t": 40.0, "opSeq": 10, "charged": 1000}
-    good = {"t": 60.0, "opSeq": 13, "charged": 1300}
+    ops = [_receipt_op(i) for i in range(11, 14)]
+    start = _endpoint(10, {_H: 1000})
+    good = _endpoint(13, {_H: 1300})
     assert workload.c_completeness(ops, start, good) == []
-    missed = {"t": 60.0, "opSeq": 14, "charged": 1400}
+    missed = _endpoint(14, {_H: 1400})
     problems = workload.c_completeness(ops, start, missed)
-    assert any("op_seq advanced 4, 3" in p for p in problems)
+    assert any("no receipt for op_seq 14" in p for p in problems), problems
     assert workload.c_completeness(ops, None, good) == [
         "no record snapshots bracket the window"]
+
+
+def test_bracket_waits_for_quiescent_start(tmp_path):
+    """#1136 §13.10: a bracket endpoint read while a deletion sits between
+    its two transactions (`"settling"` in the record) is read again every
+    0.5 s until quiescent, for at most 120 s; one never quiescent
+    invalidates the bracket. Detects a start endpoint taken mid-settlement,
+    whose ledger holds R where the durable record will hold C, so the
+    window's receipts can never reconcile."""
+    workload = _load("workload")
+    data = tmp_path / "data"
+    data.mkdir()
+    conn = sqlite3.connect(data / "conversations.db")
+    conn.execute("CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT)")
+    key = "conversation_retention_reclaim_pending"
+
+    def store(record):
+        conn.execute("INSERT OR REPLACE INTO cache_meta VALUES (?, ?)",
+                     (key, json.dumps(record)))
+        conn.commit()
+
+    store({"op_seq": 7, "ledger": [{"hour": _H, "charged": 900}],
+           "settling": True})
+    now = [0.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+        if len(sleeps) == 3:      # T2 commits during the third wait
+            store({"op_seq": 7, "ledger": [{"hour": _H, "charged": 300}]})
+
+    snap = workload.record_snapshot(str(tmp_path), clock=lambda: now[0],
+                                    sleep=sleep)
+    assert sleeps == [0.5, 0.5, 0.5]
+    assert (snap["quiescent"], snap["settlingWaits"], snap["buckets"]) == (
+        True, 3, {_H: 300})
+    # Still settling at the 120 s deadline: not quiescent, and the bracket
+    # is invalid.
+    store({"op_seq": 7, "ledger": [{"hour": _H, "charged": 900}],
+           "settling": True})
+    now[0], sleeps[:] = 0.0, []
+    stuck = workload.record_snapshot(
+        str(tmp_path), clock=lambda: now[0],
+        sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)))
+    conn.close()
+    assert stuck["quiescent"] is False and len(sleeps) == 240
+    end = _endpoint(8, {_H: 400})
+    assert any("start endpoint was not taken quiescent" in p
+               for p in workload.bracket_problems(
+                   [_receipt_op(8)], stuck, end))
+
+
+def test_bracket_closing_between_t1_and_t2_waits():
+    """#1136 §13.10: the end endpoint falls between a deletion's T1 (which
+    charged R and set `"settling"`) and its T2 (which rewrote the charge to
+    C). Waiting for T2 makes the ledger's bucket grow by C, which equals the
+    receipt's durable charge; the T1 read would have grown it by R.
+    Detects a soak or capture that closes its bracket mid-settlement and
+    reports a reconciled ledger that is not the durable one."""
+    workload = _load("workload")
+    reserved, settled = 900_000, 120_000
+    t1 = {"op_seq": 11, "ledger": [{"hour": _H, "charged": 1000 + reserved}],
+          "settling": True}
+    t2 = {"op_seq": 11, "ledger": [{"hour": _H, "charged": 1000 + settled}]}
+    reads = iter([t1, t1, t2])
+    now = [0.0]
+    record, quiescent, waits = workload.quiescent_record(
+        lambda: next(reads), clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s))
+    assert (quiescent, waits, record) == (True, 2, t2)
+    start = _endpoint(10, {_H: 1000})
+    receipt = _receipt_op(11, settled, settlement="settled",
+                          reserved_bytes=reserved)
+    end = workload.endpoint(record, quiescent=quiescent, waits=waits)
+    assert workload.bracket_problems([receipt], start, end) == []
+    # Review F10: quiescence follows the product's `settling_marker`: only
+    # a marker that is exactly `true` is settling.
+    for value in (False, None, 1):
+        clock = [0.0]
+        _rec, quiet, waited = workload.quiescent_record(
+            lambda: {"op_seq": 3, "settling": value}, clock=lambda: clock[0],
+            sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        assert (quiet, waited) == (True, 0), value
+    # No record yet (the first deletion of a fresh store) is op_seq 0.
+    fresh = workload.endpoint({}, quiescent=True)
+    assert (fresh["opSeq"], fresh["buckets"]) == (0, {})
+    early = workload.endpoint(t1, quiescent=False)
+    assert any("end endpoint was not taken quiescent" in p
+               for p in workload.bracket_problems([receipt], start, early))
+    # A bracket that ignored the marker reconciles against R and fails.
+    ignored = workload.endpoint(t1, quiescent=True)
+    assert any(f"grew {reserved}, the receipts charged {settled}" in p
+               for p in workload.bracket_problems([receipt], start, ignored))
+
+
+def test_bracket_missing_receipt_id_invalidates():
+    """#1136 §13.10: each op_seq in (start, end] needs exactly one committed
+    receipt whose `op_id` is that op_seq, bound by ID, never by time: a lost
+    receipt, a duplicated one, a gated record carrying the previous op_seq
+    and a receipt outside the range are each judged as such; the ledger is
+    compared per bucket over the end endpoint's buckets only (an aged-out
+    start bucket is not a discrepancy), and an unknown charge leaves its
+    bucket unreconciled. Detects a soak whose 16-record ring lost a
+    receipt while a time-window count still matched."""
+    workload = _load("workload")
+    h1 = "2026-10-03T13:00:00Z"
+    start = _endpoint(10, {"2026-10-02T12:00:00Z": 7, _H: 1000})
+    end = _endpoint(13, {_H: 1200, h1: 100})
+    full = [_receipt_op(11), _receipt_op(12), _receipt_op(13, minute=65)]
+    full[2]["started_at"] = "2026-10-03T13:05:00Z"
+    gated = _receipt_op(11, 0, outcome="gated")
+    outside = _receipt_op(10)
+    assert workload.bracket_problems(full + [gated, outside], start, end) == []
+    lost = [full[0], full[2], gated, outside]
+    problems = workload.bracket_problems(lost, start, end)
+    assert any("no receipt for op_seq 12" in p for p in problems), problems
+    doubled = workload.bracket_problems(full + [dict(full[1])], start, end)
+    assert any("more than one receipt for op_seq 12" in p for p in doubled)
+    unknown = [full[0], dict(full[1], charged_bytes=None,
+                             settlement="record_changed"), full[2]]
+    problems = workload.bracket_problems(unknown, start, end)
+    assert any("op 12: its durable charge is unknown" in p for p in problems)
+    assert not any("bucket grew" in p for p in problems), problems
 
 
 def test_the_capture_gives_each_operation_its_precise_bounds(tmp_path):
@@ -723,22 +880,31 @@ def _c_run(tmp_path, *, capture=True, frames=True, snapshots=True):
     geometry = {"pageSize": 4096, "usableSize": 4096, "pageCount": 100_000}
     coefficients = {"fixed": 512 * KiB, "perRow": 15 * KiB,
                     "perRowFallback": 50 * KiB}
-    charge = analyze.independent_charge(rows, geometry, coefficients)
+    reserved = analyze.independent_charge(rows, geometry, coefficients)
     frame = 2 * 4096 + 24
+    # #1136: a version-3 deletion settled to its measured bound L, which
+    # covers the 200 frames and their checkpoint copy below.
+    frames_written = 200
+    charge = frames_written * (2 * 4096 + 48) + 32
     ops = [{"reportedAt": 100.0, "phase": "delete", "op_id": 1,
             "duration_s": 5.0, "outcome": "ok", "rows": rows,
             "mode": "spill_free", "charged_bytes": charge,
+            "reserved_bytes": reserved, "frames_written": frames_written,
+            "interval_write_bytes": 1_500_000, "excluded_bytes": 1_500_000,
+            "process_write_bytes": 1_500_000, "t1_seconds": 4.0,
+            "charge_basis": "measured", "settlement": "settled",
+            "settlement_reason": None,
             "page_count": 100_000, "usable_size": 4096, "page_size": 4096,
             "pointer_map_cap": analyze.independent_m_cap(
                 100_000, 4096, rows, 4096),
-            "reservation_version": 2, "balance_before_bytes": 4 * MiB,
+            "reservation_version": 3, "balance_before_bytes": 4 * MiB,
             "balance_after_bytes": 4 * MiB - charge,
             "started_at": "1970-01-01T00:01:35Z"}] + [
         {"reportedAt": 200.0 + 60 * n, "phase": "reclaim", "op_id": 1 + n,
          "duration_s": 0.1, "outcome": "ok", "pages_reclaimed": 16,
          "charged_bytes": 10 * frame + 64 * KiB, "balance_before_bytes": 1,
          "balance_after_bytes": 1 - (10 * frame + 64 * KiB),
-         **_PLAN, "page_size": 4096, "reservation_version": 2,
+         **_PLAN, "page_size": 4096, "reservation_version": 3,
          "started_at": f"1970-01-01T00:{3 + n:02d}:20Z"}
         for n in range(1, 6)]
     if capture:
@@ -746,11 +912,13 @@ def _c_run(tmp_path, *, capture=True, frames=True, snapshots=True):
                                                for o in ops))
     if snapshots:
         (run / "record-start.json").write_text(json.dumps(
-            {"t": 10.0, "opSeq": 0, "charged": 0,
+            {"t": 10.0, "opSeq": 0, "charged": 0, "buckets": {},
+             "quiescent": True,
              "geometry": {**geometry, "source": "observed"}}))
+        total = sum(o["charged_bytes"] for o in ops)
         (run / "record-end.json").write_text(json.dumps(
-            {"t": 1790.0, "opSeq": len(ops),
-             "charged": sum(o["charged_bytes"] for o in ops),
+            {"t": 1790.0, "opSeq": len(ops), "charged": total,
+             "buckets": {"1970-01-01T00:00:00Z": total}, "quiescent": True,
              "continuation": _CONTINUATION}))
     _steady_evidence(run, 0.0, 1800.0)
     if frames:

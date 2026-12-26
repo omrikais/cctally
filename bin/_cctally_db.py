@@ -70,6 +70,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -79,7 +80,7 @@ import tempfile
 import time
 import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import Any, Callable, Iterator, NamedTuple
 
 
@@ -283,6 +284,13 @@ _CACHE_MIGRATIONS: list[Migration] = []
 _CONVERSATIONS_MIGRATIONS: list[Migration] = []
 
 
+#: #1144 S1 U8(c): the suffix of every runtime message that claims cache.db is
+#: re-derivable (Antigravity calls whose source Antigravity deleted survive
+#: only in the cache).
+ANTIGRAVITY_REDERIVABLE_EXCEPTION = (
+    " (except Antigravity calls whose source Antigravity has deleted)")
+
+
 class DowngradeDetected(Exception):
     """Raised by the dispatcher when PRAGMA user_version > len(registry).
 
@@ -300,7 +308,8 @@ class DowngradeDetected(Exception):
             f"{db_label} is at version {db_version} but this cctally "
             f"only knows up to {max_known}. A newer/unreleased cctally likely "
             f"touched this data dir. Run `cctally db recover --db {db_key}` to "
-            f"revert it to the known schema head (cache.db is re-derivable and "
+            f"revert it to the known schema head (cache.db is re-derivable"
+            f"{ANTIGRAVITY_REDERIVABLE_EXCEPTION} and "
             f"recovers without --yes; stats.db needs --yes and may require a "
             f"re-record afterward)."
         )
@@ -367,7 +376,12 @@ class StatsDbMaintenanceError(sqlite3.OperationalError):
     opener's BOUNDED wait for ``stats.db.maintenance.lock`` expiring while some
     other maintenance command (rebuild / vacuum / rederive / skip / unskip)
     holds it exclusive — which is not a `db repair` and must not claim to be.
+
+    ``guidance`` is set when waiting will not help (#1220): the message is
+    then this sentence, which names the command that ends the block.
     """
+
+    guidance: "str | None" = None
 
     def __init__(self, reason: "str | None" = None) -> None:
         super().__init__(
@@ -375,6 +389,23 @@ class StatsDbMaintenanceError(sqlite3.OperationalError):
             or "stats.db repair is in progress; retry after the repair "
                "command exits"
         )
+
+
+class StatsDbBusyError(sqlite3.OperationalError):
+    """The owner's open of stats.db outlasted its wait for another
+    connection's lock (#1199).
+
+    Raised by ``open_db()`` from SQLite's own SQLITE_BUSY, which it used to
+    report as corruption, with repair advice for a healthy file. Still a
+    ``sqlite3.DatabaseError``, so graceful-degrade sites are unaffected; the
+    CLI maps it to a staged exit 3. It carries no ``sqlite_errorcode``, so
+    `_is_sqlite_busy_error` stays false for it and a cache.db writer's busy
+    handling never claims a stats.db lock.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "stats.db is busy: another process kept it locked; try again")
 
 
 class StatsEpochMismatchError(sqlite3.DatabaseError):
@@ -495,6 +526,36 @@ def _is_sqlite_corruption_error(value: object) -> bool:
             return True
     text = str(value).casefold()
     return any(token in text for token in _SQLITE_CORRUPTION_MESSAGES)
+
+
+def _is_sqlite_busy_error(value: object) -> bool:
+    """Recognize an exhausted wait for another connection's lock (#1106 6.3).
+
+    True only for an ``sqlite3.OperationalError`` whose integer
+    ``sqlite_errorcode`` has primary code ``SQLITE_BUSY`` (BUSY,
+    BUSY_RECOVERY, BUSY_SNAPSHOT, BUSY_TIMEOUT). There is deliberately no
+    message fallback: ``SQLITE_LOCKED`` (a conflict inside this connection)
+    and a codeless error built in Python keep their existing handling.
+    """
+    if not isinstance(value, sqlite3.OperationalError):
+        return False
+    code = getattr(value, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) == sqlite3.SQLITE_BUSY
+
+
+#: #1195 6.5: set while `sync_cache` (the Claude accounting sync) runs, so
+#: the compatibility probes and latch reads it reaches propagate a classified
+#: busy instead of reading it as an absent table, flag or schema. Every other
+#: caller keeps the degrade. A scope rather than a keyword keeps each probe's
+#: call shape unchanged for its other callers.
+CLAUDE_BUSY_SCOPE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "cctally_claude_busy_scope", default=False)
+
+
+def _claude_busy_propagates(exc: BaseException) -> bool:
+    """Whether a probe inside the Claude accounting sync re-raises ``exc``:
+    a classified busy while `CLAUDE_BUSY_SCOPE` is set (#1195 6.5)."""
+    return CLAUDE_BUSY_SCOPE.get() and _is_sqlite_busy_error(exc)
 
 
 def _stats_corruption_guidance() -> str:
@@ -1699,6 +1760,116 @@ def _cache_recovery_payload(coverage) -> dict:
     }
 
 
+class RebuildOutcome(NamedTuple):
+    """What `_run_stats_rebuild_locked` did. ``declined`` is why it built
+    nothing; ``obligation_failure`` a rebuild that published but could not
+    record its residual obligation."""
+
+    result: Any = None
+    forensics: "pathlib.Path | None" = None
+    obligation_failure: "OSError | None" = None
+    declined: "str | None" = None
+
+
+def _run_stats_rebuild_locked(
+    *, trigger: str, forensics: bool,
+) -> RebuildOutcome:
+    """Replay the journal into the live stats.db, for `db rebuild` and
+    `db unblock`.
+
+    The caller holds stats maintenance EXCLUSIVE and has recorded the hold;
+    this never takes it again (a second ``flock`` descriptor in one process
+    conflicts with the first). The caller posts the completion wake once its
+    locks are released. A failed rebuild raises. ``forensics`` writes the
+    corruption bundle of an existing file first."""
+    import _cctally_completion
+    import _cctally_journal
+    import _cctally_retention
+    import _cctally_store
+    # Symmetry with the auto-heal path (Task-8 P3-3): take the bounded ingest
+    # lock so a concurrent ingest cycle can't write into the stats.db we are
+    # about to quarantine + rebuild. Journal-is-truth makes this
+    # correctness-neutral, but keeping the two rebuild paths identical avoids
+    # a latent write-into-quarantined-inode surprise.
+    # #386: the bounded acquire now returns None on timeout instead of an
+    # UNLOCKED fd, so "we are serialized" is no longer a claim the code makes
+    # about a lock it does not hold. A context that already holds the ingest
+    # lock IS the serialized writer and must not wait on itself.
+    if _cctally_store.holds_ingest_lock():
+        ingest_fd = None
+    else:
+        ingest_fd = _cctally_store._heal_flock_bounded(
+            _cctally_core.JOURNAL_INGEST_LOCK_PATH, 5.0)
+        if ingest_fd is None:
+            return RebuildOutcome(declined=(
+                "another ingest holds journal.ingest.lock. Retry shortly."))
+    # #496 S6 §5.3: SHARED from before the forensics bundle through the
+    # final rebuild record. `rebuild_stats_index` takes it again for its own
+    # preservation span; the hold is refcounted, so that is a no-op here.
+    bundle = None
+    try:
+        with _cctally_retention.retention_shared(
+                label=trigger.replace("-", " ")):
+            if forensics and _cctally_core.DB_PATH.exists():
+                # Forensics FIRST. The common cutover performs the final
+                # drain check only after the scratch index is complete.
+                bundle = write_corruption_forensics(
+                    _cctally_core.DB_PATH, db_label="stats"
+                )
+            # #386: declare the sanctioned maintenance regime around the
+            # replacement — the rebuild writes its scratch index through an
+            # authorizer-armed `open_db(_target_path=...)` connection, and
+            # the caller holds maintenance exclusive, which spec §3.1
+            # sanctions.
+            with _cctally_store.stats_write_scope("maintenance-rebuild"):
+                result = _cctally_journal.rebuild_stats_index(
+                    context=_cctally_journal.RebuildContext(
+                        trigger=trigger,
+                        trigger_error=None,
+                        forensics_path=(
+                            str(bundle) if bundle is not None else None
+                        ),
+                    ),
+                    complete_derivation=True,
+                )
+    except _cctally_completion.ResidualObligationNotDurable as exc:
+        return RebuildOutcome(forensics=bundle, obligation_failure=exc)
+    finally:
+        if ingest_fd is not None:
+            _cctally_store._heal_release_flock(ingest_fd)
+    return RebuildOutcome(result=result, forensics=bundle)
+
+
+def _report_rebuild_obligation_lost(failure: OSError) -> None:
+    """Report a rebuild that published but lost its residual obligation,
+    after every lock is released.
+
+    The rebuilt index IS published (spec 4.7), so its completion wake is
+    posted as for any publication; only then is the obligation failure
+    reported. The inputs past the rebuilt prefix stay in the journal for the
+    next ingest."""
+    import _cctally_completion
+    _cctally_completion.post_publication_wake()
+    eprint(
+        "cctally: stats.db was rebuilt, but the record that the inputs "
+        "written during the rebuild still need deriving could not be "
+        f"saved ({failure}). Those inputs stay in the journal "
+        "and the next ingest derives them; check that the data directory "
+        "is writable.")
+
+
+def _is_pre_journal_stats(path: pathlib.Path) -> bool:
+    """Whether stats.db holds something and its header says it predates the
+    journal, which then need not hold its rows (#1220 spec 6.7). A header
+    that cannot be read proves nothing and answers False."""
+    import _cctally_store
+    if _stats_db_missing(path):
+        return False
+    hint = _cctally_store._stats_user_version_hint(path)
+    return (hint is not None
+            and 0 <= hint <= _cctally_core.LEGACY_STATS_HEAD)
+
+
 def cmd_db_rebuild(args: argparse.Namespace) -> int:
     """``db rebuild --db stats`` — explicit journal replay into a fresh index
     (spec §9). Captures forensics first, builds and validates a fresh index while
@@ -1706,10 +1877,11 @@ def cmd_db_rebuild(args: argparse.Namespace) -> int:
     the old family and atomically publish the replacement. Held under the stats
     maintenance lock so it serializes with a concurrent auto-heal. #146 prod
     guard: a dev/worktree binary refuses to rebuild the real prod stats.db unless
-    ``CCTALLY_ALLOW_PROD_MIGRATION=1``. Exit 0 on success, 2 for the prod guard,
-    3 for a rebuild failure."""
+    ``CCTALLY_ALLOW_PROD_MIGRATION=1``. #1220: it also refuses beside a repair
+    marker or a pending quarantine record, and refuses a store from before the
+    journal, which the next ordinary open imports. Exit 0 on success, 2 for the
+    prod guard, 3 for a refusal or a rebuild failure."""
     from _lib_json_envelope import stamp_schema_version
-    import _cctally_journal
 
     as_json = bool(getattr(args, "json", False))
     path = _cctally_core.DB_PATH
@@ -1726,95 +1898,47 @@ def cmd_db_rebuild(args: argparse.Namespace) -> int:
         str(_cctally_core.STATS_LOCK_MAINTENANCE_PATH),
         os.O_RDWR | os.O_CREAT, 0o600,
     )
-    forensics = None
-    incident = None
     import _cctally_completion
-    # Fix round K11 (K9K10-R7): a rebuild that published but could not record
-    # its residual obligation; reported once every lock is released.
-    obligation_failure = None
     try:
         fcntl.flock(maint_fd, fcntl.LOCK_EX)
         # #386: record the hold so a nested live `open_db()` does not request
         # SHARED on a second fd of this same file and self-deadlock.
         _cctally_core.note_stats_maintenance_acquired()
-        import _cctally_store
-        # Symmetry with the auto-heal path (Task-8 P3-3): take the bounded ingest
-        # lock so a concurrent ingest cycle can't write into the stats.db we are
-        # about to quarantine + rebuild. Journal-is-truth makes this
-        # correctness-neutral, but keeping the two rebuild paths identical avoids
-        # a latent write-into-quarantined-inode surprise.
-        # #386: the bounded acquire now returns None on timeout instead of an
-        # UNLOCKED fd, so "we are serialized" is no longer a claim the code makes
-        # about a lock it does not hold. A context that already holds the ingest
-        # lock IS the serialized writer and must not wait on itself.
-        if _cctally_store.holds_ingest_lock():
-            ingest_fd = None
-        else:
-            ingest_fd = _cctally_store._heal_flock_bounded(
-                _cctally_core.JOURNAL_INGEST_LOCK_PATH, 5.0)
-            if ingest_fd is None:
-                eprint(
-                    "cctally: stats.db rebuild declined: another ingest holds "
-                    "journal.ingest.lock. Retry shortly."
-                )
-                return 3
-        # #496 S6 §5.3: SHARED from before the forensics bundle through the
-        # final rebuild record. `rebuild_stats_index` takes it again for its own
-        # preservation span; the hold is refcounted, so that is a no-op here.
-        import _cctally_retention
-
         try:
-            with _cctally_retention.retention_shared(label="db rebuild"):
-                if path.exists():
-                    # Forensics FIRST. The common cutover performs the final
-                    # drain check only after the scratch index is complete.
-                    forensics = write_corruption_forensics(
-                        path, db_label="stats"
-                    )
-                # #386: declare the sanctioned maintenance regime around the
-                # replacement — the rebuild writes its scratch index through an
-                # authorizer-armed `open_db(_target_path=...)` connection, and
-                # we hold maintenance exclusive, which spec §3.1 sanctions.
-                with _cctally_store.stats_write_scope("maintenance-rebuild"):
-                    result = _cctally_journal.rebuild_stats_index(
-                        context=_cctally_journal.RebuildContext(
-                            trigger="db-rebuild",
-                            trigger_error=None,
-                            forensics_path=(
-                                str(forensics) if forensics is not None else None
-                            ),
-                        ),
-                        complete_derivation=True,
-                    )
-                    incident = result.quarantine_dir
-        except _cctally_completion.ResidualObligationNotDurable as exc:
-            obligation_failure = exc
+            refuse_active_stats_controls(path)
+        except StatsDbMaintenanceError as exc:
+            eprint(f"cctally: {exc}")
+            return 3
+        if _is_pre_journal_stats(path):
+            eprint(
+                "cctally: stats.db is from before the journal, so a rebuild "
+                "could drop history. Run `cctally report` to import it first. "
+                "If that reports a damaged database, run `cctally db repair "
+                "--db stats --yes`."
+            )
+            return 3
+        try:
+            outcome = _run_stats_rebuild_locked(
+                trigger="db-rebuild", forensics=True)
         except Exception as exc:
             eprint(f"cctally: stats.db rebuild failed: {exc}")
             return 3
-        finally:
-            if ingest_fd is not None:
-                _cctally_store._heal_release_flock(ingest_fd)
     finally:
         try:
             _cctally_core.note_stats_maintenance_released()
             fcntl.flock(maint_fd, fcntl.LOCK_UN)
         finally:
             os.close(maint_fd)
-
-    if obligation_failure is not None:
-        # The rebuilt index IS published (spec 4.7), so its completion wake
-        # is posted as for any publication; only then is the obligation
-        # failure reported. The inputs past the rebuilt prefix stay in the
-        # journal for the next ingest.
-        _cctally_completion.post_publication_wake()
-        eprint(
-            "cctally: stats.db was rebuilt, but the record that the inputs "
-            "written during the rebuild still need deriving could not be "
-            f"saved ({obligation_failure}). Those inputs stay in the journal "
-            "and the next ingest derives them; check that the data directory "
-            "is writable.")
+    if outcome.declined is not None:
+        eprint(f"cctally: stats.db rebuild declined: {outcome.declined}")
         return 3
+    if outcome.obligation_failure is not None:
+        # Fix round K11 (K9K10-R7): published, but the residual obligation
+        # was not recorded; reported once every lock is released.
+        _report_rebuild_obligation_lost(outcome.obligation_failure)
+        return 3
+    result, forensics = outcome.result, outcome.forensics
+    incident = result.quarantine_dir
 
     total_rows = sum(result.rows_by_table.values())
     if as_json:
@@ -1927,6 +2051,509 @@ def cmd_db_rebuild(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# #1220: `db unblock` — clear stranded stats.db recovery evidence
+# --------------------------------------------------------------------------
+
+#: How long `db unblock` waits for a running maintenance command.
+_STATS_UNBLOCK_WAIT_S = 15.0
+_STATS_EVIDENCE_DIR_NAME = "stats-recovery-evidence"
+#: The placeholder a refusal prints where the user chooses the folder.
+_UNBLOCK_OTHER_FOLDER = "ANOTHER_FOLDER"
+
+#: Set only around `db unblock`'s own rebuild: the marker beside stats.db is
+#: the one that command works behind.
+_STATS_MARKER_OWNED = contextvars.ContextVar(
+    "_stats_marker_owned", default=False)
+
+
+@contextlib.contextmanager
+def owning_stats_controls() -> "Iterator[None]":
+    """Let this context's rebuild pass the repair marker (#1220 spec 6.2).
+
+    `db unblock` keeps the marker in place while it rebuilds a missing
+    stats.db, so every other opener stays out until the new one is published.
+    The caller holds stats maintenance EXCLUSIVE, so a marker that changes
+    hands meanwhile belongs to a `db repair` waiting for that lock. Context
+    local on purpose: another thread's open is still refused. A pending
+    quarantine record is never excused."""
+    token = _STATS_MARKER_OWNED.set(True)
+    try:
+        yield
+    finally:
+        _STATS_MARKER_OWNED.reset(token)
+
+
+def stats_marker_owned() -> bool:
+    """Whether this context works behind the repair marker itself."""
+    return _STATS_MARKER_OWNED.get()
+
+
+def _stats_db_missing(path: pathlib.Path) -> bool:
+    """Whether stats.db holds nothing: absent, or a zero-byte placeholder.
+    By ``stat`` only; a raw descriptor on stats.db would release this
+    process's SQLite locks (#1100)."""
+    try:
+        return os.stat(path).st_size == 0
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+
+
+def _holds_bytes(path: pathlib.Path) -> bool:
+    try:
+        return os.stat(path).st_size > 0
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _stats_incidents(path: pathlib.Path) -> "list[pathlib.Path]":
+    """The stats.db quarantine incidents, newest first (they are named by
+    their time). A folder that cannot be listed raises: `glob` would answer
+    "none", and a preserved copy would go unmentioned."""
+    root = _cctally_core.APP_DIR / "quarantine"
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return []
+    return [root / name for name in sorted(names, reverse=True)
+            if name.startswith(f"{path.name}-") and (root / name).is_dir()]
+
+
+def _preserved_stats_copies(path: pathlib.Path) -> "list[pathlib.Path]":
+    """Every preserved stats.db main file: the quarantined ones, newest
+    first, then the `stats.db.bak-*` ones, newest first."""
+    quarantined = [incident / path.name for incident in _stats_incidents(path)
+                   if _holds_bytes(incident / path.name)]
+    backups = [path.with_name(name) for name in os.listdir(path.parent)
+               if name.startswith(f"{path.name}.bak-")
+               and not name.endswith(("-journal", "-wal", "-shm", ".json"))]
+    backups = [entry for entry in backups
+               if entry.is_file() and _holds_bytes(entry)]
+    backups.sort(key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
+                 reverse=True)
+    return quarantined + backups
+
+
+def _journal_has_complete_line() -> bool:
+    import _cctally_journal
+    high_water = _cctally_journal.journal_safe_high_water()
+    if high_water is None:
+        return False
+    return next(iter(_cctally_journal.iter_range(None, high_water)),
+                None) is not None
+
+
+def _journal_has_usage_reading() -> bool:
+    """Whether any complete journal line carries usage history: an
+    observation with a ``weekly_percent``, or a ``snapshot_accept`` decision
+    (also what the pre-journal import writes for every old row). Stops at the
+    first."""
+    import _cctally_journal
+    import _lib_journal
+    high_water = _cctally_journal.journal_safe_high_water()
+    if high_water is None:
+        return False
+    for _segment, _offset, raw in _cctally_journal.iter_range(
+            None, high_water):
+        if b"weekly_percent" not in raw and b"snapshot_accept" not in raw:
+            continue
+        record = _lib_journal.decode_line(raw)
+        payload = record.get("payload") if record is not None else None
+        if not isinstance(payload, dict):
+            continue
+        if (record["t"] == "obs"
+                and payload.get("weekly_percent") is not None):
+            return True
+        if (record["t"] == "evt"
+                and payload.get("kind") == "snapshot_accept"):
+            return True
+    return False
+
+
+def _describe_file(path: pathlib.Path) -> str:
+    """``path`` with its size and time, for a refusal that asks the user to
+    tell files apart."""
+    st = os.stat(path)
+    changed = dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
+    return (f"{path} ({st.st_size} bytes, last changed "
+            f"{changed:%Y-%m-%d %H:%M:%S} UTC)")
+
+
+def _copy_back_command(source: pathlib.Path, target: pathlib.Path) -> str:
+    # `-n` never overwrites; it is left out only where an empty placeholder
+    # of that name is in the way and would make the copy a silent no-op.
+    flag = "" if os.path.lexists(target) else "-n "
+    return f"cp {flag}{shlex.quote(str(source))} {shlex.quote(str(target))}"
+
+
+def _move_back_command(source: pathlib.Path, target: pathlib.Path) -> str:
+    # As above; `-f` because the placeholder may be read-only.
+    flag = "-f" if os.path.lexists(target) else "-n"
+    return f"mv {flag} {shlex.quote(str(source))} {shlex.quote(str(target))}"
+
+
+def _move_away_command(*sources: pathlib.Path) -> str:
+    quoted = " ".join(shlex.quote(str(source)) for source in sources)
+    return f"mv {quoted} {_UNBLOCK_OTHER_FOLDER}/"
+
+
+def _stats_unblock_refusal(
+    marker: StatsControl, pending: StatsControl, path: pathlib.Path,
+) -> "str | None":
+    """Why clearing these controls now would hide history, with the exact
+    next step (#1220 spec 6.2 step 2), or None.
+
+    Each printed step ends the state it answers: it puts the named file
+    beside stats.db, or takes it away from the place that was checked."""
+    import _lib_doctor
+    again = f"Then run `{_lib_doctor.STATS_UNBLOCK_COMMAND}` again."
+    folder = f"(replace {_UNBLOCK_OTHER_FOLDER} with an existing folder)"
+    copies = _preserved_stats_copies(path)
+    lines: "list[str]" = []
+    if _stats_db_missing(path):
+        # An ordinary open of a missing stats.db deletes such a file.
+        orphans = [orphan for orphan in (
+            path.with_name(f"{path.name}-wal"),
+            path.with_name(f"{path.name}-journal")) if _holds_bytes(orphan)]
+        if orphans:
+            lines.append(
+                "stats.db is missing, but a file that may be needed to "
+                "recover its last changes is still there. Nothing was "
+                "changed.")
+            lines += [f"  {_describe_file(orphan)}" for orphan in orphans]
+            if copies:
+                lines.append(
+                    "To keep those changes, copy the matching stats.db back "
+                    "beside it. The preserved copies are:")
+                lines += [f"    {_copy_back_command(copy, path)}"
+                          for copy in copies]
+            else:
+                lines.append(
+                    "To keep those changes, copy the matching stats.db back "
+                    f"to {path}. No preserved copy was found in the cctally "
+                    "data folder.")
+            lines.append(
+                "To rebuild from the journal without them, move the file to "
+                f"another folder {folder}:")
+            lines.append(f"    {_move_away_command(*orphans)}")
+        elif copies and not _journal_has_usage_reading():
+            newest = copies[0]
+            family = [(newest, path)] + [
+                (newest.with_name(f"{newest.name}{suffix}"),
+                 path.with_name(f"{path.name}{suffix}"))
+                for suffix in ("-wal", "-journal")
+                if _holds_bytes(newest.with_name(f"{newest.name}{suffix}"))]
+            lines.append(
+                "stats.db is missing and the journal holds no usage reading, "
+                "but a preserved copy exists. Nothing was changed.")
+            lines.append(f"  {_describe_file(newest)}")
+            lines.append("To use that copy, put it back:")
+            lines += [f"    {_copy_back_command(source, target)}"
+                      for source, target in family]
+            lines.append(
+                "To go on with what the journal has, move every preserved "
+                f"copy to another folder {folder}:")
+            for copy in copies:
+                if copy.name == path.name:
+                    lines.append(f"    {_move_away_command(copy.parent)}")
+                else:
+                    lines.append("    " + _move_away_command(*[
+                        member for member in (
+                            copy.with_name(f"{copy.name}{suffix}")
+                            for suffix in ("", "-wal", "-journal", "-shm"))
+                        if os.path.lexists(member)]))
+    elif pending.state != "absent":
+        if pending.record is not None:
+            incident = pathlib.Path(pending.record["incidentPath"])
+        else:
+            incident = next(iter(_stats_incidents(path)), None)
+        split = [] if incident is None or _entry_present(
+            incident / path.name) else [
+            incident / f"{path.name}{suffix}"
+            for suffix in ("-wal", "-journal")
+            if _holds_bytes(incident / f"{path.name}{suffix}")
+            and not _holds_bytes(path.with_name(f"{path.name}{suffix}"))]
+        if split:
+            lines.append(
+                "an interrupted recovery moved a file away that may hold the "
+                "last changes of this stats.db. Nothing was changed.")
+            lines += [f"  {_describe_file(member)}"
+                      for member in (path, *split)]
+            lines.append(
+                "If the file was split from this stats.db, stop cctally and "
+                "move it back:")
+            lines += [
+                "    " + _move_back_command(member, path.with_name(member.name))
+                for member in split]
+            lines.append(
+                "If it was not, or if you are not sure, move it to another "
+                f"folder and keep it {folder}:")
+            lines.append(f"    {_move_away_command(*split)}")
+    if not lines:
+        return None
+    return "\n".join([*lines, again])
+
+
+@dataclass
+class _StatsUnblock:
+    """What one `db unblock` run has done so far."""
+
+    evidence: "pathlib.Path | None" = None
+    moved: "list[dict]" = dataclass_field(default_factory=list)
+    missing: bool = False
+    rebuilt: bool = False
+    result: Any = None
+    obligation_failure: "OSError | None" = None
+    preserved: "pathlib.Path | None" = None
+    missing_members: "list[str]" = dataclass_field(default_factory=list)
+
+    def move(self, kind: str, source: pathlib.Path) -> None:
+        """Move one file or directory aside: one rename, then the syncs."""
+        target = self.evidence / source.name
+        os.rename(source, target)
+        _fsync_directory(self.evidence)
+        _fsync_directory(source.parent)
+        self.moved.append({"kind": kind, "path": str(target)})
+
+    def drop_empty_evidence(self) -> None:
+        """After a failure: nothing prunes the evidence folders, so one that
+        received no file must not stay behind."""
+        if self.evidence is None:
+            return
+        try:
+            os.rmdir(self.evidence)
+        except OSError:
+            return  # it holds a file
+        self.evidence = None
+
+
+def _create_stats_evidence_dir() -> pathlib.Path:
+    root = _cctally_core.APP_DIR / _STATS_EVIDENCE_DIR_NAME
+    try:
+        os.mkdir(root, 0o700)
+        _fsync_directory(root.parent)
+    except FileExistsError:
+        pass
+    target = root / f"{_db_backup_timestamp()}-{os.urandom(4).hex()}"
+    os.mkdir(target, 0o700)
+    _fsync_directory(root)
+    return target
+
+
+def _clear_stranded_stats_marker(
+    path: pathlib.Path, run: _StatsUnblock,
+) -> StatsControl:
+    """Move the stranded marker aside, unless a `db repair` has taken it
+    over; returns what the last inspection found.
+
+    Under the removal lock, which every remover holds, so the record judged
+    is the one moved. An empty directory-form marker holds nothing to keep,
+    and only ``rmdir`` is safe for it: a new owner may publish onto an empty
+    directory at any moment, and ``rmdir`` then fails."""
+    marker = _repair_marker_path(path)
+    with _owner_record_removal_lock(marker):
+        for _attempt in range(_OWNER_RECORD_READ_ATTEMPTS):
+            control = inspect_stats_repair_marker(path)
+            if control.state != "stranded":
+                return control
+            if (stat.S_ISDIR(os.lstat(marker).st_mode)
+                    and not os.listdir(marker)):
+                try:
+                    os.rmdir(marker)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                        continue
+                    raise
+                _fsync_directory(marker.parent)
+            else:
+                run.move("repair_marker", marker)
+            return control
+    raise OSError(f"{marker} kept changing while it was being cleared")
+
+
+def _unblock_stats_locked(path: pathlib.Path, run: _StatsUnblock) -> "str | None":
+    """Clear the controls beside stats.db; the caller holds maintenance
+    EXCLUSIVE. Returns why it did not finish, or None.
+
+    From the first move until the last step `stats.db.repairing` exists
+    without a gap, so an interruption at any point leaves a dead owner's
+    marker: the state this command clears, which keeps every opener out
+    meanwhile (#1220 spec 6.2 step 3)."""
+    marker = inspect_stats_repair_marker(path)
+    pending = inspect_pending_quarantine(path)
+    if marker.state == pending.state == "absent":
+        return None
+    if marker.state == "live":
+        return str(StatsDbMaintenanceError())
+    for control in (marker, pending):
+        if control.state == "unverifiable":
+            return stats_control_message(control)
+    refusal = _stats_unblock_refusal(marker, pending, path)
+    if refusal is not None:
+        return refusal
+    run.missing = _stats_db_missing(path)
+    if run.missing:
+        run.preserved = next(iter(_preserved_stats_copies(path)), None)
+    if pending.record is not None:
+        incident = pathlib.Path(pending.record["incidentPath"])
+        run.missing_members = [
+            name for name in pending.record["members"]
+            if not _entry_present(path.with_name(name))
+            and not _entry_present(incident / name)]
+
+    run.evidence = _create_stats_evidence_dir()
+    claim = None
+    if marker.state == "absent":
+        # Never over a stranded marker: a claim removes it first and leaves a
+        # moment in which nothing blocks an opener.
+        claim, reason = _claim_repair_marker(path)
+        if claim is None:
+            return reason
+    if pending.state != "absent":
+        run.move("pending_quarantine", _quarantine_pending_path(path))
+    failure = None
+    if run.missing:
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            member = path.with_name(f"{path.name}{suffix}")
+            if os.path.lexists(member):
+                run.move("family_member", member)
+        if _journal_has_complete_line():
+            failure = _rebuild_missing_stats(path, run)
+            if _stats_db_missing(path):
+                # Not published: the marker keeps an ordinary open from
+                # creating an empty index in its place.
+                return failure
+    if claim is not None:
+        _release_repair_marker(path, claim)
+    else:
+        last = _clear_stranded_stats_marker(path, run)
+        if last.state == "live":
+            return str(StatsDbMaintenanceError())
+        if last.state == "unverifiable":
+            return stats_control_message(last)
+    return failure
+
+
+def _rebuild_missing_stats(
+    path: pathlib.Path, run: _StatsUnblock,
+) -> "str | None":
+    """Rebuild the missing stats.db behind the repair marker; returns the
+    failure text."""
+    import _lib_doctor
+    eprint("cctally: rebuilding stats.db from the journal. With a long "
+           "history this can take many minutes.")
+    try:
+        with owning_stats_controls():
+            outcome = _run_stats_rebuild_locked(
+                trigger="db-unblock", forensics=False)
+        reason = outcome.declined
+    except Exception as exc:  # noqa: BLE001 — reported, exit 3
+        outcome, reason = None, str(exc)
+    if outcome is not None and outcome.declined is None:
+        run.rebuilt = True
+        run.result = outcome.result
+        run.obligation_failure = outcome.obligation_failure
+        return None
+    if not _stats_db_missing(path):
+        return f"stats.db rebuild failed: {reason}"
+    return (f"stats.db could not be rebuilt: {reason}\nIt stays blocked; "
+            f"running `{_lib_doctor.STATS_UNBLOCK_COMMAND}` again retries.")
+
+
+def cmd_db_unblock(args: argparse.Namespace) -> int:
+    """``db unblock --db stats`` — move a stranded repair marker or pending
+    quarantine record aside (#1220).
+
+    It never opens, changes or replaces a stats.db that holds anything; it
+    rebuilds a missing one from the journal before any opener can create an
+    empty one. When clearing the block would hide history it changes nothing
+    and prints the exact next step. Exit 0 when the block is cleared or there
+    is none, 2 for the prod guard, 3 for every refusal or failure."""
+    # #787 spec 5.1: owner entry, guarded in its own frame.
+    _cctally_core.require_capability("MAINTENANCE", entry="cmd_db_unblock")
+    from _lib_cache_writer_lock import (
+        acquire_ordered_flocks,
+        release_cache_writer_flocks,
+    )
+    from _lib_json_envelope import stamp_schema_version
+    import _cctally_completion
+
+    path = _cctally_core.DB_PATH
+    if _would_block_prod_stats(path):
+        eprint(
+            "cctally: refusing to unblock the prod stats.db "
+            "(~/.local/share/cctally) from a dev checkout. Run the installed "
+            "binary, or override with CCTALLY_ALLOW_PROD_MIGRATION=1."
+        )
+        return 2
+    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    held = acquire_ordered_flocks(
+        [(_cctally_core.STATS_LOCK_MAINTENANCE_PATH, fcntl.LOCK_EX)],
+        timeout=_STATS_UNBLOCK_WAIT_S,
+    )
+    if held is None:
+        eprint(
+            "cctally: db unblock declined: another maintenance operation "
+            "holds stats.db.maintenance.lock. Retry shortly."
+        )
+        return 3
+    run = _StatsUnblock()
+    _cctally_core.note_stats_maintenance_acquired()
+    try:
+        failure = _unblock_stats_locked(path, run)
+    except Exception as exc:  # noqa: BLE001 — every failure is exit 3
+        failure = f"db unblock failed: {exc}"
+    finally:
+        _cctally_core.note_stats_maintenance_released()
+        release_cache_writer_flocks(held)
+    if run.obligation_failure is not None:
+        _report_rebuild_obligation_lost(run.obligation_failure)
+    elif run.rebuilt:
+        _cctally_completion.post_publication_wake()
+    if failure is not None:
+        run.drop_empty_evidence()
+        eprint(f"cctally: {failure}")
+    if failure is not None or run.obligation_failure is not None:
+        if run.evidence is not None:
+            eprint(f"The files moved aside are in {run.evidence}.")
+        return 3
+    if getattr(args, "json", False):
+        print(json.dumps(stamp_schema_version({
+            "db": "stats",
+            "status": "clear" if run.evidence is None else "unblocked",
+            "evidenceDir": (
+                None if run.evidence is None else str(run.evidence)),
+            "moved": run.moved,
+            "rebuilt": run.rebuilt,
+            "preservedCopy": (
+                None if run.preserved is None else str(run.preserved)),
+            "missingMembers": run.missing_members,
+        }, version=1)))
+        return 0
+    if run.evidence is None:
+        print("cctally: nothing is blocking stats.db.")
+        return 0
+    print("cctally: stats.db is no longer blocked.")
+    for item in run.moved:
+        print(f"  moved aside -> {item['path']}")
+    if not run.missing:
+        print("  stats.db was left as it was.")
+    elif run.rebuilt:
+        print("  stats.db was missing and was rebuilt from the journal "
+              f"({run.result.segments_read} segment(s), "
+              f"{run.result.lines_folded} lines folded).")
+    else:
+        print("  stats.db is missing, the journal is empty and no preserved "
+              "copy was found, so the next command starts with no history.")
+    if run.missing_members:
+        print("  recorded files that no longer exist anywhere: "
+              + ", ".join(run.missing_members))
+    if run.preserved is not None:
+        print(f"  a preserved stats.db is kept at {run.preserved}; the "
+              "rebuilt one comes from the journal, not from that copy.")
+    return 0
+
+
 def _first_pending_migration_name(
     conn: sqlite3.Connection, registry: "list[Migration]", cur_version: int
 ) -> str:
@@ -1982,7 +2609,11 @@ def _ensure_store_incarnation_id(conn: sqlite3.Connection, db_label: str) -> Non
             "SELECT 1 FROM cache_meta WHERE key=?", (key,)
         ).fetchone() is not None:
             return
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # #1195 6.5: inside the Claude accounting sync a busy cache.db is not
+        # an absent table.
+        if db_label == "cache.db" and _claude_busy_propagates(exc):
+            raise
         pass  # cache_meta absent: created below
     conn.execute(
         "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -2176,8 +2807,8 @@ def _recover_version_ahead(
     """Reconcile a version-ahead DB down to this binary's known head (issue #145).
 
     A DB whose ``PRAGMA user_version`` exceeds ``len(registry)`` was last
-    touched by a newer/unreleased cctally. cache.db is fully re-derivable, so
-    we heal in place instead of bricking: trim the unknown (ahead) markers from
+    touched by a newer/unreleased cctally. cache.db is fully re-derivable
+    (except Antigravity calls whose source Antigravity has deleted), so we heal in place instead of bricking: trim the unknown (ahead) markers from
     BOTH ledger tables, then reconcile ``user_version``.
 
     We DELIBERATELY do not blind-set ``user_version = len(registry)``: the
@@ -2352,12 +2983,15 @@ def _run_pending_migrations(
     cur_version = conn.execute("PRAGMA user_version").fetchone()[0]
     if cur_version > len(registry):
         if recover_version_ahead:
-            # cache.db is re-derivable — heal in place instead of bricking (#145).
+            # cache.db is re-derivable (except Antigravity calls whose source
+            # Antigravity has deleted, which a trim keeps) — heal in place
+            # instead of bricking (#145).
             info = _recover_version_ahead(conn, registry, db_label)
             eprint(
                 f"cctally: {db_label} was ahead (v{info['reverted_from']} > "
                 f"known v{len(registry)}); trimmed unknown migration state and "
-                f"reconciled to the known head (cache is re-derivable). Run "
+                f"reconciled to the known head (cache is re-derivable"
+                f"{ANTIGRAVITY_REDERIVABLE_EXCEPTION}). Run "
                 f"'cctally cache-sync --rebuild' for a full rebuild."
             )
             cur_version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -2575,6 +3209,22 @@ def _run_pending_migrations(
             if _probe_table_nonempty(conn, probe_table):
                 fresh_install = False
                 break
+        if (fresh_install and db_label == "cache.db"
+                and _probe_codex_quota_rows(conn)):
+            # #973 spec 5.10: a cache holding Codex quota rows and nothing
+            # else (a quota-only store missing schema_migrations) is not
+            # fresh, or 062 would be stamped without arming the upgrade
+            # obligation and its rows would never be indexed.
+            fresh_install = False
+
+    # #973 C9: a cache.db created over a journal that holds Codex quota is a
+    # re-creation (the file was deleted, or the corruption heal replaced it),
+    # and it owes that history's recovery. The journal is probed before the
+    # stamping transaction opens; the obligation commits with the stamps.
+    recreation_owes_quota = (
+        fresh_install and db_label == "cache.db"
+        and any(m.name == CODEX_QUOTA_OCCURRENCES_MIGRATION for m in registry)
+        and _journal_holds_codex_quota())
 
     now_iso = now_utc_iso()
     stamp_only_applied: list[str] = []
@@ -2649,6 +3299,8 @@ def _run_pending_migrations(
                 break  # stop on first failure (Codex P1 #3)
 
         if fresh_install:
+            if recreation_owes_quota:
+                _arm_recreated_cache_obligation(conn)
             conn.commit()  # commit fresh-install stamps so they're durable
             for qualified_name in stamp_only_applied:
                 _clear_migration_error_log_entries(qualified_name)
@@ -2753,6 +3405,7 @@ def _backfill_five_hour_block_models(conn: sqlite3.Connection) -> None:
             # so there is no recursion risk.
             totals = _compute_block_totals(
                 block_start_dt, last_obs_dt, skip_sync=False,
+                population="historical",
                 owner_key=int(row["five_hour_window_key"]),
                 windows=ownership.get(row["account_key"], []),
             )
@@ -2839,6 +3492,7 @@ def _backfill_five_hour_block_projects(conn: sqlite3.Connection) -> None:
             # so there is no open_db() recursion risk.
             totals = _compute_block_totals(
                 block_start_dt, last_obs_dt, skip_sync=False,
+                population="historical",
                 owner_key=int(row["five_hour_window_key"]),
                 windows=ownership.get(row["account_key"], []),
             )
@@ -4041,6 +4695,20 @@ def _is_no_such_table_error(exc: sqlite3.OperationalError) -> bool:
     )
 
 
+def _probe_codex_quota_rows(conn: sqlite3.Connection) -> bool:
+    """True iff ``quota_window_snapshots`` exists and holds a Codex row
+    (#973). Missing table -> False; BUSY/LOCKED propagates, as for
+    `_probe_table_nonempty`."""
+    try:
+        return conn.execute(
+            "SELECT 1 FROM quota_window_snapshots WHERE source = 'codex' "
+            "LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if _is_no_such_table_error(exc):
+            return False
+        raise
+
+
 def _probe_table_nonempty(conn: sqlite3.Connection, table: str) -> bool:
     """True iff ``table`` exists and has at least one row. Missing table -> False.
 
@@ -4432,6 +5100,7 @@ _CODEX_ACCOUNTING_SEMANTIC_COLUMNS = (
     "total_tokens",
     "account_key",
     "conversation_key",
+    "service_tier",
 )
 
 
@@ -5510,10 +6179,20 @@ def _apply_codex_reset_anchor_evidence(conn: sqlite3.Connection) -> None:
 
 ACCOUNTING_READ_MODELS_MIGRATION = "054_accounting_read_models"
 ACCOUNTING_FEED_ARMED_KEY = "accounting_feed_armed"
+#: #1144 S1 spec §6.6.2: the read-model DDL is parameterized by its provider
+#: set. ``accounting_shape`` records the set of the delivered objects, written
+#: in the transaction that delivers them; an absent key means the legacy pair.
+#: Admission (``accounting_admits_antigravity``) needs the 059 marker, a
+#: committed ``user_version`` at 059's position or later, and the full shape.
+ANTIGRAVITY_ACCOUNTING_MIGRATION = "059_antigravity_accounting"
+ACCOUNTING_SHAPE_KEY = "accounting_shape"
+ACCOUNTING_LEGACY_PROVIDERS: "tuple[str, ...]" = ("claude", "codex")
+ACCOUNTING_ALL_PROVIDERS: "tuple[str, ...]" = ("claude", "codex", "antigravity")
 ACCOUNTING_FEED_SUPPRESS_KEY = "accounting_feed_suppress"
 ACCOUNTING_WRITER_MARKER_KEY = "accounting_writer_054"
 ACCOUNTING_CODEX_CLEAR_KEY = "codex_accounting_bulk_clear"
 ACCOUNTING_CODEX_COMPLETION_KEY = "dashboard_codex_full_walk_complete"
+CODEX_SERVICE_TIER_PENDING_KEY = "codex_service_tier_pending"
 ACCOUNTING_CLAUDE_VERDICT_KEYS = (
     "claude_ingest_walk_complete", "claude_ingest_walk_orphan_residual")
 #: The feed and the probe carry one positional, untyped column pair per
@@ -5521,7 +6200,7 @@ ACCOUNTING_CLAUDE_VERDICT_KEYS = (
 #: own storage class, so a REAL cost, an INTEGER count and every NULL survive
 #: bit-exactly. ``ACCOUNTING_FED_TABLES[...].operands`` names the slots.
 ACCOUNTING_FEED_OPERAND_SLOTS = 16
-ACCOUNTING_FEED_FORMAT = 1
+ACCOUNTING_FEED_FORMAT = 2
 #: ``accounting_provider_state.rebuild_origin`` values. ``fence`` marks a
 #: rebuild the conservative Claude fence started (an older writer's verdict
 #: deletion), which only the older-writer completion trigger may end.
@@ -5567,7 +6246,7 @@ ACCOUNTING_FED_TABLES: "tuple[AccountingFedTable, ...]" = (
         ("source_root_key", "source_path", "line_offset", "conversation_key",
          "session_id", "account_key", "timestamp_utc", "model",
          "input_tokens", "cached_input_tokens", "output_tokens",
-         "reasoning_output_tokens", "total_tokens"),
+         "reasoning_output_tokens", "total_tokens", "service_tier"),
         (("source_path", "line_offset"),),
         True, "codex_session_entries", None),
     AccountingFedTable(
@@ -5618,6 +6297,19 @@ ACCOUNTING_FED_TABLES: "tuple[AccountingFedTable, ...]" = (
          "canonical_resets_at_utc", "account_key", "observed_model"),
         (("source", "source_path", "line_offset", "logical_limit_key"),),
         True, "quota_window_snapshots:codex", "{img}.source = 'codex'"),
+    # #1144 S1 spec §6.6.3: the Antigravity attempt ledger. Its triggers are
+    # delivered only to a three-provider shape (``_apply_accounting_read_
+    # models(..., providers=)``); cost is not an operand (the applier prices
+    # each attempt through ``pricing_digest('antigravity')``).
+    AccountingFedTable(
+        "antigravity_attempts", "antigravity", "entry", "antigravity_attempts",
+        ("lineage_root_key", "timestamp_utc", "conversation_key", "model",
+         "vector_state", "conflict", "input_tokens", "output_tokens",
+         "cache_write_tokens", "cache_read_tokens", "thinking_tokens",
+         "visible_output_tokens", "lane_presence", "lane_conflict",
+         "account_key"),
+        (("lineage_root_key", "native_conversation_id", "response_id"),),
+        True, "antigravity_attempts", None),
 )
 
 _RM_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
@@ -6009,6 +6701,15 @@ _ACCOUNTING_READ_MODEL_TABLE_DDL += tuple(
     f"CREATE INDEX IF NOT EXISTS idx_{table}_closed ON {table}"
     " (generation, v_to) WHERE v_to IS NOT NULL"
     for table in ACCOUNTING_VERSIONED_TABLES)
+
+_RM_LEGACY_PROVIDER_CHECK = "CHECK (provider IN ('claude', 'codex'))"
+_RM_ALL_PROVIDER_CHECK = "CHECK (provider IN ('claude', 'codex', 'antigravity'))"
+#: #1144 S1 spec §6.6.2: the same tables and indexes for the three-provider
+#: shape. Only the six provider CHECKs differ; the legacy tuple above stays
+#: byte-identical, so 054's replay and golden do not move.
+_ACCOUNTING_READ_MODEL_TABLE_DDL_ALL: "tuple[str, ...]" = tuple(
+    statement.replace(_RM_LEGACY_PROVIDER_CHECK, _RM_ALL_PROVIDER_CHECK)
+    for statement in _ACCOUNTING_READ_MODEL_TABLE_DDL)
 
 
 def _rm_feed_insert(table: AccountingFedTable, *, op: str,
@@ -6446,25 +7147,26 @@ def _rm_guarded_triggers() -> "list[str]":
     ]
 
 
-def _rm_all_triggers() -> "tuple[tuple[str, frozenset], ...]":
-    """Every 054 trigger statement with the base columns it needs."""
+def _rm_all_triggers() -> "tuple[tuple[str, tuple, str | None], ...]":
+    """Every 054 trigger statement with the base columns it needs and the
+    provider it serves (``None``: every shape carries it)."""
     out = []
     for table in ACCOUNTING_FED_TABLES:
         needs = frozenset(table.operands) | frozenset(
             c for key in table.unique_keys for c in key)
         for statement in _rm_entry_triggers(table):
-            out.append((statement, (table.table, needs)))
+            out.append((statement, (table.table, needs), table.provider))
     for statement in _rm_readiness_triggers():
-        out.append((statement, ("cache_meta", frozenset({"key"}))))
+        out.append((statement, ("cache_meta", frozenset({"key"})), None))
     guarded = _rm_guarded_triggers()
     for statement in guarded[:2]:
         out.append((statement, ("codex_conversation_threads", frozenset(
             {"last_seen_utc", "source_root_key", "native_thread_id",
-             "conversation_key"}))))
+             "conversation_key"})), None))
     for statement in guarded[2:]:
         out.append((statement, ("codex_session_files", frozenset(
             {"last_ingested_at", "last_native_thread_id", "source_root_key",
-             "path", "last_byte_offset"}))))
+             "path", "last_byte_offset"})), None))
     return tuple(out)
 
 
@@ -6472,9 +7174,17 @@ _ACCOUNTING_READ_MODEL_TRIGGER_PLAN = _rm_all_triggers()
 #: Every trigger statement (DROP IF EXISTS then CREATE), discoverable by the
 #: schema-delivery scanner as module-level literal strings.
 _ACCOUNTING_READ_MODEL_TRIGGER_DDL: "tuple[str, ...]" = tuple(
-    statement for statement, _needs in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN)
+    statement for statement, _needs, _provider
+    in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN)
 _ACCOUNTING_READ_MODEL_TRIGGER_NEEDS: "tuple[tuple[str, frozenset], ...]" = (
-    tuple(needs for _statement, needs in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN))
+    tuple(needs for _statement, needs, _provider
+          in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN))
+#: #1144 S1 spec §6.6.3: the provider each trigger statement serves, or
+#: ``None`` for a trigger every shape carries. A statement whose provider is
+#: outside the delivered shape runs only its ``DROP TRIGGER IF EXISTS``.
+_ACCOUNTING_READ_MODEL_TRIGGER_PROVIDERS: "tuple[str | None, ...]" = tuple(
+    provider for _statement, _needs, provider
+    in _ACCOUNTING_READ_MODEL_TRIGGER_PLAN)
 
 _RM_OBJECT_NAME = re.compile(
     r"CREATE\s+(TABLE|UNIQUE\s+INDEX|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
@@ -6499,12 +7209,107 @@ ACCOUNTING_READ_MODEL_TABLES: "tuple[str, ...]" = tuple(
     name for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind == "table")
 ACCOUNTING_READ_MODEL_TRIGGERS: "tuple[str, ...]" = tuple(
     name for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind == "trigger")
+#: Which provider each fed-table trigger serves (absent: every shape).
+_ACCOUNTING_READ_MODEL_TRIGGER_PROVIDER_BY_NAME: "dict[str, str]" = {
+    _RM_OBJECT_NAME.match(statement).group(2): provider
+    for statement, provider in zip(_ACCOUNTING_READ_MODEL_TRIGGER_DDL,
+                                   _ACCOUNTING_READ_MODEL_TRIGGER_PROVIDERS)
+    if provider is not None and statement.startswith("CREATE")
+}
+
+#: #1144 S1 spec §6.6.2: the frozen inventory migration 054 delivered (its
+#: tables, indexes and triggers, in creation order), never the live registry.
+#: 054's golden, its replay and the arm-time completeness check read it, so
+#: a later provider's objects cannot make a legacy store look incomplete.
+_054_OBJECT_NAMES: "tuple[str, ...]" = (
+    "accounting_feed_state", "accounting_provider_state",
+    "accounting_change_feed", "idx_accounting_change_feed_provider",
+    "accounting_insert_probe", "accounting_feed_consumers",
+    "read_model_generations", "idx_read_model_generations_active",
+    "read_model_generation_leases", "accounting_contrib",
+    "idx_accounting_contrib_first", "idx_accounting_contrib_last",
+    "accounting_rollup", "claude_entry_order", "codex_entry_order",
+    "idx_codex_entry_order_root_time", "idx_codex_entry_order_account_time",
+    "claude_session_proj", "idx_claude_session_proj_last",
+    "codex_session_proj", "idx_codex_session_proj_last", "claude_path_state",
+    "idx_claude_path_state_session_first",
+    "idx_claude_path_state_session_last",
+    "idx_claude_path_state_project_first",
+    "idx_claude_path_state_project_last", "accounting_membership",
+    "claude_path_bucket", "idx_claude_path_bucket_reverse",
+    "claude_project_activity", "idx_claude_project_activity_window",
+    "idx_claude_project_activity_path", "claude_orphan_paths",
+    "codex_metadata_class", "idx_codex_metadata_class_project",
+    "codex_alias_count", "codex_alias_winner", "codex_retired_copies",
+    "idx_codex_retired_copies_basename", "idx_codex_retired_copies_path",
+    "codex_cursor_facts", "idx_codex_cursor_facts_path",
+    "codex_crossing_marginals", "idx_codex_crossing_marginals_end",
+    "idx_codex_crossing_marginals_open", "read_model_scope_revisions",
+    "read_model_fences", "read_model_frozen_publication", "read_model_counts",
+    "idx_accounting_contrib_closed", "idx_accounting_rollup_closed",
+    "idx_claude_entry_order_closed", "idx_codex_entry_order_closed",
+    "idx_claude_session_proj_closed", "idx_codex_session_proj_closed",
+    "idx_claude_path_state_closed", "idx_accounting_membership_closed",
+    "idx_claude_project_activity_closed", "idx_claude_orphan_paths_closed",
+    "idx_codex_metadata_class_closed", "idx_codex_alias_winner_closed",
+    "idx_codex_crossing_marginals_closed",
+    "idx_read_model_scope_revisions_closed", "trg_rm_claude_entries_bi",
+    "trg_rm_claude_entries_ai", "trg_rm_claude_entries_ad",
+    "trg_rm_claude_entries_bu", "trg_rm_claude_entries_au",
+    "trg_rm_codex_entries_bi", "trg_rm_codex_entries_ai",
+    "trg_rm_codex_entries_ad", "trg_rm_codex_entries_bu",
+    "trg_rm_codex_entries_au", "trg_rm_claude_files_bi",
+    "trg_rm_claude_files_ai", "trg_rm_claude_files_ad",
+    "trg_rm_claude_files_bu", "trg_rm_claude_files_au",
+    "trg_rm_codex_files_bi", "trg_rm_codex_files_ai", "trg_rm_codex_files_ad",
+    "trg_rm_codex_files_bu", "trg_rm_codex_files_au",
+    "trg_rm_codex_threads_bi", "trg_rm_codex_threads_ai",
+    "trg_rm_codex_threads_ad", "trg_rm_codex_threads_bu",
+    "trg_rm_codex_threads_au", "trg_rm_codex_roots_bi",
+    "trg_rm_codex_roots_ai", "trg_rm_codex_roots_ad", "trg_rm_codex_roots_bu",
+    "trg_rm_codex_roots_au", "trg_rm_codex_incarnations_bi",
+    "trg_rm_codex_incarnations_ai", "trg_rm_codex_incarnations_ad",
+    "trg_rm_codex_incarnations_bu", "trg_rm_codex_incarnations_au",
+    "trg_rm_codex_file_accounts_bi", "trg_rm_codex_file_accounts_ai",
+    "trg_rm_codex_file_accounts_ad", "trg_rm_codex_file_accounts_bu",
+    "trg_rm_codex_file_accounts_au", "trg_rm_codex_window_attr_bi",
+    "trg_rm_codex_window_attr_ai", "trg_rm_codex_window_attr_ad",
+    "trg_rm_codex_window_attr_bu", "trg_rm_codex_window_attr_au",
+    "trg_rm_codex_quota_bi", "trg_rm_codex_quota_ai", "trg_rm_codex_quota_ad",
+    "trg_rm_codex_quota_bu", "trg_rm_codex_quota_au", "trg_rm_codex_clear_ins",
+    "trg_rm_codex_clear_upd", "trg_rm_codex_complete", "trg_rm_claude_fence",
+    "trg_rm_claude_fence_complete_ins", "trg_rm_claude_fence_complete_upd",
+    "trg_rm_codex_thread_alias", "trg_rm_codex_file_alias",
+    "trg_rm_codex_cursor_facts",
+)
+
+
+def accounting_read_model_object_names(
+    providers: "tuple[str, ...]",
+) -> "tuple[str, ...]":
+    """The read-model objects a store of shape ``providers`` holds: every
+    table and index, every shape-wide trigger, and the fed-table triggers of
+    the providers in the shape."""
+    return tuple(
+        name for kind, name in ACCOUNTING_READ_MODEL_OBJECTS
+        if kind != "trigger"
+        or _ACCOUNTING_READ_MODEL_TRIGGER_PROVIDER_BY_NAME.get(
+            name, providers[0]) in providers)
 
 
 def _apply_accounting_read_models(
     conn: sqlite3.Connection, *, recreate: bool = False,
+    providers: "tuple[str, ...]",
 ) -> None:
     """Install migration 054's tables, indexes and triggers (spec §5.1-§5.2).
+
+    #1144 S1 spec §6.6.2: ``providers`` is the DDL target, required and
+    explicit (``ACCOUNTING_LEGACY_PROVIDERS`` or ``ACCOUNTING_ALL_PROVIDERS``);
+    it never looks at migration markers. It picks the provider CHECKs of the
+    tables it creates and the fed-table triggers it creates; a trigger of a
+    provider outside the target is dropped, never created. It does not write
+    ``accounting_shape``: the caller that changes the shape does, in the same
+    transaction (``deliver_accounting_shape``, the 054 and 059 handlers).
 
     Shared by ``_apply_cache_schema``, the 054 handler and the cache
     dispatcher's post-dispatch step, so fresh and upgraded stores converge.
@@ -6518,6 +7323,12 @@ def _apply_accounting_read_models(
     schema apply returned early). Atomic: a savepoint inside the caller's
     transaction, else an IMMEDIATE transaction of its own. Scans nothing.
     """
+    if providers == ACCOUNTING_ALL_PROVIDERS:
+        table_ddl = _ACCOUNTING_READ_MODEL_TABLE_DDL_ALL
+    elif providers == ACCOUNTING_LEGACY_PROVIDERS:
+        table_ddl = _ACCOUNTING_READ_MODEL_TABLE_DDL
+    else:
+        raise ValueError(f"unsupported accounting shape {providers!r}")
     if not _table_exists(conn, "cache_meta"):
         return
     own_transaction = not conn.in_transaction
@@ -6530,7 +7341,7 @@ def _apply_accounting_read_models(
                 conn.execute(f"DROP TRIGGER IF EXISTS {name}")
             for name in reversed(ACCOUNTING_READ_MODEL_TABLES):
                 conn.execute(f"DROP TABLE IF EXISTS {name}")
-        for statement in _ACCOUNTING_READ_MODEL_TABLE_DDL:
+        for statement in table_ddl:
             conn.execute(statement)
         # Columns added to a 054 table after an earlier 054 shape could
         # already be applied (the Part 1 fix round's consumer failure
@@ -6542,9 +7353,14 @@ def _apply_accounting_read_models(
                 conn, "accounting_feed_consumers", column, decl)
         if _table_exists(conn, "schema_migrations"):
             columns: "dict[str, set[str]]" = {}
-            for statement, (table, needs) in zip(
+            for statement, (table, needs), provider in zip(
                     _ACCOUNTING_READ_MODEL_TRIGGER_DDL,
-                    _ACCOUNTING_READ_MODEL_TRIGGER_NEEDS):
+                    _ACCOUNTING_READ_MODEL_TRIGGER_NEEDS,
+                    _ACCOUNTING_READ_MODEL_TRIGGER_PROVIDERS):
+                if provider is not None and provider not in providers:
+                    if statement.startswith("DROP TRIGGER IF EXISTS "):
+                        conn.execute(statement)
+                    continue
                 if table not in columns:
                     columns[table] = {
                         str(row[0]) for row in conn.execute(
@@ -6564,6 +7380,305 @@ def _apply_accounting_read_models(
         conn.commit()
     else:
         conn.execute("RELEASE accounting_read_models_apply")
+
+
+def accounting_shape(conn: sqlite3.Connection) -> "tuple[str, ...]":
+    """The provider set of the delivered read-model objects (#1144 S1 spec
+    §6.6.2): the ``accounting_shape`` key, or the legacy pair when the key
+    (or ``cache_meta`` itself) is absent."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM cache_meta WHERE key = ?",
+            (ACCOUNTING_SHAPE_KEY,)).fetchone()
+    except sqlite3.OperationalError:
+        return ACCOUNTING_LEGACY_PROVIDERS
+    if row is None or row[0] is None:
+        return ACCOUNTING_LEGACY_PROVIDERS
+    shape = tuple(str(row[0]).split(","))
+    return (ACCOUNTING_ALL_PROVIDERS if shape == ACCOUNTING_ALL_PROVIDERS
+            else ACCOUNTING_LEGACY_PROVIDERS)
+
+
+def _antigravity_accounting_stamped(conn: sqlite3.Connection) -> bool:
+    """The 059 marker is applied (not skipped) and ``user_version`` has
+    reached 059's registry position. Read outside a write transaction, the
+    version is the committed one."""
+    try:
+        marker = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (ANTIGRAVITY_ACCOUNTING_MIGRATION,)).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if marker is None:
+        return False
+    position = next(
+        index for index, migration in enumerate(_CACHE_MIGRATIONS, start=1)
+        if migration.name == ANTIGRAVITY_ACCOUNTING_MIGRATION)
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    return version >= position
+
+
+def accounting_admits_antigravity(conn: sqlite3.Connection) -> bool:
+    """#1144 S1 spec §6.6.2: the single Antigravity admission predicate.
+
+    True only when ``schema_migrations`` records 059 as applied, the
+    committed ``user_version`` is at least 59, and ``accounting_shape`` is
+    ``claude,codex,antigravity``. Trigger emission, count seeding, arming,
+    ingest and query admission all use it; when it is false Antigravity is
+    ``unavailable`` and Claude and Codex arm as before.
+    """
+    return (accounting_shape(conn) == ACCOUNTING_ALL_PROVIDERS
+            and _antigravity_accounting_stamped(conn))
+
+
+def _write_accounting_shape(
+    conn: sqlite3.Connection, providers: "tuple[str, ...]",
+) -> None:
+    conn.execute(
+        "INSERT INTO cache_meta (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (ACCOUNTING_SHAPE_KEY, ",".join(providers)))
+
+
+def deliver_accounting_shape(conn: sqlite3.Connection) -> None:
+    """Post-dispatch read-model delivery (#1144 S1 spec §6.6.2).
+
+    The target is the three providers when the 059 marker is applied and
+    ``user_version`` has reached it, else the legacy pair. When the recorded
+    shape equals the target, missing objects are created and the triggers
+    refreshed, as before. When they differ (a fresh store, whose schema
+    apply ran before the dispatcher stamped 059, or an interrupted upgrade),
+    the derived read-model state is reset with the target exactly as the 059
+    handler's step 2 does, and the key written, in one transaction. Physical
+    ledgers are untouched.
+    """
+    if not _table_exists(conn, "cache_meta"):
+        return
+    target = (ACCOUNTING_ALL_PROVIDERS if _antigravity_accounting_stamped(conn)
+              else ACCOUNTING_LEGACY_PROVIDERS)
+    own_transaction = not conn.in_transaction
+    conn.execute(
+        "BEGIN IMMEDIATE" if own_transaction
+        else "SAVEPOINT accounting_shape_delivery")
+    try:
+        if target == ACCOUNTING_ALL_PROVIDERS:
+            # The fed ledger must exist before its triggers can be created.
+            _apply_antigravity_accounting_schema(conn)
+        if accounting_shape(conn) == target:
+            _apply_accounting_read_models(conn, providers=target)
+        else:
+            conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                         (ACCOUNTING_FEED_ARMED_KEY,))
+            _apply_accounting_read_models(
+                conn, recreate=True, providers=target)
+            _write_accounting_shape(conn, target)
+    except BaseException:
+        if own_transaction:
+            conn.rollback()
+        else:
+            conn.execute("ROLLBACK TO accounting_shape_delivery")
+            conn.execute("RELEASE accounting_shape_delivery")
+        raise
+    if own_transaction:
+        conn.commit()
+    else:
+        conn.execute("RELEASE accounting_shape_delivery")
+
+
+# ── #1144 S1 spec §6.6.1: the Antigravity physical tables ──
+#
+# The attempt ledger and its evidence, delivered by ``_apply_cache_schema``
+# and by migration 059 through ``_apply_antigravity_accounting_schema``. Every
+# statement is ``IF NOT EXISTS``, so a re-upgrade after a version-ahead revert
+# keeps every existing row. Times are UTC ``…Z`` text; a counter is NULL where
+# its absence is meaningful; ``pop`` is the population revision of a row's
+# last change (§6.0). Physical ledgers: no read-model reset ever touches them.
+ANTIGRAVITY_ACCOUNTING_DDL: "tuple[str, ...]" = (
+    "CREATE TABLE IF NOT EXISTS antigravity_lineages ("
+    " lineage_root_key TEXT PRIMARY KEY,"
+    " origin_path TEXT NOT NULL,"
+    " origin_n INTEGER NOT NULL,"
+    " created_utc TEXT,"
+    " UNIQUE (origin_path, origin_n))",
+    "CREATE TABLE IF NOT EXISTS antigravity_profiles ("
+    " profile_id INTEGER PRIMARY KEY,"
+    " canonical_path TEXT NOT NULL,"
+    " state TEXT CHECK (state IN ('active', 'retired')),"
+    " lineage_root_key TEXT,"
+    " lineage_evidence TEXT,"
+    " present INTEGER NOT NULL,"
+    " last_walk_seq INTEGER NOT NULL,"
+    " pop INTEGER NOT NULL,"
+    " first_seen_utc TEXT,"
+    " last_seen_utc TEXT)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_antigravity_profiles_active_path"
+    " ON antigravity_profiles (canonical_path) WHERE state = 'active'",
+    "CREATE TABLE IF NOT EXISTS antigravity_roots ("
+    " root_path TEXT PRIMARY KEY,"
+    " profile_id INTEGER,"
+    " role TEXT CHECK (role IN ('app', 'cli', 'ide', 'backup', 'override')),"
+    " last_walk_seq INTEGER,"
+    " last_outcome TEXT"
+    " CHECK (last_outcome IN ('ok', 'absent', 'store_unreadable')),"
+    " store_count INTEGER,"
+    " pop INTEGER)",
+    "CREATE TABLE IF NOT EXISTS antigravity_root_aliases ("
+    " alias_path TEXT PRIMARY KEY,"
+    " source_id INTEGER NULL,"
+    " root_path TEXT NULL,"
+    " evidence TEXT,"
+    " recorded_utc TEXT)",
+    "CREATE TABLE IF NOT EXISTS antigravity_sources ("
+    " source_id INTEGER PRIMARY KEY,"
+    " profile_id INTEGER NOT NULL,"
+    " root_path TEXT,"
+    " kind TEXT CHECK (kind IN ('conversation_db', 'planner_mirror')),"
+    " canonical_path TEXT UNIQUE,"
+    " native_conversation_id TEXT,"
+    " current_image_seq INTEGER,"
+    " current_fingerprint TEXT,"
+    " decoder_revision INTEGER,"
+    " present INTEGER NOT NULL DEFAULT 1,"
+    " last_walk_seq INTEGER NOT NULL,"
+    " last_probe_outcome TEXT,"
+    " last_probe_walk_seq INTEGER,"
+    " last_probe_utc TEXT,"
+    " pop INTEGER)",
+    "CREATE TABLE IF NOT EXISTS antigravity_images ("
+    " source_id INTEGER NOT NULL,"
+    " image_seq INTEGER NOT NULL,"
+    " walk_seq INTEGER NOT NULL,"
+    " superseded INTEGER NOT NULL DEFAULT 0,"
+    " fingerprint TEXT,"
+    " endpoint_kind TEXT"
+    " CHECK (endpoint_kind IN ('empty', 'published', 'main_only')),"
+    " installed_utc TEXT,"
+    " PRIMARY KEY (source_id, image_seq))",
+    "CREATE TABLE IF NOT EXISTS antigravity_image_members ("
+    " source_id INTEGER NOT NULL,"
+    " image_seq INTEGER NOT NULL,"
+    " observation_id INTEGER NOT NULL,"
+    " role TEXT,"
+    " PRIMARY KEY (source_id, image_seq, observation_id))",
+    # #1144 S1 F-5: deliberately single-column. A composite
+    # (observation_id, image_seq) index removes the newest-membership
+    # sort, but measured on the §11.3 workload it regressed hook latency
+    # (pair-1 max +253/+260 ms over A, past the 250 ms limit) and produced
+    # 121-206 ms install/drain holds. Bounding the membership set that
+    # sort reads is ANTIGRAVITY-S3's pruning residual.
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_image_members_observation"
+    " ON antigravity_image_members (observation_id)",
+    "CREATE TABLE IF NOT EXISTS antigravity_conversations ("
+    " conversation_key TEXT PRIMARY KEY,"
+    " lineage_root_key TEXT NOT NULL,"
+    " native_conversation_id TEXT NOT NULL,"
+    " workspace_folder TEXT,"
+    " git_root TEXT,"
+    " branch TEXT,"
+    " parent_native_id TEXT,"
+    " parent_conversation_key TEXT,"
+    " parent_edge TEXT CHECK (parent_edge IN ('verified', 'unverified')),"
+    " evidence_observation_id INTEGER,"
+    " pop INTEGER,"
+    " first_seen_utc TEXT,"
+    " UNIQUE (lineage_root_key, native_conversation_id))",
+    "CREATE TABLE IF NOT EXISTS antigravity_attempts ("
+    " id INTEGER PRIMARY KEY,"
+    " lineage_root_key TEXT NOT NULL,"
+    " native_conversation_id TEXT NOT NULL,"
+    " response_id TEXT NOT NULL CHECK (response_id <> ''),"
+    " conversation_key TEXT,"
+    " timestamp_utc TEXT NULL,"
+    " time_state TEXT"
+    " CHECK (time_state IN ('resolved', 'ambiguous', 'missing')),"
+    " timestamp_provenance TEXT,"
+    " model TEXT,"
+    " model_enum TEXT,"
+    " input_tokens INTEGER,"
+    " output_tokens INTEGER,"
+    " cache_write_tokens INTEGER,"
+    " cache_read_tokens INTEGER,"
+    " thinking_tokens INTEGER,"
+    " visible_output_tokens INTEGER,"
+    " lane_presence INTEGER NOT NULL,"
+    " lane_conflict INTEGER NOT NULL,"
+    " vector_state TEXT CHECK (vector_state IN ('supported', 'incompatible')),"
+    " origin TEXT CHECK (origin IN ('generation', 'retry', 'step')),"
+    " selected_observation_id INTEGER,"
+    " conflict INTEGER NOT NULL DEFAULT 0,"
+    " account_key TEXT NOT NULL DEFAULT 'unattributed',"
+    " first_seen_utc TEXT,"
+    " UNIQUE (lineage_root_key, native_conversation_id, response_id))",
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_attempts_time"
+    " ON antigravity_attempts (timestamp_utc)",
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_attempts_conversation"
+    " ON antigravity_attempts (conversation_key)",
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_attempts_lineage_time"
+    " ON antigravity_attempts (lineage_root_key, timestamp_utc)",
+    # The observation identity columns are NOT NULL so the UNIQUE identity
+    # holds (SQLite's UNIQUE admits any number of NULL-bearing rows).
+    "CREATE TABLE IF NOT EXISTS antigravity_observations ("
+    " id INTEGER PRIMARY KEY,"
+    " source_id INTEGER NOT NULL,"
+    " record_kind TEXT NOT NULL"
+    " CHECK (record_kind IN ('generation', 'step', 'mirror')),"
+    " record_position INTEGER NOT NULL,"
+    " usage_slot TEXT NOT NULL,"
+    " evidence TEXT NOT NULL,"
+    " code TEXT,"
+    " attempt_id INTEGER,"
+    " kind_rank INTEGER,"
+    " timestamp_utc TEXT,"
+    " timestamp_provenance TEXT,"
+    " model TEXT,"
+    " model_enum TEXT,"
+    " input_tokens INTEGER,"
+    " output_tokens INTEGER,"
+    " cache_write_tokens INTEGER,"
+    " cache_read_tokens INTEGER,"
+    " thinking_tokens INTEGER,"
+    " visible_output_tokens INTEGER,"
+    " lane_presence INTEGER,"
+    " vector_state TEXT,"
+    " first_walk_seq INTEGER,"
+    " UNIQUE (source_id, record_kind, record_position, usage_slot,"
+    " evidence))",
+    # #1144 S1 F15: an attempt's retained observations are re-read on every
+    # recompute under the install locks; without this every recompute of an
+    # existing attempt scanned the whole table.
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_observations_attempt"
+    " ON antigravity_observations (attempt_id)",
+    "CREATE TABLE IF NOT EXISTS antigravity_walks ("
+    " walk_seq INTEGER PRIMARY KEY,"
+    " selection_digest TEXT NOT NULL,"
+    " roots_digest TEXT,"
+    " cache_incarnation TEXT NOT NULL,"
+    " rebuild_token TEXT,"
+    " state TEXT"
+    " CHECK (state IN ('running', 'complete', 'incomplete', 'superseded')),"
+    " incomplete_reason TEXT,"
+    " population_seq_at_finish INTEGER,"
+    " feed_head_at_finish INTEGER,"
+    " started_utc TEXT,"
+    " finished_utc TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_antigravity_walks_selection"
+    " ON antigravity_walks (selection_digest, state, walk_seq)",
+)
+#: Every §6.6.1 object, for the schema-delivery registry.
+ANTIGRAVITY_ACCOUNTING_OBJECTS: "tuple[tuple[str, str], ...]" = tuple(
+    (match.group(1).split()[-1].lower(), match.group(2))
+    for match in (_RM_OBJECT_NAME.match(statement)
+                  for statement in ANTIGRAVITY_ACCOUNTING_DDL))
+
+
+def _apply_antigravity_accounting_schema(conn: sqlite3.Connection) -> None:
+    """Create every §6.6.1 Antigravity table and index (``IF NOT EXISTS``).
+
+    Shared by ``_apply_cache_schema`` and migration 059. Runs inside the
+    caller's transaction and never commits; existing rows survive.
+    """
+    for statement in ANTIGRAVITY_ACCOUNTING_DDL:
+        conn.execute(statement)
 
 
 # ── #862 T4: the writer side of the 054 protocol (spec §5.1) ──
@@ -6589,7 +7704,12 @@ def accounting_feed_armed(conn: sqlite3.Connection) -> bool:
     conditions (a) and (b)); False on any store without the 054 tables."""
     try:
         row = conn.execute(f"SELECT {_RM_ARMED}").fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # #1195 6.5: inside the Claude accounting sync a busy store is not a
+        # disarmed one (readiness, the rebuild transition and its completion
+        # all read through here).
+        if _claude_busy_propagates(exc):
+            raise
         return False
     return bool(row and row[0])
 
@@ -7255,6 +8375,32 @@ class SchemaDeliveryObject(NamedTuple):
 #: join them: anything added from now on needs a migration, because that is the
 #: only way an already-current store picks it up. The test pins every baseline
 #: identity so even a same-kind remove-one/add-one substitution fails.
+#: #973: the cache migration that delivers quota placement. Its applied
+#: (not skipped) marker is the placement-active predicate's whole input.
+CODEX_QUOTA_OCCURRENCES_MIGRATION = "062_codex_quota_occurrences"
+#: #973 C9: the recovery obligation an upgraded store holds until the full
+#: occurrence indexing and placement has run (cache_meta key; JSON value).
+CODEX_QUOTA_OBLIGATION_KEY = "codex_quota_recovery_obligation"
+
+
+#: #973 spec 5.3: the objects ``_apply_codex_quota_occurrence_schema`` owns.
+CODEX_QUOTA_OCCURRENCE_OBJECTS: "tuple[tuple[str, str], ...]" = (
+    ("table", "codex_quota_domains"),
+    ("table", "codex_quota_identities"),
+    ("table", "codex_quota_limit_keys"),
+    ("table", "codex_quota_segments"),
+    ("table", "codex_quota_file_identities"),
+    ("table", "codex_quota_occurrences"),
+    ("index", "idx_cqo_domain_key_id"),
+    ("index", "idx_cqo_exceptional"),
+    ("table", "codex_quota_placements"),
+    ("index", "idx_cqp_transition"),
+    ("index", "idx_cqp_conflict"),
+    ("table", "codex_quota_dirty_domains"),
+    ("table", "codex_quota_reread_debt"),
+)
+
+
 CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     # ── frozen baseline: audited objects without handler-owned delivery DDL ──
     # Columns predating this registry's column kind. Every one was verified
@@ -7578,7 +8724,215 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
         kind, name, "_apply_accounting_read_models",
         "054_accounting_read_models")
       for kind, name in ACCOUNTING_READ_MODEL_OBJECTS if kind != "trigger"),
+    # #1144 S1 spec §6.6.2: migration 059's handler calls the shared helper.
+    *(SchemaDeliveryObject(
+        kind, name, "_apply_antigravity_accounting_schema",
+        "059_antigravity_accounting")
+      for kind, name in ANTIGRAVITY_ACCOUNTING_OBJECTS),
+    *(SchemaDeliveryObject(
+        "column", name, "_apply_codex_service_tier", "060_codex_service_tier")
+      for name in ("codex_session_entries.service_tier",
+                   "codex_session_files.last_service_tier",
+                   "codex_session_files.service_tier_state")),
+    # #1193 spec 4.6: migration 061's handler calls the shared helper.
+    SchemaDeliveryObject(
+        "column", "session_files.deferred_incarnation",
+        "_apply_claude_deferred_incarnation",
+        "061_claude_deferred_incarnation"),
+    # #973 spec 5.3: migration 062's handler calls the shared helper.
+    *(SchemaDeliveryObject(
+        kind, name, "_apply_codex_quota_occurrence_schema",
+        CODEX_QUOTA_OCCURRENCES_MIGRATION)
+      for kind, name in CODEX_QUOTA_OCCURRENCE_OBJECTS),
 )
+
+
+def _apply_codex_quota_occurrence_schema(conn: sqlite3.Connection) -> None:
+    """#973 spec 5.3 (Amendment A2-5): the compact occurrence store and the
+    re-read debt.
+
+    ``codex_quota_occurrences`` holds one immutable row per retained
+    occurrence of a reading (journal observation, evidence or transition
+    record, legacy row or cache-only reading), keyed by an integer rowid and
+    unique at its domain, key and id (A3-1). It keeps only what no other
+    column or dictionary holds: the occurrence id
+    encoded by kind, the interned domain, identity, logical limit key and
+    journal segment, the raw evidence the placement kernel needs, the
+    full-payload digest as its 32 bytes and a versioned tuple of the payload
+    fields that are not columns (``_lib_codex_quota_store``). Every value
+    decodes to exactly what was stored; ``captured_at_utc``,
+    ``predecessor_class`` and ``raw_reason`` declare no type so none is
+    converted. ``codex_quota_placements`` is each placed occurrence's final
+    placement, a narrow ``WITHOUT ROWID`` table keyed by its domain, instant
+    and class digests and its occurrence rowid, written once when the domain
+    is placed. ``codex_quota_dirty_domains`` is the placement owed while the
+    recovery obligation is held, one row per domain with a revision that a
+    later arrival advances. ``quota_window_snapshots`` is materialized from
+    these. ``codex_quota_reread_debt`` records the identities whose bytes must
+    be re-read to settle their history; ``parked_generation`` names the exact
+    container generation a requalification read found permanently
+    incomplete, so it is not read again until the rollout changes (F2). All
+    are re-derivable from the journal and the retained rollouts. Idempotent."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_domains (
+             domain_id INTEGER PRIMARY KEY,
+             domain TEXT NOT NULL UNIQUE
+           )""")
+    # An identity belongs to one domain (an archive spelling shares its dated
+    # counterpart's), so a path lookup finds its domain without a scan.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_identities (
+             identity_id INTEGER PRIMARY KEY,
+             source_path TEXT NOT NULL,
+             source_root_key TEXT NOT NULL,
+             domain_id INTEGER,
+             UNIQUE (source_path, source_root_key)
+           )""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_limit_keys (
+             limit_id INTEGER PRIMARY KEY,
+             logical_limit_key TEXT NOT NULL UNIQUE
+           )""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_segments (
+             segment_id INTEGER PRIMARY KEY,
+             segment TEXT NOT NULL UNIQUE
+           )""")
+    # (file_identity, identity): a file-account decision's covered domains
+    # (`domains_for_file_identities`, on the applier path) are a seek on its
+    # prefix (#901 G1).
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_file_identities (
+             file_identity TEXT NOT NULL,
+             identity_id INTEGER NOT NULL,
+             PRIMARY KEY (file_identity, identity_id)
+           ) WITHOUT ROWID""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_occurrences (
+             occurrence_rowid INTEGER PRIMARY KEY,
+             occurrence_id BLOB NOT NULL,
+             domain_id INTEGER NOT NULL,
+             identity_id INTEGER NOT NULL,
+             line_offset INTEGER NOT NULL,
+             limit_id INTEGER NOT NULL,
+             kind INTEGER NOT NULL,
+             segment_id INTEGER,
+             coord_offset INTEGER,
+             captured_at_utc,
+             predecessor_class,
+             predecessor_id BLOB,
+             raw_certificate INTEGER,
+             raw_reason,
+             payload_digest BLOB NOT NULL,
+             payload TEXT NOT NULL,
+             exceptional INTEGER
+           )""")
+    # #973 A3-1: an occurrence is unique at its domain and key, never by its
+    # id alone. A digest-ordered unique id index put every arrival at a
+    # random page, so each checkpoint generation rewrote most of it (45 % of
+    # a production recovery's writes, 37x its final size); keyed by domain
+    # and key, a batch's arrivals land beside each other. A valid id names
+    # one domain and key (its identity-bearing inputs are hashed into it),
+    # so the key-local lookup finds it. An id that cannot be verified that
+    # way (the literal fallback, a content id that does not verify over its
+    # record) is `exceptional` and also kept in a small global partial
+    # index, the only place an id is looked up without its key. The literal
+    # `1` keeps the partial index usable (never a bound parameter).
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cqo_domain_key_id ON "
+        "codex_quota_occurrences(domain_id, line_offset, limit_id, "
+        "occurrence_id)")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cqo_exceptional ON "
+        "codex_quota_occurrences(occurrence_id) WHERE exceptional = 1")
+    # The placement key closes on the class digest and the occurrence, so the
+    # fast path's probes (spec 5.7) are seeks rather than scans of an instant
+    # group, which a rollout sharing one instant makes as large as its whole
+    # domain. The transitions of an instant have a partial index of their
+    # own, and Doctor's `conflicting_reading_count` and history's
+    # `conflictCount` read the flagged disputes through another, so neither
+    # costs an ordinary placement anything. Codes: kind 1 is `transition`,
+    # placement 4 is `conflict` (`_lib_codex_quota_store`).
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_placements (
+             domain_id INTEGER NOT NULL,
+             instant_digest BLOB NOT NULL,
+             class_digest BLOB NOT NULL,
+             occurrence_rowid INTEGER NOT NULL,
+             placement INTEGER NOT NULL,
+             kind INTEGER NOT NULL,
+             PRIMARY KEY (domain_id, instant_digest, class_digest,
+                          occurrence_rowid)
+           ) WITHOUT ROWID""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cqp_transition ON "
+        "codex_quota_placements(domain_id, instant_digest) WHERE kind = 1")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cqp_conflict ON "
+        "codex_quota_placements(domain_id) WHERE placement = 4")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_dirty_domains (
+             domain_id INTEGER PRIMARY KEY,
+             revision INTEGER NOT NULL
+           )""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS codex_quota_reread_debt (
+             source_root_key TEXT NOT NULL,
+             source_path TEXT NOT NULL,
+             reason TEXT NOT NULL,
+             armed_at_utc TEXT NOT NULL,
+             parked_generation TEXT,
+             PRIMARY KEY (source_root_key, source_path)
+           )""")
+
+
+def codex_quota_placement_active(conn: sqlite3.Connection) -> bool:
+    """#973 C12: migration 062 is applied (not pending, failed or skipped)
+    and ``user_version`` has reached its registry position. While this is
+    false every quota writer runs the pre-#973 path and never touches the
+    occurrence tables."""
+    try:
+        marker = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (CODEX_QUOTA_OCCURRENCES_MIGRATION,)).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if marker is None:
+        return False
+    try:
+        skipped = conn.execute(
+            "SELECT 1 FROM schema_migrations_skipped WHERE name = ?",
+            (CODEX_QUOTA_OCCURRENCES_MIGRATION,)).fetchone()
+    except sqlite3.OperationalError:
+        skipped = None
+    if skipped is not None:
+        return False
+    position = next(
+        index for index, migration in enumerate(_CACHE_MIGRATIONS, start=1)
+        if migration.name == CODEX_QUOTA_OCCURRENCES_MIGRATION)
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    return version >= position
+
+
+def _apply_codex_service_tier(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "codex_session_entries"):
+        add_column_if_missing(conn, "codex_session_entries", "service_tier", "TEXT")
+    if _table_exists(conn, "codex_session_files"):
+        add_column_if_missing(conn, "codex_session_files", "last_service_tier", "TEXT")
+        add_column_if_missing(
+            conn, "codex_session_files", "service_tier_state",
+            "INTEGER NOT NULL DEFAULT 0")
+
+
+def _apply_claude_deferred_incarnation(conn: sqlite3.Connection) -> None:
+    """#1193 spec 4.3/4.6: the settled torn-read deferral marker.
+
+    Nullable, no default and never backfilled: NULL means no deferral, so a
+    store read by a binary without the column behaves exactly as before.
+    """
+    if _table_exists(conn, "session_files"):
+        add_column_if_missing(
+            conn, "session_files", "deferred_incarnation", "TEXT")
 
 
 def _apply_codex_container_cache_schema(conn: sqlite3.Connection) -> None:
@@ -7660,7 +9014,11 @@ def claude_attribution_schema_present(conn: sqlite3.Connection) -> bool:
             return False
         columns = {row[1] for row in conn.execute(
             "PRAGMA table_info(session_entries)")}
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        # #1195 6.5: inside the Claude accounting sync a busy store is not an
+        # absent schema.
+        if _claude_busy_propagates(exc):
+            raise
         return False
     return "attribution_decision_key" in columns
 
@@ -7804,7 +9162,7 @@ def _apply_discovery_source_evidence(conn: sqlite3.Connection) -> None:
     as today's rule, and the next read of the path records the evidence for
     the bytes it covers. Also creates ``discovery_orphan_candidates``.
 
-    Called LAST by the fresh-install schema apply, so a fresh store and an
+    Called before 060 by the fresh-install schema apply, so a fresh store and an
     upgraded store append the columns in the same order, and by cache
     migration 058, which is how an already-current store receives them.
     Each table is checked for existence first: ``add_column_if_missing``
@@ -8542,7 +9900,15 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_quota_group_index(conn)
     _apply_codex_quota_unresolved_model_index(conn)
     _apply_codex_quota_change_ledger(conn)
+    # Keep additive columns in migration order before installing triggers.
+    _apply_discovery_source_evidence(conn)
+    _apply_codex_service_tier(conn)
+    _apply_claude_deferred_incarnation(conn)
+    _apply_codex_quota_occurrence_schema(conn)
     _apply_codex_accounting_change_ledger(conn)
+    # #1207: end the transaction the ledger's cache_meta INSERT opened, or the
+    # quota index builds below run inside it and hold the writer lock together.
+    conn.commit()
     # #927: after cache_meta and the four families exist (spec §4.2 B1).
     _apply_codex_retained_identity_inventory(conn)
     # #901 (spec §5.1-§5.3): the latest-capture summary, the general loader's
@@ -8559,13 +9925,21 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_quota_recent_read_indexes(conn)
     # #862 I8t: the adoption read's canonical-reset range capture span.
     _apply_codex_quota_anchor_capture_index(conn)
+    # #1207: each build above committed on its own; the rest of the schema
+    # stays one transaction, ended by the commit on either exit below.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     _apply_codex_metadata_lookup_indexes(conn)
     _apply_pricing_model_indexes(conn)
     _apply_codex_window_attribution_read_index(conn)
     # #862 §5.1-§5.2: the accounting change feed and read models. After every
     # fed table and column above, BEFORE the legacy-FTS early return. Its
     # triggers wait for ``schema_migrations`` (absent on a brand-new store).
-    _apply_accounting_read_models(conn)
+    # #1144 S1 §6.6.2: the Antigravity physical tables first (one of them is
+    # fed), then the read models with the provider set the store records, so
+    # a schema apply never widens a store and never narrows one.
+    _apply_antigravity_accounting_schema(conn)
+    _apply_accounting_read_models(conn, providers=accounting_shape(conn))
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_session_files_session_id "
         "ON session_files(session_id)"
@@ -8679,14 +10053,78 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         # conversation_ai_titles.
         _drop_conversation_title_fts_triggers(conn)
         _set_cache_meta(conn, "fts5_unavailable", "1")
-    # #789 Task B: last, so the appended columns' ordinals match an
-    # upgraded store's (cache migration 058 appends them after every other).
-    _apply_discovery_source_evidence(conn)
     # The FTS branch above issues DML (DELETE/INSERT on cache_meta) which opens
     # an implicit transaction under sqlite3's legacy autocommit mode. Close it
     # so the migration dispatcher's subsequent ``conn.execute("BEGIN")`` starts
     # cleanly (mirrors the bootstrap-rename commit envelope rationale).
     conn.commit()
+
+
+def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
+    """Read the large b-trees that cache.db's pending quota index builds and
+    read-model resets will scan or drop, before the opener takes its exclusive
+    flocks (#1207, #1203).
+
+    On a large store those steps spend seconds reading cold pages, and inside
+    a write transaction every other process waits for the disk. Reading the
+    same pages first leaves them in the operating system's cache. It decides
+    nothing and writes nothing: each step still checks its own conditions
+    under the locks, so a skipped read costs time, never correctness. WAL
+    only, because under a rollback journal a long read blocks writers. Each
+    read is its own autocommitted statement, so no snapshot outlives one
+    b-tree.
+    """
+    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+        return
+    objects = {
+        str(name): (str(table), str(sql or ""))
+        for name, table, sql in conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master "
+            "WHERE type IN ('table', 'index')")
+    }
+    if "schema_migrations" not in objects:
+        return
+    settled = {row[0] for row in conn.execute(
+        "SELECT name FROM schema_migrations")}
+    if "schema_migrations_skipped" in objects:
+        settled.update(row[0] for row in conn.execute(
+            "SELECT name FROM schema_migrations_skipped"))
+
+    plan = []
+    quota_indexes = {
+        "idx_qws_codex_load_order", *CODEX_QUOTA_RECENT_READ_INDEXES,
+        CODEX_QUOTA_ANCHOR_CAPTURE_INDEX}
+    if "quota_window_snapshots" in objects and quota_indexes - set(objects):
+        plan.append("SELECT COUNT(*) FROM quota_window_snapshots NOT INDEXED")
+    # The three migrations that drop every read model.
+    if {ACCOUNTING_READ_MODELS_MIGRATION, ANTIGRAVITY_ACCOUNTING_MIGRATION,
+            "060_codex_service_tier"} - settled:
+        for kind, name in ACCOUNTING_READ_MODEL_OBJECTS:
+            if kind == "trigger" or name not in objects:
+                continue
+            table, sql = objects[name]
+            if kind == "table":
+                plan.append(f"SELECT COUNT(*) FROM {name} NOT INDEXED")
+                continue
+            # SUM, because SQLite answers a bare COUNT(*) from the smallest
+            # index, whichever one is named. A partial index serves only a
+            # statement that repeats its WHERE.
+            _, where, predicate = sql.partition(" WHERE ")
+            plan.append(f"SELECT SUM(1) FROM {table} INDEXED BY {name}"
+                        f"{where}{predicate}")
+    if ("060_codex_service_tier" not in settled
+            and "codex_session_files" in objects):
+        plan.append("SELECT COUNT(*) FROM codex_session_files NOT INDEXED")
+
+    for statement in plan:
+        try:
+            conn.execute(statement).fetchone()
+        except sqlite3.DatabaseError:
+            # Another opener may be upgrading this store right now, or a page
+            # is damaged. The step that needs the b-tree meets that itself and
+            # handles it as it always has: a failed migration is logged and
+            # leaves the cache usable, so raising here would be worse.
+            continue
 
 
 def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
@@ -8770,6 +10208,18 @@ def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
         -- over quota_window_snapshots, whose drop above took its triggers;
         -- dropping the table takes its stale index.
         DROP TABLE IF EXISTS codex_reset_anchor_evidence;
+        -- #973: the quota occurrence store (its occurrences, placements, owed
+        -- domains and dictionaries) and its re-read debt are cache.db
+        -- placement state; dropping a table takes its indexes.
+        DROP TABLE IF EXISTS codex_quota_occurrences;
+        DROP TABLE IF EXISTS codex_quota_placements;
+        DROP TABLE IF EXISTS codex_quota_dirty_domains;
+        DROP TABLE IF EXISTS codex_quota_domains;
+        DROP TABLE IF EXISTS codex_quota_identities;
+        DROP TABLE IF EXISTS codex_quota_limit_keys;
+        DROP TABLE IF EXISTS codex_quota_segments;
+        DROP TABLE IF EXISTS codex_quota_file_identities;
+        DROP TABLE IF EXISTS codex_quota_reread_debt;
         -- #862 I8k: the cost-attribution revisions are cache.db state; their
         -- triggers went with session_entries and claude_cost_decisions.
         DROP TABLE IF EXISTS claude_attribution_revisions;
@@ -8812,6 +10262,19 @@ def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS read_model_counts;
         DROP TABLE IF EXISTS codex_alias_count;
         DROP TABLE IF EXISTS discovery_orphan_candidates;
+        -- #1144 S1: the Antigravity attempt ledger and its evidence are
+        -- cache.db accounting state; dropping each table takes its indexes.
+        DROP TABLE IF EXISTS antigravity_lineages;
+        DROP TABLE IF EXISTS antigravity_profiles;
+        DROP TABLE IF EXISTS antigravity_roots;
+        DROP TABLE IF EXISTS antigravity_root_aliases;
+        DROP TABLE IF EXISTS antigravity_sources;
+        DROP TABLE IF EXISTS antigravity_images;
+        DROP TABLE IF EXISTS antigravity_image_members;
+        DROP TABLE IF EXISTS antigravity_conversations;
+        DROP TABLE IF EXISTS antigravity_attempts;
+        DROP TABLE IF EXISTS antigravity_observations;
+        DROP TABLE IF EXISTS antigravity_walks;
 
         CREATE TABLE IF NOT EXISTS conversation_source_files (
             path             TEXT PRIMARY KEY,
@@ -10501,7 +11964,9 @@ def _run_pending_cache_migrations_under_writer_lock(
         # schema apply ran before ``schema_migrations`` existed, so the 054
         # triggers are installed here, once the dispatcher has created it.
         # Idempotent for every other store (DROP + CREATE of the triggers).
-        _apply_accounting_read_models(conn)
+        # #1144 S1 §6.6.2: delivered with the shape the dispatch reached; a
+        # store whose recorded shape differs is reset to it atomically.
+        deliver_accounting_shape(conn)
     finally:
         _CACHE_DISPATCH_WRITER_LOCK_HELD.reset(token)
 
@@ -13280,7 +14745,13 @@ def _054_accounting_read_models(conn: sqlite3.Connection) -> None:
     try:
         conn.execute(
             "DELETE FROM cache_meta WHERE key = 'accounting_feed_armed'")
-        _apply_accounting_read_models(conn, recreate=True)
+        # #1144 S1 §6.6.2: frozen at the legacy pair; the recreated objects
+        # carry two-provider CHECKs, so the recorded shape is cleared (an
+        # absent key is the legacy pair). 059 widens it.
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key = 'accounting_shape'")
+        _apply_accounting_read_models(
+            conn, recreate=True, providers=ACCOUNTING_LEGACY_PROVIDERS)
     except BaseException:
         conn.rollback()
         raise
@@ -13372,6 +14843,162 @@ def _058_discovery_source_evidence(conn: sqlite3.Connection) -> None:
     """
     _apply_discovery_source_evidence(conn)
     conn.commit()
+
+
+@cache_migration("059_antigravity_accounting")
+def _059_antigravity_accounting(conn: sqlite3.Connection) -> None:
+    """#1144 S1 spec §6.6.2: deliver Antigravity accounting.
+
+    One IMMEDIATE transaction: (1) every §6.6.1 table and index, ``IF NOT
+    EXISTS``, so existing Antigravity rows survive a re-upgrade after a
+    version-ahead revert; (2) a reset of all derived read-model state -- the
+    arm key is deleted and every 054 table and trigger is dropped and
+    re-created with three-provider CHECKs and the Antigravity triggers (the
+    feed, its ``sqlite_sequence`` row, generations, counts and projections;
+    physical ledgers are untouched); (3) ``accounting_shape`` records the
+    three providers. Every generation is retired and Claude and Codex
+    re-bootstrap, as for 055-058. Admission stays false until the dispatcher
+    stamps the marker and commits ``user_version`` (the crash windows of
+    §6.6.2), and the dispatcher's incarnation rotation refuses every cut
+    captured before the upgrade.
+
+    Downgrade: an older binary's version-ahead heal trims this marker; the
+    Antigravity tables stay and are never read by it, and the read models
+    keep their three-provider CHECKs, which admit every legacy row. Re-running
+    is idempotent. NO self-stamp -- the dispatcher central-stamps on a clean
+    return (#140).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _apply_antigravity_accounting_schema(conn)
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key = 'accounting_feed_armed'")
+        _apply_accounting_read_models(
+            conn, recreate=True, providers=ACCOUNTING_ALL_PROVIDERS)
+        _write_accounting_shape(conn, ACCOUNTING_ALL_PROVIDERS)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+@cache_migration("060_codex_service_tier")
+def _060_codex_service_tier(conn: sqlite3.Connection) -> None:
+    """Retire old operand layouts and mark accepted cursors for enrichment.
+
+    An older writer may have advanced even a previously derived cursor.
+    Never touch usage or open a rollout here. Reuse the recorded provider
+    shape, including a skipped 059. Post-dispatch delivery checks admission.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _apply_codex_service_tier(conn)
+        _apply_codex_accounting_change_ledger(conn)
+        if _table_exists(conn, "cache_meta"):
+            conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                         (ACCOUNTING_FEED_ARMED_KEY,))
+            has_cursors = _table_exists(conn, "codex_session_files") and conn.execute(
+                "SELECT 1 FROM codex_session_files LIMIT 1").fetchone() is not None
+            if has_cursors:
+                conn.execute(
+                    "UPDATE codex_session_files SET service_tier_state = 0, "
+                    "last_service_tier = NULL WHERE service_tier_state != 0 "
+                    "OR last_service_tier IS NOT NULL")
+            # #970 N1 keeps accounting entries across cursor loss. Their
+            # tiers need the same owner walk, even in an archive-only cache.
+            if has_cursors or (_table_exists(conn, "codex_session_entries") and conn.execute(
+                    "SELECT 1 FROM codex_session_entries LIMIT 1").fetchone() is not None):
+                conn.execute(
+                    "INSERT OR IGNORE INTO cache_meta(key, value) VALUES (?, '1')",
+                    (CODEX_SERVICE_TIER_PENDING_KEY,))
+                conn.execute(
+                    "DELETE FROM cache_meta WHERE key = ?",
+                    (ACCOUNTING_CODEX_COMPLETION_KEY,))
+            _apply_accounting_read_models(
+                conn, recreate=True, providers=accounting_shape(conn))
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+@cache_migration("061_claude_deferred_incarnation")
+def _061_claude_deferred_incarnation(conn: sqlite3.Connection) -> None:
+    """#1193 spec 4.6: add the nullable torn-read deferral marker column.
+
+    Purely additive: no row is written or rewritten, so no cursor moves and
+    no population token rotates. Re-running is a no-op. The dispatcher
+    stamps the marker (#140).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _apply_claude_deferred_incarnation(conn)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+@cache_migration("062_codex_quota_occurrences")
+def _062_codex_quota_occurrences(conn: sqlite3.Connection) -> None:
+    """#973 spec 5.3, C9: create the occurrence store and arm the recovery
+    obligation.
+
+    Runs only on an existing install (a fresh store stamps 062 without the
+    handler, so it starts with placement active and nothing owed). The
+    existing ``quota_window_snapshots`` rows have no occurrences yet, so
+    placement cannot be trusted until the obligation's full indexing has run;
+    arming it here, in the same transaction as the tables, is what stops the
+    first journal application after upgrade from materializing over rows it
+    does not know. No quota row is written or deleted. Re-running is a no-op
+    (the obligation already armed is kept as it was). The dispatcher stamps
+    the marker (#140).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _apply_codex_quota_occurrence_schema(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO cache_meta(key, value) VALUES (?, ?)",
+            (CODEX_QUOTA_OBLIGATION_KEY, json.dumps(
+                {"reason": "upgrade",
+                 "armedAt": dt.datetime.now(dt.timezone.utc)
+                 .isoformat(timespec="seconds").replace("+00:00", "Z")},
+                sort_keys=True, separators=(",", ":"))))
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+def _journal_holds_codex_quota() -> bool:
+    """#973 C9's probe for a re-created cache (`journal_holds_codex_quota`).
+    An unreadable journal arms nothing: the recovery leg could not replay
+    it either, and the stats rebuild's own recovery stays available."""
+    try:
+        import _cctally_journal
+        return _cctally_journal.journal_holds_codex_quota()
+    except (OSError, ValueError):
+        return False
+
+
+def _arm_recreated_cache_obligation(conn: sqlite3.Connection) -> None:
+    """#973 C9: arm the recovery obligation with reason ``cacheRecreated`` in
+    the transaction that stamps a newly created cache.db. Its first driver (a
+    hook tick's verify worker, an explicit `cache-sync --source codex` or the
+    open-time reconciliation) then replays the journal's quota history, a
+    retired root's included, without a stats rebuild. The spec names no
+    reason for this event; ``cacheRecreated`` keeps it distinct from the
+    destructive clear, which deletes rows a re-created store never had."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'cache_meta'").fetchone() is None:
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO cache_meta(key, value) VALUES (?, ?)",
+        (CODEX_QUOTA_OBLIGATION_KEY, json.dumps(
+            {"reason": "cacheRecreated",
+             "armedAt": dt.datetime.now(dt.timezone.utc)
+             .isoformat(timespec="seconds").replace("+00:00", "Z")},
+            sort_keys=True, separators=(",", ":"))))
 
 
 # === Region 7d: Stats migration 008_recompute_weekly_cost_snapshots_dedup_fix ===
@@ -14604,7 +16231,11 @@ def _db_status_for(
             if metadata_reader:
                 with service.metadata(store) as conn:
                     return _db_status_rows(conn, db_path, registry, db_label)
-            with service.session(store, policy="diagnostic") as session:
+            # #1216 §5.6: a doctor gather's cache keep, when published.
+            keep = (_cctally_store_access.DIAGNOSTIC_CACHE_KEEP.get()
+                    if store == "cache" else None)
+            with service.session(store, policy="diagnostic",
+                                 keep=keep) as session:
                 return _db_status_rows(session.conn, db_path, registry,
                                        db_label)
         except _cctally_core.StoreUnavailable as exc:
@@ -14689,27 +16320,7 @@ def _db_status_rows(
 ) -> dict:
     """The status dict for ``db_path`` read through the open ``conn``."""
     user_version = conn.execute("PRAGMA user_version").fetchone()[0]
-    # Tolerate missing tables (e.g., cache.db never opened by framework).
-    # Alias legacy unprefixed names to their NNN_ equivalents so a
-    # `db status` that runs before any open_db()-via-bootstrap rename
-    # still reports legacy-marker DBs as applied, not pending.
-    aliases = _LEGACY_MARKER_ALIASES_BY_DB.get(db_label, {})
-    applied_rows: dict[str, str] = {}
-    try:
-        for row in conn.execute(
-            "SELECT name, applied_at_utc FROM schema_migrations"
-        ).fetchall():
-            applied_rows[aliases.get(row[0], row[0])] = row[1]
-    except sqlite3.OperationalError:
-        pass
-    skipped_rows: dict[str, tuple[str, str | None]] = {}
-    try:
-        for row in conn.execute(
-            "SELECT name, skipped_at_utc, reason FROM schema_migrations_skipped"
-        ).fetchall():
-            skipped_rows[row[0]] = (row[1], row[2])
-    except sqlite3.OperationalError:
-        pass
+    applied_rows, skipped_rows = _db_status_marker_rows(conn, db_label)
 
     failed_names = _db_status_failed_names_from_log(db_label)
     migrations_out: list[dict] = []
@@ -14746,6 +16357,38 @@ def _db_status_rows(
         "registry_size": len(registry),
         "migrations": migrations_out,
     }
+
+
+def _db_status_marker_rows(
+    conn: sqlite3.Connection, db_label: str,
+) -> "tuple[dict[str, str], dict[str, tuple[str, str | None]]]":
+    """The applied (name -> applied_at) and skipped (name -> (skipped_at,
+    reason)) migration markers ``conn`` reads, as `db status` names them.
+
+    Tolerates missing tables (e.g., cache.db never opened by framework).
+    Aliases legacy unprefixed names to their NNN_ equivalents so a `db
+    status` that runs before any open_db()-via-bootstrap rename still
+    reports legacy-marker DBs as applied, not pending. The doctor's entry
+    census memos read completeness through this same logic (#1216 §5.1).
+    """
+    aliases = _LEGACY_MARKER_ALIASES_BY_DB.get(db_label, {})
+    applied_rows: dict[str, str] = {}
+    try:
+        for row in conn.execute(
+            "SELECT name, applied_at_utc FROM schema_migrations"
+        ).fetchall():
+            applied_rows[aliases.get(row[0], row[0])] = row[1]
+    except sqlite3.OperationalError:
+        pass
+    skipped_rows: dict[str, tuple[str, str | None]] = {}
+    try:
+        for row in conn.execute(
+            "SELECT name, skipped_at_utc, reason FROM schema_migrations_skipped"
+        ).fetchall():
+            skipped_rows[row[0]] = (row[1], row[2])
+    except sqlite3.OperationalError:
+        pass
+    return applied_rows, skipped_rows
 
 
 def _db_status_failed_names_from_log(db_label: str) -> dict[str, str]:
@@ -14940,7 +16583,13 @@ def cmd_db_skip(args: argparse.Namespace) -> int:
         eprint(f"cctally: {db_label} is busy; could not record migration skip.")
         return 3
     try:
+        if db_label == "stats.db":
+            refuse_active_stats_controls(path)
         conn = sqlite3.connect(path)
+    except StatsDbMaintenanceError as exc:
+        _release_db_admin_writer_flocks(db_label, held)
+        eprint(f"cctally: {exc}")
+        return 3
     except BaseException:
         _release_db_admin_writer_flocks(db_label, held)
         raise
@@ -15034,7 +16683,13 @@ def cmd_db_unskip(args: argparse.Namespace) -> int:
         eprint(f"cctally: {db_label} is busy; could not remove migration skip.")
         return 3
     try:
+        if db_label == "stats.db":
+            refuse_active_stats_controls(path)
         conn = sqlite3.connect(path)
+    except StatsDbMaintenanceError as exc:
+        _release_db_admin_writer_flocks(db_label, held)
+        eprint(f"cctally: {exc}")
+        return 3
     except BaseException:
         _release_db_admin_writer_flocks(db_label, held)
         raise
@@ -15067,7 +16722,9 @@ def cmd_db_unskip(args: argparse.Namespace) -> int:
 def cmd_db_recover(args: argparse.Namespace) -> int:
     """Revert a version-ahead cache.db to this binary's known schema head (#145).
 
-    cache.db is fully re-derivable, so `--db cache` heals without --yes.
+    cache.db is fully re-derivable (except Antigravity calls whose source
+    Antigravity has deleted, which the revert keeps), so `--db cache` heals
+    without --yes.
 
     **`--db stats` is retired and this function never repairs it.** The body
     below exits 2 and points at `db rebuild --db stats`, so the two sentences
@@ -15259,11 +16916,14 @@ def _read_owner_record_text(
     A read that finds the other form (``IsADirectoryError`` /
     ``NotADirectoryError``) means one owner released the record and another
     published it in the other form between the ``lstat`` and the read, so the
-    record is resolved and read again, a bounded number of times."""
+    record is resolved and read again, a bounded number of times. Bytes that
+    are not UTF-8 decode with replacement (#1220), so such a record is judged
+    by its owner fields like any other instead of raising."""
     for _attempt in range(_OWNER_RECORD_READ_ATTEMPTS):
         record = _owner_record_file(marker)
         try:
-            return record.read_text().strip(), record
+            return record.read_text(
+                encoding="utf-8", errors="replace").strip(), record
         except (IsADirectoryError, NotADirectoryError):
             continue
         except OSError:
@@ -15341,6 +17001,223 @@ def _repair_marker_is_live(marker: pathlib.Path) -> "tuple[bool, str]":
     if age_seconds <= _REPAIR_OWNER_UNKNOWN_IDENTITY_LEASE_SECONDS:
         return True, f"pid {pid} (identity unavailable; bounded lease)"
     return False, f"pid {pid} owner identity lease expired"
+
+
+# --------------------------------------------------------------------------
+# #1220: what a stats.db control file means
+# --------------------------------------------------------------------------
+
+class StatsControl(NamedTuple):
+    """One stats.db control file as its inspector read it (#1220 spec 6.1).
+
+    ``state`` is ``absent``, ``live`` (a marker's owner is running),
+    ``resumable`` (a record an ordinary open can finish), ``stranded``
+    (nothing will ever clear it; for a record ``reason`` is ``invalid`` or
+    ``unresumable``) or ``unverifiable`` (an `OSError` that proves nothing).
+    ``record`` is the decoded pending record when it loads."""
+
+    kind: str
+    state: str
+    reason: "str | None" = None
+    record: "dict | None" = None
+
+
+def _entry_present(path: pathlib.Path) -> bool:
+    """`Path.exists()`, except that a lookup which fails with anything but
+    "not found" raises: such an answer is never "absent" (#1220)."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _entry_identity(path: pathlib.Path) -> "tuple[int, int, int] | None":
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns
+
+
+def inspect_stats_repair_marker(path=None) -> StatsControl:
+    """What the repair marker beside stats.db (``path``, default the live
+    one) means. Takes no lock, writes nothing, never raises. Liveness may
+    start ``ps``.
+
+    The record is read strictly first, because the shared reader reports an
+    unreadable record as a malformed one. A verdict other than ``live`` holds
+    only for the record that was read, so one replaced meanwhile is judged
+    again."""
+    kind = "repair_marker"
+    marker = _repair_marker_path(
+        pathlib.Path(_cctally_core.DB_PATH if path is None else path))
+    try:
+        for _attempt in range(_OWNER_RECORD_READ_ATTEMPTS):
+            if not _entry_present(marker):
+                return StatsControl(kind, "absent")
+            record = _owner_record_file(marker)
+            identity = _entry_identity(record)
+            try:
+                record.read_bytes()
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                pass  # no owner file, or replaced meanwhile: decided below
+            if _repair_marker_is_live(marker)[0]:
+                return StatsControl(kind, "live")
+            if (_entry_present(marker)
+                    and _owner_record_file(marker) == record
+                    and _entry_identity(record) == identity):
+                return StatsControl(kind, "stranded")
+    except Exception:  # noqa: BLE001 — an inspector never raises
+        pass
+    return StatsControl(kind, "unverifiable")
+
+
+def inspect_pending_quarantine(path=None) -> StatsControl:
+    """What the pending quarantine record beside stats.db means. Takes no
+    lock, writes nothing, never raises.
+
+    ``resumable`` is what `_quarantine_db_family_strict` can finish: every
+    recorded member is at exactly one of source and incident. An empty member
+    list and an incident directory that does not exist yet qualify."""
+    kind = "pending_quarantine"
+    path = pathlib.Path(_cctally_core.DB_PATH if path is None else path)
+    pending = _quarantine_pending_path(path)
+    try:
+        if not _entry_present(pending):
+            return StatsControl(kind, "absent")
+        pending.read_bytes()
+    except FileNotFoundError:
+        return StatsControl(kind, "absent")
+    except OSError:
+        return StatsControl(kind, "unverifiable")
+    try:
+        record = _load_pending_quarantine(path)
+    except Exception as exc:  # noqa: BLE001 — see `invalid`
+        cause = exc.__cause__
+        if isinstance(cause, OSError) and cause.errno is not None:
+            return StatsControl(kind, "unverifiable")
+        return StatsControl(kind, "stranded", "invalid")
+    if record is None:
+        return StatsControl(kind, "absent")
+    incident = pathlib.Path(record["incidentPath"])
+    try:
+        resumable = all(
+            _entry_present(path.with_name(name))
+            != _entry_present(incident / name)
+            for name in record["members"])
+    except OSError:
+        return StatsControl(kind, "unverifiable", record=record)
+    if resumable:
+        return StatsControl(kind, "resumable", record=record)
+    return StatsControl(kind, "stranded", "unresumable", record)
+
+
+def stats_maintenance_lock_refused() -> bool:
+    """True when ``stats.db.maintenance.lock`` exists and a non-blocking
+    shared probe is refused. Read-only: no ``O_CREAT``, never waits."""
+    try:
+        fd = os.open(str(_cctally_core.STATS_LOCK_MAINTENANCE_PATH), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def stats_maintenance_held_elsewhere() -> bool:
+    """True when another command holds stats.db maintenance now. A recovery
+    file seen then belongs to that command: `db unblock` keeps the leftover in
+    place through its whole rebuild (#1220)."""
+    return (not _cctally_core.holds_stats_maintenance()
+            and stats_maintenance_lock_refused())
+
+
+def stats_control_message(control: StatsControl) -> "str | None":
+    """What a command says when ``control`` keeps it out of stats.db and
+    waiting will not help (#1220 spec 6.6); None for an absent control and
+    for a running repair, which keeps the maintenance text."""
+    if control.state not in ("stranded", "unverifiable", "resumable"):
+        return None
+    import _lib_doctor
+    if control.state == "unverifiable":
+        name = pathlib.Path(_cctally_core.DB_PATH)
+        name = (_repair_marker_path(name) if control.kind == "repair_marker"
+                else _quarantine_pending_path(name)).name
+        return ("a stats.db recovery file could not be read. "
+                + _lib_doctor.stats_control_unreadable_advice(name))
+    if control.state == "resumable":
+        summary = "an interrupted stats.db recovery is pending."
+    elif control.kind == "repair_marker":
+        summary = "stats.db is blocked by an interrupted repair."
+    else:
+        summary = "stats.db is blocked by an interrupted recovery."
+    return f"{summary} {_lib_doctor.STATS_UNBLOCK_ADVICE}"
+
+
+def _guided_stats_error(control: StatsControl) -> StatsDbMaintenanceError:
+    """The typed error for a present ``control``: today's repair text for a
+    live marker, `stats_control_message` otherwise."""
+    message = stats_control_message(control)
+    error = StatsDbMaintenanceError(message)
+    error.guidance = message
+    return error
+
+
+_STATS_CONTROL_INSPECTORS = {
+    "repair_marker": lambda path: inspect_stats_repair_marker(path),
+    "pending_quarantine": lambda path: inspect_pending_quarantine(path),
+}
+
+
+def stats_control_error(
+    default: "str | None" = None, *, path=None,
+    kinds: "tuple[str, ...]" = ("repair_marker", "pending_quarantine"),
+) -> StatsDbMaintenanceError:
+    """The error for an open that a control of ``kinds`` refused (#1220 spec
+    6.4): the guidance when the first one present is stranded or could not be
+    read, else ``default`` (None is the repair text).
+
+    A marker's liveness may start ``ps``, so an authority without LAUNCH (a
+    dashboard request) always gets ``default``."""
+    if _cctally_core.has_capability("LAUNCH"):
+        for kind in kinds:
+            control = _STATS_CONTROL_INSPECTORS[kind](path)
+            if control.state in ("stranded", "unverifiable"):
+                return _guided_stats_error(control)
+            if control.state != "absent":
+                break
+    return StatsDbMaintenanceError(default)
+
+
+def refuse_active_stats_controls(path=None) -> None:
+    """Raise when a repair marker or a pending quarantine record is beside
+    stats.db (#1220 spec 6.3), in any state.
+
+    For a caller that would build or create a stats.db: the old main file may
+    already be in the record's incident, and with a new one beside it the
+    record can never resume. Only `db unblock`'s own rebuild passes its
+    marker (`owning_stats_controls`). Some callers hold no maintenance lock;
+    while another command holds it, they are told to wait for that one."""
+    controls = [] if stats_marker_owned() else [
+        inspect_stats_repair_marker(path)]
+    controls.append(inspect_pending_quarantine(path))
+    for control in controls:
+        if control.state == "absent":
+            continue
+        if control.state != "live" and stats_maintenance_held_elsewhere():
+            import _cctally_store
+            raise StatsDbMaintenanceError(
+                _cctally_store._stats_open_maintenance_timeout_message())
+        raise _guided_stats_error(control)
 
 
 def _remove_owner_record(marker: pathlib.Path) -> None:
@@ -16158,6 +18035,14 @@ def _repair_preflight_and_copy(
 def cmd_db_repair(args: argparse.Namespace) -> int:
     """Claim exclusive maintenance ownership, then repair stats.db (#314)."""
     path = _cctally_core.DB_PATH
+    if _stats_db_missing(path):
+        # #1220: nothing to repair here, but a leftover control keeps every
+        # command out until `db unblock` clears it.
+        try:
+            refuse_active_stats_controls(path)
+        except StatsDbMaintenanceError as exc:
+            eprint(f"cctally: {exc}")
+            return 3
     if not path.exists():
         print("cctally: stats.db not present; nothing to repair.")
         return 0
@@ -16903,6 +18788,12 @@ def _vacuum_one_db(path, label: str, provider_locked: bool) -> int:
                 import _cctally_store
 
                 try:
+                    # #1220: a journal of this file may have been moved away.
+                    refuse_active_stats_controls(path)
+                except StatsDbMaintenanceError as exc:
+                    eprint(f"cctally: {exc}")
+                    return 3
+                try:
                     legacy_wal = (
                         _cctally_store._stats_legacy_wal_family_present(path))
                 except _cctally_core.StoreUnavailable as exc:
@@ -16952,8 +18843,9 @@ def cmd_db_vacuum(args: argparse.Namespace) -> int:
     checkpoint keepers to close (#901 W9, Q15) and retries the exclusive
     acquisition for at most 20 s; a handle still open then gets the same
     refusal. Refuses when free disk is below ~2x the file + WAL. Exit 0 on
-    success, 3 when a target is in use or disk is short, or when stats.db's
-    header could not be read to rule out a legacy WAL family (#1100)."""
+    success, 3 when a target is in use or disk is short, when a recovery file
+    is beside stats.db (#1220), or when its header could not be read to rule
+    out a legacy WAL family (#1100)."""
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("MAINTENANCE", entry="cmd_db_vacuum")
     which = getattr(args, "db", "cache")

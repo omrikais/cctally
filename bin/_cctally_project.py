@@ -960,8 +960,10 @@ def _cmd_project_body(args: argparse.Namespace, stack) -> int:
     # aggregation semantics (denominator widened to ALL entries; visible
     # rows only the post-filter subset). The list is small enough to
     # hold (entries already in memory via the cache row factory).
-    joined_entries_all = list(c.get_claude_session_entries(
-        scan_start, scan_end, account_key=acct_key))
+    # #1195 6.9: a cache.db busy refuses the report (exit 3).
+    with c.claude_totals_boundary():
+        joined_entries_all = list(c.get_claude_session_entries(
+            scan_start, scan_end, account_key=acct_key))
 
     # Build the --debug report dataset: skip synthetic + out-of-window
     # entries, then apply --model and --project filters (mirroring the

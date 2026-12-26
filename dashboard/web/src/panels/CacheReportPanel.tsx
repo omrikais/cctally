@@ -44,6 +44,8 @@ import { CACHE_REPORT_MIN_BASELINE_DAYS } from '../lib/cache-report-constants';
 import { cacheReportVerdict } from '../lib/cacheReportVerdict';
 import { cachePercentText, cacheVocabulary } from '../lib/cacheReportVocabulary';
 import {
+  failedSources,
+  panelReadState,
   presentationCacheReportComposition,
   presentationProviders,
   type ProviderPresentationSection,
@@ -194,7 +196,9 @@ export function CacheReportPanel() {
   // contract pinned by cacheReportSource.
   const section = composition.sections[0];
   const cr = section?.value ?? null;
-  const hydrating = presentationProviders(env, activeSource).hydrating;
+  // #1179 — a read that already failed is not loading, whatever the frame says.
+  const hydrating = presentationProviders(env, activeSource).hydrating
+    && failedSources(panelReadState(env, activeSource, 'cache-report')).length === 0;
   // With the fallback gone the rendered object IS the section's value, so the
   // chip and reason are unconditional — S1's `rendersSectionValue` guard has
   // nothing left to guard.

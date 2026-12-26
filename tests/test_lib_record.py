@@ -9,6 +9,8 @@ classifier.
 """
 from __future__ import annotations
 
+import pytest
+
 # conftest puts bin/ on sys.path.
 from _lib_record import (
     ARM_MARKER,
@@ -19,9 +21,12 @@ from _lib_record import (
     SNAPSHOT_ACCEPT,
     SNAPSHOT_SKIP_CLAMP,
     SNAPSHOT_SKIP_DEDUP,
+    StaleWeeklyReplayFold,
+    WeeklyReading,
     check_resets_at_plausibility,
     hwm_clamp_applies,
     hwm_file_next,
+    weekly_drop_starts,
     milestone_coverage_owes,
     plan_five_hour_credit,
     plan_weekly_credit_debounce,
@@ -210,3 +215,146 @@ def test_post_reset_seed_1e9_snap():
     # The snap must not swallow a whole percent: a genuine reading one percent
     # lower is still evidence.
     assert post_reset_seed_has_climb_evidence(56.99999999999999, 58)
+
+
+# ── Fragment 10: stale weekly replays in a previous release's history ──────
+def _reading(name, source, minute, weekly, five=None, reset=18_000, *,
+             holdable=True):
+    return WeeklyReading(
+        observation_id=name, at=minute * 60.0, provider=source == "api",
+        weekly_pct=weekly, five_hour_pct=five,
+        five_hour_reset=None if five is None else reset,
+        holdable=holdable and source != "api")
+
+
+_DROP_63 = (_reading("high", "api", 0, 63.0, 10.0),
+            _reading("low", "api", 10, 0.0, 10.0))
+
+
+def _between(p, *, y5=10.0, y_reset=18_000, y=0.0, before=_DROP_63,
+             y_minute=60):
+    """`p` between a drop's trusted low and the next provider reading."""
+    return (*before, p, _reading("next", "api", y_minute, y, y5, y_reset))
+
+
+_AT_LOW = {"p": (0.0, 600.0)}
+
+#: name -> (readings, {held id: (basis percent, basis instant)})
+_STALE_REPLAYS = {
+    "replay after a confirmed low": (
+        (_reading("a", "api", 0, 63.0), _reading("b", "api", 10, 0.0),
+         _reading("c", "api", 11, 0.0), _reading("p", "line", 11.5, 63.0),
+         _reading("d", "api", 12, 0.0)), _AT_LOW),
+    "climb of exactly three": (
+        _between(_reading("p", "line", 50, 3.0, 10.0)), _AT_LOW),
+    "climb under three": (
+        _between(_reading("p", "line", 50, 2.9, 10.0)), {}),
+    "above the old maximum": (
+        _between(_reading("p", "line", 50, 64.0, 10.0)), {}),
+    "the old maximum in the other source's float spelling": (
+        (_reading("high", "api", 0, 57.99999999999999, 10.0), _DROP_63[1],
+         _reading("p", "line", 50, 58.0, 10.0),
+         _reading("next", "api", 60, 0.0, 10.0)), _AT_LOW),
+    "the maximum of an earlier segment of the week": (
+        (*_DROP_63, _reading("climb", "api", 100, 14.0, 10.0),
+         _reading("zero", "api", 110, 0.0, 10.0),
+         _reading("zero2", "api", 111, 0.0, 10.0),
+         _reading("p", "line", 150, 63.0, 10.0),
+         _reading("next", "api", 160, 0.0, 10.0)), {"p": (0.0, 6600.0)}),
+    "the provider confirms the climb": (
+        _between(_reading("p", "line", 50, 63.0, 10.0), y=61.0), {}),
+    "five-hour growth at the bound": (
+        _between(_reading("p", "line", 50, 10.0, 10.0), y5=17.0), _AT_LOW),
+    "five-hour growth above the bound": (
+        _between(_reading("p", "line", 50, 10.0, 10.0), y5=18.0), {}),
+    "resets 599 s apart name one window": (
+        _between(_reading("p", "line", 50, 10.0, 10.0), y_reset=18_599),
+        _AT_LOW),
+    "resets 600 s apart do not": (
+        _between(_reading("p", "line", 50, 10.0, 10.0), y_reset=18_600), {}),
+    "ten points per minute": (
+        (*_DROP_63, _reading("p", "line", 11, 20.0)), {}),
+    "above ten points per minute": (
+        (*_DROP_63, _reading("p", "line", 11, 20.1)), _AT_LOW),
+    "fresh five-hour use": (
+        _between(_reading("p", "line", 50, 4.0, 32.0)), {}),
+    "the same pair was seen before the drop": (
+        _between(_reading("p", "line", 50, 4.0, 32.0), before=(
+            _reading("old", "line", -5, 4.0, 32.0), *_DROP_63)), _AT_LOW),
+    "the same pair of another window": (
+        _between(_reading("p", "line", 50, 4.0, 32.0), before=(
+            _reading("old", "line", -5, 4.0, 32.0, 600), *_DROP_63)), {}),
+    "the same five-hour value beside another weekly value": (
+        _between(_reading("p", "line", 50, 4.0, 32.0), before=(
+            _reading("old", "line", -5, 5.0, 32.0), *_DROP_63)), {}),
+    "no five-hour value": (
+        _between(_reading("p", "line", 50, 10.0)), {}),
+    "a transient first zero, then a genuine new maximum": (
+        (_reading("a", "line", 0, 14.0), _reading("z1", "api", 1, 0.0),
+         _reading("p", "line", 2, 15.0), _reading("z2", "api", 3, 0.0),
+         _reading("z3", "api", 4, 0.0)), {}),
+    "a status-line baseline the next provider reading confirms": (
+        (_reading("a", "line", 0, 63.0), _reading("b", "api", 10, 0.0),
+         _reading("p", "line", 10.5, 63.0), _reading("c", "api", 11, 0.0)),
+        _AT_LOW),
+    "a status-line baseline the provider refutes": (
+        (_reading("a", "line", 0, 63.0), _reading("b", "api", 10, 0.0),
+         _reading("p", "line", 10.5, 63.0), _reading("c", "api", 11, 60.0)),
+        {}),
+    "a status-line baseline nothing confirms": (
+        (_reading("a", "line", 0, 63.0), _reading("b", "api", 10, 0.0),
+         _reading("p", "line", 10.5, 63.0)), {}),
+    "a reading that may not be held": (
+        _between(_reading("p", "line", 50, 63.0, 10.0, holdable=False)), {}),
+    "the low is not the highest since the drop": (
+        (*_DROP_63, _reading("climb", "api", 100, 9.0, 10.0),
+         _reading("lag", "api", 110, 5.0, 10.0),
+         _reading("p", "line", 110.5, 63.0, 10.0)), {}),
+    "the basis is the highest admitted since the drop": (
+        (*_DROP_63, _reading("climb", "api", 100, 9.0, 10.0),
+         _reading("lag", "api", 110, 8.0, 10.0),
+         _reading("p", "line", 110.5, 63.0, 10.0)), {"p": (9.0, 6000.0)}),
+    "of two equal maxima the first is the basis": (
+        (*_DROP_63, _reading("climb", "api", 100, 9.0, 10.0),
+         _reading("again", "api", 110, 9.0, 10.0),
+         _reading("p", "line", 110.5, 63.0, 10.0)), {"p": (9.0, 6000.0)}),
+    "an admitted status-line climb is the basis, a held one is not": (
+        (*_DROP_63, _reading("two", "line", 20, 2.0, 10.0),
+         _reading("p", "line", 50, 63.0, 10.0),
+         _reading("q", "line", 51, 48.0, 10.0),
+         _reading("next", "api", 60, 0.0, 10.0)),
+        {"p": (2.0, 1200.0), "q": (2.0, 1200.0)}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_STALE_REPLAYS))
+def test_stale_weekly_replay_fold(case):
+    """#1238, detects a wrong classification of a previous release's
+    status-line reading: a replay admitted as use turns one real drop into a
+    weekly reset per repeat, and genuine use held as a replay loses the drop
+    after it."""
+    readings, held = _STALE_REPLAYS[case]
+    fold = StaleWeeklyReplayFold(
+        drop_threshold=DROP, zero_floor_pct=ZERO_FLOOR,
+        zero_min_drop_pct=ZERO_MIN_DROP)
+    for reading in readings:
+        fold.offer(reading)
+    assert {name: (basis.weekly_pct, basis.at)
+            for name, basis in fold.finish().items()} == held
+
+
+@pytest.mark.parametrize("percents, starts", [
+    ((63.0, 38.0), [1]), ((63.0, 38.1), []),
+    # A small fall to zero needs a second reading that stays low.
+    ((4.0, 1.0, 0.0), [1]), ((3.9, 1.0, 0.0), []), ((4.0, 1.0), []),
+    ((14.0, 0.0, 9.0, 0.0, 0.0), [3]),
+    # Use after a drop starts no other one, a fall from it does.
+    ((63.0, 0.0, 3.0, 8.0, 9.0), [1]), ((63.0, 0.0, 8.0, 0.0, 0.0), [1, 3]),
+    # The fall is measured from the highest value since the drop.
+    ((63.0, 60.0, 0.0), [2]), ((63.0, 30.0, 29.0, 5.0), [1, 3])])
+def test_weekly_drops_start_where_the_detector_acts(percents, starts):
+    """#1238, detects a week split into other drops than the reset detector
+    sees, so that a retained reset answers for none or for two of them."""
+    assert weekly_drop_starts(
+        percents, drop_threshold=DROP, zero_floor_pct=ZERO_FLOOR,
+        zero_min_drop_pct=ZERO_MIN_DROP) == starts

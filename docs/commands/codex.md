@@ -111,8 +111,9 @@ cctally codex quota forecast --json
   `--speed`. On the accounting subgroup forms this is faithful to `ccusage
   codex <cmd> --speed`; on the flat `codex-*` aliases it is a cctally extension
   (the standalone `ccusage-codex` binary has no `--speed`). `auto` (the
-  default) reads `service_tier` from `~/.codex/config.toml`. See the relevant
-  leaf page's "Pricing tier (`--speed`)" section for details.
+  default) prices requests using each session’s recorded tier at the time
+  of use. Requests without usable tier evidence use Standard. See
+  [Pricing tier](codex-daily.md#pricing-tier---speed).
 - **Totals lower than `ccusage-codex`?** Expected on older sessions, and
   cctally is the accurate one — older Codex CLI versions re-emit duplicate
   `token_count` events, which `ccusage-codex` double-counts (up to ~2×) while

@@ -28,6 +28,7 @@ from conftest import load_script  # noqa: E402
 _NS = load_script()
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "bin"))
 import _cctally_dashboard  # noqa: E402
+from _fixture_builders import create_cache_db  # noqa: E402
 
 import _lib_snapshot_cache as sc  # noqa: E402  (bin/ on sys.path above)
 
@@ -1410,8 +1411,9 @@ def test_alias_labels_stay_per_consumer_in_both_orders(claude_first, tmp_path):
     dash._projects_reset_memo()
     sc.reset_project_identity_state()
 
-    codex = sqlite3.connect(tmp_path / "cache.db")
-    ns["_cctally_db"]._apply_cache_schema(codex)
+    cache_path = tmp_path / "cache.db"
+    create_cache_db(cache_path)
+    codex = sqlite3.connect(cache_path)
     for index, cwd in enumerate(codex_order):
         codex.execute(
             "INSERT INTO codex_conversation_threads (conversation_key, "

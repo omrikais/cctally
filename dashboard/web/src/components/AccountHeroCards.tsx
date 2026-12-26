@@ -8,7 +8,8 @@ import {
   sourceAccounts,
 } from '../store/accountFocus';
 import { useAccountScope } from '../hooks/useScopedSnapshot';
-import type { AccountCard, SourceEntry, SourceName } from '../types/envelope';
+import { selectClaudeAccountWeek } from '../store/claudeWeek';
+import type { AccountCard, Envelope, SourceEntry, SourceName, SpendWindow } from '../types/envelope';
 
 // #341 Task 4 — the unified per-account hero cards (spec §5). Rendered under the
 // hero for a DECORATED physical source: "All accounts" shows one card per
@@ -59,14 +60,56 @@ function pctText(v: number | null): string {
   return v == null ? '—' : `${Math.round(v)}%`;
 }
 
-function AccountHeroCard({ card, color, focused }: {
+interface CardFigures {
+  weeklyPercent: number | null;
+  fiveHourPercent: number | null;
+  resetsAt: string | null;
+  spendUsd: number | null;
+  spendWindow: SpendWindow | null;
+}
+
+// #960 — `accounts[]` keeps an account's LAST recorded cycle, which stays
+// published after that cycle ends. A Claude card's quota figures therefore come
+// from the account's own current cycle, so an ended one is not printed as live.
+// The FOCUSED card stands beside a hero showing the live spend and takes that
+// too; the other cards keep the retained spend the merged headline adds up.
+function cardFigures(
+  env: Envelope | null, provider: SourceName, card: AccountCard, focused: boolean,
+): CardFigures {
+  const retained = { spendUsd: card.spendUsd, spendWindow: card.spendWindow ?? null };
+  if (provider !== 'claude' || card.unattributed === true) {
+    return {
+      weeklyPercent: card.weeklyPercent,
+      fiveHourPercent: card.fiveHourPercent,
+      resetsAt: card.resetsAt,
+      ...retained,
+    };
+  }
+  const week = selectClaudeAccountWeek(env, card.accountKey).currentWeek;
+  return {
+    weeklyPercent: week?.used_pct ?? null,
+    fiveHourPercent: week?.five_hour_pct ?? null,
+    resetsAt: week?.reset_at_utc ?? null,
+    ...(focused
+      ? {
+        spendUsd: week?.spent_usd ?? null,
+        spendWindow: week?.week_start_at != null && week.reset_at_utc != null
+          ? { kind: 'subscription-week', startAt: week.week_start_at, endAt: week.reset_at_utc }
+          : null,
+      }
+      : retained),
+  };
+}
+
+function AccountHeroCard({ card, figures, color, focused }: {
   card: AccountCard;
+  figures: CardFigures;
   color: string;
   focused: boolean;
 }) {
   const dimmed = card.unattributed === true;
   const nowMs = Date.now();
-  const countdown = dimmed ? null : resetCountdown(card.resetsAt, nowMs);
+  const countdown = dimmed ? null : resetCountdown(figures.resetsAt, nowMs);
   return (
     <div
       className={`account-hero-card${dimmed ? ' is-dimmed' : ''}${focused ? ' is-focused' : ''}`}
@@ -96,32 +139,34 @@ function AccountHeroCard({ card, color, focused }: {
             <div className="account-hero-bar-track">
               <div
                 className="account-hero-bar-fill"
-                style={{ width: `${Math.min(100, card.weeklyPercent ?? 0)}%` }}
+                style={{ width: `${Math.min(100, figures.weeklyPercent ?? 0)}%` }}
               />
             </div>
-            <span className="account-hero-bar-value">{pctText(card.weeklyPercent)}</span>
+            <span className="account-hero-bar-value">{pctText(figures.weeklyPercent)}</span>
           </div>
           <div className="account-hero-bar" data-metric="five-hour">
             <span className="account-hero-bar-label">5h</span>
             <div className="account-hero-bar-track">
               <div
                 className="account-hero-bar-fill"
-                style={{ width: `${Math.min(100, card.fiveHourPercent ?? 0)}%` }}
+                style={{ width: `${Math.min(100, figures.fiveHourPercent ?? 0)}%` }}
               />
             </div>
-            <span className="account-hero-bar-value">{pctText(card.fiveHourPercent)}</span>
+            <span className="account-hero-bar-value">{pctText(figures.fiveHourPercent)}</span>
           </div>
         </div>
       )}
       <div className="account-hero-card-foot">
-        <span className="account-hero-card-spend">${card.spendUsd.toFixed(2)}</span>
+        <span className={`account-hero-card-spend${figures.spendUsd == null ? ' is-blank' : ''}`}>
+          {figures.spendUsd == null ? '—' : `$${figures.spendUsd.toFixed(2)}`}
+        </span>
         {countdown != null && <span className="account-hero-card-reset">{countdown}</span>}
-        {card.spendWindow != null && (
+        {figures.spendWindow != null && (
           <span
             className="account-hero-card-window"
             data-testid="account-card-window"
           >
-            {spendWindowLabel(card.spendWindow)}
+            {spendWindowLabel(figures.spendWindow)}
           </span>
         )}
         {dimmed && <span className="account-hero-card-note">totals only</span>}
@@ -233,12 +278,14 @@ export function AccountHeroCards() {
               <div className="account-hero-card-row">
                 {visible.map((card) => {
                   const idx = group.accounts.findIndex((item) => item.accountKey === card.accountKey);
+                  const focused = groupFocused === card.accountKey;
                   return (
                     <AccountHeroCard
                       key={card.accountKey}
                       card={card}
+                      figures={cardFigures(env, group.source, card, focused)}
                       color={ACCOUNT_COLORS[(idx < 0 ? 0 : idx) % ACCOUNT_COLORS.length]}
-                      focused={groupFocused === card.accountKey}
+                      focused={focused}
                     />
                   );
                 })}

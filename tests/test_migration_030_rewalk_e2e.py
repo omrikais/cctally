@@ -276,13 +276,17 @@ def test_a_reappearing_minus_one_orphan_replays_after_retirement(env, capsys):
 
 
 def _upsert_sql_by_file(statements, files):
-    """Which ``session_entries`` UPSERT each file executed: chained or single."""
+    """Which ``session_entries`` UPSERT each file executed: chained (the
+    re-walk's TTL-filling physical clause), band (#1172: a physical clause
+    that does nothing) or single."""
     used = {}
     for statement in statements:
         if not statement.lstrip().startswith("INSERT INTO session_entries"):
             continue
-        kind = ("chained" if "ON CONFLICT(source_path, line_offset)" in statement
-                else "single")
+        physical = statement.find("ON CONFLICT(source_path, line_offset)")
+        kind = ("single" if physical < 0
+                else "band" if "DO NOTHING" in statement[physical:]
+                else "chained")
         for f in files:
             if f"'{f}'" in statement:
                 used.setdefault(str(f), set()).add(kind)
@@ -330,11 +334,14 @@ def test_new_files_use_single_target_sql_with_the_flag_absent(env):
     }, "only the file still owed its re-walk may use the chained clause"
 
 
-def test_a_store_without_minus_one_cursors_keeps_the_loud_physical_backstop(
+def test_a_store_without_minus_one_cursors_never_merges_a_physical_replay(
         env, capsys):
-    """#916 A7. Detects: the per-file predicate widening beyond ``-1`` cursors,
-    so a steady-state physical duplicate (an ingest bug, per migration 020)
-    is silently merged instead of failing loudly."""
+    """#916 A7, as #1172 spec 4.1 revises it. Detects: the per-file re-walk
+    predicate widening beyond ``-1`` cursors, so a record replayed at a
+    stored row's offset is silently merged into it (its TTL split filled).
+    A cursor below a stored row of its own file is the band a torn re-read
+    leaves; since #1172 an append there takes the band form, which neither
+    merges nor rolls the file back on every sync."""
     ns, conn, projects = env
     a, b, c = _populated(ns, conn, projects)
     assert _flag(conn) is None and all(sz > 0 for _p, sz, _o in _cursors(conn))
@@ -345,8 +352,9 @@ def test_a_store_without_minus_one_cursors_keeps_the_loud_physical_backstop(
     capsys.readouterr()
     stats, statements = _traced_sync(ns, conn)
 
-    assert _upsert_sql_by_file(statements, (c,)) == {str(c): {"single"}}
-    assert stats.files_failed == 1, "the physical duplicate must stay loud"
-    assert "db error" in capsys.readouterr().err
-    assert conn.execute("SELECT COUNT(*) FROM session_entries WHERE source_path=?",
-                        (str(c),)).fetchone()[0] == 1
+    assert _upsert_sql_by_file(statements, (c,)) == {str(c): {"band"}}
+    assert stats.files_failed == 0
+    assert "db error" not in capsys.readouterr().err
+    assert conn.execute(
+        "SELECT COUNT(*), MAX(cache_create_1h_tokens) FROM session_entries"
+        " WHERE source_path=?", (str(c),)).fetchone() == (1, None)

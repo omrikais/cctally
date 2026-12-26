@@ -810,3 +810,136 @@ def test_armed_retention_debt_or_fence_alone_admits_no_codex_child(env):
                                          rebuild=False) == (False, "")
     finally:
         conn.close()
+
+
+# ── #1218 §§5.5, 5.8: a targeted estimate's reads, a full one's pauses ─────
+
+
+def _claude_history(tmp_path, count):
+    projects = tmp_path / "home" / ".claude" / "projects" / "p"
+    projects.mkdir(parents=True)
+    return [projects / f"s{index}.jsonl" for index in range(count)]
+
+
+@pytest.mark.parametrize("operation", [
+    "codex-accounting", "codex-conversations", "claude-conversations"])
+def test_a_targeted_estimate_reads_only_its_own_rows(
+        env, tmp_path, monkeypatch, operation):
+    """#1218. Detects a targeted pass, one every few seconds, that reads the
+    cursor of every retained source to size one file (12,220 rows at full
+    size). And a pass misrouted because a cursor was missed: every file here
+    has one unread byte, so a row the read drops counts its whole file. 401
+    paths take more than one statement."""
+    table = env.pred._CURSOR_TABLES[operation]
+    paths = (_claude_history(tmp_path, 410)
+             if operation == "claude-conversations"
+             else [env.sessions / f"rollout-{i}.jsonl" for i in range(410)])
+    conn = _open_for(env, operation)
+    try:
+        for path in paths:
+            path.write_bytes(b"x" * 100)
+        conn.executemany(
+            f"INSERT INTO {table} (path, size_bytes, mtime_ns, "
+            "last_byte_offset, last_ingested_at) "
+            "VALUES (?, 99, 1, 99, '2026-07-20T00:00:00Z')",
+            [(str(path),) for path in paths])
+        conn.commit()
+        read = []
+        real = env.pred._read_cursors
+
+        def counted(*args, **kwargs):
+            rows = real(*args, **kwargs)
+            read.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(env.pred, "_read_cursors", counted)
+        for scope in (paths[:401], paths[:1], []):
+            del read[:]
+            estimate = env.pred.estimate_pass_work(
+                conn, operation, {str(path) for path in scope})
+            assert (estimate.unread, estimate.retired,
+                    estimate.unknown_compressed) == (len(scope), 0, 0)
+            assert read == [len(scope)]
+    finally:
+        conn.close()
+
+
+def _paced_estimate(tmp_path, monkeypatch, **kwargs):
+    from test_conversation_sync_loop_bound import _PacedCodex
+
+    paced = _PacedCodex(tmp_path, monkeypatch, **kwargs)
+    import _lib_bulk_predicate
+
+    paced.conn = paced.open("conversation")
+    return paced, _lib_bulk_predicate
+
+
+def test_a_full_codex_estimate_pauses_in_both_of_its_parts(
+        tmp_path, monkeypatch):
+    """#1218. The estimate lists the whole tree right before the walk lists
+    it again. Detects one that never yields, so the two make one burst; one
+    that delays the pass past its own bound; and one that drops the CPU
+    reservation its owner booked for that walk, which requests then spend."""
+    paced, pred = _paced_estimate(tmp_path, monkeypatch, max_pause=0.01)
+    try:
+        with paced.pacer.owner_unit() as unit:
+            with paced.pacer.store_scope():     # books without waiting
+                paced.pacer.reserve(0.3)
+            booking = unit.booking
+            assert booking is not None
+            pred.estimate_pass_work(paced.conn, "codex-conversations", None)
+            assert paced.paused("discovery") > 0
+            assert paced.paused("walk") > 0
+            spent = paced.paused("discovery", "walk")
+            assert spent <= paced.pacer.MAX_PAUSE_PER_CALL_SECONDS + 1e-9
+            assert unit.paused == pytest.approx(spent)
+            assert unit.booking is booking
+            assert not paced.process.in_bounded()
+    finally:
+        paced.conn.close()
+
+
+def test_a_full_codex_estimate_never_exceeds_its_own_bound(
+        tmp_path, monkeypatch):
+    """#1218. Detects an estimate over a large tree that pauses at every
+    checkpoint it meets, unbounded, before a walk that is already due."""
+    paced, pred = _paced_estimate(tmp_path, monkeypatch)
+    try:
+        with paced.pacer.owner_unit():
+            pred.estimate_pass_work(paced.conn, "codex-conversations", None)
+        assert paced.paused("discovery", "walk") == pytest.approx(
+            paced.pacer.MAX_PAUSE_PER_CALL_SECONDS)
+    finally:
+        paced.conn.close()
+
+
+@pytest.mark.parametrize("state", ["caller's bound", "open", "unknown"])
+def test_a_full_codex_estimate_pauses_only_where_it_may(
+        tmp_path, monkeypatch, state):
+    """#1218. Detects an estimate that spends the allowance of the locked
+    walk that follows it, or that holds a transaction open while it sleeps,
+    though its caller declared the region safe."""
+    paced, pred = _paced_estimate(tmp_path, monkeypatch)
+    conn = paced.conn
+
+    class _Opaque:
+        """A wrapper that cannot say whether a transaction is open."""
+
+        def execute(self, *args):
+            return conn.execute(*args)
+
+    try:
+        if state == "open":
+            conn.execute("BEGIN")
+        with paced.pacer.owner_unit(), paced.pacer.safe_region():
+            if state == "caller's bound":
+                with paced.pacer.bounded(0.3):
+                    pred.estimate_pass_work(conn, "codex-conversations", None)
+                    assert paced.process._cap_left() == 0.3
+            else:
+                pred.estimate_pass_work(
+                    conn if state == "open" else _Opaque(),
+                    "codex-conversations", None)
+        assert paced.events == []
+    finally:
+        conn.close()

@@ -951,3 +951,177 @@ def test_requalified_archive_only_home_never_counts_twice(
     assert rebuilt == settled
     assert _requal_counts(ns, rollout.name) == (1, 1)
     assert _file_account_op_count(ns) == ops_before
+
+
+# ── #1218 §5.4: one logical-parent check per directory ─────────────────────
+
+
+def _parent_checks(cache_mod, monkeypatch, before=None) -> list:
+    """Record every logical-parent check as ``(path, root_key)``."""
+    checks = []
+    real = cache_mod._CodexPruneScope.refusal_reason
+
+    def counted(self, source_path, root_key, *, witness=None):
+        if witness is None:
+            checks.append((str(source_path), root_key))
+            if before is not None:
+                before(str(source_path))
+        return real(self, source_path, root_key, witness=witness)
+
+    monkeypatch.setattr(cache_mod._CodexPruneScope, "refusal_reason", counted)
+    return checks
+
+
+def _checks_of(checks, directory) -> int:
+    return sum(os.path.dirname(path) == str(directory)
+               for path, _root in checks)
+
+
+def _retained_directories(archive_estate):
+    """Retained cursors of every kind the partition tells apart, over the
+    two real rollouts. Returns ``(ns, cache_mod, conn, paths, plan)``;
+    ``plan(**kwargs)`` runs the ordinary prune plan."""
+    ns, provider, day, _archive, target, keeper = archive_estate
+    cache_mod = sys.modules["_cctally_cache"]
+    _archived, present = _archive_first(ns, provider, 7, compressed=False)
+    _sync_both(ns)
+    live = cache_mod._codex_provider_roots()[0].source_root_key
+    paths = {
+        # A readable directory: rollouts that are gone, under its own root,
+        # under none and under an empty key.
+        "gone": [str(day / f"gone-{i}.jsonl") for i in range(6)],
+        "unowned": str(day / "unowned.jsonl"),
+        "unnamed": str(day / "unnamed.jsonl"),
+        # A dated directory that never existed: this sibling of ``present``
+        # has no container in the archive either.
+        "present": str(present),
+        "lost": str(present.with_name(_archive_name(8, "19"))),
+        # A configured root that is not recognized (not mounted, say).
+        "unmounted": "/unmounted/sessions/2026/07/20/away.jsonl",
+        "live": {str(target), str(keeper), str(present)},
+    }
+    conn = ns["open_cache_db"]()
+    conn.executemany(
+        "INSERT INTO codex_session_files (path, size_bytes, mtime_ns, "
+        "last_byte_offset, last_ingested_at, source_root_key) "
+        "VALUES (?, 1, 1, 1, '2026-07-20T00:00:00Z', ?)",
+        [(path, live) for path in paths["gone"]] + [
+            (paths["unowned"], None), (paths["unnamed"], ""),
+            (paths["lost"], live), (paths["unmounted"], "unmounted")])
+    conn.commit()
+    scope = cache_mod._CodexPruneScope(
+        configured_root_keys=frozenset({live, "unmounted"}),
+        recognized_root_keys=frozenset({live}))
+
+    def plan(**kwargs):
+        return cache_mod._plan_ordinary_codex_prune(
+            conn, {(path, live) for path in paths["live"]}, {live}, scope,
+            **kwargs)
+
+    return cache_mod, conn, paths, live, plan
+
+
+def test_a_directory_is_checked_once_and_decides_only_what_it_may(
+        archive_estate, monkeypatch):
+    """#1218. Detects one check per retained file returning (12,220 at full
+    size, 50-110 ms of a walk), and a verdict taken from a sibling where the
+    file's own decides: an archived rollout refused, or a lost one accepted,
+    because the other was asked first. The plan equals a budgeted plan's,
+    which still asks for every file."""
+    cache_mod, conn, paths, live, plan = _retained_directories(archive_estate)
+    readable = os.path.dirname(paths["gone"][0])
+    missing = os.path.dirname(paths["lost"])
+    try:
+        checks = _parent_checks(cache_mod, monkeypatch)
+        budgeted = plan(deadline=float("inf"))
+        own = [path for path in paths["live"]
+               if os.path.dirname(path) == readable]
+        # Both partitions of a budgeted plan ask for each file itself; the
+        # empty key is refused without a check.
+        retained = len(paths["gone"]) + len(own) + 1
+        assert _checks_of(checks, readable) >= retained
+        del checks[:]
+        shared = plan()
+        assert shared == budgeted
+        # Two partitions, two root keys here, one closing check for each.
+        assert _checks_of(checks, readable) <= 2 * 2 * 2, checks
+        # Past a missing directory the verdict is each file's own.
+        for path in (paths["present"], paths["lost"]):
+            assert any(path == checked for checked, _root in checks)
+        assert _checks_of(checks, missing) >= 2
+        assert {(path, live) for path in paths["gone"]} | {
+            (paths["unowned"], None)} <= set(shared.safe_sources)
+        refused = {path for path, _root in shared.refused_sources}
+        assert {paths["unnamed"], paths["lost"], paths["unmounted"]} <= refused
+        assert not refused & (paths["live"] | set(paths["gone"]))
+    finally:
+        conn.close()
+
+
+def test_a_relative_retained_path_is_judged_on_its_own(
+        archive_estate, monkeypatch):
+    """#1218. Guards an equality with the replaced check: a relative path
+    depends on the working directory, so its verdict is never remembered for
+    a sibling. Detects retained history pruned on another one's verdict."""
+    cache_mod = sys.modules["_cctally_cache"]
+    live = cache_mod._codex_provider_roots()[0].source_root_key
+    scope = cache_mod._CodexPruneScope(
+        configured_root_keys=frozenset({live}),
+        recognized_root_keys=frozenset({live}))
+    checks = _parent_checks(cache_mod, monkeypatch)
+    readable = set()
+    for name in ("one.jsonl", "two.jsonl"):
+        assert cache_mod._codex_witnessed_refusal(
+            scope, f"sessions/{name}", live, roots=[], readable=readable
+        ) == scope.refusal_reason(f"sessions/{name}", live)
+    assert not readable
+    assert [path for path, _root in checks].count("sessions/two.jsonl") == 2
+
+
+def test_a_directory_lost_during_the_partition_decides_nothing(
+        archive_estate, monkeypatch):
+    """#1218. A volume can go away between the first file of a directory and
+    its last. Detects every file of that directory planned for deletion on
+    the first one's verdict: the partition is decided again, file by file,
+    and refuses them all."""
+    cache_mod, conn, paths, live, plan = _retained_directories(archive_estate)
+    directory = pathlib.Path(paths["gone"][0]).parent
+    away = directory.with_name("away")
+    asked = []
+
+    def unmount(path):
+        if os.path.dirname(path) != str(directory) or away.exists():
+            return
+        asked.append(path)
+        if len(asked) == 2:     # the first check passed; this one is later
+            os.rename(directory, away)
+
+    _parent_checks(cache_mod, monkeypatch, unmount)
+    try:
+        shared = plan()
+        assert away.exists()
+        in_directory = {(path, live) for path in paths["gone"]}
+        assert not in_directory & set(shared.safe_sources)
+        assert in_directory <= set(shared.refused_orphan_sources)
+        assert in_directory <= set(shared.refused_sources)
+        assert shared == plan(deadline=float("inf"))
+    finally:
+        conn.close()
+
+
+def test_the_conversation_walk_checks_a_directory_once(
+        archive_estate, monkeypatch):
+    """#1218. Detects the transcript walk, whose partition protects every
+    retained file it does not ingest, asking the same directory once per
+    file again."""
+    ns, _provider, day, _archive, _target, _keeper = archive_estate
+    for index in range(20, 28):
+        write_rollout(day / _archive_name(index), _archive_records(index))
+    _sync_both(ns)
+    checks = _parent_checks(sys.modules["_cctally_cache"], monkeypatch)
+    conn = ns["open_conversations_db"]()
+    try:
+        ns["sync_codex_conversations"](conn)
+    finally:
+        conn.close()
+    assert 1 <= _checks_of(checks, day) <= 2, checks

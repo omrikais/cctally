@@ -473,7 +473,7 @@ class ClaudeSessionUsage:
 def _aggregate_codex_buckets(
     entries: list[CodexEntry],
     key_fn: Callable[[CodexEntry], str],
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> list[CodexBucketUsage]:
     """Group CodexEntry list into per-bucket records sorted by key ascending.
 
@@ -499,7 +499,7 @@ def _aggregate_codex_buckets(
                 entry.cached_input_tokens,
                 entry.output_tokens,
                 entry.reasoning_output_tokens,
-                speed=speed,
+                speed=_lib_pricing.codex_entry_speed(speed, entry.service_tier),
             )
         )
 
@@ -556,7 +556,7 @@ def _aggregate_codex_buckets(
 
 def _aggregate_codex_daily(
     entries: list[CodexEntry], *, tz_name: str | None = None,
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> list[CodexBucketUsage]:
     """Daily grouping. Default: local tz. With ``tz_name``: that IANA zone."""
     tz = _resolve_tz(tz_name)
@@ -569,7 +569,7 @@ def _aggregate_codex_daily(
 
 def _aggregate_codex_monthly(
     entries: list[CodexEntry], *, tz_name: str | None = None,
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> list[CodexBucketUsage]:
     """Monthly grouping. Default: local tz. With ``tz_name``: that IANA zone."""
     tz = _resolve_tz(tz_name)
@@ -584,7 +584,7 @@ def _aggregate_codex_weekly(
     entries: list[CodexEntry],
     tz_name: str | None,
     week_start_idx: int,
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> list[CodexBucketUsage]:
     """Group Codex entries by calendar week.
 
@@ -762,7 +762,7 @@ def _codex_home_root_from_prefix(root_prefix: str) -> str:
 
 def _aggregate_codex_sessions_keyed(
     entries: Iterable[tuple[CodexEntry, CodexSessionIdentity]],
-    speed: str = "standard",
+    speed: str = "auto",
 ) -> list[CodexSessionUsage]:
     """Pure Codex session arithmetic over caller-owned file identities."""
     by_session: dict[tuple[str, str], dict[str, Any]] = {}
@@ -781,7 +781,8 @@ def _aggregate_codex_sessions_keyed(
             entry.cost_usd if entry.cost_usd is not None
             else _calculate_codex_entry_cost(
                 entry.model, entry.input_tokens, entry.cached_input_tokens,
-                entry.output_tokens, entry.reasoning_output_tokens, speed=speed,
+                entry.output_tokens, entry.reasoning_output_tokens,
+                speed=_lib_pricing.codex_entry_speed(speed, entry.service_tier),
             )
         )
         sess["input"] += entry.input_tokens
@@ -846,7 +847,7 @@ def _aggregate_codex_sessions_keyed(
     return result
 
 
-def _aggregate_codex_sessions(entries: list[CodexEntry], speed: str = "standard") -> list[CodexSessionUsage]:
+def _aggregate_codex_sessions(entries: list[CodexEntry], speed: str = "auto") -> list[CodexSessionUsage]:
     """Group CLI Codex entries by their existing filesystem-derived identity.
 
     The wrapper preserves the historic CLI path parsing and byte-stable output;

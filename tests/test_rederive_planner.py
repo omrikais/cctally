@@ -266,6 +266,8 @@ def test_applying_plan_through_task_a_seam_makes_next_plan_empty(cctally_module)
                     "cost_usd_raw",
                     "speed",
                     "account_key",
+                    "msg_id",
+                    "req_id",
                 }
             },
             "cache.db table session_files",
@@ -1492,7 +1494,8 @@ def _fingerprint_cache(rows):
         "timestamp_utc TEXT, model TEXT, input_tokens INTEGER, "
         "output_tokens INTEGER, cache_create_tokens INTEGER, "
         "cache_read_tokens INTEGER, cache_create_1h_tokens INTEGER, "
-        "cost_usd_raw REAL, speed TEXT, account_key TEXT)"
+        "cost_usd_raw REAL, speed TEXT, account_key TEXT, "
+        "msg_id TEXT, req_id TEXT)"
     )
     conn.execute(
         "CREATE TABLE session_files ("

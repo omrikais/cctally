@@ -30,11 +30,13 @@
     "rows": [
       {
         "anchor": "recorded",
+        "cost_basis": "lastObservation",
         "cost_usd": 0.765,
         "end_at": "2026-04-15T10:00:00+00:00",
         "facts_source": "retained",
         "is_active": false,
         "label": "05:00 Apr 15 UTC",
+        "last_observed_at": "2026-04-15T09:30:00Z",
         "models": [
           {
             "chip": "sonnet",
@@ -48,11 +50,13 @@
       },
       {
         "anchor": "recorded",
+        "cost_basis": "lastObservation",
         "cost_usd": 2.835,
         "end_at": "2026-04-13T17:00:00+00:00",
         "facts_source": "retained",
         "is_active": false,
         "label": "12:00 Apr 13 UTC",
+        "last_observed_at": "2026-04-13T16:30:00Z",
         "models": [
           {
             "chip": "sonnet",
@@ -989,7 +993,7 @@
     "codex",
     "all"
   ],
-  "source_schema_version": 13,
+  "source_schema_version": 14,
   "sources": {
     "all": {
       "availability": "ok",
@@ -2575,12 +2579,14 @@
           "blocks": [
             {
               "anchor": "recorded",
+              "cost_basis": "lastObservation",
               "cost_usd": 0.765,
               "end_at": "2026-04-15T10:00:00+00:00",
               "facts_source": "retained",
               "is_active": false,
               "key": "block:keBa1kGXnfXw6nyQGc6e8aJijvk-1zKhNlAL8NGLvjU",
               "label": "05:00 Apr 15 UTC",
+              "last_observed_at": "2026-04-15T09:30:00Z",
               "models": [
                 {
                   "chip": "sonnet",
@@ -2595,12 +2601,14 @@
             },
             {
               "anchor": "recorded",
+              "cost_basis": "lastObservation",
               "cost_usd": 2.835,
               "end_at": "2026-04-13T17:00:00+00:00",
               "facts_source": "retained",
               "is_active": false,
               "key": "block:bh_ht3FGvQXWRDF984gqDbrXRz_9zqH9geYlqduBus0",
               "label": "12:00 Apr 13 UTC",
+              "last_observed_at": "2026-04-13T16:30:00Z",
               "models": [
                 {
                   "chip": "sonnet",

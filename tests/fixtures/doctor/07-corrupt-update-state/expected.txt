@@ -19,6 +19,7 @@ Hooks
   ✓ Codex hooks installed    not applicable
   ✓ Codex recent activity    not applicable
   ✓ Codex hook liveness (7d) not applicable
+  ✓ Antigravity status line  not applicable (no Antigravity)
 Auth
   ✓ OAuth token              present
 Database
@@ -27,8 +28,8 @@ Database
   ✓ Integrity                quick_check ok
   ✓ Version ahead            none ahead
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               0/71 applied
-  ⚠ Pending migrations       71 pending
+  ✓ Migrations               0/75 applied
+  ⚠ Pending migrations       75 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit
@@ -62,6 +63,8 @@ Data
   ✓ Forked week buckets      none
   ✓ Post-credit milestones   no credited weeks
   ✓ Conversation rollup      no data
+  ✓ Antigravity quota        not applicable (status line not installed)
+  ✓ Antigravity store formats not applicable (no Antigravity)
 Accounts
   ✓ Account identity source  no active Claude identity on disk (single-account / api-key mode)
   ✓ Codex account identity   no deferred Codex ingest
@@ -94,4 +97,4 @@ Telemetry
 Performance
   ✓ Dashboard disk writes    No dashboard is running.
 
-Summary: 64 OK · 7 WARN · 1 FAIL
+Summary: 67 OK · 7 WARN · 1 FAIL

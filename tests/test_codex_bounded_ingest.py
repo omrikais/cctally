@@ -18,8 +18,10 @@ import base64
 import datetime as dt
 import json
 import pathlib
+import re
 import sqlite3
 import sys
+import time
 
 import pytest
 
@@ -2170,6 +2172,2236 @@ def test_an_unexpected_pin_failure_still_releases_the_writer_flocks(
             core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH)
         assert held is not None, "the writer flocks were leaked"
         release_cache_writer_flocks(held)
+
+
+
+# ── #1106: a held cache.db writer under the hook's budget ──────────────────
+#
+# Spec docs/superpowers/specs/2026-12-11-1106-codex-ingest-busy-design.md
+# 6.2, 6.4, T4, T11. The writer is a real second connection holding
+# `BEGIN IMMEDIATE` on cache.db (no flock); a safety timer releases it well
+# after the budget so a tree without the fix finishes instead of waiting out
+# every 15 s busy timeout.
+
+_1106_BUDGET = 1.5
+_1106_PRIOR_TIMEOUT = 12345
+
+
+def _1106_append(path: pathlib.Path, index: int) -> None:
+    """Append two more token events to a rollout written by `_rollouts`."""
+    extra = _records(5, session_id=f"sess-{index:03d}")[5:]
+    with open(path, "a", encoding="utf-8") as fh:
+        for record in extra:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def _1106_marker_present(ns) -> bool:
+    import _lib_ingest_frontier as frontier
+    return _raw_meta(ns, frontier.CODEX_FULL_WALK_COMPLETE_KEY) is not None
+
+
+def _1106_refusal_tickets(app_dir) -> list[dict]:
+    import _lib_ingest_frontier as frontier
+    marker = frontier.activity_marker_path(pathlib.Path(app_dir))
+    if not marker.exists():
+        return []
+    tickets = [json.loads(line) for line in marker.read_text().splitlines()
+               if line.strip()]
+    return [t for t in tickets
+            if t.get("provider") == "codex" and t.get("path") == ""]
+
+
+class _1106Writer:
+    """A competing cache.db writer: `BEGIN IMMEDIATE` on its own connection."""
+
+    def __init__(self, db_path, *, safety_seconds: float) -> None:
+        import threading
+        self.raw = sqlite3.connect(str(db_path), isolation_level=None,
+                                   timeout=0, check_same_thread=False)
+        self.raw.execute("PRAGMA busy_timeout = 0")
+        self._lock = threading.Lock()
+        self.holding = False
+        self.released_at = None
+        self._timers = []
+        self._safety_seconds = safety_seconds
+
+    def hold(self) -> None:
+        import threading
+        self.raw.execute("BEGIN IMMEDIATE")
+        self.holding = True
+        safety = threading.Timer(self._safety_seconds, self.release)
+        safety.start()
+        self._timers.append(safety)
+
+    def release_after(self, seconds: float) -> None:
+        import threading
+        timer = threading.Timer(seconds, self.release)
+        timer.start()
+        self._timers.append(timer)
+
+    def release(self) -> None:
+        with self._lock:
+            if self.holding:
+                self.raw.execute("ROLLBACK")
+                self.holding = False
+                self.released_at = time.monotonic()
+
+    def close(self) -> None:
+        for timer in self._timers:
+            timer.cancel()
+        self.release()
+        self.raw.close()
+
+
+@pytest.mark.parametrize("writer", [
+    "held_past_budget", "released_in_withdrawal", "absent",
+    "ticket_ledger_fails"])
+def test_1106_t4_a_budgeted_sync_never_waits_and_cleans_up_in_budget(
+        root, monkeypatch, writer):
+    """#1106 T4. Detects: a budgeted hook stalls past its budget under a held
+    cache.db write lock, in the ingest (a 15 s busy wait per acquisition) or
+    in its cleanup (the completion-marker withdrawal), or returns its
+    connection with a changed busy timeout; that a withdrawal that could
+    not commit leaves no refusal ticket, or one that did commit leaves one;
+    that a ticket ledger failure replaces the typed busy or keeps the writer
+    flocks; and that the post-walk feed prune waits at the caller's
+    timeout, past the budget, for a writer that arrives after the walk."""
+    ns, provider_root, _rollout = root
+    import _cctally_cache as cc
+    import _cctally_core as core
+    import _lib_ingest_frontier as frontier
+    from _lib_cache_writer_lock import (acquire_cache_writer_flocks,
+                                        release_cache_writer_flocks)
+    _capture_drain_requests(monkeypatch, cc)
+    paths = _rollouts(provider_root, 2)
+    warm = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](warm)
+    finally:
+        warm.close()
+    assert _1106_marker_present(ns)
+    for index, path in enumerate(paths):
+        _1106_append(path, index)
+    tickets_before = len(_1106_refusal_tickets(core.APP_DIR))
+    prune_timeouts: list[int] = []
+    real_prune = cc._prune_accounting_feed
+
+    def prune(c, provider):
+        prune_timeouts.append(
+            int(c.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return real_prune(c, provider)
+
+    monkeypatch.setattr(cc, "_prune_accounting_feed", prune)
+    if writer == "ticket_ledger_fails":
+        def ledger_fails(*args, **kwargs):
+            raise ValueError("the activity ledger cannot be written")
+
+        monkeypatch.setattr(frontier, "record_activity", ledger_fails)
+    conn = ns["open_cache_db"]()
+    competitor = _1106Writer(core.CACHE_DB_PATH,
+                             safety_seconds=_1106_BUDGET + 3.0)
+    observed: list[tuple[str, int]] = []
+    inside = []
+
+    def trace(sql):
+        if inside or sql.lstrip().startswith("--"):
+            return
+        inside.append(1)
+        try:
+            timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        finally:
+            inside.pop()
+        observed.append((sql, timeout))
+        if (writer == "released_in_withdrawal"
+                and sql.lstrip().upper().startswith("DELETE FROM CACHE_META")
+                and frontier.CODEX_FULL_WALK_COMPLETE_KEY in sql):
+            competitor.release_after(0.1)
+
+    error = None
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {_1106_PRIOR_TIMEOUT}")
+        if writer != "absent":
+            competitor.hold()
+        conn.set_trace_callback(trace)
+        started = time.monotonic()
+        try:
+            ns["sync_codex_cache"](conn, budget_seconds=_1106_BUDGET,
+                                   quota_reconcile="defer")
+        except sqlite3.Error as exc:
+            error = exc
+        elapsed = time.monotonic() - started
+        conn.set_trace_callback(None)
+        writer_held_on_return = competitor.holding
+        flocks = acquire_cache_writer_flocks(
+            core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH)
+        if flocks is not None:
+            release_cache_writer_flocks(flocks)
+        competitor.release()
+        timeout_after = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    finally:
+        conn.set_trace_callback(None)
+        competitor.close()
+        conn.close()
+
+    marker_key = frontier.CODEX_FULL_WALK_COMPLETE_KEY
+    # The ingest ends where the owner first sets a nonzero busy timeout: the
+    # withdrawal's bound, or the restore on success. (A traced PRAGMA reports
+    # the value it set; any other statement, the value it runs under.)
+    def sets_nonzero(sql):
+        match = re.match(r"\s*PRAGMA\s+busy_timeout\s*=\s*(\d+)", sql, re.I)
+        return match is not None and int(match.group(1)) != 0
+
+    cleanup_at = next((i for i, (sql, _t) in enumerate(observed)
+                       if sets_nonzero(sql)), len(observed))
+    ingest_dml = [(sql, t) for sql, t in observed[:cleanup_at]
+                  if sql.lstrip().upper().startswith(
+                      ("INSERT", "UPDATE", "DELETE", "REPLACE"))]
+    assert ingest_dml, "no ingest write was traced"
+    assert all(t == 0 for _sql, t in ingest_dml), (
+        "an ingest write lock was acquired with a busy timeout: "
+        f"{[(sql[:60], t) for sql, t in ingest_dml if t]}; timeout changes: "
+        f"{[(sql[:40], t) for sql, t in observed if 'BUSY_TIMEOUT' in sql.upper()]}")
+    assert timeout_after == _1106_PRIOR_TIMEOUT, timeout_after
+    new_tickets = len(_1106_refusal_tickets(core.APP_DIR)) - tickets_before
+    if writer == "absent":
+        assert error is None, f"the uncontended sync raised {error!r}"
+        assert new_tickets == 0
+        # The post-walk feed prune of a budgeted call never waits.
+        assert prune_timeouts == [0], prune_timeouts
+        return
+    assert type(error).__name__ == "CodexCacheBusy", (
+        f"untyped refusal {type(error).__name__}: {error}")
+    assert elapsed < _1106_BUDGET, (
+        f"the budgeted call took {elapsed:.3f} s of its {_1106_BUDGET} s")
+    withdrawal = [t for sql, t in observed[cleanup_at:]
+                  if sql.lstrip().upper().startswith("DELETE FROM CACHE_META")
+                  and marker_key in sql]
+    assert withdrawal, "the owed marker withdrawal was never attempted"
+    assert 0 < withdrawal[0] <= int(_1106_BUDGET * 1000), withdrawal
+    if writer in ("held_past_budget", "ticket_ledger_fails"):
+        assert writer_held_on_return, "the writer was released early"
+        assert flocks is not None, (
+            "the cache writer flocks were still held on return")
+        assert _1106_marker_present(ns)
+        assert new_tickets == (1 if writer == "held_past_budget" else 0), (
+            "a withdrawal that could not commit left no refusal ticket")
+    else:
+        assert not _1106_marker_present(ns), "the withdrawal did not commit"
+        assert new_tickets == 0, "a committed withdrawal wrote a ticket"
+
+
+def test_1106_t11_a_refused_hook_keeps_the_frontier_off_caught_up(
+        root, monkeypatch):
+    """#1106 T11. Detects: a budgeted hook that committed file A and was then
+    refused file B (and its marker withdrawal) by a writer held past its
+    budget leaves the completion marker over the committed prefix with no
+    evidence, so the dashboard frontier answers `caught_up` and B's entries
+    stay missing until the certificate expires."""
+    ns, provider_root, _rollout = root
+    import _cctally_cache as cc
+    import _cctally_core as core
+    import _lib_ingest_frontier as frontier
+    _capture_drain_requests(monkeypatch, cc)
+    paths = _rollouts(provider_root, 2)
+    warm = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](warm)
+    finally:
+        warm.close()
+    assert _1106_marker_present(ns)
+    roots = frontier.codex_frontier_roots(ns["_codex_home_roots"]())
+    app_dir = pathlib.Path(core.APP_DIR)
+    state = frontier.DashboardIngestFrontier(app_dir)
+    conn = ns["open_cache_db"]()
+    try:
+        assert state.seed_provider("codex", conn, roots=roots), (
+            state.last_seed_failure)
+    finally:
+        conn.close()
+    for index, path in enumerate(paths):
+        _1106_append(path, index)
+
+    competitor = _1106Writer(core.CACHE_DB_PATH,
+                             safety_seconds=_1106_BUDGET + 3.0)
+    committed: list[str] = []
+
+    def on_committed(path_str):
+        committed.append(path_str)
+        if not competitor.holding and len(committed) == 1:
+            competitor.hold()
+
+    conn = ns["open_cache_db"]()
+    error = None
+    try:
+        try:
+            ns["sync_codex_cache"](
+                conn, budget_seconds=_1106_BUDGET, quota_reconcile="defer",
+                _on_file_committed=on_committed)
+        except sqlite3.Error as exc:
+            error = exc
+        competitor.release()
+    finally:
+        competitor.close()
+        conn.close()
+    assert committed, "the hook committed no file before the writer"
+    assert type(error).__name__ == "CodexCacheBusy", (
+        f"the held writer did not refuse the hook: {error!r}")
+    file_a = committed[0]
+    file_b = next(str(p) for p in paths if str(p) != file_a)
+    assert _1106_marker_present(ns), "the withdrawal committed"
+    assert _1106_refusal_tickets(app_dir), "no refusal ticket in the ledger"
+
+    conn = ns["open_cache_db"]()
+    try:
+        plan = state.plan_provider("codex", conn, roots=roots)
+        assert (plan.mode, plan.reason) == ("full", "ambiguous_activity"), (
+            plan)
+        # The walk a `full` plan runs on the dashboard: an unbudgeted
+        # whole-tree `sync_codex_cache` on the owner's connection.
+        stats = ns["sync_codex_cache"](conn)
+        assert stats.files_failed == 0
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM codex_session_entries WHERE source_path=?",
+            (file_b,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert rows == 5, f"B has {rows} of its 5 entries after the full walk"
+
+
+# ── #1187: the bulk pass's bounded Codex writer hold ────────────────────────
+#
+# Spec docs/superpowers/specs/2026-12-14-1187-bulk-codex-hold-design.md §6.0–
+# §6.6, §8. Every elapsed value comes from the injected `_CODEX_HOLD_CLOCK`,
+# advanced only by the test, so nothing here depends on the runner's speed.
+
+import ast  # noqa: E402
+
+from test_901_sync_transactions import (  # noqa: E402
+    _1106_DAILY, CacheStore, Env, _accounting_rollout, _busy_error, _commits,
+    _inject_parse_health_transaction_loss, _lines, _quota_record, _settle,
+    _traced_sync)
+
+
+class _HoldClock:
+    """The injected hold clock, in seconds; it moves only when told."""
+
+    def __init__(self) -> None:
+        self.ms = 0.0
+        self._stall = 0.0
+
+    def __call__(self) -> float:
+        now = self.ms / 1000.0
+        if self._stall:
+            # The read that starts a stalled step returns before the stall.
+            self.ms += self._stall
+            self._stall = 0.0
+        return now
+
+    def advance(self, ms: float) -> None:
+        self.ms += ms
+
+    def stall_next(self, ms: float) -> None:
+        """The next read returns now; every later read is ``ms`` later."""
+        self._stall = ms
+
+
+class _Boom(Exception):
+    """An interruption injected through the post-commit seam."""
+
+
+@pytest.fixture
+def hold_env(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    clock = _HoldClock()
+    monkeypatch.setattr(env.cache, "_CODEX_HOLD_CLOCK", clock, raising=False)
+    return env, clock
+
+
+def _charge_applies(env, monkeypatch, clock, cost) -> None:
+    """Each W11 file apply takes ``cost(path)`` ms of hold-clock time."""
+    real = env.cache._write_codex_file_batch
+
+    def charged(conn, *args, **kwargs):
+        result = real(conn, *args, **kwargs)
+        clock.advance(cost(str(kwargs.get("path_str", ""))))
+        return result
+
+    monkeypatch.setattr(env.cache, "_write_codex_file_batch", charged)
+
+
+def _durable(store) -> sqlite3.Connection:
+    import _cctally_core
+    return sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
+
+
+def _meta(conn, key):
+    row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                       (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _cursors(conn) -> dict:
+    return dict(conn.execute(
+        "SELECT path, last_byte_offset FROM codex_session_files"))
+
+
+def _record_commits(env, monkeypatch, *, raise_on=None) -> list:
+    """Every carrying commit through the post-commit seam, with the durable
+    cursors and markers a second connection reads right after it."""
+    seen: list = []
+    frontier = sys.modules["_lib_ingest_frontier"]
+
+    def hook(kind, manifest):
+        conn = _durable(None)
+        try:
+            seen.append({
+                "kind": kind,
+                "files": [item["path"] for item in manifest.get("files", ())],
+                "cursors": _cursors(conn),
+                "complete": _meta(conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY),
+                "debt_only": _meta(conn,
+                                   frontier.CODEX_FULL_WALK_DEBT_ONLY_KEY),
+                "census": _meta(conn, env.cache.CODEX_BARRIER_CENSUS_KEY),
+                "status": _meta(conn, env.cache.CODEX_CONTAINER_STATUS_KEY),
+                "debt": _meta(conn, env.cache.CODEX_FINALIZATION_DEBT_KEY),
+            })
+        finally:
+            conn.close()
+        if raise_on is not None and kind == raise_on:
+            raise _Boom(kind)
+
+    monkeypatch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", hook,
+                        raising=False)
+    return seen
+
+
+def _seed_readiness_token(store) -> None:
+    """An old debt-only token beside the settled completion key, so their
+    withdrawal is observable."""
+    frontier = sys.modules["_lib_ingest_frontier"]
+    store.conn.execute(
+        "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, 'old')",
+        (frontier.CODEX_FULL_WALK_DEBT_ONLY_KEY,))
+    store.conn.commit()
+    assert _meta(store.conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY) is not None
+
+
+def _split_scenario(env, *, small: int, big: bool):
+    """Settled rollouts, then one appended turn on each of ``small`` files
+    and, with ``big``, sixty on one more (predicted over the budget)."""
+    names = [f"s{index}" for index in range(small)]
+    rollouts = [_accounting_rollout(env, name, f"conv-{name}")
+                for name in names]
+    big_rollout = (_accounting_rollout(env, "big", "conv-big")
+                   if big else None)
+    return names, rollouts, big_rollout
+
+
+def _append_scenario(env, names, big_rollout) -> None:
+    for name in names:
+        env.append(name, 1)
+    if big_rollout is not None:
+        env.append("big", 60)
+
+
+def _stall_commits(env, monkeypatch, clock, ms, kinds, *, times=None):
+    """Each carrying commit of a kind in ``kinds`` takes ``ms`` of hold-clock
+    time (``times`` of them, or every one): the fault seam fires immediately
+    before the commit's start is read."""
+    left = {"n": times}
+
+    def hook(point, kind):
+        if point != "commit" or kind not in kinds:
+            return
+        if left["n"] is not None:
+            if left["n"] <= 0:
+                return
+            left["n"] -= 1
+        clock.stall_next(ms)
+
+    monkeypatch.setattr(env.cache, "_CODEX_HOLD_FAULT_HOOK", hook,
+                        raising=False)
+
+
+def _hold_floors(env, monkeypatch) -> None:
+    # One ms of fixed cost and one per row: a one-turn append predicts a few
+    # ms, the sixty-turn append over the budget.
+    monkeypatch.setattr(env.cache, "_CODEX_HOLD_FLOORS",
+                        {"w11_file": (1.0, 1.0)}, raising=False)
+
+
+class _HoldConn:
+    """A connection whose commit takes ``commit_ms`` of hold-clock time."""
+
+    def __init__(self, conn, clock, commit_ms):
+        self.conn, self.clock, self.commit_ms = conn, clock, commit_ms
+
+    @property
+    def in_transaction(self):
+        return self.conn.in_transaction
+
+    def execute(self, *args):
+        return self.conn.execute(*args)
+
+    def commit(self):
+        self.conn.commit()
+        self.clock.advance(self.commit_ms)
+
+
+def test_hold_admission_and_prediction(tmp_path, monkeypatch):
+    """A hold that admits work past the 50 ms budget, or grants the 150 ms
+    exception to a light file, leaves the dashboard's writer lock held past
+    its bound (#1187 6.1)."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache
+    clock = _HoldClock()
+    monkeypatch.setattr(cache, "_CODEX_HOLD_CLOCK", clock)
+    conn = sqlite3.connect(":memory:")
+    hold = cache._CodexWriterHold()
+    hold.stats = cache.CodexIngestStats()
+    # A 20 ms unit in an earlier transaction: one observation alone reserves
+    # at most twice the floor, a second matching one its own time.
+    hold.begin(conn)
+    frame = hold.unit_start("w11_file", "primer", 0, 1)
+    clock.advance(20)
+    hold.unit_end(frame, ok=True)
+    hold.commit(_HoldConn(conn, clock, 0), kind="w11_prefix",
+                manifest={"files": []}, precommit=False, publish=None)
+    hold.begin(conn)
+    # The first unit is admitted whatever it predicts.
+    assert hold.admit("w11_file", 10 ** 9)
+    frame = hold.unit_start("w11_file", "a", 0, 1)
+    clock.advance(20)
+    hold.unit_end(frame, ok=True)
+    # 20 elapsed + 20 predicted + 10 allowance is inside the budget …
+    assert hold.predict("w11_file", 0) == pytest.approx(20)
+    assert hold.admit("w11_file", 0)
+    # … and a failed attempt's time counts against the next unit.
+    frame = hold.unit_start("w11_file", "b", 0, 1)
+    clock.advance(0.5)
+    hold.unit_end(frame, ok=False)
+    assert hold.units == 1
+    assert not hold.admit("w11_file", 0)
+    hold.commit(_HoldConn(conn, clock, 0), kind="w11_prefix",
+                manifest={"files": []}, precommit=False, publish=None)
+    # The retry is a new unit in a new transaction: admitted.
+    hold.begin(conn)
+    assert hold.admit("w11_file", 0)
+
+    # An over-budget prediction isolates the file; the record carries the
+    # decision and each savepoint attempt.
+    assert hold.exceeds_alone("w11_file", 10 ** 6)
+    predicted = hold.predict("w11_file", 10 ** 6)
+    hold.isolate(predicted)
+    frame = hold.unit_start("w11_file", "big", 10 ** 6, 1)
+    clock.advance(60)
+    hold.unit_end(frame, ok=True)
+    hold.commit(_HoldConn(conn, clock, 5), kind="w11_isolated",
+                manifest={"files": []}, precommit=False, publish=None)
+    record = hold.records[-1]
+    assert record["iso"]["predicted_ms"] == predicted
+    assert len(record["iso"]["attempts"]) == 1
+    assert hold.exception_eligible(record)
+    assert hold.stats.hold_overruns_isolated == 1
+
+    # 45 ms of apply and a 20 ms commit: an ordinary transaction over 50 ms,
+    # never eligible for the exception.
+    hold.begin(conn)
+    frame = hold.unit_start("w11_file", "c", 0, 1)
+    clock.advance(45)
+    hold.unit_end(frame, ok=True)
+    hold.commit(_HoldConn(conn, clock, 20), kind="w11_prefix",
+                manifest={"files": []}, precommit=False, publish=None)
+    assert not hold.exception_eligible(hold.records[-1])
+    assert hold.stats.hold_overruns_ordinary == 1
+    assert hold.stats.hold_max_ms == pytest.approx(65)
+    # One ordinary 20 ms commit reserves 20 ms (twice the floor caps a lone
+    # spike); the isolated file's commit taught nothing.
+    assert hold.allowance() == pytest.approx(20)
+    assert {"kind", "manifest", "b0", "b1", "e0", "e1", "ended_by", "iso",
+            "frames"} <= set(record)
+    conn.close()
+
+
+def _hold_unit(hold, clock, kind, work, ms, *, ok=True) -> None:
+    frame = hold.unit_start(kind, "u", work, 1)
+    clock.advance(ms)
+    hold.unit_end(frame, ok=ok)
+
+
+def _hold_txn(hold, conn, clock, kind, commit_ms, units=(), *,
+              isolate=False) -> None:
+    """One transaction through the hold: ``units`` as ``(kind, work, ms)``,
+    then a ``commit_ms`` commit of ``kind``."""
+    if isolate:
+        hold.isolate(0.0)
+    hold.begin(conn)
+    for unit_kind, work, ms in units:
+        _hold_unit(hold, clock, unit_kind, work, ms)
+    hold.commit(_HoldConn(conn, clock, commit_ms), kind=kind,
+                manifest={"files": []}, precommit=False, publish=None)
+
+
+def _fresh_hold(tmp_path, monkeypatch):
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache
+    clock = _HoldClock()
+    monkeypatch.setattr(cache, "_CODEX_HOLD_CLOCK", clock)
+    # The estimator tests reason from these floors, not the calibrated ones.
+    monkeypatch.setattr(cache, "_CODEX_HOLD_FLOORS",
+                        {"w11_file": (0.5, 0.005), "prune_rows": (1.0, 0.005)})
+    hold = cache._CodexWriterHold()
+    hold.stats = cache.CodexIngestStats()
+    return cache, clock, hold
+
+
+@pytest.mark.parametrize("mode", ["split", "single"])
+def test_hold_ensure_open_never_drops_a_lost_transaction(tmp_path,
+                                                         monkeypatch, mode):
+    """A transaction SQLite ended under the hold, reopened silently before
+    the next unit, would make the later work durable without the steps it
+    depends on (split mode), and its hold record would vanish from the A2
+    evidence, never emitted (#1187 6.5; review F8). Single mode keeps
+    today's reopen, but the lost record is closed as a loss."""
+    cache, clock, hold = _fresh_hold(tmp_path, monkeypatch)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (x)")
+    hold.ensure_open(conn, "w11")
+    if mode == "split":
+        hold.enter_split("cap")
+    conn.execute("INSERT INTO t VALUES (1)")
+    clock.advance(3)
+    conn.rollback()                 # SQLite ended the hold's transaction
+    assert hold.open and not conn.in_transaction
+    if mode == "split":
+        with pytest.raises(cache._CodexSplitTransactionLost):
+            hold.ensure_open(conn, "w11")
+        assert not hold.open and not conn.in_transaction
+    else:
+        hold.ensure_open(conn, "w11")
+        assert hold.open and conn.in_transaction
+        conn.rollback()
+    lost = hold.records[0]
+    assert lost["ended_by"] == "loss" and lost["e1"] == pytest.approx(0.003)
+    conn.close()
+
+
+def test_hold_commit_allowance_recovers_from_a_stalled_commit(tmp_path,
+                                                             monkeypatch):
+    """A commit allowance that keeps one stalled commit for the rest of the
+    sync isolates every later W11 file and cuts the prune to one-group
+    transactions (#1187 M1: one 383.3 ms isolated commit gave 4,837 one-file
+    transactions, 54,216 prune chunks and a 207,173-frame WAL on the user's
+    store); one that forgets repeated slow commits admits transactions over
+    the 50 ms writer bound (#1187 6.1, amendment 1)."""
+    _cache, clock, hold = _fresh_hold(tmp_path, monkeypatch)
+    conn = sqlite3.connect(":memory:")
+    try:
+        # Cold start: both families at the floor. The prune's room is
+        # 50 - 10 allowance - 1 fixed at 0.005 ms a row.
+        assert hold.allowance() == pytest.approx(10)
+        assert hold.capacity("prune_rows") == 7800
+        # An isolated file's slow commit teaches nothing: the file was alone
+        # by its own prediction, and isolation must not block recovery.
+        _hold_txn(hold, conn, clock, "w11_isolated", 383.3,
+                  [("w11_file", 10 ** 6, 60)], isolate=True)
+        assert hold.allowance() == pytest.approx(10)
+        assert not hold.exceeds_alone("w11_file", 0)
+        # A lone ordinary spike reserves at most twice the floor …
+        _hold_txn(hold, conn, clock, "w11_prefix", 383.3,
+                  [("w11_file", 0, 1)])
+        assert hold.allowance() == pytest.approx(20)
+        assert not hold.exceeds_alone("w11_file", 0)
+        # … and leaves the prune family alone.
+        assert hold.capacity("prune_rows") == 7800
+        # A genuinely heavy file is still isolated.
+        assert hold.exceeds_alone("w11_file", 10 ** 6)
+        # Twenty later commits expire the spike, isolated ones included.
+        for _ in range(19):
+            _hold_txn(hold, conn, clock, "w11_isolated", 383.3,
+                      [("w11_file", 0, 1)], isolate=True)
+        assert hold.allowance() == pytest.approx(20)
+        _hold_txn(hold, conn, clock, "w11_isolated", 383.3,
+                  [("w11_file", 0, 1)], isolate=True)
+        assert hold.allowance() == pytest.approx(10)
+        # Repeated slow commits are confirmed: 35 ms reserves 35 ms, with no
+        # absolute cap, for admission and isolation alike.
+        _hold_txn(hold, conn, clock, "withdrawal", 35)
+        _hold_txn(hold, conn, clock, "w11_prefix", 35, [("w11_file", 0, 1)])
+        assert hold.allowance() == pytest.approx(35)
+        hold.begin(conn)
+        _hold_unit(hold, clock, "w11_file", 0, 13.5)
+        # 13.5 elapsed + the 1 ms the spike-capped fixed cost predicts + 35.
+        assert hold.predict("w11_file", 0) == pytest.approx(1.0)
+        assert hold.admit("w11_file", 0)
+        clock.advance(1.0)
+        assert not hold.admit("w11_file", 0)
+        hold.commit(_HoldConn(conn, clock, 0), kind="w11_prefix",
+                    manifest={"files": []}, precommit=False, publish=None)
+        # The prune family learns from its own chunks only.
+        _hold_txn(hold, conn, clock, "prune_chunk", 383.3,
+                  [("prune_rows", 10, 0)])
+        assert hold.capacity("prune_rows") == 5800
+        assert hold.allowance() == pytest.approx(35)
+        # The other kinds train neither family.
+        for kind in ("walk_end", "settle_s0", "settle_unit", "settle_close",
+                     "verdict"):
+            _hold_txn(hold, conn, clock, kind, 383.3)
+        assert hold.allowance() == pytest.approx(35)
+        assert hold.capacity("prune_rows") == 5800
+    finally:
+        conn.close()
+
+
+def test_hold_unit_estimates_recover_from_stalls(tmp_path, monkeypatch):
+    """A per-kind rate or fixed cost that keeps one stalled unit for the rest
+    of the sync over-predicts every later unit, so files are isolated and
+    prune chunks shrink to one group for the whole sync, multiplying
+    transactions and WAL growth on the user's store; one that forgets a
+    repeated stall under-predicts and overruns the 50 ms writer bound
+    (#1187 6.1, amendment 1)."""
+    _cache, clock, hold = _fresh_hold(tmp_path, monkeypatch)
+    # Rate side (work at or over 200): a lone stall reserves twice the floor
+    # rate (0.01 ms a row) …
+    _hold_unit(hold, clock, "w11_file", 1000, 1000)
+    assert hold.predict("w11_file", 1000) == pytest.approx(0.5 + 10)
+    assert not hold.exceeds_alone("w11_file", 1000)
+    # … and another kind does not see it.
+    assert hold.predict("prune_rows", 1000) == pytest.approx(1.0 + 5)
+    # A failed attempt costs time but teaches nothing.
+    _hold_unit(hold, clock, "w11_file", 1000, 10 ** 4, ok=False)
+    assert hold.predict("w11_file", 1000) == pytest.approx(0.5 + 10)
+    # A repeated stall is confirmed: the file is genuinely heavy.
+    _hold_unit(hold, clock, "w11_file", 1000, 1000)
+    assert hold.predict("w11_file", 1000) == pytest.approx(
+        0.5 + 999.5, rel=1e-6)
+    assert hold.exceeds_alone("w11_file", 1000)
+    # Light units advance the rate window with its floor: nineteen leave one
+    # stall (capped), twenty expire both.
+    for _ in range(19):
+        _hold_unit(hold, clock, "w11_file", 0, 0)
+    assert hold.predict("w11_file", 1000) == pytest.approx(0.5 + 10)
+    _hold_unit(hold, clock, "w11_file", 0, 0)
+    assert hold.predict("w11_file", 1000) == pytest.approx(0.5 + 5)
+    # Fixed side (work under 200): the same estimator.
+    _hold_unit(hold, clock, "w11_file", 100, 300)
+    assert hold.predict("w11_file", 0) == pytest.approx(1.0)
+    _hold_unit(hold, clock, "w11_file", 100, 300)
+    assert hold.predict("w11_file", 0) == pytest.approx(299.5)
+    for _ in range(20):
+        _hold_unit(hold, clock, "w11_file", 1000, 0)
+    assert hold.predict("w11_file", 0) == pytest.approx(0.5)
+
+    # A repeated prune stall drops capacity under 200 rows, so every later
+    # chunk is "light" and teaches the fixed cost; the rate must still
+    # recover or the prune runs in tiny chunks for the rest of the sync.
+    _hold_unit(hold, clock, "prune_rows", 1000, 1000)
+    _hold_unit(hold, clock, "prune_rows", 1000, 1000)
+    capacity = hold.capacity("prune_rows")
+    assert capacity < 200
+    for _ in range(19):
+        _hold_unit(hold, clock, "prune_rows", capacity, 0)
+    assert hold.capacity("prune_rows") == 3900
+    _hold_unit(hold, clock, "prune_rows", capacity, 0)
+    assert hold.capacity("prune_rows") == 7800
+    # The W11 kind never saw the prune's stalls.
+    assert hold.predict("w11_file", 1000) == pytest.approx(0.5 + 5)
+
+
+def test_w11_split_commits_admitted_prefixes(hold_env, monkeypatch):
+    """One bulk-pass transaction carrying a whole catch-up holds the writer
+    lock for its whole duration (#1187 A1); a split that publishes a cursor
+    before its rows, or ends in a different store, loses accounting."""
+    env, clock = hold_env
+    store = CacheStore(env, "split")
+    oracle = CacheStore(env, "oracle")
+    try:
+        names, rollouts, big = _split_scenario(env, small=4, big=True)
+        _settle(store, oracle)
+        _seed_readiness_token(store)
+        before = _cursors(store.conn)
+        _append_scenario(env, names, big)
+        after = {str(r.path): r.path.stat().st_size
+                 for r in rollouts + [big]}
+        _hold_floors(env, monkeypatch)
+        monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 2)
+        _charge_applies(env, monkeypatch, clock,
+                        lambda p: 60 if p == str(big.path) else 25)
+        seen = _record_commits(env, monkeypatch)
+        published: list = []
+        stats = store.sync(maintenance="caller",
+                           _on_file_committed=published.append)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False,
+                            raising=False)
+        oracle_published: list = []
+        oracle.sync(maintenance="caller",
+                    _on_file_committed=oracle_published.append)
+        carrying = [item for item in seen
+                    if item["kind"] in ("w11_prefix", "w11_isolated")]
+        assert len(carrying) >= 3, seen
+        assert stats.split_mode
+        isolated = [item for item in seen if item["kind"] == "w11_isolated"]
+        assert [item["files"] for item in isolated] == [[str(big.path)]]
+        position = seen.index(isolated[0])
+        if not any(item["files"] for item in seen[:position]):
+            assert seen[position - 1]["kind"] == "withdrawal"
+        committed: set = set()
+        for item in seen:
+            committed |= set(item["files"])
+            if item["kind"] in ("walk_end", "verdict"):
+                break
+            expected = {path: (after[path] if path in committed
+                               else before[path]) for path in after}
+            assert {p: item["cursors"][p] for p in after} == expected, item
+            # A prefix never leaves an old completion or readiness behind.
+            assert item["complete"] is None and item["debt_only"] is None
+            assert item["census"] == "0"
+        assert committed == set(after)
+        # After the walk-end: S0, the adoption units, the close, any prune
+        # chunks, then the verdict (6.7–6.9).
+        tail = [item["kind"] for item in seen]
+        tail = tail[tail.index("walk_end"):]
+        assert re.fullmatch(
+            r"walk_end settle_s0( settle_unit)* settle_close( prune_chunk)*"
+            r" verdict", " ".join(tail)), tail
+        assert stats.hold_overruns_isolated == 1
+        assert stats.hold_overruns_ordinary == 0
+        assert store.accounting() == oracle.accounting()
+        assert sorted(published) == sorted(oracle_published)
+        frontier = sys.modules["_lib_ingest_frontier"]
+        for key in (frontier.CODEX_FULL_WALK_COMPLETE_KEY,
+                    env.cache.CODEX_BARRIER_CENSUS_KEY,
+                    env.cache.CODEX_FINALIZATION_DEBT_KEY):
+            assert _meta(store.conn, key) == _meta(oracle.conn, key), key
+    finally:
+        store.close()
+        oracle.close()
+
+
+def test_w11_isolated_commit_stall_keeps_later_files_batched(hold_env,
+                                                            monkeypatch):
+    """One slow commit of an isolated file made every later W11 file look
+    over budget, so the rest of the catch-up ran one file per transaction
+    (#1187 M1: 4,837 one-file transactions and a 207,173-frame WAL on the
+    user's store); the end state must still equal the uninterrupted run's
+    (#1187 6.1, amendment 1)."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        names, _rollouts, big = _split_scenario(env, small=6, big=True)
+        _settle(store, oracle)
+        _seed_readiness_token(store)
+        _append_scenario(env, names, big)
+        _hold_floors(env, monkeypatch)
+        _charge_applies(env, monkeypatch, clock,
+                        lambda p: 60 if p == str(big.path) else 5)
+        _stall_commits(env, monkeypatch, clock, 383.3, {"w11_isolated"})
+        seen = _record_commits(env, monkeypatch)
+        stats = store.sync(maintenance="caller")
+        isolated = [item for item in seen if item["kind"] == "w11_isolated"]
+        assert [item["files"] for item in isolated] == [[str(big.path)]]
+        later = [item for item in seen[seen.index(isolated[0]) + 1:]
+                 if item["files"]]
+        # The walk order puts the big file first; later files exist.
+        assert later, seen
+        assert max(len(item["files"]) for item in later) >= 2, seen
+        assert stats.hold_overruns_ordinary == 0
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False,
+                            raising=False)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_FAULT_HOOK", None)
+        oracle.sync(maintenance="caller")
+        assert store.accounting() == oracle.accounting()
+    finally:
+        store.close()
+        oracle.close()
+
+
+def test_w11_isolation_is_rechecked_after_a_prefix_commit(hold_env,
+                                                         monkeypatch):
+    """A file judged against the allowance from before the prefix commit it
+    forced runs in an ordinary transaction its own prediction already puts
+    over the 50 ms bound, and loses the isolated record A2 judges it by
+    (#1187 6.1, amendment 1)."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    try:
+        names, _rollouts, _big = _split_scenario(env, small=4, big=False)
+        _settle(store)
+        _seed_readiness_token(store)
+        _append_scenario(env, names, None)
+        # Every file predicts and takes exactly 20 ms.
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_FLOORS",
+                            {"w11_file": (20.0, 0.0)}, raising=False)
+        _charge_applies(env, monkeypatch, clock, lambda p: 20)
+        # Every ordinary W11 commit takes 35 ms: the first leaves the
+        # allowance at 20 (a lone spike), the second confirms 35.
+        _stall_commits(env, monkeypatch, clock, 35.0,
+                       {"w11_prefix", "withdrawal"})
+        seen = _record_commits(env, monkeypatch)
+        store.sync(maintenance="caller")
+        files = [(item["kind"], [pathlib.Path(p).name for p in item["files"]])
+                 for item in seen if item["files"]]
+        # s0+s1 fit (20+20+10); s2 is refused, its commit leaves 20 + 20 + 20
+        # within the bound; s3 is refused, and the commit it forced
+        # confirms 35, so 20 + 35 isolates it.
+        assert files == [
+            ("w11_prefix", ["rollout-s0.jsonl", "rollout-s1.jsonl"]),
+            ("w11_prefix", ["rollout-s2.jsonl"]),
+            ("w11_isolated", ["rollout-s3.jsonl"]),
+        ], seen
+    finally:
+        store.close()
+
+
+def _reset_file_state(path: str) -> tuple:
+    """One rollout's durable rows and cursor, read on a second connection."""
+    conn = _durable(None)
+    try:
+        return (
+            sorted(conn.execute(
+                "SELECT * FROM codex_session_entries WHERE source_path=?",
+                (path,)).fetchall(), key=repr),
+            sorted(conn.execute(
+                "SELECT * FROM quota_window_snapshots "
+                "WHERE source='codex' AND source_path=?",
+                (path,)).fetchall(), key=repr),
+            conn.execute(
+                "SELECT size_bytes, last_byte_offset FROM codex_session_files "
+                "WHERE path=?", (path,)).fetchone())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("fault", ["retry", "abort"])
+def test_w11_isolated_reset_records_its_work_and_applies_atomically(
+        hold_env, monkeypatch, fault):
+    """Amendment 2 grants an isolated reset a ceiling from its recorded work
+    and savepoint (#1187 4.2). A recorded work count that is not the rows the
+    reset deletes and inserts would grant a ceiling the file did not earn; a
+    reset sharing its transaction, applied in part after a fault, or
+    published twice would leave its accounting wrong in the store. Here a
+    heavy rollout is truncated, so the split-mode sync resets it alone; a
+    fault after its writes either retries it (``retry``) or aborts the sync
+    (``abort``), and the reset must still land whole, once, and end where
+    today's code ends after the same fault."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        names, _rollouts, _big = _split_scenario(env, small=2, big=False)
+        heavy = env.rollout("heavy", "conv-heavy", 30)
+        with heavy.path.open("a", encoding="utf-8") as fh:
+            fh.write(_lines([_quota_record(heavy.clock + index, 10.0 + index)
+                             for index in range(5)]))
+        _settle(store, oracle)
+        _seed_readiness_token(store)
+        lines = len(heavy.path.read_text(encoding="utf-8").splitlines())
+        env.truncate_lines("heavy", lines // 2)
+        _append_scenario(env, names, None)
+        path = str(heavy.path)
+        retained = (
+            store.conn.execute(
+                "SELECT COUNT(*) FROM codex_session_entries "
+                "WHERE source_path=?", (path,)).fetchone()[0]
+            + store.conn.execute(
+                "SELECT COUNT(*) FROM quota_window_snapshots "
+                "WHERE source='codex' AND source_path=?", (path,)).fetchone()[0])
+        assert retained > 0
+        before = _reset_file_state(path)
+
+        _hold_floors(env, monkeypatch)
+        holds: list = []
+
+        class Recording(env.cache._CodexWriterHold):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                holds.append(self)
+
+        monkeypatch.setattr(env.cache, "_CodexWriterHold", Recording)
+        merges: list = []
+        resolver = env.cache.CodexResetAnchorResolver
+        real_restore = resolver.restore_pending_merges
+
+        def restore(self, pending):
+            merges.append(len(pending))
+            return real_restore(self, pending)
+
+        monkeypatch.setattr(resolver, "restore_pending_merges", restore)
+        real_write = env.cache._write_codex_file_batch
+        writes: list = []
+        armed = {"fault": True}
+
+        def write(conn, *args, **kwargs):
+            result = real_write(conn, *args, **kwargs)
+            mine = kwargs.get("path_str") == path
+            clock.advance(120 if mine else 5)
+            if mine:
+                writes.append({"kwargs": kwargs, "merges": merges[-1]})
+                if armed["fault"]:
+                    # The first apply of the reset fails after its writes.
+                    armed["fault"] = False
+                    if fault == "retry":
+                        raise sqlite3.OperationalError("injected reset failure")
+                    raise _Boom("reset apply")
+            return result
+
+        monkeypatch.setattr(env.cache, "_write_codex_file_batch", write)
+        seen = _record_commits(env, monkeypatch)
+        published: list = []
+        if fault == "abort":
+            with pytest.raises(_Boom):
+                store.sync(maintenance="caller",
+                           _on_file_committed=published.append)
+            # The whole reset rolled back: its deletes and its inserts.
+            assert _reset_file_state(path) == before
+            assert path not in published
+            assert all(path not in item["files"] for item in seen)
+            published.clear()
+            seen.clear()
+        stats = store.sync(maintenance="caller",
+                           _on_file_committed=published.append)
+        assert stats.split_mode and stats.files_reset_truncated == 1
+
+        records = [record for record in holds[-1].records
+                   if any(item.get("path") == path for item in
+                          (record.get("manifest") or {}).get("files", ()))]
+        assert len(records) == 1, holds[-1].records
+        record = records[0]
+        last = writes[-1]
+        kwargs = last["kwargs"]
+        assert kwargs["reset_file"] and kwargs.get("tier_enrichment") is None
+        inserted = len(kwargs["accounting_rows"]) + len(kwargs["quota_rows"])
+        work = retained + inserted + last["merges"]
+        # The recorded pre-apply work is the reset's material rows, the same
+        # in the manifest and in every attempt's frame.
+        assert record["kind"] == "w11_isolated"
+        assert record["manifest"] == {"files": [
+            {"path": path, "cause": "reset", "work": work}]}
+        frames = record["frames"]
+        assert [frame["ok"] for frame in frames] == (
+            [False, True] if fault == "retry" else [True])
+        assert {(frame["label"], frame["work"]) for frame in frames} == {
+            (path, work)}
+        # Isolated before its apply, with the prediction it was isolated by.
+        iso = record["iso"]
+        assert iso["decided_at"] <= frames[0]["start"]
+        # The prediction plus the commit allowance it was isolated against:
+        # the hold the arms report predicts for it.
+        assert iso["allowance_ms"] == pytest.approx(
+            env.cache._CODEX_HOLD_COMMIT_FLOOR_MS)
+        assert iso["predicted_ms"] + iso["allowance_ms"] > 50.0
+        assert holds[-1].exception_eligible(record)
+        rows_after = _reset_file_state(path)
+        # The reset replaces the accounting rows whole; it keeps the
+        # identity's quota rows, whose history the journal and placement
+        # keep (#973 C15), so the truncated readings are still stored.
+        assert len(rows_after[0]) == len(kwargs["accounting_rows"])
+        assert len(rows_after[1]) == len(before[1]) > 0
+        # Published once, by its own carrying commit.
+        assert published.count(path) == 1
+        carrying = [item for item in seen if path in item["files"]]
+        assert [(item["kind"], item["files"]) for item in carrying] == [
+            ("w11_isolated", [path])]
+
+        # Today's code under the same fault: the incarnation and account
+        # decisions journaled before an aborted apply are decided again.
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False,
+                            raising=False)
+        armed["fault"] = True
+        if fault == "abort":
+            with pytest.raises(_Boom):
+                oracle.sync(maintenance="caller")
+        oracle.sync(maintenance="caller")
+        assert not armed["fault"]
+        assert store.accounting() == oracle.accounting()
+    finally:
+        store.close()
+        oracle.close()
+
+
+@pytest.mark.parametrize("route", ["cap", "refusal", "isolation", "flush"])
+def test_w11_split_committing_routes_enter_split_mode(hold_env, monkeypatch,
+                                                      route):
+    """A committing W11 flush that stays in single mode would commit a prefix
+    without withdrawing the completion key, so a planner could read the walk
+    complete over a partial population (#1187 6.0, 6.3)."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    try:
+        names, _rollouts, big = _split_scenario(
+            env, small=0 if route == "isolation" else 3,
+            big=route == "isolation")
+        _settle(store)
+        _seed_readiness_token(store)
+        _append_scenario(env, names, big)
+        seen = _record_commits(env, monkeypatch)
+        if route == "cap":
+            monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 2)
+        elif route == "refusal":
+            _charge_applies(env, monkeypatch, clock, lambda p: 25)
+        elif route == "isolation":
+            _hold_floors(env, monkeypatch)
+        else:
+            # The second file applied fails twice without losing the
+            # transaction: the final flush requeues the rest and commits.
+            real = env.cache._write_codex_file_batch
+            order: list = []
+
+            def failing(conn, *args, **kwargs):
+                path = kwargs.get("path_str")
+                if path not in order:
+                    order.append(path)
+                if len(order) >= 2 and path == order[1]:
+                    raise sqlite3.OperationalError("injected file failure")
+                return real(conn, *args, **kwargs)
+
+            monkeypatch.setattr(env.cache, "_write_codex_file_batch",
+                                failing)
+        store.activate()
+        stats = env.cache.sync_codex_cache(store.conn, maintenance="caller")
+        assert stats.split_mode and stats.split_reason == route, stats
+        if route == "flush":
+            assert stats.files_failed == 1
+        if route == "isolation":
+            assert [item["kind"] for item in seen][:2] == [
+                "withdrawal", "w11_isolated"]
+            assert seen[0]["files"] == [] and seen[0]["census"] == "0"
+    finally:
+        store.close()
+
+
+def test_w11_committing_flush_routes_are_inventoried():
+    """A new committing `_w11_flush` route that bypasses `_w11_apply`'s hold
+    path would commit a prefix in single mode (#1187 6.3). Every caller is
+    listed here: the cap flush (three: the byte and file cap before a read,
+    and #973 A3-2's C8 batch admission and line-boundary split after it),
+    the heal ingestion-limit flush and seven error or interrupt flushes
+    (non-final; #973 added the quota anchor deadline's), #973 FR1's flush
+    before an owed domain's placement (F7), and the walk's final flush."""
+    source = (BIN_DIR / "_cctally_cache.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    sync = next(node for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_sync_codex_cache_locked")
+    calls = []
+    for node in ast.walk(sync):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "_w11_flush"):
+            kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords}
+            calls.append((kw.get("final"), kw.get("reason", "flush")))
+    assert sorted(calls) == sorted(
+        [(True, "flush")] + [(False, "cap")] * 3 + [(False, "flush")] * 9)
+    # `_w11_apply` commits only through the hold when one exists.
+    apply = next(node for node in ast.walk(sync)
+                 if isinstance(node, ast.FunctionDef)
+                 and node.name == "_w11_apply")
+    commits = [node for node in ast.walk(apply)
+               if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Attribute)
+               and node.func.attr == "commit"
+               and isinstance(node.func.value, ast.Name)
+               and node.func.value.id == "conn"]
+    assert len(commits) == 1
+
+
+def test_point_b_inherited_debt_splits(hold_env, monkeypatch):
+    """A walk that inherits settlement debt would settle it inside the one
+    single-mode transaction, holding the writer for the whole settlement
+    (#1187 6.0 point (b))."""
+    env, _clock = hold_env
+    store = CacheStore(env, "store")
+    try:
+        _accounting_rollout(env, "p0", "conv-p0")
+        _settle(store)
+        env.cache.add_codex_finalization_debt(store.conn, model=True)
+        store.conn.commit()
+        seen = _record_commits(env, monkeypatch)
+        stats, statements = _traced_sync(store, maintenance="caller")
+        assert stats.split_mode and stats.split_reason == "final_prediction"
+        assert [item["kind"] for item in seen] == [
+            "walk_end", "settle_s0", "settle_close", "verdict"]
+        # Every commit releases the continuity witness first.
+        for position, sql in enumerate(statements):
+            if sql.lstrip().upper().startswith("COMMIT"):
+                assert "RELEASE SAVEPOINT codex_hold" in (
+                    statements[position - 1]), statements[position - 3:position + 1]
+        assert _meta(store.conn, env.cache.CODEX_FINALIZATION_DEBT_KEY) is None
+        frontier = sys.modules["_lib_ingest_frontier"]
+        assert _meta(store.conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+        # The walk-end's withdrawals never overwrite its formula census.
+        assert seen[0]["census"] == "1"
+        assert _meta(store.conn, env.cache.CODEX_BARRIER_CENSUS_KEY) == "1"
+    finally:
+        store.close()
+
+
+def test_point_b_small_tick_does_not_split(hold_env, monkeypatch):
+    """A small tick split into several commits would multiply WAL frames and
+    expose partial populations for no hold benefit (#1187 6.0, 6.2)."""
+    env, _clock = hold_env
+    store = CacheStore(env, "store")
+    try:
+        _accounting_rollout(env, "t0", "conv-t0")
+        _settle(store)
+        env.append("t0", 1)
+        seen = _record_commits(env, monkeypatch)
+        stats, statements = _traced_sync(store, maintenance="caller")
+        assert not stats.split_mode and stats.split_reason is None
+        assert seen == []
+        assert _commits(statements) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("boundary", [
+    "withdrawal", "w11_prefix", "w11_isolated", "walk_end", "settle_s0",
+    "settle_unit", "settle_close", "prune_chunk", "verdict"])
+def test_split_boundary_states(hold_env, monkeypatch, boundary):
+    """An interruption after a split commit must leave a state today's code
+    can leave (#1187 A5, 6.0's table): a prefix that kept the old completion
+    key, or a walk-end that published the census without the transition, is
+    a store a planner or a seal certifies wrongly."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        big_case = boundary in ("withdrawal", "w11_isolated")
+        names, rollouts, big = _split_scenario(
+            env, small=0 if big_case else 2, big=big_case)
+        _settle(store, oracle)
+        _seed_readiness_token(store)
+        seqs = _seed_due_prune(env, store, groups=4, rows=2)
+        status_before = _meta(store.conn, env.cache.CODEX_CONTAINER_STATUS_KEY)
+        _append_scenario(env, names, big)
+        if big_case:
+            _hold_floors(env, monkeypatch)
+        else:
+            monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        # Two groups a chunk, so a chunk leaves a whole-group prefix.
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_FLOORS", {
+            **env.cache._CODEX_HOLD_FLOORS, "prune_rows": (0.0, 8.0)})
+        seen = _record_commits(env, monkeypatch, raise_on=boundary)
+        store.activate()
+        with pytest.raises(_Boom):
+            env.cache.sync_codex_cache(store.conn, maintenance="caller")
+        state = seen[-1]
+        assert state["kind"] == boundary
+        frontier = sys.modules["_lib_ingest_frontier"]
+        durable = _durable(store)
+        try:
+            # Nothing but the permitted marker cleanup committed after it.
+            assert _cursors(durable) == state["cursors"]
+            owed = env.cache.load_codex_owed_maintenance(durable)[
+                "change_log_prune"]
+            debt = env.cache.load_codex_finalization_debt(durable)
+            if boundary == "verdict":
+                # Today's final state: the seam fires after the exit's
+                # marker cleanup was disarmed, so the completion stands.
+                assert _meta(durable, frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+                assert _meta(durable, env.cache.CODEX_BARRIER_CENSUS_KEY) == "1"
+                assert debt.empty and not owed
+                assert _assert_whole_group_prefix(durable, seqs, 2) == []
+            else:
+                assert _meta(durable,
+                             frontier.CODEX_FULL_WALK_COMPLETE_KEY) is None
+                assert _meta(durable,
+                             frontier.CODEX_FULL_WALK_DEBT_ONLY_KEY) is None
+            if boundary == "verdict":
+                pass
+            elif boundary in ("settle_s0", "settle_unit", "settle_close",
+                              "prune_chunk"):
+                assert _meta(durable, env.cache.CODEX_BARRIER_CENSUS_KEY) == "1"
+                assert _meta(durable, env.cache.CODEX_CONTAINER_STATUS_KEY) == (
+                    status_before)
+                assert not env.cache.codex_model_resolution_pending(durable)
+                kept = _assert_whole_group_prefix(durable, seqs, 2)
+                if boundary == "settle_s0":
+                    assert debt.first_item() is not None and not owed
+                elif boundary == "settle_close":
+                    assert debt.first_item() is None and owed
+                    assert kept == seqs
+                elif boundary == "prune_chunk":
+                    assert owed and kept == seqs[2:]
+            elif boundary == "walk_end":
+                # 6.6: the census by today's formula, the status record not
+                # yet written, this walk's settlement still owed.
+                assert _meta(durable, env.cache.CODEX_BARRIER_CENSUS_KEY) == "1"
+                assert _meta(durable, env.cache.CODEX_CONTAINER_STATUS_KEY) == (
+                    status_before)
+                assert _meta(durable, env.cache.CODEX_FINALIZATION_DEBT_KEY)
+            else:
+                assert _meta(durable, env.cache.CODEX_BARRIER_CENSUS_KEY) == "0"
+        finally:
+            durable.close()
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", None)
+        store.sync(maintenance="caller")
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False)
+        oracle.sync(maintenance="caller")
+        assert store.accounting() == oracle.accounting()
+        assert _meta(store.conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+        assert _assert_whole_group_prefix(store.conn, seqs, 2) == []
+        # A small-tick retry prunes inline and leaves an older obligation to
+        # the executor, which finds nothing due and clears it, as today.
+        env.cache._run_codex_executor_unit(store.conn, "change_log_prune")
+        assert not env.cache.load_codex_owed_maintenance(store.conn)[
+            "change_log_prune"]
+    finally:
+        store.close()
+        oracle.close()
+
+
+@pytest.mark.parametrize("kind,fault", [
+    ("w11", "busy_begin"), ("w11_prefix", "busy_release"),
+    ("w11_prefix", "busy_commit"), ("w11_prefix", "corrupt_release"),
+    ("w11_prefix", "fail_commit"), ("w11_prefix", "fail_precommit"),
+    ("withdrawal", "busy_release"), ("withdrawal", "fail_commit"),
+    ("walk_end", "busy_begin"), ("walk_end", "busy_release"),
+    ("walk_end", "busy_commit"), ("walk_end", "corrupt_release"),
+    ("walk_end", "fail_commit"), ("walk_end", "loss_parse_health"),
+    ("walk_end", "loss_before_census"),
+    ("settle_s0", "busy_begin"), ("settle_s0", "fail_commit"),
+    ("settle_unit", "busy_release"), ("settle_unit", "corrupt_release"),
+    ("settle_close", "busy_commit"), ("settle_close", "loss_stage"),
+    ("prune_chunk", "busy_begin"), ("prune_chunk", "fail_commit"),
+    ("verdict", "busy_release"), ("verdict", "corrupt_release"),
+    ("verdict", "loss_stage"),
+])
+def test_split_loss_busy_and_commit_failure(hold_env, monkeypatch, kind,
+                                            fault):
+    """A split transaction that a swallowed error lost, a busy, or a failed
+    commit must abort the sync with nothing else committed: committing the
+    rest would make work durable without the steps it depends on, and a
+    retried commit could publish a file twice (#1187 6.5, T8). A W11 case
+    faults the second prefix, so the first must stand. The aborted sync
+    takes no snapshot pin, runs no post-unlock feed prune and retires no
+    catch-up (a caller that did would certify or drop work never settled).
+    A lost transaction reaches its caller as today's QI-001 outcome, a sync
+    with a failed file, never a generic error (review F9)."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        big_case = kind == "withdrawal"
+        w11_case = kind in ("w11", "w11_prefix")
+        names, _rollouts, big = _split_scenario(
+            env, small=0 if big_case else 2, big=big_case)
+        _settle(store, oracle)
+        _seed_readiness_token(store)
+        _seed_due_prune(env, store, groups=4, rows=2)
+        # The caller's owed whole-tree catch-up (#980 F4): only a normal
+        # return of a clean sync retires it.
+        env.cache.record_codex_owed_maintenance(store.conn,
+                                                catch_up_whole_tree=True)
+        store.conn.commit()
+        _append_scenario(env, names, big)
+        if big_case:
+            _hold_floors(env, monkeypatch)
+        else:
+            monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        seen = _record_commits(env, monkeypatch)
+        # A W11 case faults the second transaction of its kind (review F11).
+        nth = 2 if w11_case else 1
+        calls = {"commit": 0, "rescue": 0}
+        hits: dict = {}
+        armed = {"stage": False}
+
+        def fault_hook(point, at_kind):
+            if point == "commit" and at_kind == kind:
+                calls["commit"] += 1
+            if fault == "loss_stage" and point == "begin" and at_kind == kind:
+                # The transaction's first step finds it lost (6.5).
+                armed["stage"] = True
+            target = {"busy_begin": "begin", "busy_release": "release",
+                      "busy_commit": "commit", "corrupt_release": "release",
+                      "fail_commit": "commit"}.get(fault)
+            if target != point or at_kind != kind:
+                return
+            hits[point] = hits.get(point, 0) + 1
+            if hits[point] != nth:
+                return
+            if fault.startswith("busy"):
+                raise _busy_error()
+            if fault == "corrupt_release":
+                exc = sqlite3.DatabaseError("database disk image is malformed")
+                exc.sqlite_errorcode = 11
+                exc.sqlite_errorname = "SQLITE_CORRUPT"
+                raise exc
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_FAULT_HOOK", fault_hook,
+                            raising=False)
+        if fault == "fail_precommit":
+            precommits = {"n": 0}
+
+            def precommit():
+                precommits["n"] += 1
+                if precommits["n"] == nth:
+                    raise sqlite3.OperationalError("precommit failed")
+            monkeypatch.setattr(env.cache, "_CODEX_BATCH_PRECOMMIT_HOOK",
+                                precommit)
+        real_rescue = env.cache._commit_codex_finalization_so_far
+        real_health = env.cache._update_parse_health_meta
+        real_stage = env.cache._codex_finalization_stage
+        real_withdraw = env.cache._withdraw_cache_meta_marker
+        real_sync = env.cache.sync_codex_cache
+        real_locked = env.cache._sync_codex_cache_locked
+        real_feed_prune = env.cache._prune_accounting_feed
+        statements: list = []
+        cleanup_at: list = []
+        effects = {"pins": 0, "feed_prunes": 0, "locked_raised": []}
+
+        class _SpyPin(env.cache._CodexSnapshotPin):
+            def pin(self, **kwargs):
+                effects["pins"] += 1
+                return super().pin(**kwargs)
+
+        def rescue(conn):
+            calls["rescue"] += 1
+            return real_rescue(conn)
+
+        def withdraw(*args, **kwargs):
+            cleanup_at.append(len(statements))
+            return real_withdraw(*args, **kwargs)
+
+        def locked(*args, **kwargs):
+            try:
+                return real_locked(*args, **kwargs)
+            except BaseException as exc:
+                effects["locked_raised"].append(exc)
+                raise
+
+        def feed_prune(*args, **kwargs):
+            effects["feed_prunes"] += 1
+            return real_feed_prune(*args, **kwargs)
+
+        pin = _SpyPin()
+
+        def pinned_sync(conn, **kwargs):
+            return real_sync(conn, snapshot_pin=pin, **kwargs)
+
+        monkeypatch.setattr(env.cache, "_commit_codex_finalization_so_far",
+                            rescue)
+        monkeypatch.setattr(env.cache, "_withdraw_cache_meta_marker",
+                            withdraw)
+        monkeypatch.setattr(env.cache, "_sync_codex_cache_locked", locked)
+        monkeypatch.setattr(env.cache, "_prune_accounting_feed", feed_prune)
+        monkeypatch.setattr(env.cache, "sync_codex_cache", pinned_sync)
+        monkeypatch.setattr(env.cache, "_request_codex_drain_worker",
+                            lambda command: None)
+        if fault == "loss_parse_health":
+            def lossy_health(conn, *args, **kwargs):
+                conn.rollback()  # SQLite ended it; the step swallows that.
+                return real_health(conn, *args, **kwargs)
+
+            monkeypatch.setattr(env.cache, "_update_parse_health_meta",
+                                lossy_health)
+        if fault == "loss_before_census":
+            def arming_health(conn, *args, **kwargs):
+                result = real_health(conn, *args, **kwargs)
+                armed["stage"] = True
+                return result
+
+            def lossy_stage(conn):
+                if armed["stage"]:
+                    armed["stage"] = False
+                    conn.rollback()  # lost between the transition and census
+                return real_stage(conn)
+
+            monkeypatch.setattr(env.cache, "_update_parse_health_meta",
+                                arming_health)
+            monkeypatch.setattr(env.cache, "_codex_finalization_stage",
+                                lossy_stage)
+        if fault == "loss_stage":
+            def lossy_stage(conn):
+                if armed["stage"]:
+                    armed["stage"] = False
+                    conn.rollback()  # SQLite ended it before the step
+                return real_stage(conn)
+
+            monkeypatch.setattr(env.cache, "_codex_finalization_stage",
+                                lossy_stage)
+        adm = _FakeDrainAdmission()
+        store.activate()
+        store.conn.set_trace_callback(statements.append)
+        error = result = None
+        try:
+            # The caller is the drain executor's catch-up unit, which
+            # retires the owed catch-up only after a clean normal return.
+            result = env.cache._run_codex_ingest_catch_up_unit(store.conn,
+                                                               adm)
+        except BaseException as exc:  # noqa: BLE001 — classified below
+            error = exc
+        finally:
+            store.conn.set_trace_callback(None)
+        if fault.startswith("loss"):
+            # F9: today's QI-001 outcome class, a normal return the caller
+            # reads as failed; the locked sync itself aborted (6.5).
+            assert error is None, error
+            assert result == "failed"
+            (lost,) = effects["locked_raised"]
+            assert isinstance(lost, env.cache._CodexSplitTransactionLost), lost
+        elif fault.startswith("busy"):
+            assert type(error).__name__ == "CodexCacheBusy", error
+        elif fault == "corrupt_release":
+            assert "malformed" in str(error)
+        else:
+            assert isinstance(error, sqlite3.OperationalError), error
+        assert calls["rescue"] == 0, "no rescue commit in split mode"
+        if fault == "fail_commit":
+            assert calls["commit"] == nth, "a failed commit is never retried"
+        # No pin, no post-unlock publication, no catch-up retirement.
+        assert effects["pins"] == 0 and pin.snapshot is None
+        assert effects["feed_prunes"] == 0
+        assert env.cache.load_codex_owed_catch_up(store.conn) == (True, ())
+        store.conn.rollback()
+        # The spy: from the first continuity witness on, every commit
+        # releases it right before, except the exit's marker cleanup.
+        opened = [i for i, sql in enumerate(statements)
+                  if sql.strip() == "SAVEPOINT codex_hold"]
+        limit = cleanup_at[0] if cleanup_at else len(statements)
+        for position, sql in enumerate(statements):
+            if (not sql.lstrip().upper().startswith("COMMIT")
+                    or not opened or position < opened[0]
+                    or position >= limit):
+                continue
+            assert statements[position - 1].strip() == (
+                "RELEASE SAVEPOINT codex_hold"), (
+                statements[max(0, position - 3):position + 1])
+        if w11_case:
+            # The first prefix committed and stands; nothing after it.
+            assert [item["kind"] for item in seen] == ["w11_prefix"], seen
+            assert len(seen[0]["files"]) == 1, seen
+        durable = _durable(store)
+        try:
+            if seen:
+                assert _cursors(durable) == seen[-1]["cursors"]
+        finally:
+            durable.close()
+        for name, value in (
+                ("_CODEX_HOLD_FAULT_HOOK", None),
+                ("_CODEX_BATCH_PRECOMMIT_HOOK", None),
+                ("_CODEX_HOLD_POSTCOMMIT_HOOK", None),
+                ("_commit_codex_finalization_so_far", real_rescue),
+                ("_update_parse_health_meta", real_health),
+                ("_codex_finalization_stage", real_stage),
+                ("_withdraw_cache_meta_marker", real_withdraw)):
+            monkeypatch.setattr(env.cache, name, value)
+        # Convergence through the same caller, whose clean run pins, prunes
+        # the feed and retires the catch-up (the spies are not vacuous).
+        assert env.cache._run_codex_ingest_catch_up_unit(store.conn,
+                                                         adm) == "done"
+        assert effects["pins"] == 1 and effects["feed_prunes"] >= 1
+        assert env.cache.load_codex_owed_catch_up(store.conn) == (False, ())
+        pin.discard()
+        monkeypatch.setattr(env.cache, "sync_codex_cache", real_sync)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False)
+        oracle.sync(maintenance="caller")
+        assert store.accounting() == oracle.accounting()
+    finally:
+        store.close()
+        oracle.close()
+
+
+class _FakeDrainAdmission:
+    """The drain gate the catch-up unit admits through, always admitting
+    and never seeing a waiting hook request."""
+
+    class _Admission:
+        admitted = True
+
+    def admit(self, app_dir, acquire, release):
+        return self._Admission()
+
+    def finish(self, admission, release):
+        return None
+
+    def fresh_requests(self, app_dir):
+        return []
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_reader_completes_when_its_sync_loses_a_transaction(hold_env,
+                                                            monkeypatch,
+                                                            capsys, split):
+    """A `codex-daily` whose catch-up sync loses a transaction completes
+    today: QI-001 absorbs the lost finalization and the report prints. In
+    split mode the same loss aborts the sync (6.5); leaking that abort as a
+    generic error would fail every Codex report run while settlement debt
+    is owed (#1187 review F9). Both modes must print the report."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    try:
+        names, _rollouts, _big = _split_scenario(env, small=2, big=False)
+        _settle(store)
+        _append_scenario(env, names, None)
+        monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", split)
+        monkeypatch.setattr(env.cache, "_request_codex_drain_worker",
+                            lambda command: None)
+        store.conn.execute(
+            "DELETE FROM cache_meta WHERE key='parse_health_codex'")
+        store.conn.commit()
+        with pytest.MonkeyPatch.context() as patch:
+            losses = _inject_parse_health_transaction_loss(env, patch)
+            store.activate()
+            capsys.readouterr()
+            code = env.ns["main"](_1106_DAILY)
+            captured = capsys.readouterr()
+        assert losses == [True], "the injected loss never struck"
+        assert code == 0, captured.err
+        assert "transaction was lost" in captured.err, captured.err
+        # Only split mode's witness reports a loss "before its commit"; the
+        # single-mode QI-001 message never does, so this proves which path ran.
+        assert ("lost before its commit" in captured.err) is split, captured.err
+        assert json.loads(captured.out)["daily"], captured.out
+    finally:
+        store.close()
+
+
+def test_tier_plan_exact_input_comparison(tmp_path, monkeypatch):
+    """A tier plan applied over inputs that changed after it was read would
+    stamp service tiers from a stale match: wrong Fast-tier pricing on
+    accounting rows (#1187 6.3, T10). The seam changes one input row while
+    the row count, the largest rowid and the NULL-tier count stay put."""
+    from test_codex_watermark import (
+        _TIER_TS, _session_meta_line, _settings, _tier_usage)
+    ns = load_script()
+    import _cctally_cache as cache
+    import _cctally_core
+    clock = _HoldClock()
+    monkeypatch.setattr(cache, "_CODEX_HOLD_CLOCK", clock)
+    home = tmp_path / "provider"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    filler = sessions / "rollout-a.jsonl"
+    tiered = sessions / "rollout-b.jsonl"
+    filler.write_text("\n".join([
+        _session_meta_line(_TIER_TS, "a"), _tier_usage(1)]) + "\n")
+    tiered.write_text("\n".join([
+        _session_meta_line(_TIER_TS, "b"), _settings("b", "default"),
+        _tier_usage(1), _tier_usage(2), _settings("b", "priority"),
+        _tier_usage(3), _tier_usage(4)]) + "\n")
+    conns = {}
+    for name in ("split", "oracle"):
+        redirect_paths(ns, monkeypatch, tmp_path / name)
+        conn = ns["open_cache_db"]()
+        cache.sync_codex_cache(conn, maintenance="caller")
+        # A legacy store: no tiers derived, one row's tier kept.
+        conn.execute("UPDATE codex_session_entries SET service_tier=NULL "
+                     "WHERE source_path=?", (str(tiered),))
+        conn.execute(
+            "UPDATE codex_session_entries SET service_tier='standard' "
+            "WHERE id=(SELECT MIN(id) FROM codex_session_entries "
+            "WHERE source_path=?)", (str(tiered),))
+        conn.execute("UPDATE codex_session_files SET last_service_tier=NULL, "
+                     "service_tier_state=0 WHERE path=?", (str(tiered),))
+        conn.commit()
+        conns[name] = conn
+    with filler.open("a") as fh:
+        fh.write(_tier_usage(2) + "\n")
+    with tiered.open("a") as fh:
+        fh.write(_tier_usage(5) + "\n")
+
+    def tiers(conn):
+        return (conn.execute(
+            "SELECT source_path, line_offset, service_tier "
+            "FROM codex_session_entries ORDER BY source_path, line_offset"
+        ).fetchall(), conn.execute(
+            "SELECT path, last_service_tier, service_tier_state "
+            "FROM codex_session_files ORDER BY path").fetchall())
+
+    plans: list = []
+    real_plan = cache._CodexTierEnrichment.prepare_plan
+
+    def mutating_plan(self, conn, path):
+        planned = real_plan(self, conn, path)
+        plans.append(path)
+        # After the plan is read, another value lands in one input row it
+        # read: 'fast', then back to 'standard'. Count, rowid and NULLs hold.
+        other = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
+        try:
+            other.execute(
+                "UPDATE codex_session_entries SET service_tier=? "
+                "WHERE id=(SELECT MIN(id) FROM codex_session_entries "
+                "WHERE source_path=?)",
+                ("fast" if len(plans) == 1 else "standard", path))
+            other.commit()
+        finally:
+            other.close()
+        return planned
+
+    seen: list = []
+    try:
+        redirect_paths(ns, monkeypatch, tmp_path / "split")
+        monkeypatch.setattr(cache._CodexTierEnrichment, "prepare_plan",
+                            mutating_plan)
+        monkeypatch.setattr(cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        monkeypatch.setattr(
+            cache, "_CODEX_HOLD_POSTCOMMIT_HOOK",
+            lambda kind, manifest: seen.append(
+                (kind, [item["path"] for item in manifest.get("files", ())])))
+        stats = cache.sync_codex_cache(conns["split"], maintenance="caller")
+        assert stats.split_mode and stats.files_failed == 0, stats
+        # Two discarded plans, then today's in-savepoint matching, isolated.
+        assert plans == [str(tiered)] * 2
+        assert ("w11_isolated", [str(tiered)]) in seen, seen
+        monkeypatch.setattr(cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", None)
+        monkeypatch.setattr(cache, "_CODEX_HOLD_SPLIT_ENABLED", False)
+        redirect_paths(ns, monkeypatch, tmp_path / "oracle")
+        cache.sync_codex_cache(conns["oracle"], maintenance="caller")
+        assert tiers(conns["split"]) == tiers(conns["oracle"])
+        assert any(row[2] == "fast" for row in tiers(conns["split"])[0])
+    finally:
+        for conn in conns.values():
+            conn.close()
+
+
+
+# ── #1187 Task 2: split settlement, the whole-group prune, the verdict ──────
+#
+# Spec §6.7–§6.9, T5–T7. The settlement oracles are today's calls on an
+# identically seeded store; every comparison is on durable state.
+
+from test_codex_window_spend_adoption import (  # noqa: E402
+    ACCT_A as _ADOPT_ACCT_A, ACCT_B as _ADOPT_ACCT_B, OTHER_ROOT as _ROOT_B,
+    RESET as _ADOPT_RESET, ROOT as _ROOT_A, SPARK_MODEL as _SPARK_MODEL,
+    WEEK_KEY as _ADOPT_WEEK_KEY, _seed_resolvable_spark_window,
+    _seed_snapshot, _z as _adopt_z)
+
+
+def _db_file(conn) -> str:
+    return conn.execute("PRAGMA database_list").fetchone()[2]
+
+
+def _settled(cache, conn) -> dict:
+    """The durable settlement state: attribution, debt, the accounting
+    mutation log in write order, and the quota rows' resolved models."""
+    return {
+        "accounts": conn.execute(
+            "SELECT id, account_key FROM codex_session_entries "
+            "ORDER BY id").fetchall(),
+        "debt": _meta(conn, cache.CODEX_FINALIZATION_DEBT_KEY),
+        "seq": _meta(conn, "codex_accounting_mutation_seq"),
+        "log": conn.execute(
+            "SELECT mutation_seq, change_kind, source_root_key, source_path "
+            "FROM codex_accounting_change_log ORDER BY seq").fetchall(),
+        "models": conn.execute(
+            "SELECT rowid, observed_model FROM quota_window_snapshots "
+            "ORDER BY rowid").fetchall(),
+    }
+
+
+def _seed_settlement(cache, conn, case) -> None:
+    """Two roots with disjoint weekly windows, each over three unattributed
+    rows inserted in reverse time order (ids fall as timestamps rise, one
+    path per row, so the mutation log shows the write order), and a Spark
+    window whose NULL model S0 resolves. With a unit cap of 2, each root is
+    two units and a unit boundary falls inside each root's id inversion."""
+    spans = {}
+    for root, account, weeks in ((_ROOT_A, _ADOPT_ACCT_A, 1),
+                                 (_ROOT_B, _ADOPT_ACCT_B, 3)):
+        reset = _ADOPT_RESET + dt.timedelta(days=7 * weeks)
+        start = reset - dt.timedelta(days=6)
+        _seed_snapshot(
+            conn, root=root,
+            key=_ADOPT_WEEK_KEY.replace(f'"sourceRootKey":"{_ROOT_A}"',
+                                        f'"sourceRootKey":"{root}"'),
+            captured=start, reset=reset, account_key=account,
+            source_path=f"/q/{root}.jsonl")
+        for offset in reversed(range(3)):
+            conn.execute(
+                "INSERT INTO codex_session_entries "
+                "(source_path, line_offset, timestamp_utc, session_id, model,"
+                " input_tokens, cached_input_tokens, output_tokens,"
+                " reasoning_output_tokens, total_tokens, source_root_key,"
+                " conversation_key, account_key) "
+                "VALUES (?,1,?,'s','gpt-5',1,0,0,0,1,?,NULL,NULL)",
+                (f"/e/{root}-{offset}.jsonl",
+                 _adopt_z(start + dt.timedelta(minutes=offset)), root))
+        spans[root] = (start, start + dt.timedelta(minutes=2))
+    if case != "model_fail_standing":
+        _seed_resolvable_spark_window(conn)
+    if case == "malformed":
+        conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
+                     "VALUES (?, 'not-a-debt-record')",
+                     (cache.CODEX_FINALIZATION_DEBT_KEY,))
+    elif case in ("full", "expand_fail"):
+        cache.add_codex_finalization_debt(conn, full=True)
+    elif case == "model_fail_standing":
+        cache.add_codex_finalization_debt(conn, spans=spans)
+    elif case != "empty":
+        cache.add_codex_finalization_debt(conn, spans=spans, model=True)
+    conn.commit()
+
+
+def _settlement_faults(cache, monkeypatch, case) -> dict:
+    """The case's injected failure, identical in every run; ``calls`` counts
+    the adoption units each run attempts."""
+    calls = {"units": 0}
+    if case == "fenced":
+        monkeypatch.setattr(cache, "_codex_heal_fence_active",
+                            lambda conn: True)
+    elif case == "expand_fail":
+        def ranges(*args, **kwargs):
+            raise sqlite3.OperationalError("injected expansion failure")
+        monkeypatch.setattr(cache, "_codex_debt_root_ranges", ranges)
+    elif case in ("model_fail_debt", "model_fail_standing"):
+        def resolution(conn):
+            raise sqlite3.OperationalError("injected model failure")
+        monkeypatch.setattr(cache._cctally_db_sib,
+                            "backfill_codex_quota_observed_model", resolution)
+    elif case == "plan_fail":
+        def plan(*args, **kwargs):
+            raise sqlite3.OperationalError("injected plan read failure")
+        monkeypatch.setattr(cache, "_codex_plan_adoption_unit", plan)
+    real_unit = cache.apply_codex_window_spend_adoption_unit
+
+    def unit(conn, **kwargs):
+        calls["units"] += 1
+        if case == "adopt_fail" and calls["units"] == 1:
+            raise sqlite3.OperationalError("injected adoption failure")
+        if case == "busy" and calls["units"] == 2:
+            raise _busy_error()
+        return real_unit(conn, **kwargs)
+
+    monkeypatch.setattr(cache, "apply_codex_window_spend_adoption_unit", unit)
+    return calls
+
+
+def _outcome_effect(outcome) -> tuple:
+    """What `_apply_settlement_outcome` reads: the stats and notes."""
+    return (outcome.completed, outcome.cancelled, outcome.model_failed,
+            outcome.adoption_failed, outcome.reconcile_failed,
+            outcome.deferred_to_worker, outcome.fenced, outcome.adopted,
+            outcome.restored, outcome.readopted, outcome.model_resolved,
+            list(outcome.errors))
+
+
+_RECONCILIATIONS = {
+    "items": 1, "empty": 1, "malformed": 1, "full": 1, "fenced": 0,
+    "expand_fail": 0, "model_fail_debt": 0, "model_fail_standing": 1,
+    "adopt_fail": 0, "plan_fail": 1}
+
+
+@pytest.mark.parametrize("case", [*_RECONCILIATIONS, "busy"])
+def test_split_settlement_matches_today(tmp_path, monkeypatch, case):
+    """A split settlement that stamps an account today's single call would
+    not, runs reconciliation a different number of times, reorders the
+    accounting mutation log, or drops a failure from the stats misattributes
+    Codex spend or hides a failed settlement (#1187 6.7, T5)."""
+    ns = load_script()
+    import _cctally_cache as cache
+    monkeypatch.setattr(cache, "_CODEX_ADOPTION_UNIT_CAP", 2)
+    monkeypatch.setattr(cache, "_CODEX_HOLD_CLOCK", _HoldClock())
+    conns = {}
+    for name in ("split", "oracle", "units"):
+        redirect_paths(ns, monkeypatch, tmp_path / name)
+        conns[name] = ns["open_cache_db"]()
+        _seed_settlement(cache, conns[name], case)
+    try:
+        calls = _settlement_faults(cache, monkeypatch, case)
+        reconciles: list = []
+        stamps: list = []
+        real_reconcile = cache.reconcile_codex_window_attribution_spend
+        real_write = cache._codex_write_adoption_stamps
+        real_plan = cache._codex_plan_adoption_unit
+        real_read = cache._codex_adoption_unit_read
+
+        def reconcile(*args, **kwargs):
+            reconciles.append(1)
+            return real_reconcile(*args, **kwargs)
+
+        def write(conn, plan, **kwargs):
+            stamps.extend((stamp.entry_id, stamp.account_key)
+                          for stamp in plan)
+            return real_write(conn, plan, **kwargs)
+
+        monkeypatch.setattr(cache, "reconcile_codex_window_attribution_spend",
+                            reconcile)
+        monkeypatch.setattr(cache, "_codex_write_adoption_stamps", write)
+        commits: list = []
+        split_file = _db_file(conns["split"])
+
+        def hook(kind, manifest):
+            reader = sqlite3.connect(split_file)
+            try:
+                commits.append((kind, manifest, _settled(cache, reader)))
+            finally:
+                reader.close()
+
+        plans: list = []
+        reads: list = []
+
+        def plan_spy(conn, **kwargs):
+            plans.append({"in_txn": conn.in_transaction,
+                          "after_s0": [k for k, _m, _s in commits][:1]
+                          == ["settle_s0"]})
+            result = real_plan(conn, **kwargs)
+            plans[-1]["stamps"] = list(result.stamps)
+            return result
+
+        def read_spy(conn, **kwargs):
+            reads.append(conn.in_transaction)
+            return real_read(conn, **kwargs)
+
+        monkeypatch.setattr(cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", hook)
+        monkeypatch.setattr(cache, "_codex_plan_adoption_unit", plan_spy)
+        monkeypatch.setattr(cache, "_codex_adoption_unit_read", read_spy)
+        hold = cache._CodexWriterHold()
+        hold.stats = cache.CodexIngestStats()
+        if case == "busy":
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                cache._codex_split_settlement(conns["split"], hold=hold,
+                                              strike_state={})
+            assert cache._cctally_db_sib._is_sqlite_busy_error(caught.value)
+            conns["split"].rollback()
+            # The commits before the busy unit stand: S0 and the first unit.
+            assert [kind for kind, _m, _s in commits] == [
+                "settle_s0", "settle_unit"]
+            assert _settled(cache, conns["split"]) == commits[-1][2]
+            return
+        split = cache._codex_split_settlement(conns["split"], hold=hold,
+                                              strike_state={})
+        assert not conns["split"].in_transaction
+        split_reconciles, split_stamps = len(reconciles), list(stamps)
+        split_reads = list(reads)
+        kinds = [kind for kind, _m, _s in commits]
+        if case == "fenced":
+            assert kinds == ["settle_s0"]
+        else:
+            assert kinds[0] == "settle_s0" and kinds[-1] == "settle_close"
+            assert set(kinds[1:-1]) <= {"settle_unit"}
+
+        monkeypatch.setattr(cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", None)
+        reconciles.clear()
+        stamps.clear()
+        calls["units"] = 0
+        oracle = cache._codex_settle_finalization(
+            conns["oracle"], deadline=None, core_model=True, strike_state={},
+            propagate_busy=True)
+        conns["oracle"].commit()
+        final = _settled(cache, conns["split"])
+        assert final == _settled(cache, conns["oracle"])
+        assert split_reconciles == len(reconciles) == _RECONCILIATIONS[case]
+        assert split_stamps == stamps
+        assert _outcome_effect(split) == _outcome_effect(oracle)
+        debt = cache.load_codex_finalization_debt(conns["split"])
+        if case == "adopt_fail":
+            assert split.adoption_failed and debt.attribution
+            assert debt.first_item() is not None
+        elif case == "expand_fail":
+            assert split.adoption_failed and debt.full
+        elif case == "model_fail_debt":
+            assert split.model_failed and debt.model
+        elif case == "plan_fail":
+            # Every unit fell back to today's in-writer read.
+            assert [m["planned"] for k, m, _s in commits
+                    if k == "settle_unit"] == [False] * kinds.count(
+                        "settle_unit") and split_reads and all(split_reads)
+        if case != "items":
+            return
+        # Non-vacuity: four units over two roots, and attribution moved.
+        assert kinds.count("settle_unit") >= 3
+        assert {account for _id, account in final["accounts"]} >= {
+            _ADOPT_ACCT_A, _ADOPT_ACCT_B}
+        # Each plan was read outside the writer after S0 committed, every
+        # unit wrote from its plan, and the plans' stamps are the writes.
+        assert plans and all(not p["in_txn"] and p["after_s0"]
+                             for p in plans)
+        assert split_reads and not any(split_reads)
+        assert [m["planned"] for k, m, _s in commits
+                if k == "settle_unit"] == [True] * kinds.count("settle_unit")
+        assert [s for p in plans for s in p["stamps"]] == split_stamps
+        # S0 and every unit equal today's in-writer steps, one by one.
+        monkeypatch.setattr(cache, "_codex_adoption_unit_read", real_read)
+        units = conns["units"]
+        cache._codex_settle_finalization(
+            units, deadline=None, core_model=True,
+            stages=("expand", "model"), strike_state={}, propagate_busy=True)
+        units.commit()
+        steps = [_settled(cache, units)]
+        while cache.load_codex_finalization_debt(units).first_item():
+            cache._codex_settle_finalization(
+                units, deadline=None, max_units=1,
+                stages=("adopt", "reconcile"), core_model=False,
+                propagate_busy=True)
+            units.commit()
+            steps.append(_settled(cache, units))
+        assert [s for k, _m, s in commits if k != "settle_close"] == steps
+        assert _SPARK_MODEL in {model for _r, model in steps[0]["models"]}
+    finally:
+        for conn in conns.values():
+            conn.close()
+
+
+def _seed_due_prune(env, store, *, groups: int, rows: int) -> list:
+    """``groups`` mutation groups of ``rows`` paths each, all at or below the
+    prune cutoff, and nothing else in the log, so chunk sizes are exact.
+    Returns the groups' sequences, oldest first."""
+    conn = store.conn
+    conn.execute("DELETE FROM codex_accounting_change_log")
+    current = store.accounting_seq()
+    seqs = [current + 1 + index for index in range(groups)]
+    for seq in seqs:
+        conn.executemany(
+            "INSERT INTO codex_accounting_change_log "
+            "(mutation_seq, change_kind, source_root_key, source_path) "
+            "VALUES (?, 'path', 'rk', ?)",
+            [(seq, f"/seed/{seq}-{row}.jsonl") for row in range(rows)])
+    conn.execute(
+        "INSERT OR REPLACE INTO cache_meta(key, value) "
+        "VALUES ('codex_accounting_mutation_seq', ?)",
+        (str(seqs[-1] + env.cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
+    conn.commit()
+    return seqs
+
+
+def _groups(conn) -> dict:
+    return dict(conn.execute(
+        "SELECT mutation_seq, COUNT(*) FROM codex_accounting_change_log "
+        "GROUP BY mutation_seq"))
+
+
+def _assert_whole_group_prefix(conn, seqs, rows) -> list:
+    """Readers see continuity or a gap, never a partial group: the seeded
+    groups still present are whole and a suffix of the seeded ones."""
+    present = _groups(conn)
+    kept = [seq for seq in seqs if seq in present]
+    assert kept == seqs[len(seqs) - len(kept):], (seqs, present)
+    assert all(present[seq] == rows for seq in kept), present
+    return kept
+
+
+@pytest.mark.parametrize("variant", ["chunks", "stall", "zero", "interrupt",
+                                     "fenced", "older_flag"])
+def test_split_prune_whole_groups(hold_env, monkeypatch, variant):
+    """A prune that commits part of a mutation group lets an incremental
+    dashboard reader accept the rest as the whole group and silently miss
+    changed paths; a prune that is not owed while partly done is never
+    finished (#1187 6.9, T6). One stalled chunk commit must not shrink every
+    later chunk to one group (#1187 M1: 54,216 one-group transactions and a
+    207,173-frame WAL on the user's store; amendment 1). An older owed
+    prune with nothing due stays owed, as today's verdict leaves it, so the
+    split sync commits today's state (#1187 A5; review F6)."""
+    env, clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        _accounting_rollout(env, "p0", "conv-p0")
+        _settle(store, oracle)
+        for item in (oracle, store):
+            if variant == "older_flag":
+                seqs = []
+                env.cache.record_codex_owed_maintenance(
+                    item.conn, change_log_prune=True)
+                assert not env.cache._codex_change_log_prune_due(item.conn)
+            else:
+                seqs = _seed_due_prune(env, item, groups=9, rows=3)
+            env.cache.add_codex_finalization_debt(item.conn, model=True)
+            item.conn.commit()
+        # 40 ms of room at 4 ms a row: ten rows, so three whole groups.
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_FLOORS", {
+            **env.cache._CODEX_HOLD_FLOORS, "prune_rows": (0.0, 4.0)})
+        frontier = sys.modules["_lib_ingest_frontier"]
+        seen: list = []
+
+        def hook(kind, manifest):
+            conn = _durable(store)
+            try:
+                seen.append({
+                    "kind": kind, "manifest": manifest,
+                    "kept": _assert_whole_group_prefix(conn, seqs, 3),
+                    "owed": env.cache.load_codex_owed_maintenance(
+                        conn)["change_log_prune"],
+                    "complete": _meta(
+                        conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY)})
+            finally:
+                conn.close()
+            if variant == "interrupt" and kind == "prune_chunk":
+                raise _Boom(kind)
+
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", hook)
+        if variant == "zero":
+            real = env.cache._prune_codex_accounting_change_log
+
+            def failing(conn, **kwargs):
+                if kwargs.get("whole_groups"):
+                    return 0
+                return real(conn, **kwargs)
+
+            monkeypatch.setattr(env.cache,
+                                "_prune_codex_accounting_change_log", failing)
+        if variant == "fenced":
+            monkeypatch.setattr(env.cache, "_codex_heal_fence_active",
+                                lambda conn: True)
+        if variant == "stall":
+            # The first chunk's commit takes 383.3 ms: a lone spike reserves
+            # 20 ms, so later chunks fit 30 ms of room, two whole groups.
+            _stall_commits(env, monkeypatch, clock, 383.3, {"prune_chunk"},
+                           times=1)
+        if variant == "interrupt":
+            store.activate()
+            with pytest.raises(_Boom):
+                env.cache.sync_codex_cache(store.conn, maintenance="caller")
+        else:
+            stats = store.sync(maintenance="caller")
+            assert stats.split_mode
+        kinds = [item["kind"] for item in seen]
+        chunks = [item for item in seen if item["kind"] == "prune_chunk"]
+        if variant in ("fenced", "older_flag"):
+            assert chunks == []
+            assert seen[-1]["kind"] == "verdict" and seen[-1]["owed"]
+            assert len(seen[-1]["kept"]) == len(seqs), "a fenced prune deleted"
+            if variant == "older_flag":
+                close = seen[kinds.index("settle_close")]
+                assert not close["manifest"]["prune_owed"]
+        elif variant == "zero":
+            assert [item["manifest"]["rows"] for item in chunks] == [0]
+            assert seen[-1]["kind"] == "verdict" and seen[-1]["owed"]
+            assert len(seen[-1]["kept"]) == len(seqs)
+            assert seen[-1]["complete"] is not None
+        else:
+            close = seen[kinds.index("settle_close")]
+            assert close["owed"] and close["manifest"]["prune_owed"]
+            assert all(item["owed"] and item["complete"] is None
+                       for item in chunks)
+            assert chunks[0]["kept"] == seqs[3:]
+        if variant == "chunks":
+            assert len(chunks) == 3 and chunks[-1]["kept"] == []
+            assert kinds[-1] == "verdict" and not seen[-1]["owed"]
+            assert seen[-1]["complete"] is not None
+        if variant == "stall":
+            assert [item["manifest"]["rows"] for item in chunks] == [
+                9, 6, 6, 6]
+            assert chunks[-1]["kept"] == []
+            assert kinds[-1] == "verdict" and not seen[-1]["owed"]
+            assert seen[-1]["complete"] is not None
+        if variant == "interrupt":
+            # The executor completes the owed prune it finds partly done.
+            assert seen[-1]["kind"] == "prune_chunk"
+            for _attempt in range(10):
+                env.cache._run_codex_executor_unit(store.conn,
+                                                   "change_log_prune")
+                if not env.cache.load_codex_owed_maintenance(
+                        store.conn)["change_log_prune"]:
+                    break
+            assert _assert_whole_group_prefix(store.conn, seqs, 3) == []
+            monkeypatch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK",
+                                None)
+            store.sync(maintenance="caller")
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", None)
+        if variant == "zero":
+            monkeypatch.setattr(env.cache,
+                                "_prune_codex_accounting_change_log", real)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False)
+        oracle.sync(maintenance="caller")
+        if variant != "zero":
+            # The inline prune's final log, and its owed state.
+            assert store.change_log() == oracle.change_log()
+            assert (env.cache.load_codex_owed_maintenance(store.conn)
+                    == env.cache.load_codex_owed_maintenance(oracle.conn))
+        assert store.accounting() == oracle.accounting()
+        assert ((_meta(store.conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+                 is None) == (_meta(oracle.conn,
+                                    frontier.CODEX_FULL_WALK_COMPLETE_KEY)
+                              is None))
+    finally:
+        store.close()
+        oracle.close()
+
+
+def test_executor_prune_unit_deletes_whole_groups(tmp_path, monkeypatch):
+    """The executor's row-bounded prune unit stopped inside a mutation group,
+    leaving a partial group an incremental reader accepts as whole, so the
+    dashboard misses changed paths (#1187 6.9, the executor twin). A group
+    larger than the bound is deleted alone."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    import _cctally_cache as cache
+    conn = ns["open_cache_db"]()
+    try:
+        sizes = [3, 3, 5, 2]
+        for seq, size in enumerate(sizes, start=1):
+            conn.executemany(
+                "INSERT INTO codex_accounting_change_log "
+                "(mutation_seq, change_kind, source_root_key, source_path) "
+                "VALUES (?, 'path', 'rk', ?)",
+                [(seq, f"/g/{seq}-{row}.jsonl") for row in range(size)])
+        conn.execute(
+            "INSERT OR REPLACE INTO cache_meta(key, value) "
+            "VALUES ('codex_accounting_mutation_seq', ?)",
+            (str(len(sizes) + cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
+        cache.record_codex_owed_maintenance(conn, change_log_prune=True)
+        conn.commit()
+        monkeypatch.setattr(cache, "_CODEX_CHANGE_LOG_PRUNE_UNIT", 4)
+        removed = []
+        for _attempt in range(len(sizes) + 1):
+            before = sum(_groups(conn).values())
+            succeeded, _cleared = cache._run_codex_executor_unit(
+                conn, "change_log_prune")
+            assert succeeded
+            removed.append(before - sum(_groups(conn).values()))
+            present = _groups(conn)
+            kept = sorted(present)
+            assert kept == list(range(len(sizes) + 1 - len(kept),
+                                      len(sizes) + 1)), present
+            assert all(present[seq] == sizes[seq - 1] for seq in kept)
+            if not cache.load_codex_owed_maintenance(conn)[
+                    "change_log_prune"]:
+                break
+        # Whole groups within the bound; the five-row group alone.
+        assert removed == [3, 3, 5, 2]
+        assert _groups(conn) == {}
+    finally:
+        conn.close()
+
+
+def test_split_status_payload_equals_in_transaction_read(hold_env,
+                                                         monkeypatch):
+    """A container-status record built from store-wide counts read outside
+    the verdict transaction that differ from an in-transaction read would
+    publish a wrong container census or barrier state to doctor and the
+    dashboard (#1187 6.8, T7)."""
+    env, _clock = hold_env
+    store = CacheStore(env, "store")
+    oracle = CacheStore(env, "oracle")
+    try:
+        names, _rollouts, _big = _split_scenario(env, small=2, big=False)
+        _settle(store, oracle)
+        _append_scenario(env, names, None)
+        monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        real = env.cache._record_codex_container_status
+        checked: list = []
+
+        def spy(conn, stats, **kwargs):
+            if kwargs.get("aggregates") is not None:
+                assert conn.in_transaction
+                checked.append(
+                    kwargs["aggregates"]
+                    == env.cache._codex_container_status_aggregates(conn))
+            return real(conn, stats, **kwargs)
+
+        monkeypatch.setattr(env.cache, "_record_codex_container_status", spy)
+        stats = store.sync(maintenance="caller")
+        assert stats.split_mode
+        assert checked == [True]
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", False)
+        oracle.sync(maintenance="caller")
+
+        def payload(item):
+            record = json.loads(_meta(item.conn,
+                                      env.cache.CODEX_CONTAINER_STATUS_KEY))
+            return {key: value for key, value in record.items()
+                    if not key.endswith(("At", "Since"))}
+
+        assert payload(store) == payload(oracle)
+    finally:
+        store.close()
+        oracle.close()
 
 
 if __name__ == "__main__":  # pragma: no cover - convenience

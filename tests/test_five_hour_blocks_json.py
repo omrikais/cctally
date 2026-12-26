@@ -202,3 +202,117 @@ def test_json_credits_populated_when_event_present(home, monkeypatch):
     # Other blocks (no matching credit row) carry empty list.
     other = payload["blocks"][1]
     assert other["credits"] == []
+
+
+# ---- #876: what a block's cost covers ----
+
+
+_WINDOW_END = '{"version": 1, "costBasis": "windowEnd"}'
+
+
+def set_cost_basis(ns, start_iso, *, closed, last_reading, provenance=None):
+    """Give the block starting at ``start_iso`` one accounting state."""
+    conn = ns["open_db"]()
+    try:
+        assert conn.execute(
+            "UPDATE five_hour_blocks SET is_closed = ?, "
+            "last_observed_at_utc = ?, pricing_provenance_json = ? "
+            "WHERE block_start_at = ?",
+            (int(closed), last_reading, provenance, start_iso)).rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def make_current(ns, reset_iso, captured_iso):
+    """The newest usage reading names the window that ends at
+    ``reset_iso``."""
+    epoch = int(dt.datetime.fromisoformat(reset_iso).timestamp())
+    conn = ns["open_db"]()
+    try:
+        conn.execute(
+            "INSERT INTO weekly_usage_snapshots (captured_at_utc, "
+            "week_start_date, week_end_date, weekly_percent, "
+            "five_hour_percent, five_hour_resets_at, five_hour_window_key, "
+            "source, payload_json) VALUES (?, '2026-04-27', '2026-05-04', "
+            "65.0, 50.0, ?, ?, 'test', '{}')",
+            (captured_iso, reset_iso, ns["_canonical_5h_window_key"](epoch)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+#: state -> (is_closed, provenance, costBasis, table status, marked)
+COST_STATES = {
+    "pending": (False, None, "openLastObservation", "pending", False),
+    "cutoff": (True, None, "lastObservation", "closed", True),
+    "window-end": (True, _WINDOW_END, "windowEnd", "closed", False),
+    "unknown": (True, '{"costBasis": "later"}', None, "closed", False),
+}
+
+
+@pytest.mark.parametrize("state", COST_STATES)
+def test_876_five_hour_blocks_says_what_a_cost_covers(
+        home, monkeypatch, capsys, state):
+    """Detects a cost that stops at the last reading, or is not final yet,
+    presented as the block's whole cost, and a complete one presented as
+    partial."""
+    closed, provenance, basis, status, marked = COST_STATES[state]
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home)
+    set_cost_basis(ns, "2026-04-30T05:30:00+00:00", closed=closed,
+                   last_reading="2026-04-30T09:12:00Z", provenance=provenance)
+    # The other block's last reading is at its reset, so its cost is complete
+    # and every mark belongs to this one.
+    set_cost_basis(ns, "2026-04-30T10:30:00+00:00", closed=True,
+                   last_reading="2026-04-30T15:30:00Z")
+    block = _run(home)["blocks"][1]
+    assert (block["costBasis"], block["status"]) == (basis, "closed")
+
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-05-02T00:00:00Z")
+    args = ns["build_parser"]().parse_args(["five-hour-blocks"])
+    assert args.func(args) == 0
+    out = capsys.readouterr().out
+    [row] = [line for line in out.splitlines() if "$12.34" in line]
+    assert status in row
+    assert ("$12.34\u2020" in row) is marked
+    assert ("\u2020 = cost counted only up to the last usage reading"
+            in out) is marked
+    assert ("pending = final cost not settled yet"
+            in out) is (state == "pending")
+
+    args = ns["build_parser"]().parse_args(
+        ["five-hour-blocks", "--format", "md"])
+    assert args.func(args) == 0
+    out = capsys.readouterr().out
+    assert ("only up to the last usage reading" in out) is marked
+    assert ("not settled yet" in out) is (state == "pending")
+
+
+@pytest.mark.parametrize("current", [False, True])
+def test_876_an_open_block_is_pending_unless_it_is_the_current_one(
+        home, monkeypatch, capsys, current):
+    """Detects an open block whose window a new one replaced before its reset
+    presented as closed, so its provisional cost reads as final; the current
+    block stays ACTIVE without a note, and JSON keeps its two states."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home)
+    set_cost_basis(ns, "2026-04-30T05:30:00+00:00", closed=False,
+                   last_reading="2026-04-30T09:12:00Z")
+    make_current(ns, "2026-04-30T10:30:00+00:00" if current
+                 else "2026-04-30T15:30:00+00:00", "2026-04-30T09:50:00Z")
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-04-30T10:00:00Z")
+
+    def run(*flags):
+        args = ns["build_parser"]().parse_args(["five-hour-blocks", *flags])
+        assert args.func(args) == 0
+        return capsys.readouterr().out
+
+    out = run()
+    [row] = [line for line in out.splitlines() if "$12.34" in line]
+    assert ("ACTIVE" if current else "pending") in row, out
+    assert ("pending = final cost not settled yet" in out) is not current
+    assert ("not settled yet" in run("--format", "md")) is not current
+    block = json.loads(run("--json"))["blocks"][1]
+    assert (block["status"], block["costBasis"]) == (
+        "active" if current else "closed", "openLastObservation")

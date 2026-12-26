@@ -4,6 +4,7 @@ import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/sto
 import fixture from '../../__tests__/fixtures/envelope.json';
 import type { Envelope } from '../types/envelope';
 import {
+  ACCOUNT_A,
   ACCOUNT_B,
   makeDecoratedCodexSourceData,
 } from '../test-utils/sourceEnvelope';
@@ -82,6 +83,7 @@ describe('openPanelByPosition — source-bound non-Claude interactions', () => {
       source: 'codex',
       resource: 'block',
       key: 'block:B',
+      accountKey: ACCOUNT_B,
     });
   });
 
@@ -130,5 +132,80 @@ describe('openPanelByPosition — source-bound non-Claude interactions', () => {
   it('Claude: gating does not apply — position 1 still opens the most recent session', () => {
     openPanelByPosition(1);
     expect(getState().openModal).toBe('session');
+  });
+});
+
+// #1198 — the Blocks digit opens the selected row's OWN account, exactly as the
+// row click and ⤢ do (`openBlockDetail`, #769 S9 QA P2).
+//
+// Two Codex accounts that observed one physical quota window publish two rows
+// under ONE opaque block key. The digit used to dispatch the key alone, so under
+// "All accounts" the modal resolved no qualifier and the server answered from
+// the first published row: when the digit selected the other account's row (its
+// active window), the detail showed the wrong account's block. The account is
+// captured once, at open (#790 §5.9), from the row the digit selected.
+describe('#1198 — the Blocks digit opens the selected row\'s own account', () => {
+  const SHARED_KEY = 'block:one-physical-window';
+
+  function sharedKeyBlocks(order: string[], activeAccount: string | null): Envelope {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    const codex = makeDecoratedCodexSourceData();
+    const base = codex.quota.blocks[0];
+    codex.quota.blocks = order.map((account) => ({
+      ...base,
+      key: SHARED_KEY,
+      account_key: account,
+      is_active: account === activeAccount,
+    }));
+    env.sources!.codex.data = codex;
+    return env;
+  }
+
+  it.each([
+    { order: [ACCOUNT_A, ACCOUNT_B], active: ACCOUNT_B },
+    { order: [ACCOUNT_B, ACCOUNT_A], active: ACCOUNT_A },
+  ])('Codex, All accounts: the second-published active row opens its own account ($active)', ({ order, active }) => {
+    updateSnapshot(sharedKeyBlocks(order, active));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+
+    openPanelByPosition(8);
+
+    expect(getState().openSourceDetail).toEqual({
+      source: 'codex', resource: 'block', key: SHARED_KEY, accountKey: active,
+    });
+  });
+
+  it('Codex, All accounts: with no active row the first displayed row names its account', () => {
+    updateSnapshot(sharedKeyBlocks([ACCOUNT_B, ACCOUNT_A], null));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+
+    openPanelByPosition(8);
+
+    expect(getState().openSourceDetail).toEqual({
+      source: 'codex', resource: 'block', key: SHARED_KEY, accountKey: ACCOUNT_B,
+    });
+  });
+
+  it('All: a Codex-backed row opens its own account', () => {
+    const env = sharedKeyBlocks([ACCOUNT_A, ACCOUNT_B], ACCOUNT_B);
+    // No Claude block may outrank the Codex rows in the merged list.
+    env.sources!.claude.data!.quota.blocks = [];
+    updateSnapshot(env);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+
+    openPanelByPosition(8);
+
+    expect(getState().openSourceDetail).toEqual({
+      source: 'codex', resource: 'block', key: SHARED_KEY, accountKey: ACCOUNT_B,
+    });
+  });
+
+  it('Codex, undecorated: forwards no account rather than synthesising one', () => {
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+
+    openPanelByPosition(8);
+
+    expect(getState().openSourceDetail).toMatchObject({ source: 'codex', resource: 'block' });
+    expect(getState().openSourceDetail!.accountKey).toBeNull();
   });
 });

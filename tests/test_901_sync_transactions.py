@@ -329,6 +329,9 @@ class Env:
         import _cctally_cache as cache
         import _lib_codex_conversation_query as query
 
+        # #1187: the writer hold reads only this clock; frozen, no commit
+        # count below depends on the runner's speed (spec 8, T3).
+        monkeypatch.setattr(cache, "_CODEX_HOLD_CLOCK", lambda: 0.0)
         self.cache = cache
         self.query = query
         self.rollouts: dict[str, Rollout] = {}
@@ -1842,6 +1845,44 @@ def _inject_whole_transaction_loss(env: Env, patch, failing: str, *,
     return seen
 
 
+def _refuse_second_admission(env: Env, patch, writes: list, drops: list,
+                             commits: list) -> None:
+    """#1187 split mode on a deterministic schedule: a frozen hold clock
+    (no isolation), and the writer hold refuses only its first admission
+    question, the second file of the walk's batch, so the first commits as
+    a prefix. Records each file write, each re-preparation drop and each
+    carrying commit's kind and files."""
+    patch.setattr(env.cache, "_CODEX_HOLD_CLOCK", lambda: 0.0)
+    real_admit = env.cache._CodexWriterHold.admit
+    asked = {"n": 0}
+
+    def admit(self, kind, work):
+        asked["n"] += 1
+        if asked["n"] == 1:
+            return False
+        return real_admit(self, kind, work)
+
+    def trace(event, *args):
+        if event == "prepare_drop":
+            drops.append(args[0])
+
+    def postcommit(kind, manifest):
+        commits.append((kind, [item["path"]
+                               for item in manifest.get("files", ())]))
+
+    real_write = env.cache._write_codex_file_batch
+
+    def write(conn, **kwargs):
+        writes.append(kwargs["path_str"])
+        return real_write(conn, **kwargs)
+
+    patch.setattr(env.cache._CodexWriterHold, "admit", admit)
+    patch.setattr(env.cache, "_CODEX_W11_TRACE", trace, raising=False)
+    patch.setattr(env.cache, "_CODEX_HOLD_POSTCOMMIT_HOOK", postcommit,
+                  raising=False)
+    patch.setattr(env.cache, "_write_codex_file_batch", write)
+
+
 def _journal(store: CacheStore) -> list:
     """The store's journal records on their stable fields: what replay sees,
     without the content id and with an attribution decision's wall-clock
@@ -1860,11 +1901,18 @@ def _journal(store: CacheStore) -> list:
     return sorted(out)
 
 
+@pytest.mark.parametrize("mode", ("single", "split"))
 @pytest.mark.parametrize("repeat", ("re-preparation-succeeds",
                                     "same-file-fails-again"))
 def test_n_a_whole_transaction_loss_in_a_later_file_converges_with_the_control(
-    env, monkeypatch, repeat,
+    env, monkeypatch, repeat, mode,
 ):
+    """A whole-transaction loss re-prepares the files it undid. #1187 split
+    mode (review F3): the walk's writer hold refuses the second file, so the
+    first commits as a prefix and the loss strikes a transaction carrying
+    the second and third. The prefix must stand, written once, and only the
+    two undone files are prepared again; re-applying a committed file would
+    publish it twice, dropping the undone one would lose its rows."""
     store = CacheStore(env, "store")
     control = _per_file_control(env, monkeypatch, "control")
     try:
@@ -1875,8 +1923,14 @@ def test_n_a_whole_transaction_loss_in_a_later_file_converges_with_the_control(
         failing = str(rollouts[2].path)
         times = 1 if repeat == "re-preparation-succeeds" else None
         results, committed, losses = {}, {}, {}
+        writes: list = []
+        drops: list = []
+        commits: list = []
         for name, target in (("store", store), ("control", control)):
             with pytest.MonkeyPatch.context() as patch:
+                if name == "store" and mode == "split":
+                    _refuse_second_admission(env, patch, writes, drops,
+                                             commits)
                 seen = _inject_whole_transaction_loss(
                     env, patch, failing, times=times)
                 if name == "control":
@@ -1888,6 +1942,16 @@ def test_n_a_whole_transaction_loss_in_a_later_file_converges_with_the_control(
                     target.conn, _on_file_committed=committed[name].append)
                 losses[name] = seen["losses"]
         mine, theirs = results["store"], results["control"]
+        if mode == "split":
+            first, second, third = (str(r.path) for r in rollouts)
+            assert mine.split_mode, mine
+            # The first file committed alone as a prefix, before the loss.
+            assert commits[0] == ("w11_prefix", [first]), commits
+            # Written once; the two undone files were prepared again.
+            assert writes.count(first) == 1, writes
+            assert writes.count(second) >= 2, writes
+            assert first not in drops and set(drops) >= {second, third}, (
+                drops)
         assert losses["store"] and losses["store"][0][0], (
             "the injected loss did not strike an open batch transaction")
         assert losses["store"][0][1] >= 1, (
@@ -2064,7 +2128,11 @@ def test_l_summary_seeded_merges_survive_rollback_like_the_control(
             finally:
                 store.conn.set_trace_callback(None)
         control.sync()
-        assert any(again) and _full_reads(statements) == 0, again
+        # #973 spec 5.6: with placement active a re-read reading already
+        # counted at its key is skipped before any anchor resolution, so the
+        # re-sync may seed nothing; whatever it seeds must still come from the
+        # summary, never a full history read.
+        assert all(again) and _full_reads(statements) == 0, again
         assert_same(store.accounting(), control.accounting())
         _evidence_matches_rows(store)
         anchors = {row[0] for row in store.conn.execute(
@@ -2204,8 +2272,9 @@ def _attribution(store: CacheStore) -> list[tuple]:
         "FROM codex_session_entries").fetchall(), key=repr)
 
 
+@pytest.mark.parametrize("split", [False, True])
 def test_n_a_finalization_loss_keeps_the_adoption_owed_by_committed_batches(
-    env, monkeypatch,
+    env, monkeypatch, split,
 ):
     """901-QI-002. Withdrawing a lost last batch rolled back the whole
     finalization, including the window spend adoption owed by batches that
@@ -2213,7 +2282,14 @@ def test_n_a_finalization_loss_keeps_the_adoption_owed_by_committed_batches(
     bounded adoption range no longer reaches that historic spend, so it stayed
     unattributed for good while later syncs certified completion. After the
     loss and a clean retry, attribution, costs and completion must equal the
-    per-file control's."""
+    per-file control's.
+
+    #1187: with split mode off this is today's single mode (the deferred
+    tail is withdrawn). With it on, the one-file cap forces split mode: the
+    tail commits as a prefix, the lost walk-end transaction aborts the sync
+    (`_CodexSplitTransactionLost`, returned as today's lost finalization: a
+    failed file and no certified walk; review F9), and the retry settles
+    both batches' debt."""
     store = CacheStore(env, "store")
     control = _per_file_control(env, monkeypatch, "control")
     try:
@@ -2242,12 +2318,20 @@ def test_n_a_finalization_loss_keeps_the_adoption_owed_by_committed_batches(
                 if name == "control":
                     patch.setattr(env.cache, "_CODEX_W11_ENABLED", False,
                                   raising=False)
+                elif not split:
+                    patch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED",
+                                  False)
                 target.activate()
                 results[name] = env.cache.sync_codex_cache(target.conn)
             assert losses == [True], (name, losses)
-        # Non-vacuity: the first batch committed and the tail was withdrawn.
+        # Non-vacuity: the first batch committed; the tail was withdrawn in
+        # single mode and committed as a prefix in split mode.
         assert store.file_row(first)[1] == first.path.stat().st_size
-        assert store.file_row(tail) is None, "the tail was not withdrawn"
+        if split:
+            assert store.file_row(tail)[1] == tail.path.stat().st_size
+            assert not _full_walk_marker(store)
+        else:
+            assert store.file_row(tail) is None, "the tail was not withdrawn"
         assert {row[2] for row in _attribution(control)
                 if row[0] == str(historic.path)} == {_ACCOUNT_A}, (
             "non-vacuity: the control adopts the historic spend")
@@ -2263,6 +2347,7 @@ def test_n_a_finalization_loss_keeps_the_adoption_owed_by_committed_batches(
         assert _full_walk_marker(store) and _full_walk_marker(control)
         mine = results["store"]
         assert mine.files_failed == 1 and not mine.full_walk_complete, mine
+        assert not mine.walk_certified, mine
     finally:
         store.close()
         control.close()
@@ -2752,7 +2837,10 @@ def test_l_a_large_catch_up_commits_in_bounded_batches(
         assert stats.files_processed == len(rollouts) and stats.files_failed == 0
         assert [len(batch) for batch in trace.batches()] == batches, (
             trace.batches())
-        assert _commits(statements) == len(batches)
+        # #1187: a committing flush enters split mode, whose walk-end and
+        # verdict commit after the last batch.
+        assert stats.split_mode
+        assert _commits(statements) >= len(batches)
         assert seen and not any(seen)
         assert trace.violations(limit_files=64, limit_bytes=4 * _MIB) == []
         control.sync()
@@ -2952,6 +3040,100 @@ def test_g_the_frame_source_counts_wal_frames_on_this_sqlite(w9, tmp_path):
         max_frame, _backfill = _shm_backfill(db)
         assert counted == max_frame > 40
         assert wal.take_frames(conn) == 0, "reading consumes the count"
+    finally:
+        conn.close()
+
+
+# ── #1136 T1: the retention settlement's counter reads ──────────────────────
+# The deletion charge settles to f = CACHE_WRITE read on its own connection:
+# a reader that consumed the count, miscounted frames or read another
+# connection's handle would settle a charge below the bytes actually written.
+
+
+def _one_page_db(db: pathlib.Path) -> sqlite3.Connection:
+    conn = _wal_db(db)
+    conn.execute("CREATE TABLE IF NOT EXISTS one(x INTEGER)")
+    conn.execute("INSERT INTO one(x) VALUES (0)")
+    conn.commit()
+    return conn
+
+
+def _bump(conn: sqlite3.Connection) -> None:
+    conn.execute("UPDATE one SET x = x + 1")
+    conn.commit()
+
+
+def test_cache_write_read_without_reset_is_cumulative(w9, tmp_path):
+    wal, _clock = w9
+    db = tmp_path / "cumulative.db"
+    conn = _one_page_db(db)
+    try:
+        assert wal.reset_cache_writes(conn) is True
+        assert wal.read_cache_writes(conn) == 0
+        before = wal_frames(db)
+        _write_pages(conn, 3 * 4096)
+        first = wal.read_cache_writes(conn)
+        assert first == wal.read_cache_writes(conn), "a plain read keeps it"
+        _bump(conn)
+        second = wal.read_cache_writes(conn)
+        assert second == wal_frames(db) - before > first > 0
+    finally:
+        conn.close()
+
+
+def test_cache_write_counts_wal_frames(w9, tmp_path):
+    wal, _clock = w9
+    db = tmp_path / "pages.db"
+    conn = _one_page_db(db)
+    try:
+        for commits in (1, 5, 12):
+            assert wal.reset_cache_writes(conn)
+            before = wal_frames(db)
+            for _ in range(commits):
+                _bump(conn)
+            assert wal.read_cache_writes(conn) == commits
+            assert wal_frames(db) - before == commits
+    finally:
+        conn.close()
+
+
+def test_reader_refused_under_trace_refs(w9, tmp_path, monkeypatch):
+    """A Py_TRACE_REFS build carries two more header pointers, so the W9
+    offset would name the wrong word: every read is refused there."""
+    wal, _clock = w9
+    conn = _one_page_db(tmp_path / "trace.db")
+    try:
+        assert wal.cache_write_reader_admitted() is True
+        monkeypatch.setattr(sys, "getobjects", lambda *a: [], raising=False)
+        assert wal.cache_write_reader_admitted() is False
+        assert wal.reset_cache_writes(conn) is False
+        assert wal.read_cache_writes(conn) is None
+        assert wal.handle_total_changes(conn) is None
+        assert wal.handle_filename(conn) is None
+        assert wal.handle_vfs_name(conn) is None
+    finally:
+        conn.close()
+
+
+def test_handle_total_changes_matches_connection(w9, tmp_path):
+    wal, _clock = w9
+    conn = _one_page_db(tmp_path / "changes.db")
+    try:
+        for _ in range(3):
+            _bump(conn)
+        assert wal.handle_total_changes(conn) == conn.total_changes > 0
+    finally:
+        conn.close()
+
+
+def test_handle_filename_and_vfs_name(w9, tmp_path):
+    wal, _clock = w9
+    db = tmp_path / "named.db"
+    conn = _one_page_db(db)
+    try:
+        assert wal.handle_filename(conn) == os.path.realpath(db)
+        assert wal.handle_vfs_name(conn) == "unix"
+        assert wal.handle_vfs_name(conn) == "unix", "the string is freed"
     finally:
         conn.close()
 
@@ -3380,6 +3562,209 @@ def test_g_the_last_connection_to_close_drains_the_wal(w9, tmp_path):
         check.close()
 
 
+# ── #1176 S2: W9 token admission (spec §5.1, §7.1 test 2) ───────────────────
+
+
+def test_g_an_attempt_in_flight_refuses_the_shrink_admission(w9, tmp_path):
+    """Detects: the end-of-sync shrink starting a second PASSIVE while the
+    keeper's own PASSIVE is still running (a double completion)."""
+    wal, _clock = w9
+    db = tmp_path / "inflight.db"
+    writer = _wal_db(db)
+    real = wal.run_passive_checkpoint
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 17 * MIB)
+        assert wal.record_commit(writer)
+        seen: list = []
+
+        def in_flight(conn):
+            seen.append(policy.begin_attempt("shrink"))
+            return real(conn)
+
+        wal.run_passive_checkpoint = in_flight
+        wal.checkpoint_if_size_due(db)  # the keeper's size-kind PASSIVE
+        wal.run_passive_checkpoint = real
+        assert seen == [None], "the shrink was admitted beside the keeper"
+        assert policy.attempts == 1 and policy.completions == 1
+        token = policy.begin_attempt("shrink")
+        assert token is not None, "nothing in flight: the shrink is admitted"
+        policy.release_attempt(token)
+    finally:
+        wal.run_passive_checkpoint = real
+        writer.close()
+
+
+def test_g_a_stale_size_decision_does_not_start_a_second_attempt(
+    w9, tmp_path, monkeypatch,
+):
+    """Detects: a size-due reading taken before another attempt completed
+    still starting a PASSIVE (the due predicate is rechecked at admission)."""
+    wal, _clock = w9
+    db = tmp_path / "stale.db"
+    writer = _wal_db(db)
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 17 * MIB)
+        assert wal.record_commit(writer)
+        real_due = policy.size_due
+
+        def stale_due():
+            due = real_due()
+            # Another attempt (the finalizer's, say) completes after the
+            # reading and before the caller acts on it.
+            assert policy.attempt(writer)
+            return due
+
+        monkeypatch.setattr(policy, "size_due", stale_due)
+        wal.checkpoint_if_size_due(db)
+        assert policy.attempts == 1, "the stale size decision attempted again"
+        assert policy.begin_attempt("size") is None
+    finally:
+        writer.close()
+
+
+def test_g_settlement_publishes_only_the_newest_grant(w9, tmp_path):
+    """Detects: an older attempt's late complete result overwriting a newer
+    failure's result and cooldown, and a released newer grant discarding an
+    older failure (spec §5.1 finish_attempt / release_attempt)."""
+    wal, clock = w9
+    db = tmp_path / "settle.db"
+    writer = _wal_db(db)
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 17 * MIB)
+        assert wal.record_commit(writer)
+
+        # Reversed order: the older ordinary grant settles complete after the
+        # newer terminal grant failed.
+        older = policy.begin_attempt("size")
+        newer = policy.begin_attempt("terminal")
+        assert older is not None and newer is not None
+        assert older.seq < newer.seq
+        assert policy.finish_attempt(newer, None) is False
+        assert policy.finish_attempt(older, (0, 5, 5)) is True
+        assert policy.completions == 1 and not policy.pending
+        assert policy.last_result is None, "the older result was published"
+        assert policy.last_attempt_unsuccessful, "the newer failure was lost"
+        assert policy.begin_attempt("shrink") is None, "cooldown overwritten"
+
+        # A released newer grant leaves the older failure to publish.
+        clock.advance(60)
+        older = policy.begin_attempt("shrink")
+        assert older is not None
+        newer = policy.begin_attempt("terminal")
+        policy.release_attempt(newer)
+        assert policy.finish_attempt(older, (0, 5, 3)) is False
+        assert policy.last_result == (0, 5, 3)
+        assert policy.last_attempt_unsuccessful
+        assert policy.begin_attempt("shrink") is None, "no failure cooldown"
+        clock.advance(60)
+        token = policy.begin_attempt("shrink")
+        assert token is not None
+        policy.release_attempt(token)
+    finally:
+        writer.close()
+
+
+def test_g_frames_recorded_during_an_attempt_stay_pending(w9, tmp_path):
+    """Detects: a complete PASSIVE clearing the pending flag for frames that
+    were committed after it began (lost pending frames)."""
+    wal, _clock = w9
+    db = tmp_path / "pending.db"
+    writer = _wal_db(db)
+    real = wal.run_passive_checkpoint
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 64 * 1024)
+        assert wal.record_commit(writer)
+
+        def frames_meanwhile(conn):
+            row = real(conn)
+            policy.record_frames(3)
+            return row
+
+        wal.run_passive_checkpoint = frames_meanwhile
+        assert policy.attempt(writer) is True
+        assert policy.pending, "frames recorded in flight were cleared"
+        wal.run_passive_checkpoint = real
+        assert policy.attempt(writer) is True
+        assert not policy.pending
+    finally:
+        wal.run_passive_checkpoint = real
+        writer.close()
+
+
+def test_g_an_unexpected_exception_releases_its_admission(w9, tmp_path):
+    """Detects: a non-``DatabaseError`` from the PASSIVE stranding the
+    admission, so no later ordinary attempt or shrink is ever admitted."""
+    wal, _clock = w9
+    db = tmp_path / "raise.db"
+    writer = _wal_db(db)
+    real = wal.run_passive_checkpoint
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 17 * MIB)
+
+        def raising(conn):
+            raise RuntimeError("not a database error")
+
+        wal.run_passive_checkpoint = raising
+        with pytest.raises(RuntimeError):
+            wal.after_commit(writer)
+        wal.run_passive_checkpoint = real
+        assert policy.attempts == 1 and policy.pending
+        _write_pages(writer, 17 * MIB)
+        wal.after_commit(writer)
+        assert policy.attempts == 2 and policy.completions == 1
+        token = policy.begin_attempt("shrink")
+        assert token is not None, "the raised attempt's admission is stranded"
+        policy.release_attempt(token)
+    finally:
+        wal.run_passive_checkpoint = real
+        writer.close()
+
+
+@pytest.mark.parametrize("kept", (True, False))
+def test_g_both_finalizers_attempt_under_a_recent_failure(w9, tmp_path, kept):
+    """Detects: the exit drain skipped because an ordinary attempt failed
+    moments before and another connection is still open (the terminal kind
+    is always admitted)."""
+    wal, _clock = w9
+    db = tmp_path / "final.db"
+    writer = _wal_db(db)
+    real = wal.run_passive_checkpoint
+    calls: list = []
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        _write_pages(writer, 64 * 1024)
+        assert wal.record_commit(writer)
+        wal.run_passive_checkpoint = lambda conn: (1, -1, -1)
+        assert policy.attempt(writer) is False
+        assert policy.last_attempt_unsuccessful
+        if not kept:
+            wal.release(db)
+            assert not wal.kept_stores()
+
+        def counting(conn):
+            calls.append(conn is writer)
+            return real(conn)
+
+        wal.run_passive_checkpoint = counting
+        wal.finalize()
+        assert calls == [False], "the finalizer's PASSIVE did not run"
+        assert policy.completions == 1 and not policy.pending
+    finally:
+        wal.run_passive_checkpoint = real
+        writer.close()
+
+
 def test_g_the_shrink_still_truncates_and_a_failed_shrink_waits_60_seconds(
     env, w9, tmp_path, monkeypatch,
 ):
@@ -3411,6 +3796,409 @@ def test_g_the_shrink_still_truncates_and_a_failed_shrink_waits_60_seconds(
     finally:
         reader.close()
         writer.close()
+
+
+# ── #1176 S2: the automatic shrink helper (spec §5.1, §7.1 test 2) ──────────
+
+
+class _ShrinkProbe:
+    """Records the checkpoint connections the helper opens and the calls it
+    makes; ``hooks`` maps a SQL fragment to a callable run before it."""
+
+    def __init__(self, env: Env, wal, monkeypatch) -> None:
+        self.opened: list = []
+        self.passives: list = []
+        self.truncates: list = []
+        self.statements: list = []
+        self.hooks: dict = {}
+        probe = self
+
+        class Hooked(sqlite3.Connection):
+            def execute(self, sql, *args):
+                probe.statements.append(sql)
+                for fragment, hook in probe.hooks.items():
+                    if fragment in sql:
+                        hook()
+                return super().execute(sql, *args)
+
+        def connect(key):
+            conn = sqlite3.connect(
+                pathlib.Path(key).as_uri() + "?mode=rw", uri=True,
+                check_same_thread=False, isolation_level=None,
+                factory=Hooked)
+            probe.opened.append(conn)
+            return conn
+
+        real_passive = wal.run_passive_checkpoint
+        real_truncate = env.cache._run_wal_truncate
+
+        def passive(conn):
+            probe.passives.append(conn)
+            return real_passive(conn)
+
+        def truncate(conn, db_path, *, db_label):
+            probe.truncates.append(conn)
+            return real_truncate(conn, db_path, db_label=db_label)
+
+        monkeypatch.setattr(wal, "_connect_keeper", connect)
+        monkeypatch.setattr(wal, "run_passive_checkpoint", passive)
+        monkeypatch.setattr(env.cache, "_run_wal_truncate", truncate)
+
+    def all_closed(self) -> bool:
+        for conn in self.opened:
+            try:
+                conn.execute("SELECT 1")
+            except sqlite3.ProgrammingError:
+                continue
+            return False
+        return True
+
+
+def _shrink_writer(db: pathlib.Path) -> sqlite3.Connection:
+    writer = _wal_db(db)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    _write_pages(writer, MIB)
+    return writer
+
+
+def _caller_settings(conn) -> tuple:
+    return tuple(conn.execute(f"PRAGMA {name}").fetchone()[0]
+                 for name in ("busy_timeout", "synchronous"))
+
+
+def _quarantine_fence(db) -> pathlib.Path:
+    """A pending-quarantine record: a W9 fence that needs no live owner."""
+    marker = pathlib.Path(db).with_name(
+        f"{pathlib.Path(db).name}.quarantine-pending.json")
+    marker.write_text("{}")
+    return marker
+
+
+@pytest.fixture
+def shrink_env(env, w9, monkeypatch):
+    monkeypatch.setenv("CCTALLY_TEST_CACHE_WAL_TRIGGER_BYTES", "0")
+    return env, w9[0], w9[1]
+
+
+def test_g_a_pinned_old_snapshot_leaves_the_passive_incomplete(
+    shrink_env, tmp_path, monkeypatch,
+):
+    """Detects: a TRUNCATE after an incomplete backfill, or a shrink retried
+    sooner than 60 s."""
+    env, wal, clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    db = tmp_path / "old-snapshot.db"
+    writer = _shrink_writer(db)
+    reader = sqlite3.connect(db)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM blobs").fetchone()
+        _write_pages(writer, MIB)
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "passive-incomplete", result
+        assert result.truncate is None and probe.truncates == []
+        assert probe.all_closed()
+        reader.rollback()
+        clock.advance(59)
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "shrink-cooldown"
+        assert len(probe.passives) == 1
+        clock.advance(1)
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "truncated", result
+        assert result.truncate.truncated
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_g_a_reader_at_the_tip_makes_the_truncate_busy(
+    shrink_env, tmp_path, monkeypatch,
+):
+    """Detects: a busy TRUNCATE waiting on readers, a double completion, or a
+    lost shrink cooldown."""
+    env, wal, _clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    db = tmp_path / "tip.db"
+    writer = _shrink_writer(db)
+    reader = sqlite3.connect(db)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM blobs").fetchone()
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "truncate-busy", result
+        assert wal.checkpoint_complete(result.passive_row)
+        assert result.truncate is not None and result.truncate.busy
+        policy = wal.policy_for_path(db)
+        assert policy.attempts == 1 and policy.completions == 1
+        assert not policy.shrink_allowed()
+        assert probe.all_closed() and len(probe.truncates) == 1
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("step", (
+    "close-control", "open", "preparation", "passive", "truncate",
+    "post-probe"))
+def test_g_a_failure_at_any_step_is_contained(
+    shrink_env, tmp_path, monkeypatch, step,
+):
+    """Detects: a shrink failure escaping into the sync, a checkpoint
+    connection left open, a failure that records no cooldown, or a caller
+    connection left modified or unusable."""
+    env, wal, _clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    db = tmp_path / f"fail-{step}.db"
+    writer = _shrink_writer(db)
+    writer.execute("PRAGMA busy_timeout=4321")
+    before = _caller_settings(writer)
+    import _lib_sqlite_close
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError(f"injected {step} failure")
+
+    if step == "close-control":
+        def control_fails(*_args, **_kwargs):
+            raise RuntimeError("injected close-control failure")
+
+        monkeypatch.setattr(_lib_sqlite_close, "set_no_checkpoint_on_close",
+                            control_fails)
+    elif step == "open":
+        monkeypatch.setattr(wal, "_connect_keeper", boom)
+    elif step == "preparation":
+        probe.hooks["sqlite_master"] = boom
+    elif step == "passive":
+        monkeypatch.setattr(wal, "run_passive_checkpoint", boom)
+    elif step == "truncate":
+        monkeypatch.setattr(env.cache, "_run_wal_truncate", boom)
+    else:
+        real_state = env.cache._wal_file_size_state
+        probes = {"n": 0}
+
+        def unreadable_after(path):
+            probes["n"] += 1
+            if probes["n"] > 1:
+                return ("unknown", None)
+            return real_state(path)
+
+        monkeypatch.setattr(env.cache, "_wal_file_size_state",
+                            unreadable_after)
+    try:
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        expected = {"passive": "passive-incomplete",
+                    "post-probe": "post-size-unknown"}.get(step, "error")
+        assert result.outcome == expected, result
+        assert probe.all_closed()
+        assert not wal.policy_for_path(db).shrink_allowed(), (
+            "the failure recorded no shrink cooldown")
+        assert _caller_settings(writer) == before
+        _write_pages(writer, 1024)
+        assert wal._CLOSE_CONTROL is None
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("when", (
+    "before-first-read", "preparation", "after-passive", "symlink-alias",
+    "replaced"))
+def test_g_a_fence_or_a_replacement_stops_the_shrink(
+    shrink_env, tmp_path, monkeypatch, when,
+):
+    """Detects: a checkpoint or a TRUNCATE inside a store a repair, a
+    keeper-yield request or a quarantine has fenced, or on a replaced file."""
+    env, wal, _clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    db = tmp_path / "fenced.db"
+    writer = _shrink_writer(db)
+    target = db
+    import _lib_sqlite_close
+
+    real_control = _lib_sqlite_close.set_no_checkpoint_on_close
+    if when == "before-first-read":
+        def control(conn, disabled, **kwargs):
+            real_control(conn, disabled, **kwargs)
+            _quarantine_fence(db)
+
+        monkeypatch.setattr(_lib_sqlite_close, "set_no_checkpoint_on_close",
+                            control)
+    elif when == "preparation":
+        probe.hooks["sqlite_master"] = lambda: _quarantine_fence(db)
+    elif when == "after-passive":
+        real_passive = wal.run_passive_checkpoint
+
+        def passive(conn):
+            row = real_passive(conn)
+            _quarantine_fence(db)
+            return row
+
+        monkeypatch.setattr(wal, "run_passive_checkpoint", passive)
+    elif when == "symlink-alias":
+        alias_dir = tmp_path / "alias"
+        alias_dir.mkdir()
+        target = alias_dir / "fenced.db"
+        target.symlink_to(db)
+        _quarantine_fence(target)
+    else:
+        old = tmp_path / "old.db"
+
+        def control(conn, disabled, **kwargs):
+            real_control(conn, disabled, **kwargs)
+            if disabled and not old.exists():
+                # The store is replaced by a copy (a new inode) after the
+                # helper took its identity and before the first read.
+                os.replace(db, old)
+                db.write_bytes(old.read_bytes())
+
+        monkeypatch.setattr(_lib_sqlite_close, "set_no_checkpoint_on_close",
+                            control)
+    try:
+        result = env.cache._auto_wal_shrink(writer, target,
+                                            db_label="cache.db")
+        assert result.outcome == "fenced", result
+        if when in ("before-first-read", "replaced"):
+            assert probe.statements == [], (
+                "the connection was read after the fence or replacement")
+        assert probe.truncates == []
+        if when == "after-passive":
+            assert len(probe.passives) == 1
+        else:
+            assert probe.passives == [], "a PASSIVE ran inside the fence"
+        assert probe.all_closed()
+        assert wal.policy_for_path(db).shrink_allowed(), (
+            "a fence recorded a shrink cooldown")
+    finally:
+        writer.close()
+
+
+def test_g_close_control_support_decides_unsupported_or_error(
+    shrink_env, tmp_path, monkeypatch,
+):
+    """Detects: a runtime without close control treated as a retryable
+    failure (or the reverse), a read on a connection whose close could
+    checkpoint, or the keeper's process latch changed by the shrink."""
+    env, wal, _clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    import _lib_sqlite_close
+
+    db = tmp_path / "control.db"
+    writer = _shrink_writer(db)
+    real_control = _lib_sqlite_close.set_no_checkpoint_on_close
+    try:
+        def unsupported(*_args, **_kwargs):
+            raise sqlite3.NotSupportedError("no close control here")
+
+        monkeypatch.setattr(_lib_sqlite_close, "set_no_checkpoint_on_close",
+                            unsupported)
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "unsupported", result
+        assert probe.passives == [] and probe.all_closed()
+        assert wal.policy_for_path(db).shrink_allowed()
+        assert wal._CLOSE_CONTROL is None
+
+        class _Abort(BaseException):
+            pass
+
+        def aborts(conn, disabled, **kwargs):
+            # One-shot: the interrupt hits the shrink's own close-control
+            # call, not the quiet close's call that follows it.
+            if kwargs.get("purpose") == "W9 shrink":
+                raise _Abort()
+            return real_control(conn, disabled, **kwargs)
+
+        # A BaseException (an interrupt, a query-authority violation)
+        # propagates and still closes the connection it interrupted.
+        monkeypatch.setattr(_lib_sqlite_close, "set_no_checkpoint_on_close",
+                            aborts)
+        with pytest.raises(_Abort):
+            env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert probe.passives == [] and probe.all_closed()
+    finally:
+        writer.close()
+
+
+def test_g_a_relative_data_dir_still_opens_the_checkpoint_connection(
+    shrink_env, tmp_path, monkeypatch,
+):
+    """Detects: a relative configured path that ``_connect_keeper`` (which
+    needs an absolute key) cannot open, or a checkpoint connection that
+    does not run the stores' ``synchronous=NORMAL``."""
+    env, wal, _clock = shrink_env
+    probe = _ShrinkProbe(env, wal, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    data = pathlib.Path("rel-data")
+    data.mkdir()
+    monkeypatch.setenv("CCTALLY_DATA_DIR", str(data))
+    db = data / "cache.db"
+    writer = _shrink_writer(db)
+    synchronous: list = []
+    real_truncate = env.cache._run_wal_truncate
+
+    def truncate(conn, db_path, *, db_label):
+        synchronous.append(
+            (conn.execute("PRAGMA synchronous").fetchone()[0],
+             os.path.isabs(db_path)))
+        return real_truncate(conn, db_path, db_label=db_label)
+
+    monkeypatch.setattr(env.cache, "_run_wal_truncate", truncate)
+    try:
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "truncated", result
+        assert synchronous == [(1, True)]
+        assert len(probe.opened) == 1 and probe.all_closed()
+    finally:
+        writer.close()
+
+
+def test_g_a_recent_unsuccessful_attempt_defers_the_shrink(
+    shrink_env, tmp_path, monkeypatch,
+):
+    """Detects: the shrink retrying through W9's 60 s failure cooldown
+    (901-RW-002 through the race), or a deferral extending a cooldown."""
+    env, wal, _clock = shrink_env
+    db = tmp_path / "deferred.db"
+    writer = _shrink_writer(db)
+    real = wal.run_passive_checkpoint
+    try:
+        policy = wal.policy_for_path(db)
+        monkeypatch.setattr(wal, "run_passive_checkpoint",
+                            lambda conn: (1, -1, -1))
+        assert policy.attempt(writer) is False
+        monkeypatch.setattr(wal, "run_passive_checkpoint", real)
+        probe = _ShrinkProbe(env, wal, monkeypatch)
+        result = env.cache._auto_wal_shrink(writer, db, db_label="cache.db")
+        assert result.outcome == "w9-deferred", result
+        assert probe.passives == [] and probe.all_closed()
+        assert policy.shrink_allowed(), "a deferral set the shrink cooldown"
+        assert policy.attempts == 1
+    finally:
+        writer.close()
+
+
+def test_g_every_sync_tail_reaches_the_shrink_helper(
+    env, w9, tmp_path, monkeypatch,
+):
+    """Detects: a sync tail left on the old in-lock TRUNCATE path, or a
+    conversations tail labelled as cache.db."""
+    calls: list = []
+    real = env.cache._auto_wal_shrink
+
+    def spy(conn, db_path, *, db_label):
+        calls.append((pathlib.Path(db_path).name, db_label))
+        return real(conn, db_path, db_label=db_label)
+
+    monkeypatch.setattr(env.cache, "_auto_wal_shrink", spy)
+    _share, cache_conn, conversations = _synced_writers(env, tmp_path)
+    try:
+        # sync_cache, sync_codex_cache; the Claude and Codex conversation
+        # passes.
+        assert calls.count(("cache.db", "cache.db")) == 2, calls
+        assert calls.count(
+            ("conversations.db", "conversations.db")) == 2, calls
+        assert len(calls) == 4, calls
+    finally:
+        cache_conn.close()
+        conversations.close()
 
 
 # ── #980 Part D: durable, cancellable finalization (spec §4.4, T-D1/T-D2) ───
@@ -3540,14 +4328,21 @@ def test_a_failed_adoption_is_revisited_for_its_spans(env, monkeypatch):
         store.close()
 
 
-def test_w11_loss_keeps_committed_batch_debt(env, monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_w11_loss_keeps_committed_batch_debt(env, monkeypatch, split):
     """A W11 withdrawal of the last batch takes that batch's debt with it
     (it lives in the finalization transaction), while the debt of a batch
-    that already committed survives into the rerun finalization."""
+    that already committed survives into the rerun finalization.
+
+    #1187: in split mode the tail commits as a prefix with its debt, the
+    lost walk-end aborts the sync (returned as today's lost finalization;
+    review F9), and the next sync settles both batches' debt (none is
+    dropped)."""
     store = CacheStore(env, "store")
     try:
         _settle(store)
         monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        monkeypatch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", split)
         first = _evidence_rollout(env, "w-first")
         tail = env.rollout("w-tail", "conv-w-tail", 1, start=22 * _DAY)
         seen: list[dict] = []
@@ -3566,14 +4361,23 @@ def test_w11_loss_keeps_committed_batch_debt(env, monkeypatch):
         with pytest.MonkeyPatch.context() as patch:
             losses = _inject_parse_health_transaction_loss(env, patch)
             store.activate()
-            env.cache.sync_codex_cache(store.conn)
+            stats = env.cache.sync_codex_cache(store.conn)
         assert losses == [True]
+        assert stats.files_failed >= 1 and not stats.walk_certified, stats
+        first_at = BASE + dt.timedelta(minutes=1)   # the first batch's turns
+        tail_at = BASE + dt.timedelta(seconds=22 * _DAY)
+        if split:
+            assert store.file_row(tail)[1] == tail.path.stat().st_size
+            assert seen == [], "the lost walk-end settled nothing"
+            store.sync()
+            spans = [span for entries in seen[0].values() for span in entries]
+            assert any(low <= first_at <= high for low, high in spans), seen
+            assert any(low <= tail_at <= high for low, high in spans), seen
+            return
         assert store.file_row(tail) is None, "the tail was not withdrawn"
         assert len(seen) >= 2, "non-vacuity: the finalization was rerun"
         rerun = seen[-1]
         spans = [span for entries in rerun.values() for span in entries]
-        first_at = BASE + dt.timedelta(minutes=1)   # the first batch's turns
-        tail_at = BASE + dt.timedelta(seconds=22 * _DAY)
         assert any(low <= first_at <= high for low, high in spans), rerun
         assert not any(high >= tail_at for _low, high in spans), rerun
     finally:
@@ -3662,15 +4466,22 @@ def test_budgeted_sync_records_owed_wal_and_prune(env, monkeypatch):
         real_truncate = env.cache._run_wal_truncate
         real_prune = env.cache._prune_codex_accounting_change_log
 
+        real_shrink = env.cache._auto_wal_shrink
+
         def truncate(*args, **kwargs):
             calls.append("truncate")
             return real_truncate(*args, **kwargs)
+
+        def shrink(*args, **kwargs):
+            calls.append("shrink")
+            return real_shrink(*args, **kwargs)
 
         def prune(*args, **kwargs):
             calls.append("prune")
             return real_prune(*args, **kwargs)
 
         monkeypatch.setattr(env.cache, "_run_wal_truncate", truncate)
+        monkeypatch.setattr(env.cache, "_auto_wal_shrink", shrink)
         monkeypatch.setattr(
             env.cache, "_prune_codex_accounting_change_log", prune)
         monkeypatch.setattr(env.cache, "_request_codex_drain_worker",
@@ -3692,8 +4503,9 @@ def test_executor_runs_owed_units_with_admission_and_clear_on_success(
     env, monkeypatch,
 ):
     """#980 T-D2: the executor runs each owed unit after its own admission,
-    yields to a waiting request between units, retries a busy checkpoint and
-    clears a flag only on success."""
+    yields to a waiting request between units and clears a flag only on
+    success. #1176 S2: a busy checkpoint is deferred, never retried in the
+    same invocation, and a later invocation clears it (spec §7.1 test 4)."""
     import _lib_codex_drain_admission as adm
 
     store = _owed_store(env, monkeypatch)
@@ -3721,26 +4533,40 @@ def test_executor_runs_owed_units_with_admission_and_clear_on_success(
         assert cache._wal_file_size(_cache_db_path(store)) > (
             cache.CACHE_WAL_CHECKPOINT_TRIGGER_BYTES)
 
-        # The waiting request is served; a reader pins the WAL so the first
-        # TRUNCATE is busy, and the retry (after the poll step) succeeds.
+        # The waiting request is served; a reader at the WAL tip makes the
+        # TRUNCATE busy: the debt stays owed, the unit is not retried in this
+        # invocation (no poll sleep) and the exit reports the debt.
         monkeypatch.setattr(adm, "_after_finish", None)
         for request in (app_dir / adm.REQUEST_DIR_NAME).glob("req-*.json"):
             request.unlink()
+        outcomes: list[str] = []
+        real_shrink = cache._auto_wal_shrink
+
+        def shrink(*args, **kwargs):
+            result = real_shrink(*args, **kwargs)
+            outcomes.append(result.outcome)
+            return result
+
+        monkeypatch.setattr(cache, "_auto_wal_shrink", shrink)
+        sleeps: list[float] = []
+        monkeypatch.setattr(adm, "_sleep", sleeps.append)
         reader = sqlite3.connect(str(_cache_db_path(store)))
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
-        sleeps: list[float] = []
-
-        def release_reader(seconds):
-            sleeps.append(seconds)
-            reader.rollback()
-
-        monkeypatch.setattr(adm, "_sleep", release_reader)
         try:
             result = cache.run_codex_prune_drain(wait_for_requests=False)
         finally:
             reader.close()
-        assert sleeps, "non-vacuity: the first TRUNCATE was busy"
+        assert outcomes == ["truncate-busy"], outcomes
+        assert sleeps == [], "the deferred checkpoint was retried"
+        assert result.owed_units == 0 and result.yielded == 0
+        assert result.work_remaining is True
+        assert cache.load_codex_owed_maintenance(store.conn) == {
+            "wal_truncate": True, "change_log_prune": False}
+
+        # A later invocation, with the reader gone, drains and clears it.
+        result = cache.run_codex_prune_drain(wait_for_requests=False)
+        assert outcomes[-1] == "truncated", outcomes
         assert result.owed_units == 1 and result.yielded == 0
         assert cache.load_codex_owed_maintenance(store.conn) == {
             "wal_truncate": False, "change_log_prune": False}
@@ -3748,3 +4574,2663 @@ def test_executor_runs_owed_units_with_admission_and_clear_on_success(
             cache.CACHE_WAL_CHECKPOINT_TRIGGER_BYTES)
     finally:
         store.close()
+
+
+def test_a_deferred_wal_shrink_stays_blocked_through_the_continuation(
+    env, monkeypatch,
+):
+    """#1176 S2 spec §7.1 test 4. Detects: a polling retry of a deferred
+    checkpoint within one invocation, including through the settlement's
+    continuation phase, which shares the run's blocked kinds."""
+    store = _owed_store(env, monkeypatch)
+    try:
+        store.sync(budget_seconds=5.0)
+        cache = env.cache
+        cache._write_codex_quota_settlement_owed("test")
+        units: list[str] = []
+        phases: list[int] = []
+        real_unit = cache._run_codex_executor_unit
+        real_phase = cache._run_codex_prune_drain_phase
+
+        def unit(conn, kind):
+            units.append(kind)
+            return real_unit(conn, kind)
+
+        def phase(*args, **kwargs):
+            phases.append(1)
+            return real_phase(*args, **kwargs)
+
+        monkeypatch.setattr(cache, "_run_codex_executor_unit", unit)
+        monkeypatch.setattr(cache, "_run_codex_prune_drain_phase", phase)
+        reader = sqlite3.connect(str(_cache_db_path(store)))
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        try:
+            result = cache.run_codex_prune_drain(
+                wait_for_requests=False, settle_projection=True)
+        finally:
+            reader.close()
+        assert len(phases) == 2, "non-vacuity: the continuation phase ran"
+        assert units.count("wal_truncate") == 1, units
+        assert result.work_remaining is True
+        assert cache.load_codex_owed_maintenance(store.conn)["wal_truncate"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("when", ("before", "after"))
+def test_an_unreadable_wal_size_keeps_the_wal_debt(env, monkeypatch, when):
+    """#1176 S2 spec §7.1 test 4. Detects: shrink debt cleared without a
+    drain when the sidecar's size cannot be read before or after the
+    TRUNCATE (the old probe read every OSError as an empty WAL)."""
+    store = _owed_store(env, monkeypatch)
+    try:
+        store.sync(budget_seconds=5.0)
+        cache = env.cache
+        assert cache.load_codex_owed_maintenance(store.conn)["wal_truncate"]
+        real_state = cache._wal_file_size_state
+        probes = {"n": 0}
+
+        def unreadable(path):
+            probes["n"] += 1
+            if when == "before" or probes["n"] > 1:
+                return ("unknown", None)
+            return real_state(path)
+
+        monkeypatch.setattr(cache, "_wal_file_size_state", unreadable)
+        ok, _cleared = cache._run_codex_executor_unit(
+            store.conn, "wal_truncate")
+        assert ok is False
+        assert probes["n"] == (1 if when == "before" else 2)
+        assert cache.load_codex_owed_maintenance(store.conn)["wal_truncate"]
+    finally:
+        store.close()
+
+
+# ── #1106: a competing cache.db writer during Codex ingest ──────────────────
+#
+# Spec docs/superpowers/specs/2026-12-11-1106-codex-ingest-busy-design.md §7.
+# The instrument is function-scoped: a trace callback on the ingest
+# connection only, and a real second connection to the same cache.db as the
+# competing writer (no flock, no process-wide `sqlite3.connect` patch).
+
+_1106_START = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
+_1106_END = dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc)
+
+
+def _sql_head(sql: str) -> str:
+    return sql.lstrip().upper()
+
+
+def _is_dml(sql: str) -> bool:
+    return _sql_head(sql).startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+
+
+def _is_read(sql: str) -> bool:
+    return _sql_head(sql).startswith(("SELECT", "WITH"))
+
+
+def _busy_error() -> sqlite3.OperationalError:
+    """A busy-coded error carrying SQLite's code, as SQLite raises it."""
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    exc.sqlite_errorname = "SQLITE_BUSY"
+    return exc
+
+
+@dataclass
+class _TracedTransaction:
+    opener: "str | None"
+    statements: list
+    read: bool = False
+    wrote: bool = False
+    #: Competitor commits that landed after the first read, before the first
+    #: write: the stale-snapshot race (#1106 5.2).
+    landed_after_read: int = 0
+    #: Competitor attempts refused before the first write: the transaction
+    #: already held the write lock.
+    refused_before_write: int = 0
+
+    def has(self, marker: str) -> bool:
+        return any(marker in sql for sql in self.statements)
+
+    @property
+    def raced(self) -> bool:
+        return self.wrote and self.landed_after_read > 0
+
+
+class Competitor:
+    """#1106 T1 instrument: a competing cache.db writer on a real second
+    connection, driven from the ingest connection's trace callback.
+
+    ``race`` attempts one committed ``cache_meta`` upsert before every ingest
+    statement (busy timeout 0, a refusal is recorded, never raised).
+    ``hold`` takes ``BEGIN IMMEDIATE`` when armed and releases it from a
+    timer started at the ingest connection's next write-lock acquisition
+    attempt."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        path = [row[2] for row in conn.execute("PRAGMA database_list")
+                if row[1] == "main"][0]
+        self.raw = sqlite3.connect(path, isolation_level=None, timeout=0,
+                                   check_same_thread=False)
+        self.raw.execute("PRAGMA busy_timeout = 0")
+        self.mode: "str | None" = None
+        self.transactions: list[_TracedTransaction] = []
+        self._open: "_TracedTransaction | None" = None
+        self._previous: "str | None" = None
+        self.attempts = 0
+        self.landed = 0
+        # hold mode
+        self.holding = False
+        self.hold_seconds = 0.2
+        self.attempt_sql: "str | None" = None
+        self.attempt_at: "float | None" = None
+        self.after_attempt_at: "float | None" = None
+        self.released_at: "float | None" = None
+        self._timer = None
+
+    # -- the competitor --------------------------------------------------------
+
+    def _commit_once(self) -> bool:
+        self.attempts += 1
+        try:
+            self.raw.execute(
+                "INSERT OR REPLACE INTO cache_meta(key, value) "
+                "VALUES ('competitor_1106', ?)", (str(self.attempts),))
+        except sqlite3.OperationalError:
+            return False
+        self.landed += 1
+        return True
+
+    def hold(self) -> None:
+        self.raw.execute("BEGIN IMMEDIATE")
+        self.holding = True
+
+    def release(self) -> None:
+        if self.holding:
+            self.raw.execute("ROLLBACK")
+            self.holding = False
+            self.released_at = time.monotonic()
+
+    # -- the trace -------------------------------------------------------------
+
+    def _classify(self, txn: _TracedTransaction, sql: "str | None") -> None:
+        if sql is None:
+            return
+        if _is_dml(sql):
+            txn.wrote = True
+        elif _is_read(sql) and not txn.wrote:
+            txn.read = True
+
+    def __call__(self, sql: str) -> None:
+        if sql.lstrip().startswith("--"):
+            return  # a trigger program of the statement already traced
+        open_now = self.conn.in_transaction
+        if self._open is not None and not open_now:
+            self.transactions.append(self._open)
+            self._open = None
+        if self._open is None and open_now:
+            self._open = _TracedTransaction(self._previous, [])
+            if self._previous is not None:
+                self._open.statements.append(self._previous)
+            self._classify(self._open, self._previous)
+        txn = self._open
+        if self.mode == "race":
+            landed = self._commit_once()
+            if txn is not None and not txn.wrote:
+                if landed and txn.read:
+                    txn.landed_after_read += 1
+                if not landed:
+                    txn.refused_before_write += 1
+        elif self.mode == "hold":
+            if self.attempt_at is not None and self.after_attempt_at is None:
+                self.after_attempt_at = time.monotonic()
+            if (self.holding and self.attempt_at is None and (
+                    _sql_head(sql).startswith("BEGIN IMMEDIATE")
+                    or _is_dml(sql))):
+                import threading
+                self.attempt_sql = sql
+                self.attempt_at = time.monotonic()
+                self._timer = threading.Timer(self.hold_seconds, self.release)
+                self._timer.start()
+        if txn is not None and txn.statements[-1:] != [sql]:
+            txn.statements.append(sql)
+            self._classify(txn, sql)
+        self._previous = sql
+
+    def __enter__(self) -> "Competitor":
+        self.conn.set_trace_callback(self)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.conn.set_trace_callback(None)
+        self.mode = None
+        if self._open is not None:
+            self.transactions.append(self._open)
+            self._open = None
+        if self._timer is not None:
+            self._timer.join()
+        self.release()
+
+    def close(self) -> None:
+        self.release()
+        self.raw.close()
+
+    def with_marker(self, marker: str) -> list[_TracedTransaction]:
+        return [txn for txn in self.transactions if txn.has(marker)]
+
+
+def _1106_rollouts(env: Env, count: int) -> list[Rollout]:
+    return [_accounting_rollout(env, f"r{index}", f"conv-r{index}")
+            for index in range(count)]
+
+
+def _entry_rows(store: CacheStore) -> dict[str, list]:
+    """Accounting rows per source path, on their semantic columns."""
+    out: dict[str, list] = {}
+    for row in store.conn.execute(
+            "SELECT source_path, line_offset, timestamp_utc, model, "
+            "input_tokens, output_tokens, total_tokens "
+            "FROM codex_session_entries ORDER BY source_path, line_offset"):
+        out.setdefault(row[0], []).append(row)
+    return out
+
+
+def _debt_value(conn: sqlite3.Connection) -> "str | None":
+    row = conn.execute("SELECT value FROM cache_meta WHERE key = ?",
+                       ("codex_finalization_debt",)).fetchone()
+    return None if row is None else str(row[0])
+
+
+@pytest.mark.parametrize("store_state", ["cold", "delta"])
+def test_1106_t1a_a_racing_writer_never_breaks_the_batch_transaction(
+        env, store_state):
+    """#1106 T1(a). Detects: a competing cache.db writer makes Codex totals
+    fail or come out partial, because the W11 batch transaction opened with a
+    deferred BEGIN read the barrier first and could not upgrade its stale
+    snapshot (`SQLITE_BUSY_SNAPSHOT`), which the per-file arm turned into a
+    skipped file and the carried finalization into an untyped error."""
+    store = CacheStore(env, "store")
+    reference = CacheStore(env, "reference")
+    competitor = Competitor(store.conn)
+    try:
+        rollouts = _1106_rollouts(env, 4)
+        if store_state == "delta":
+            store.sync()
+            reference.sync()
+            for rollout in rollouts:
+                _append_turn_and_quota(env, rollout, 20.0)
+        store.activate()
+        error = None
+        stats = None
+        with competitor:
+            competitor.mode = "race"
+            try:
+                stats = env.cache.sync_codex_cache(store.conn)
+            except sqlite3.Error as exc:
+                error = exc
+        reference.sync()
+        batches = competitor.with_marker("codex_w11_file")
+        assert batches, "no W11 batch transaction was traced"
+        raced = [txn for txn in batches if txn.raced]
+        assert not raced, (
+            "a competitor commit landed inside the batch transaction after "
+            f"its first read and before its first write (opened by "
+            f"{raced[0].opener!r}), so its write met a stale snapshot")
+        assert error is None, f"the sync raised {error!r}"
+        assert stats.files_failed == 0, stats
+        assert competitor.landed, "the competitor never committed"
+        assert any(txn.refused_before_write for txn in batches), (
+            "no competitor attempt was refused between the batch's "
+            "BEGIN IMMEDIATE and its first write")
+        assert_same(store.accounting(), reference.accounting())
+    finally:
+        competitor.close()
+        store.close()
+        reference.close()
+
+
+def test_1106_t1b_a_held_writer_is_waited_for_within_the_busy_timeout(env):
+    """#1106 T1(b). Detects: a writer that holds cache.db for a moment makes
+    Codex ingest fail at once instead of waiting within the busy timeout (a
+    deferred transaction's upgrade never invokes the busy handler)."""
+    store = CacheStore(env, "store")
+    reference = CacheStore(env, "reference")
+    competitor = Competitor(store.conn)
+    try:
+        rollouts = _1106_rollouts(env, 2)
+        store.sync()
+        reference.sync()
+        for rollout in rollouts:
+            _append_turn_and_quota(env, rollout, 30.0)
+        store.conn.execute("PRAGMA busy_timeout = 5000")
+
+        def arm(_path):
+            if not competitor.holding and competitor.attempt_at is None:
+                competitor.hold()
+
+        store.activate()
+        error = None
+        stats = None
+        with competitor:
+            competitor.mode = "hold"
+            try:
+                stats = env.cache.sync_codex_cache(
+                    store.conn, _on_file_prepared=arm)
+            except sqlite3.Error as exc:
+                error = exc
+        reference.sync()
+        assert competitor.attempt_at is not None, (
+            "the held writer never met a write-lock acquisition")
+        assert error is None, f"the sync raised {error!r}"
+        assert stats.files_failed == 0, stats
+        assert _sql_head(competitor.attempt_sql).startswith(
+            "BEGIN IMMEDIATE"), competitor.attempt_sql
+        assert competitor.released_at is not None
+        assert competitor.after_attempt_at >= competitor.released_at, (
+            "the acquisition returned before the writer released its lock")
+        assert_same(store.accounting(), reference.accounting())
+    finally:
+        competitor.close()
+        store.close()
+        reference.close()
+
+
+def test_1106_t1c_a_fresh_finalization_transaction_takes_the_lock_first(
+        env, monkeypatch, capsys):
+    """#1106 T1(c). Detects: a finalization step that opens its own
+    transaction with a deferred BEGIN reads first (the `full` expansion reads
+    its ranges, then writes the debt record) and loses that write to a
+    competing commit, leaving the seeded debt unsettled — a failure the W11
+    opener alone does not fix."""
+    store = CacheStore(env, "store")
+    competitor = Competitor(store.conn)
+    try:
+        rollouts = _1106_rollouts(env, 2)
+        _settle(store)
+        env.cache.add_codex_finalization_debt(store.conn, full=True)
+        store.conn.commit()
+        assert env.cache.load_codex_finalization_debt(store.conn).full
+        expansions = []
+        real_ranges = env.cache._codex_debt_root_ranges
+
+        def ranges(*args, **kwargs):
+            expansions.append(1)
+            return real_ranges(*args, **kwargs)
+
+        monkeypatch.setattr(env.cache, "_codex_debt_root_ranges", ranges)
+        capsys.readouterr()
+        store.activate()
+        error = None
+        stats = None
+        with competitor:
+            competitor.mode = "race"
+            try:
+                stats = env.cache.sync_codex_cache(
+                    store.conn, only_paths={str(rollouts[0].path)})
+            except sqlite3.Error as exc:
+                error = exc
+        steps = competitor.with_marker("codex_finalization_stage")
+        raced = [txn for txn in steps if txn.raced]
+        assert not raced, (
+            "a competitor commit landed inside a finalization transaction "
+            f"after its first read and before its first write (opened by "
+            f"{raced[0].opener!r})")
+        err = capsys.readouterr().err
+        assert error is None, f"the sync raised {error!r}"
+        assert expansions, "the expansion stage was never reached"
+        assert not stats.maintenance_failed, err
+        assert "database is locked" not in err, err
+        assert env.cache.load_codex_finalization_debt(store.conn).empty
+    finally:
+        competitor.close()
+        store.close()
+
+
+def _busy_cache_policy(monkeypatch, busy_ms: int) -> None:
+    """Every cache.db connection opened from here on waits at most
+    ``busy_ms`` for a lock (the store policy itself stays 15000)."""
+    store_mod = sys.modules["_cctally_store"]
+    real = store_mod.apply_connection_policy
+
+    def policy(conn, store, **kwargs):
+        real(conn, store, **kwargs)
+        if store == "cache":
+            conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
+
+    monkeypatch.setattr(store_mod, "apply_connection_policy", policy)
+
+
+def _activity_tickets(app_dir: pathlib.Path) -> list[dict]:
+    import _lib_ingest_frontier as frontier
+
+    marker = frontier.activity_marker_path(app_dir)
+    if not marker.exists():
+        return []
+    return [json.loads(line) for line in marker.read_text().splitlines()
+            if line.strip()]
+
+
+_1106_TOTALS_BUSY = (
+    "Codex totals are unavailable because cache.db stayed busy; try again.")
+_1106_DAILY = ["codex-daily", "--since", "20260701", "--until", "20260731",
+               "--json"]
+
+
+@pytest.mark.parametrize("surface", ["store", "cli"])
+def test_1106_t2_an_exhausted_wait_refuses_typed_and_keeps_whole_batches(
+        env, monkeypatch, capsys, surface):
+    """#1106 T2 (store level, and `codex-daily` through `main`).
+    Detects: an exhausted wait for cache.db's write lock between W11 batches
+    escapes untyped or as a skipped file with a `db error` line, prints
+    partial totals, or leaves rows that disagree with their cursors; that
+    `codex-daily` exits 1 (`Error: database is locked`) or prints totals
+    instead of exiting 3 with the busy sentence; and that the batch committed
+    before it, with its finalization debt, is lost or the next run does not
+    converge."""
+    import _cctally_core as core
+
+    store = CacheStore(env, "store")
+    reference = CacheStore(env, "reference")
+    competitor = Competitor(store.conn)
+    try:
+        first, second = _1106_rollouts(env, 2)
+        _settle(store, reference)
+        before_second = store.file_row(second)
+        for rollout in (first, second):
+            _append_turn_and_quota(env, rollout, 40.0)
+        reference.sync()
+        expected = _entry_rows(reference)
+        monkeypatch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+        _busy_cache_policy(monkeypatch, 300)
+        observed = {}
+
+        def trace(*event):
+            if event[0] != "commit" or competitor.holding or observed:
+                return
+            # Batch 1 is committed: read it through another connection
+            # before the competing writer takes the lock.
+            reader = sqlite3.connect(
+                f"file:{core.CACHE_DB_PATH}?mode=ro", uri=True)
+            try:
+                observed["paths"] = list(event[1])
+                observed["debt"] = _debt_value(reader)
+                observed["rows"] = reader.execute(
+                    "SELECT COUNT(*) FROM codex_session_entries "
+                    "WHERE source_path = ?", (str(first.path),)).fetchone()[0]
+            finally:
+                reader.close()
+            competitor.hold()
+
+        monkeypatch.setattr(env.cache, "_CODEX_W11_TRACE", trace)
+        store.activate()
+        app_dir = pathlib.Path(core.APP_DIR)
+        tickets_before = len(_activity_tickets(app_dir))
+        capsys.readouterr()
+        if surface == "store":
+            with pytest.raises(sqlite3.OperationalError) as info:
+                env.cache.get_codex_entries(_1106_START, _1106_END)
+            err = capsys.readouterr().err
+            assert type(info.value).__name__ == "CodexCacheBusy", (
+                f"untyped refusal {type(info.value).__name__}: {info.value}")
+            assert info.value.store == "cache" and info.value.reason == "busy"
+        else:
+            code = env.ns["main"](_1106_DAILY)
+            captured = capsys.readouterr()
+            err = captured.err
+            assert (code, err.splitlines()[-1:], captured.out) == (
+                3, [_1106_TOTALS_BUSY], ""), err
+        assert observed.get("paths") == [str(first.path)], observed
+        assert "db error on" not in err, err
+        # Batch 1 committed whole: its rows equal the source, and agree with
+        # its cursor; its finalization debt is durable.
+        rows = _entry_rows(store)
+        assert rows.get(str(first.path)) == expected[str(first.path)]
+        assert observed["rows"] == len(expected[str(first.path)])
+        assert store.file_row(first)[1] == first.path.stat().st_size
+        assert observed["debt"] is not None
+        assert _debt_value(store.conn) == observed["debt"]
+        # The blocked file: cursor unchanged, no row past it, and the rows
+        # below it exactly the source prefix.
+        assert store.file_row(second) == before_second
+        cursor = before_second[1]
+        assert rows.get(str(second.path)) == [
+            row for row in expected[str(second.path)] if row[1] < cursor]
+        # The withdrawal could not commit while the writer held the lock, so
+        # the planner was told to walk the whole tree.
+        if _full_walk_marker(store):
+            tickets = _activity_tickets(app_dir)[tickets_before:]
+            assert {"provider": "codex", "path": ""} in [
+                {k: t[k] for k in ("provider", "path")} for t in tickets]
+
+        competitor.release()
+        monkeypatch.setattr(env.cache, "_CODEX_W11_TRACE", None)
+        if surface == "store":
+            entries = env.cache.get_codex_entries(_1106_START, _1106_END)
+            assert len(entries) == sum(len(v) for v in expected.values())
+        else:
+            # The next `codex-daily` prints the complete totals: the same
+            # output as over the store that never met the writer.
+            assert env.ns["main"](_1106_DAILY) == 0
+            converged = capsys.readouterr().out
+            reference.activate()
+            assert env.ns["main"](_1106_DAILY) == 0
+            assert converged == capsys.readouterr().out
+            store.activate()
+        assert _entry_rows(store) == expected
+        assert env.cache.load_codex_finalization_debt(store.conn).empty
+        assert _full_walk_marker(store)
+    finally:
+        competitor.close()
+        store.close()
+        reference.close()
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_1106_t8_a_typed_refusal_rolls_back_the_carried_batch(env, split):
+    """#1106 T8. Detects: a busy in a late finalization stage commits the W11
+    batch carried in the finalization transaction (half-finalized, its
+    publication never run), instead of rolling the store back to its last
+    commit; earlier commits must stay and the next clean run converge.
+
+    #1187: the one-file cap forces split mode, which carries no batch into
+    the finalization: the second file commits as a prefix, the walk-end,
+    the settlement and the prune commit, and the busy rolls back only the
+    verdict's transaction."""
+    store = CacheStore(env, "store")
+    reference = CacheStore(env, "reference")
+    try:
+        first, second = _1106_rollouts(env, 2)
+        _settle(store, reference)
+        before_second = store.file_row(second)
+        rows_before = _entry_rows(store)
+        for rollout in (first, second):
+            _append_turn_and_quota(env, rollout, 60.0)
+        committed = {}
+
+        def trace(*event):
+            if event[0] == "commit" and not committed:
+                committed["debt"] = _debt_value(store.conn)
+
+        def late_stage(*args, **kwargs):
+            raise _busy_error()
+
+        store.activate()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(env.cache, "CODEX_ACCOUNTING_BATCH_FILES", 1)
+            patch.setattr(env.cache, "_CODEX_HOLD_SPLIT_ENABLED", split)
+            patch.setattr(env.cache, "_CODEX_W11_TRACE", trace)
+            patch.setattr(env.cache, "_record_codex_container_status",
+                          late_stage)
+            with pytest.raises(sqlite3.OperationalError) as info:
+                env.cache.sync_codex_cache(store.conn)
+        assert committed, "batch 1 never committed before the refusal"
+        assert type(info.value).__name__ == "CodexCacheBusy", info.value
+        if split:
+            # Both files committed as prefixes; the walk-end committed with
+            # the census and the settlement committed its steps (the debt is
+            # settled); the verdict (completion) rolled back.
+            for rollout in (first, second):
+                assert store.file_row(rollout)[1] == (
+                    rollout.path.stat().st_size)
+            assert not _full_walk_marker(store)
+            assert env.cache.load_codex_finalization_debt(store.conn).empty
+        else:
+            rows = _entry_rows(store)
+            # The carried batch (the second file) left nothing behind.
+            assert store.file_row(second) == before_second, (
+                "the carried batch's cursor was committed")
+            assert rows.get(str(second.path)) == rows_before.get(
+                str(second.path)), "the carried batch's rows were committed"
+            assert _debt_value(store.conn) == committed["debt"], (
+                "the carried batch's finalization debt was committed")
+            # Batch 1 stays at its committed offset.
+            assert store.file_row(first)[1] == first.path.stat().st_size
+
+        store.sync()
+        reference.sync()
+        assert_same(store.accounting(), reference.accounting())
+        assert env.cache.load_codex_finalization_debt(store.conn).empty
+        assert _full_walk_marker(store)
+    finally:
+        store.close()
+        reference.close()
+
+
+@pytest.mark.parametrize("row", [
+    "prewalk_settlement", "postwalk_settlement", "parse_health",
+    "owed_maintenance"])
+def test_1106_t9_a_busy_in_mandatory_finalization_refuses_after_one_wait(
+        env, monkeypatch, row):
+    """#1106 T9. Detects: an exhausted lock wait in mandatory finalization —
+    the pre-walk or post-walk settlement, the parse-health stage, the owed
+    maintenance record — swallowed into a maintenance flag (then a second
+    full wait at the next stage), or into a deferral without its durable
+    record, instead of refusing typed after the one wait."""
+    import _lib_ingest_frontier as frontier
+
+    store = CacheStore(env, "store")
+    competitor = Competitor(store.conn)
+    try:
+        rollouts = _1106_rollouts(env, 2)
+        _settle(store)
+        kwargs: dict = {}
+        if row == "prewalk_settlement":
+            # Inherited debt, settled before the budgeted walk.
+            env.cache.add_codex_finalization_debt(store.conn, full=True)
+            store.conn.commit()
+            kwargs = dict(budget_seconds=2.0, quota_reconcile="defer")
+            target = "_codex_settle_finalization"
+        elif row == "postwalk_settlement":
+            # Unchanged inputs and present parse-health metadata: the core
+            # model stage is the first write transaction.
+            kwargs = dict(only_paths={str(rollouts[0].path)})
+            target = "_codex_settle_finalization"
+        elif row == "parse_health":
+            store.conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                               ("parse_health_codex",))
+            store.conn.commit()
+            kwargs = dict(only_paths={str(rollouts[0].path)})
+            target = "_update_parse_health_meta"
+        else:
+            def probe_deadline(*args, **kw):
+                raise env.cache._CodexInventoryProbeDeadline()
+
+            monkeypatch.setattr(env.cache, "_plan_ordinary_codex_prune",
+                                probe_deadline)
+            kwargs = dict(budget_seconds=2.0, quota_reconcile="defer")
+            target = "record_codex_owed_maintenance"
+        if "budget_seconds" not in kwargs:
+            store.conn.execute("PRAGMA busy_timeout = 100")
+
+        depth = {"value": 0}
+        real = getattr(env.cache, target)
+
+        def at_site(*args, **kw):
+            depth["value"] += 1
+            try:
+                return real(*args, **kw)
+            finally:
+                depth["value"] -= 1
+
+        monkeypatch.setattr(env.cache, target, at_site)
+        attempts: list = []
+
+        def trace(sql):
+            if sql.lstrip().startswith("--"):
+                return
+            if not (_sql_head(sql).startswith("BEGIN IMMEDIATE")
+                    or _is_dml(sql)):
+                return
+            if frontier.CODEX_FULL_WALK_COMPLETE_KEY in sql:
+                return  # the marker withdrawal, counted apart
+            attempts.append((sql.strip()[:70], depth["value"] > 0))
+
+        store.activate()
+        competitor.hold()
+        store.conn.set_trace_callback(trace)
+        try:
+            with pytest.raises(sqlite3.OperationalError) as info:
+                stats = env.cache.sync_codex_cache(store.conn, **kwargs)
+                pytest.fail(
+                    "the busy did not refuse: maintenance_failed="
+                    f"{stats.maintenance_failed}, deferred_reason="
+                    f"{stats.deferred_reason!r}, attempts={attempts}")
+        finally:
+            store.conn.set_trace_callback(None)
+            competitor.release()
+        assert len(attempts) == 1, (
+            f"{len(attempts)} refused write-lock acquisitions: {attempts}")
+        assert attempts[0][1], f"the refused acquisition was not at {target}"
+        assert type(info.value).__name__ == "CodexCacheBusy", info.value
+    finally:
+        competitor.close()
+        store.close()
+
+
+# ── #1195: Claude reports under an exhausted cache.db busy wait ─────────────
+#
+# Spec docs/superpowers/specs/2026-12-13-1195-claude-report-busy-design.md §7.
+# The instrument: every cache.db connection `_cctally_store` opens is a
+# `_SpyConnection` (a `connect` scoped to that module, never process-wide),
+# whose statements `_StatementSpy` records with the busy timeout in force,
+# the elapsed time and whether a classified busy stopped it. The competing
+# writer is a real second connection holding `BEGIN IMMEDIATE`, either for
+# the whole call (`whole_call`) or released by the spy at the first busy
+# (`release_at_first_busy`). Claude transcripts live in one shared
+# `CLAUDE_CONFIG_DIR`, so a never-blocked reference store reads the same
+# source paths.
+
+import re as _re  # noqa: E402
+
+_1195_SENTENCE = (
+    "Claude totals are unavailable because cache.db stayed busy; try again.")
+#: A Claude report refused by a cache.db busy (spec §6.9): exit 3, the
+#: sentence as the last stderr line, nothing on stdout. Every CLI row here
+#: asserts through `_1195_assert_refused`, the one place that outcome is
+#: named.
+_1195_REFUSAL = (3, _1195_SENTENCE)
+_1195_DAILY = ["daily", "--since", "20260701", "--until", "20260731",
+               "--json"]
+_1195_BUSY_MS = 300
+#: A statement that did not wait for a lock returns well inside this.
+_1195_NO_WAIT_S = 0.05
+_1195_TIMEOUT_RE = _re.compile(r"\s*PRAGMA\s+busy_timeout\s*=\s*(\d+)", _re.I)
+_1195_MODES = ("whole_call", "release_at_first_busy")
+
+
+def _1195_assert_refused(code: int, out: str, err: str) -> None:
+    """A Claude report refused by a cache.db busy: never totals."""
+    assert (code, "could not begin a batch" in err, out) == (
+        _1195_REFUSAL[0], False, ""), err
+    assert err.splitlines()[-1:] == [_1195_REFUSAL[1]], err
+
+
+@dataclass
+class _Statement:
+    sql: str
+    timeout_ms: int
+    elapsed: float
+    busy: bool
+
+
+class _StatementSpy:
+    """Per statement of every spied cache.db connection: the busy timeout in
+    force, the elapsed time and whether a classified busy stopped it."""
+
+    def __init__(self) -> None:
+        self.statements: list[_Statement] = []
+        #: Index of the refusing statement: the first one a busy stopped, or
+        #: the last one before an injected refusal (`mark`).
+        self.refusal: "int | None" = None
+        self.on_busy = None
+        #: Called with the paths whose cursor a transaction wrote, at its
+        #: COMMIT.
+        self.on_commit = None
+        #: Called with ``(conn, sql)`` before a statement runs; raises to
+        #: inject an error where contention cannot reach the statement.
+        self.before = None
+
+    def run(self, conn, fn, sql, args):
+        import _cctally_db
+
+        timeout = getattr(conn, "_spy_timeout", 5000)
+        started = time.monotonic()
+        try:
+            if self.before is not None:
+                self.before(conn, sql)
+            result = fn(conn, sql, *args)
+        except sqlite3.Error as exc:
+            busy = _cctally_db._is_sqlite_busy_error(exc)
+            self.statements.append(_Statement(
+                sql, timeout, time.monotonic() - started, busy))
+            if sql in ("COMMIT", "ROLLBACK"):
+                conn._spy_written = []
+            if busy and self.refusal is None:
+                self.refusal = len(self.statements) - 1
+                if self.on_busy is not None:
+                    self.on_busy()
+            raise
+        self.statements.append(_Statement(
+            sql, timeout, time.monotonic() - started, False))
+        match = _1195_TIMEOUT_RE.match(sql)
+        if match:
+            conn._spy_timeout = int(match.group(1))
+        # The walk's cursor advance (not the lazy session-metadata upsert,
+        # which writes a zero cursor ahead of the walk).
+        if "INSERT INTO session_files" in sql and "prefix_sha256" in sql:
+            conn._spy_written = getattr(conn, "_spy_written", []) + [
+                args[0][0]]
+        elif sql in ("COMMIT", "ROLLBACK"):
+            written = getattr(conn, "_spy_written", [])
+            conn._spy_written = []
+            if sql == "COMMIT" and written and self.on_commit is not None:
+                self.on_commit(written)
+        return result
+
+    def mark(self) -> None:
+        """An injected refusal: every later statement is after it."""
+        if self.refusal is None:
+            self.refusal = len(self.statements) - 1
+
+    def refusing(self) -> _Statement:
+        assert self.refusal is not None and self.refusal >= 0, (
+            "no statement met a busy")
+        return self.statements[self.refusal]
+
+    def after_refusal(self) -> list[_Statement]:
+        assert self.refusal is not None, "no refusal was recorded"
+        return self.statements[self.refusal + 1:]
+
+    def assert_nothing_waits_after_refusal(self) -> None:
+        # A rollback and the busy-timeout pragmas take no lock; the
+        # cleanup's own order puts them before the zero timeout (6.3 steps
+        # 1 and 3), so only their elapsed time counts.
+        # A statement at a zero busy timeout cannot wait for a lock (SQLite
+        # returns SQLITE_BUSY at once), so its elapsed time is I/O alone: a
+        # COMMIT's fsync on a loaded runner took 0.17 s under `-n 4`
+        # (run 5862cd884c7fd779) without waiting for anything.
+        lock_free = ("ROLLBACK", "PRAGMA BUSY_TIMEOUT")
+        late = [s for s in self.after_refusal()
+                if s.timeout_ms != 0 and (
+                    s.elapsed >= _1195_NO_WAIT_S
+                    or not _sql_head(s.sql).startswith(lock_free))]
+        assert not late, (
+            "statements after the refusing busy waited or ran with a "
+            f"nonzero busy timeout: {late}")
+
+
+class _SpyConnection(sqlite3.Connection):
+    """A cache.db connection whose statements a `_StatementSpy` records."""
+
+    def execute(self, sql, *args):
+        return self._spy.run(self, sqlite3.Connection.execute, sql, args)
+
+    def executemany(self, sql, *args):
+        return self._spy.run(self, sqlite3.Connection.executemany, sql, args)
+
+    def commit(self):
+        if not self.in_transaction:
+            return sqlite3.Connection.commit(self)
+        return self._spy.run(
+            self, lambda conn, _sql: sqlite3.Connection.commit(conn),
+            "COMMIT", ())
+
+    def rollback(self):
+        if not self.in_transaction:
+            return sqlite3.Connection.rollback(self)
+        return self._spy.run(
+            self, lambda conn, _sql: sqlite3.Connection.rollback(conn),
+            "ROLLBACK", ())
+
+
+def _1195_spy_cache_connections(monkeypatch, spy: _StatementSpy) -> None:
+    """Open every later cache.db connection of `_cctally_store` as a spied
+    one (the module's own `sqlite3.connect`, nothing process-wide)."""
+    store_mod = sys.modules["_cctally_store"]
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        if (os.path.basename(os.fspath(database)) != "cache.db"
+                or "factory" in kwargs):
+            return real_connect(database, *args, **kwargs)
+        conn = real_connect(database, *args, factory=_SpyConnection, **kwargs)
+        conn._spy = spy
+        return conn
+
+    proxy = types.ModuleType("sqlite3")
+    proxy.__dict__.update(vars(sqlite3))
+    proxy.connect = connect
+    monkeypatch.setattr(store_mod, "sqlite3", proxy)
+
+
+class _CacheWriter:
+    """The competing cache.db writer: a real second connection."""
+
+    def __init__(self, path) -> None:
+        self.raw = sqlite3.connect(os.fspath(path), isolation_level=None,
+                                   timeout=0, check_same_thread=False)
+        self.holding = False
+
+    def hold(self) -> None:
+        if not self.holding:
+            self.raw.execute("BEGIN IMMEDIATE")
+            self.holding = True
+
+    def release(self) -> None:
+        if self.holding:
+            self.raw.execute("ROLLBACK")
+            self.holding = False
+
+    def close(self) -> None:
+        self.release()
+        self.raw.close()
+
+
+class _ClaudeWorld:
+    """Claude transcripts in one shared ``CLAUDE_CONFIG_DIR``, read by
+    independent stores (each its own HOME and data directory)."""
+
+    def __init__(self, env: Env) -> None:
+        self.env = env
+        self.config = env.tmp / "claude-config"
+        self.projects = self.config / "projects" / "-synthetic-1195"
+        self.projects.mkdir(parents=True)
+        self.lines: dict[str, int] = {}
+
+    def activate(self, name: str):
+        import _cctally_core as core
+
+        redirect_paths(self.env.ns, self.env.mp, self.env.tmp / name)
+        self.env.mp.setenv("CLAUDE_CONFIG_DIR", str(self.config))
+        return core
+
+    def path(self, session: str) -> pathlib.Path:
+        return self.projects / f"{session}.jsonl"
+
+    def write(self, session: str, count: int) -> pathlib.Path:
+        path = self.path(session)
+        start = self.lines.get(session, 0)
+        with path.open("a", encoding="utf-8") as fh:
+            for number in range(start, start + count):
+                fh.write(_claude_line(session, number + 1,
+                                      f"{session} line {number}"))
+        self.lines[session] = start + count
+        return path
+
+    def open(self, name: str) -> sqlite3.Connection:
+        self.activate(name)
+        return self.env.ns["open_cache_db"]()
+
+    def sync(self, name: str, **kwargs):
+        conn = self.open(name)
+        try:
+            return self.env.cache.sync_cache(conn, **kwargs)
+        finally:
+            conn.close()
+
+    def db(self, name: str) -> pathlib.Path:
+        return (self.env.tmp / name / ".local" / "share" / "cctally"
+                / "cache.db")
+
+    def accounting(self, name: str) -> dict:
+        """The deterministic accounting fields, through a fresh read-only
+        connection: rows, cursors and attribution decisions."""
+        conn = sqlite3.connect(f"file:{self.db(name)}?mode=ro", uri=True)
+        try:
+            return {
+                "entries": conn.execute(
+                    "SELECT source_path, line_offset, timestamp_utc, model, "
+                    "msg_id, req_id, input_tokens, output_tokens, "
+                    "cache_create_tokens, cache_read_tokens, "
+                    "cache_create_1h_tokens, cost_usd_raw, speed, account_key "
+                    "FROM session_entries ORDER BY source_path, line_offset"
+                ).fetchall(),
+                "cursors": conn.execute(
+                    "SELECT path, size_bytes, last_byte_offset "
+                    "FROM session_files ORDER BY path").fetchall(),
+                "decisions": conn.execute(
+                    "SELECT decision_key, form, msg_id, req_id, account_key, "
+                    "basis, reason, rule FROM claude_cost_decisions "
+                    "ORDER BY decision_key").fetchall(),
+            }
+        finally:
+            conn.close()
+
+    def marker(self, name: str, key: str = "claude_ingest_walk_complete"):
+        conn = sqlite3.connect(f"file:{self.db(name)}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT value FROM cache_meta WHERE key = ?",
+                                (key,)).fetchone()
+        finally:
+            conn.close()
+
+
+def _1195_flock_free(core) -> bool:
+    import fcntl
+
+    with open(core.CACHE_LOCK_PATH, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return True
+
+
+def _1195_rescans(core) -> list[dict]:
+    """The `claude` rescan records of the store's discovery ledger."""
+    return [t for t in _activity_tickets(pathlib.Path(core.APP_DIR))
+            if t.get("provider") == "claude" and t.get("kind") == "rescan"]
+
+
+@pytest.fixture
+def claude_world(env, monkeypatch):
+    monkeypatch.setattr(env.cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
+    return _ClaudeWorld(env)
+
+
+# -- Task 1: the typed busy, its cause search and the report-owned scope ----
+
+
+def test_1195_claude_cache_busy_keeps_sqlite_identity(env):
+    """Detects: a typed Claude busy that loses SQLite's text, code or name,
+    its chain to the original, its `OperationalError` identity (so existing
+    `sqlite3.Error` handlers and log lines change) or the classifier's
+    recognition; and an already-typed busy re-wrapped."""
+    import _cctally_db
+
+    cache = env.cache
+    original = _busy_error()
+    with pytest.raises(cache.ClaudeCacheBusy) as info:
+        cache._raise_claude_cache_busy(original)
+    busy = info.value
+    assert (str(busy), busy.sqlite_errorcode, busy.sqlite_errorname) == (
+        "database is locked", sqlite3.SQLITE_BUSY, "SQLITE_BUSY")
+    assert busy.__cause__ is original
+    assert (busy.store, busy.reason) == ("cache", "busy")
+    assert isinstance(busy, sqlite3.OperationalError)
+    assert _cctally_db._is_sqlite_busy_error(busy)
+    assert cache.ClaudeCacheBusy.from_sqlite(busy) is busy
+    with pytest.raises(cache.ClaudeCacheBusy) as again:
+        cache._raise_claude_cache_busy(busy)
+    assert again.value is busy
+    assert cache.CACHE_BUSY_ERRORS == (cache.CodexCacheBusy,
+                                       cache.ClaudeCacheBusy)
+    assert str(cache.ClaudeTotalsBusy()) == _1195_SENTENCE
+    for name in ("ClaudeCacheBusy", "ClaudeTotalsBusy",
+                 "CLAUDE_TOTALS_BUSY_MESSAGE", "CACHE_BUSY_ERRORS",
+                 "find_cache_busy_cause", "report_owned_scope",
+                 "is_report_owned", "claude_totals_boundary"):
+        assert env.ns[name] is getattr(cache, name), name
+
+
+def test_1195_find_cache_busy_cause_follows_explicit_cause_only(env):
+    """Detects: a busy wrapped by the correction-recovery retry
+    (`CorrectionRecoveryError` raised `from` it) going unrecognized, so a
+    report exits 1; a busy found through an implicit `__context__` (an
+    unrelated failure raised while handling one), which would turn other
+    errors into busy refusals; and a cause cycle that never terminates."""
+    import _cctally_journal
+
+    cache = env.cache
+    busy = cache.ClaudeCacheBusy.from_sqlite(_busy_error())
+    try:
+        raise _cctally_journal.CorrectionRecoveryError("retry failed") from busy
+    except Exception as exc:
+        wrapped = exc
+    assert cache.find_cache_busy_cause(wrapped) is busy
+    codex = cache.CodexCacheBusy.from_sqlite(_busy_error())
+    assert cache.find_cache_busy_cause(codex) is codex
+    try:
+        try:
+            raise busy
+        except Exception:
+            raise ValueError("unrelated")
+    except ValueError as exc:
+        implicit = exc
+    assert implicit.__context__ is busy
+    assert cache.find_cache_busy_cause(implicit) is None
+    first, second = RuntimeError("a"), RuntimeError("b")
+    first.__cause__, second.__cause__ = second, first
+    assert cache.find_cache_busy_cause(first) is None
+    assert cache.find_cache_busy_cause(_busy_error()) is None
+
+
+def test_1195_report_owned_scope_nests_and_resets(env):
+    """Detects: a report-owned mark that leaks past its scope (an exception
+    exit included), or a nested scope whose exit clears the outer one, so a
+    later `record-usage` in the same process re-raises a busy, or a report's
+    own cycle swallows one."""
+    cache = env.cache
+    assert cache.is_report_owned() is False
+    with cache.report_owned_scope():
+        with cache.report_owned_scope():
+            assert cache.is_report_owned() is True
+        assert cache.is_report_owned() is True
+    assert cache.is_report_owned() is False
+    with pytest.raises(KeyError):
+        with cache.report_owned_scope():
+            raise KeyError("boom")
+    assert cache.is_report_owned() is False
+    with pytest.raises(cache.ClaudeTotalsBusy) as info:
+        with cache.claude_totals_boundary():
+            assert cache.is_report_owned() is True
+            raise cache.ClaudeCacheBusy.from_sqlite(_busy_error())
+    assert isinstance(info.value.__cause__, cache.ClaudeCacheBusy)
+    assert cache.is_report_owned() is False
+    with pytest.raises(sqlite3.OperationalError) as other:
+        with cache.claude_totals_boundary():
+            raise sqlite3.OperationalError("no such table: x")
+    assert type(other.value) is sqlite3.OperationalError
+    assert cache.is_report_owned() is False
+
+
+# -- T2: a busy at a mid-walk batch refuses instead of skipping the file ----
+
+
+def _1195_hold_after_first_batch(spy, writer, record: dict) -> None:
+    def on_commit(paths):
+        if not record.get("committed"):
+            record["committed"] = list(paths)
+            writer.hold()
+    spy.on_commit = on_commit
+    spy.on_busy = writer.release
+
+
+@pytest.mark.parametrize("store_state", ["cold", "delta"])
+def test_1195_t2_a_mid_walk_busy_refuses_and_keeps_whole_batches(
+        env, claude_world, monkeypatch, capsys, store_state):
+    """#1195 T2 (A2). Detects: an exhausted wait for cache.db's write lock at
+    a Claude batch's `BEGIN IMMEDIATE` isolated as a bad file (`could not
+    begin a batch`), so `daily` exits 0 with totals that silently miss that
+    file's new lines; a refusal that loses the batch committed before it, or
+    leaves the blocked file's rows and cursor moved; and a next run that
+    does not converge with a store that never met the writer."""
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    if store_state == "delta":
+        world.sync("store")
+        world.write("s1", 2)
+        world.write("s2", 2)
+    world.sync("reference")
+    expected = world.accounting("reference")
+    before = world.accounting("store") if store_state == "delta" else None
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    conn = env.ns["open_cache_db"]()
+    conn.close()
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    record: dict = {}
+    try:
+        _1195_hold_after_first_batch(spy, writer, record)
+        capsys.readouterr()
+        code = env.ns["main"](_1195_DAILY)
+        captured = capsys.readouterr()
+        _1195_assert_refused(code, captured.out, captured.err)
+        refusing = spy.refusing()
+        assert refusing.sql == "BEGIN IMMEDIATE", refusing
+        assert refusing.elapsed >= _1195_BUSY_MS / 1000 * 0.8, refusing
+        first = record["committed"]
+        assert len(first) == 1, record
+        blocked = ({str(world.path("s1")), str(world.path("s2"))}
+                   - set(first)).pop()
+        actual = world.accounting("store")
+        # Batch 1 committed whole: its rows equal the reference's, and its
+        # cursor the file's size.
+        for table, column in (("entries", 0), ("cursors", 0)):
+            assert [r for r in actual[table] if r[column] == first[0]] == [
+                r for r in expected[table] if r[column] == first[0]], table
+        # The blocked file: rows and cursor exactly as before the call.
+        prior = before or {"entries": [], "cursors": []}
+        for table in ("entries", "cursors"):
+            assert [r for r in actual[table] if r[0] == blocked] == [
+                r for r in prior[table] if r[0] == blocked], table
+        spy.on_commit = spy.on_busy = None
+        assert env.ns["main"](_1195_DAILY) == 0
+        converged = capsys.readouterr().out
+        assert world.accounting("store") == expected
+        world.activate("reference")
+        assert env.ns["main"](_1195_DAILY) == 0
+        assert converged == capsys.readouterr().out
+    finally:
+        writer.close()
+
+
+# -- T3b: a busy at the owed marker withdrawal refuses ----------------------
+
+
+def _1195_replace_after_freeze(monkeypatch, path: pathlib.Path) -> list:
+    """Replace ``path`` once, after the sync froze its sources (inside the
+    attribution replay that precedes the walk), so the walk skips it as
+    replaced: unclean for a non-busy reason, with no population change."""
+    import _cctally_claude_attribution as attribution
+
+    real = attribution.rehydrate_claude_attribution
+    fired: list = []
+
+    def wrapper(conn, **kwargs):
+        if not fired:
+            fired.append(True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(path.read_text(encoding="utf-8"),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(attribution, "rehydrate_claude_attribution", wrapper)
+    return fired
+
+
+def _1195_hold_before_cleanup(monkeypatch, env, writer) -> None:
+    """The writer takes the lock after the call's last pre-cleanup step."""
+    real = env.cache._maybe_truncate_wal
+
+    def then_hold(*args, **kwargs):
+        real(*args, **kwargs)
+        writer.hold()
+
+    monkeypatch.setattr(env.cache, "_maybe_truncate_wal", then_hold)
+
+
+@pytest.mark.parametrize("surface", ["store", "cli"])
+def test_1195_t3b_a_busy_owed_withdrawal_refuses(
+        env, claude_world, monkeypatch, capsys, surface):
+    """#1195 T3b (A4). Detects: an unclean full walk whose owed withdrawal of
+    the walk-complete marker meets an exhausted wait swallowing it, so the
+    call returns (and `daily` prints totals) with the marker still vouching
+    for a walk that did not finish; and a statement that waits after that
+    refusing busy."""
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    assert world.marker("store") is not None
+    world.write("s1", 1)
+    core = world.activate("store")
+    fired = _1195_replace_after_freeze(monkeypatch, world.path("s1"))
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    try:
+        _1195_hold_before_cleanup(monkeypatch, env, writer)
+        capsys.readouterr()
+        if surface == "store":
+            conn = env.ns["open_cache_db"]()
+            try:
+                with pytest.raises(sqlite3.OperationalError) as info:
+                    stats = env.cache.sync_cache(conn)
+                    pytest.fail(f"the busy did not refuse: {stats}")
+                assert type(info.value).__name__ == "ClaudeCacheBusy", (
+                    info.value)
+                assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                           ) == _1195_BUSY_MS
+            finally:
+                conn.close()
+        else:
+            code = env.ns["main"](_1195_DAILY)
+            captured = capsys.readouterr()
+            _1195_assert_refused(code, captured.out, captured.err)
+        assert fired, "the source was never replaced"
+        refusing = spy.refusing()
+        assert "cache_meta" in refusing.sql or refusing.sql.startswith(
+            "INSERT"), refusing
+        assert refusing.elapsed >= _1195_BUSY_MS / 1000 * 0.8, refusing
+        spy.assert_nothing_waits_after_refusal()
+        assert _1195_flock_free(core)
+        writer.release()
+        # The marker could not be withdrawn: the durable trigger is the
+        # ledger's accounting-only rescan record.
+        assert [r.get("reason") for r in _1195_rescans(core)] == [
+            "interrupted"]
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("surface", ["store", "cli"])
+def test_1195_t3b_a_ledger_failure_after_a_busy_owed_withdrawal_keeps_the_refusal(
+        env, claude_world, monkeypatch, capsys, surface):
+    """#1195 T3b (A4, 6.3 step 4). Detects: an otherwise returning walk whose
+    owed withdrawal met a busy, and whose `interrupted` ledger append then
+    fails with something other than an I/O error (a `ValueError` from
+    `write_registry`), letting that error replace the pending busy: the
+    store call raises the wrong error and a Claude report exits 1 with a
+    traceback instead of 3 with the busy sentence. The failure is logged
+    and the busy still refuses, exactly as on the zero-timeout cleanup."""
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    world.write("s1", 1)
+    core = world.activate("store")
+    fired = _1195_replace_after_freeze(monkeypatch, world.path("s1"))
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    frontier = env.cache._ingest_frontier
+    real_write = frontier.write_registry
+    failed: list = []
+
+    def write_registry(app_dir, *, records=(), **kwargs):
+        if any(r.get("kind") == "rescan" and r.get("reason") == "interrupted"
+               for r in records):
+            failed.append(True)
+            raise ValueError("an injected ledger failure")
+        return real_write(app_dir, records=records, **kwargs)
+
+    monkeypatch.setattr(frontier, "write_registry", write_registry)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    try:
+        _1195_hold_before_cleanup(monkeypatch, env, writer)
+        capsys.readouterr()
+        if surface == "store":
+            conn = env.ns["open_cache_db"]()
+            try:
+                with pytest.raises(sqlite3.OperationalError) as info:
+                    stats = env.cache.sync_cache(conn)
+                    pytest.fail(f"the busy did not refuse: {stats}")
+                assert type(info.value).__name__ == "ClaudeCacheBusy", (
+                    info.value)
+            finally:
+                conn.close()
+            err = capsys.readouterr().err
+        else:
+            code = env.ns["main"](_1195_DAILY)
+            captured = capsys.readouterr()
+            _1195_assert_refused(code, captured.out, captured.err)
+            err = captured.err
+        assert fired and failed, (fired, failed)
+        assert ("[cache] cleanup failed after a busy store: "
+                "an injected ledger failure") in err, err
+        assert _1195_flock_free(core)
+    finally:
+        writer.close()
+
+
+# -- T3 store rows: nothing waits after the refusing busy -------------------
+
+
+def _1195_two_batch_world(world) -> dict:
+    """A warm store whose two transcripts each gained unapplied lines (two
+    batches at one file per batch), and the never-blocked reference's
+    deterministic accounting fields."""
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    assert world.marker("store") is not None
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("reference")
+    return world.accounting("reference")
+
+
+def _1195_refused_sync(env, conn):
+    with pytest.raises(env.cache.ClaudeCacheBusy) as info:
+        stats = env.cache.sync_cache(conn)
+        pytest.fail(f"the busy did not refuse: {stats}")
+    busy = info.value
+    assert (busy.store, busy.reason) == ("cache", "busy")
+    assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == (
+        _1195_BUSY_MS)
+    return busy
+
+
+@pytest.mark.parametrize("entry", ["untyped", "typed"])
+@pytest.mark.parametrize("mode", _1195_MODES)
+def test_1195_t3_a_mid_walk_refusal_waits_for_nothing_afterwards(
+        env, claude_world, monkeypatch, mode, entry):
+    """#1195 T3 store rows (A3, A4). Detects: a statement of the refused
+    call that waits for cache.db's lock after the refusing busy (the marker
+    withdrawal or any cleanup at the 15 s timeout: the report hangs again
+    after it has already decided to refuse); a busy timeout left at 0 on
+    the returned connection; a leaked writer flock; an already-typed busy
+    that skips that cleanup; a whole-call hold that leaves the walk-complete
+    marker with no `interrupted` ledger record (the next accounting plan
+    trusts a walk that did not finish), or a released lock whose zero-timeout
+    withdrawal is not used; and a next sync that does not converge."""
+    world = claude_world
+    expected = _1195_two_batch_world(world)
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    state: dict = {}
+
+    def on_commit(paths):
+        if "first" not in state:
+            state["first"] = list(paths)
+            writer.hold()
+
+    def before(conn, sql):
+        if (entry == "typed" and "first" in state and "typed" not in state
+                and sql == "BEGIN IMMEDIATE"):
+            state["typed"] = env.cache.ClaudeCacheBusy.from_sqlite(
+                _busy_error())
+            raise state["typed"]
+
+    spy.on_commit, spy.before = on_commit, before
+    if mode == "release_at_first_busy":
+        spy.on_busy = writer.release
+    try:
+        conn = env.ns["open_cache_db"]()
+        try:
+            busy = _1195_refused_sync(env, conn)
+        finally:
+            conn.close()
+        refusing = spy.refusing()
+        assert refusing.sql == "BEGIN IMMEDIATE", refusing
+        if entry == "typed":
+            assert busy is state["typed"]
+        else:
+            assert refusing.elapsed >= _1195_BUSY_MS / 1000 * 0.8, refusing
+            assert busy.__cause__ is not None
+        spy.assert_nothing_waits_after_refusal()
+        assert _1195_flock_free(core)
+        writer.release()
+        reasons = [r.get("reason") for r in _1195_rescans(core)]
+        if mode == "whole_call":
+            assert (world.marker("store") is not None, reasons) == (
+                True, ["interrupted"])
+        else:
+            assert (world.marker("store"), reasons) == (None, [])
+        spy.on_commit = spy.before = spy.on_busy = None
+        world.sync("store")
+        assert world.accounting("store") == expected
+    finally:
+        writer.close()
+
+
+# -- T6 store rows: each walk handler's busy twin beside its other errors ---
+
+
+def _1195_error(kind: str) -> sqlite3.Error:
+    """A SQLite error of ``kind`` as SQLite raises it (code and name)."""
+    if kind == "busy":
+        return _busy_error()
+    if kind == "codeless":
+        return sqlite3.OperationalError("database is locked")
+    if kind == "corrupt":
+        exc = sqlite3.DatabaseError("database disk image is malformed")
+        exc.sqlite_errorcode, exc.sqlite_errorname = 11, "SQLITE_CORRUPT"
+        return exc
+    message, code, name = {
+        "busy_snapshot": ("database is locked", 517, "SQLITE_BUSY_SNAPSHOT"),
+        "locked": ("database table is locked", 6, "SQLITE_LOCKED"),
+        "ioerr": ("disk I/O error", 10, "SQLITE_IOERR"),
+    }[kind]
+    exc = sqlite3.OperationalError(message)
+    exc.sqlite_errorcode, exc.sqlite_errorname = code, name
+    return exc
+
+
+def _1195_handler_injector(site: str, kind: str, state: dict):
+    """A spy ``before`` hook that raises ``kind`` once at ``site``'s statement
+    of the second batch (after batch 1's cursor commit)."""
+
+    def before(conn, sql):
+        if "hit" in state:
+            return
+        head = _sql_head(sql)
+        if site == "commit":
+            if sql == "COMMIT" and getattr(conn, "_spy_written", []):
+                state["hit"] = sql
+                raise _1195_error(kind)
+            return
+        if site == "restore":
+            # A non-busy COMMIT failure loses batch 1 (`_batch_lost`); the
+            # restore of its journaled decisions opens its own transaction.
+            if sql == "COMMIT" and getattr(conn, "_spy_written", []):
+                state["lost"] = True
+                raise _1195_error("ioerr")
+            if state.get("lost") and sql == "BEGIN IMMEDIATE":
+                state["hit"] = sql
+                raise _1195_error(kind)
+            return
+        if "first" not in state:
+            return
+        if site == "begin" and sql == "BEGIN IMMEDIATE":
+            state["hit"] = sql
+            raise _1195_error(kind)
+        if sql == "BEGIN IMMEDIATE":
+            state["begun"] = True
+        elif state.get("begun") and site == "write" and _is_dml(sql):
+            state["hit"] = sql
+            raise _1195_error(kind)
+        elif state.get("begun") and site == "rollback_file":
+            if _is_dml(sql) and "raised" not in state:
+                state["raised"] = True
+                raise RuntimeError("a non-database failure in the file")
+            if "raised" in state and head.startswith("ROLLBACK TO"):
+                state["hit"] = sql
+                raise _1195_error(kind)
+
+    return before
+
+
+#: (site, kind, outcome): "refuses" raises ClaudeCacheBusy; "isolates" keeps
+#: today's per-file or per-batch handling (the stderr fragment); "recovers"
+#: raises the corruption to the recovery plan; "original" propagates the
+#: non-database failure in flight.
+_1195_HANDLER_ROWS = [
+    ("begin", "busy_snapshot", "refuses", None),
+    ("begin", "locked", "isolates", "could not begin a batch"),
+    ("begin", "codeless", "isolates", "could not begin a batch"),
+    ("begin", "ioerr", "isolates", "could not begin a batch"),
+    ("write", "busy", "refuses", None),
+    ("write", "ioerr", "isolates", "db error on"),
+    ("write", "corrupt", "recovers", None),
+    ("commit", "busy", "refuses", None),
+    ("commit", "ioerr", "isolates", "batch commit failed"),
+    ("restore", "busy", "refuses", None),
+    ("restore", "ioerr", "isolates", "could not restore journaled decisions"),
+    ("rollback_file", "busy", "original", "cleanup met a busy store"),
+    ("rollback_file", "ioerr", "original", None),
+]
+
+
+@pytest.mark.parametrize("site,kind,outcome,fragment", _1195_HANDLER_ROWS)
+def test_1195_t6_walk_handlers_refuse_a_busy_and_keep_other_errors(
+        env, claude_world, monkeypatch, capsys, site, kind, outcome,
+        fragment):
+    """#1195 T6 store rows (A8, §6.4). Detects: a walk handler that logs,
+    counts, restores or commits past a classified busy (SQLITE_BUSY or an
+    extended BUSY code such as BUSY_SNAPSHOT), so the call returns totals
+    missing a file; a handler that now also refuses SQLITE_LOCKED, a codeless
+    locked error or another error (they keep today's isolation), or that
+    routes corruption away from the recovery plan; and, inside the walk, a
+    non-database failure whose rollback meets a busy that replaces the
+    original exception or skips the zero-timeout cleanup (`busy_seen`)."""
+    world = claude_world
+    _1195_two_batch_world(world)
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    state: dict = {}
+
+    def on_commit(paths):
+        state.setdefault("first", list(paths))
+
+    spy.on_commit = on_commit
+    spy.before = _1195_handler_injector(site, kind, state)
+    capsys.readouterr()
+    conn = env.ns["open_cache_db"]()
+    try:
+        if outcome == "refuses":
+            busy = _1195_refused_sync(env, conn)
+            assert busy.sqlite_errorcode == _1195_error(kind).sqlite_errorcode
+            assert busy.__cause__ is not None
+            spy.assert_nothing_waits_after_refusal()
+        elif outcome == "recovers":
+            with pytest.raises(sqlite3.DatabaseError) as info:
+                env.cache.sync_cache(conn)
+            assert not isinstance(info.value, env.cache.ClaudeCacheBusy)
+            assert info.value.sqlite_errorcode == 11
+        elif outcome == "original":
+            with pytest.raises(RuntimeError, match="non-database failure"):
+                env.cache.sync_cache(conn)
+            if kind == "busy":
+                spy.assert_nothing_waits_after_refusal()
+            else:
+                assert all(s.timeout_ms != 0 for s in spy.statements), (
+                    "a zero-timeout cleanup without a busy")
+        else:
+            env.cache.sync_cache(conn)
+        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == (
+            _1195_BUSY_MS)
+    finally:
+        conn.close()
+    assert "hit" in state, f"the {site} statement never ran"
+    err = capsys.readouterr().err
+    if fragment is not None:
+        assert fragment in err, err
+    if outcome == "refuses":
+        assert "could not begin a batch" not in err, err
+    assert _1195_flock_free(core)
+
+
+#: Spy frames between an injected statement and the code that issued it.
+_1195_SPY_FRAMES = frozenset({"before", "run", "execute", "executemany",
+                              "commit", "rollback", "<lambda>"})
+
+
+def _1195_issuers(depth: int = 8) -> list[str]:
+    """The function names that issued the statement being run, innermost
+    first, skipping the spy's own frames."""
+    names: list[str] = []
+    frame = sys._getframe(1)
+    while frame is not None and len(names) < depth:
+        if frame.f_code.co_name not in _1195_SPY_FRAMES or names:
+            names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return names
+
+
+def _1195_title_fts_pending(world) -> None:
+    from _fts5_gate import require_fts5
+
+    require_fts5()
+    raw = sqlite3.connect(os.fspath(world.db("store")))
+    try:
+        raw.execute(
+            "INSERT OR REPLACE INTO cache_meta(key, value) "
+            "VALUES('conversation_title_fts_backfill_pending', '1')")
+        raw.commit()
+    finally:
+        raw.close()
+
+
+def _1195_store_meta(world, values: dict) -> None:
+    raw = sqlite3.connect(os.fspath(world.db("store")))
+    try:
+        for key, value in values.items():
+            raw.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
+                        "VALUES(?, ?)", (key, value))
+        raw.commit()
+    finally:
+        raw.close()
+
+
+def _1195_pricing_newer(world) -> None:
+    """A store whose rollup was priced by a NEWER snapshot than this
+    process's: both refusal paths (the pricing-change arm and the recompute's
+    own authorization) latch the record and arm the backfill flag."""
+    _1195_store_meta(world, {"conversation_sessions_pricing_fp": "9999-12-31"})
+
+
+def _1195_pricing_refusal_open(world) -> None:
+    """An open refusal episode on a converged store with the backfill flag
+    pending: the flag branch's recompute succeeds and settles the latch."""
+    import _cctally_cache
+
+    _1195_store_meta(world, {
+        "conversation_sessions_pricing_write_refused": json.dumps({
+            "process_snapshot_date": "2020-01-01",
+            "store_snapshot_date": _cctally_cache.PRICING_SNAPSHOT_DATE,
+            "first_refused_at_utc": "2026-07-19T00:00:00Z",
+            "active": True}),
+        "conversation_sessions_backfill_pending": "1",
+    })
+
+
+#: (site, issuers, sql fragment, sync kwargs, prep). ``issuers`` are the
+#: statement's direct issuer followed by any enclosing function that must be
+#: on the stack: they key the injection to the site's own statement, because
+#: several sites run the same SQL.
+_1195_SITE_ROWS = [
+    ("incarnation", ("_ensure_store_incarnation_id",), "FROM cache_meta",
+     {}, None),
+    ("migration_001", ("sync_cache",), "001_dedup_highest_wins", {}, None),
+    ("feed_readiness", ("accounting_feed_armed",
+                        "accounting_provider_readiness"), "", {}, None),
+    ("generation", ("_ensure_claude_accounting_generation",), "", {}, None),
+    ("attribution_schema", ("claude_attribution_schema_present",),
+     "sqlite_master", {}, None),
+    ("attribution_cursor", ("_meta_json", "_stored_cursor"), "", {}, None),
+    ("message_backfill_flag", ("sync_cache",),
+     "key='conversation_backfill_pending'", {}, None),
+    ("ai_titles_flag", ("sync_cache",), "key='ai_titles_backfill_pending'",
+     {}, None),
+    ("reingest_flags", ("sync_cache",), "'conversation_reingest_pending'",
+     {}, None),
+    ("title_fts", ("conversation_fts_command", "_consume_title_fts"),
+     "INSERT INTO conversation_title_fts", {}, _1195_title_fts_pending),
+    ("source_evidence", ("_session_file_rows", "_claude_source_evidence"),
+     "", {}, None),
+    ("pricing_fingerprint", ("_read_pricing_fingerprint_observation",
+                             "_arm_rollup_backfill_on_pricing_change"),
+     "", {}, None),
+    ("sessions_backfill_flag", ("_conversation_sessions_backfill_pending",),
+     "", {}, None),
+    ("targeted_global_work", ("_targeted_has_pending_global_work",), "",
+     {"only_paths": "s1"}, None),
+    ("rebuild_split_flag", ("sync_cache",),
+     "conversation_search_split_pending", {"rebuild": True}, None),
+    # #1195 6.5 pricing refusal latch: its read and write, the backfill arm
+    # on both refusal paths, and the settle of an open episode.
+    ("pricing_refusal_read", ("_record_pricing_write_refusal",
+                              "_arm_rollup_backfill_on_pricing_change"),
+     "FROM cache_meta", {}, _1195_pricing_newer),
+    ("pricing_refusal_write", ("_set_cache_meta",
+                               "_record_pricing_write_refusal"),
+     "INSERT INTO cache_meta", {}, _1195_pricing_newer),
+    ("rollup_arm_on_pricing_change", (
+        "_arm_rollup_backfill_pending",
+        "_arm_rollup_backfill_on_pricing_change"),
+     "conversation_sessions_backfill_pending", {}, _1195_pricing_newer),
+    ("rollup_arm_on_pricing_change_write", (
+        "_set_cache_meta", "_arm_rollup_backfill_pending",
+        "_arm_rollup_backfill_on_pricing_change"),
+     "INSERT INTO cache_meta", {}, _1195_pricing_newer),
+    ("rollup_arm_on_recompute_refusal", (
+        "_arm_rollup_backfill_pending", "_recompute_conversation_sessions"),
+     "conversation_sessions_backfill_pending", {}, _1195_pricing_newer),
+    ("pricing_refusal_clear_read", ("_clear_pricing_write_refusal",),
+     "FROM cache_meta", {},
+     _1195_pricing_refusal_open),
+    ("pricing_refusal_clear_write", ("_set_cache_meta",
+                                     "_clear_pricing_write_refusal"),
+     "INSERT INTO cache_meta", {}, _1195_pricing_refusal_open),
+]
+
+
+@pytest.mark.parametrize("kind", ["busy", "locked"])
+@pytest.mark.parametrize("site,issuers,fragment,kwargs,prep",
+                         _1195_SITE_ROWS, ids=[r[0] for r in _1195_SITE_ROWS])
+def test_1195_t6_compatibility_probes_refuse_a_busy_and_keep_other_errors(
+        env, claude_world, monkeypatch, site, issuers, fragment, kwargs,
+        prep, kind):
+    """#1195 T6 site rows (A8, §6.5). Detects: a compatibility probe inside
+    the Claude accounting sync that reads an exhausted busy wait as an
+    absent table, flag, schema, cursor or disarmed store, so the call goes
+    on to return totals (or to plan and settle) from a read that never
+    happened; and a probe that now also refuses an ordinary error
+    (SQLITE_LOCKED here), which keeps today's degrade. The busy is injected
+    at the site's own statement, identified by the functions that issued it,
+    because a reader never waits on another connection's write lock in WAL."""
+    world = claude_world
+    world.write("s1", 2)
+    world.sync("store")
+    world.write("s1", 2)
+    if prep is not None:
+        prep(world)
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    state: dict = {}
+
+    def before(conn, sql):
+        if "armed" not in state or "hit" in state or fragment not in sql:
+            return
+        names = _1195_issuers()
+        if names[0] != issuers[0] or not set(issuers[1:]) <= set(names):
+            return
+        state["hit"] = sql
+        raise _1195_error(kind)
+
+    spy.before = before
+    sync_kwargs = dict(kwargs)
+    if sync_kwargs.get("only_paths") == "s1":
+        sync_kwargs["only_paths"] = {str(world.path("s1"))}
+    conn = env.ns["open_cache_db"]()
+    try:
+        state["armed"] = True
+        if kind == "busy":
+            with pytest.raises(env.cache.ClaudeCacheBusy) as info:
+                stats = env.cache.sync_cache(conn, **sync_kwargs)
+                pytest.fail(f"the {site} busy did not refuse: {stats}")
+            assert info.value.sqlite_errorcode == 5
+            assert info.value.__cause__ is not None
+            spy.assert_nothing_waits_after_refusal()
+        else:
+            env.cache.sync_cache(conn, **sync_kwargs)
+        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == (
+            _1195_BUSY_MS)
+    finally:
+        conn.close()
+    assert "hit" in state, f"the {site} statement never ran"
+    assert _1195_flock_free(core)
+
+
+# -- T5: non-report callers keep their contracts under a mid-walk busy -------
+
+
+def _1195_held_world(world, monkeypatch, *, warm: bool = True):
+    """A store whose two transcripts each have unapplied lines, a spy, and a
+    competing writer that takes the lock after the walk's first batch."""
+    if warm:
+        world.write("s1", 2)
+        world.write("s2", 2)
+        world.sync("store")
+    world.write("s1", 2)
+    world.write("s2", 2)
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    record: dict = {}
+    _1195_hold_after_first_batch(spy, writer, record)
+    return core, spy, writer, record
+
+
+def _1195_assert_mid_walk_refusal(spy, record) -> None:
+    assert record.get("committed"), "the walk never committed a batch"
+    refusing = spy.refusing()
+    assert refusing.sql == "BEGIN IMMEDIATE", refusing
+
+
+def test_1195_t5_cache_sync_keeps_its_failure_line(
+        env, claude_world, monkeypatch, capsys):
+    """#1195 T5 (A7). Detects: `cache-sync --source claude` that exits 0
+    after a mid-walk busy (totals missing a file, as before), or that loses
+    its existing `[cache-sync] failed:` line and exit 1."""
+    core, spy, writer, record = _1195_held_world(claude_world, monkeypatch)
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](["cache-sync", "--source", "claude"])
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    _1195_assert_mid_walk_refusal(spy, record)
+    assert code == 1, (code, captured)
+    assert "[cache-sync] failed: database is locked" in captured.err, (
+        captured.err)
+    assert _1195_flock_free(core)
+
+
+@pytest.mark.parametrize("mode,oauth,expected", [
+    ("background", "ok", 0),
+    ("explain", "ok", 5),
+    ("explain", "skipped-no-token", 2),
+])
+def test_1195_t5_hook_tick_keeps_its_failure_path(
+        env, claude_world, monkeypatch, capsys, mode, oauth, expected):
+    """#1195 T5 (A7). Detects: a Claude Code hook tick that crashes or exits
+    nonzero on a mid-walk busy, prints to the hook's stdout, or skips its
+    OAuth refresh; and an `--explain` run whose sync failure (rc 5) no
+    longer yields to an OAuth outcome's own exit code."""
+    import io
+    import _cctally_record
+
+    core, spy, writer, record = _1195_held_world(claude_world, monkeypatch)
+    calls: list = []
+
+    def refresh(**kwargs):
+        calls.append(kwargs)
+        return oauth, None
+
+    monkeypatch.setattr(_cctally_record, "_hook_tick_oauth_refresh", refresh)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(
+        io.BytesIO(b"{}"), encoding="utf-8"))
+    argv = ["hook-tick", "--foreground", "--throttle-seconds", "0"]
+    if mode == "explain":
+        argv.append("--explain")
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](argv)
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    _1195_assert_mid_walk_refusal(spy, record)
+    assert code == expected, (code, captured)
+    assert len(calls) == 1, calls
+    if mode == "background":
+        assert captured.out == "", captured.out
+    else:
+        assert "sync_cache failed: database is locked" in captured.err, (
+            captured.err)
+    assert _1195_flock_free(core)
+
+
+def test_1195_t5_dashboard_tick_keeps_its_failure_path(
+        env, claude_world, monkeypatch):
+    """#1195 T5 (A7, R1). Detects: a dashboard tick whose Claude sync meets
+    a mid-walk busy and then runs that tick's Codex pass or the read-model
+    owner projection, advances `last_sync_at` past a failed sync, or drops
+    the `database is locked` error; and a later tick, once the lock is
+    free, that does not run both again."""
+    import _cctally_core
+    import _cctally_read_model_owner
+
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.activate("store")
+    ref = env.ns["_SnapshotRef"](env.ns["_empty_dashboard_snapshot"]())
+    locked = env.ns["_make_run_sync_now_locked"](
+        ref=ref, hub=env.ns["SSEHub"](), pinned_now=None,
+        display_tz_pref_override=None)
+    planned: list = []
+    projected: list = []
+    frontier_mod = sys.modules["_lib_ingest_frontier"]
+    real_plan = frontier_mod.DashboardIngestFrontier.plan_provider
+    real_discovery_plan = env.cache.discovery_plan
+    real_owner_tick = _cctally_read_model_owner.owner_tick
+
+    def plan_provider(self, provider, *args, **kwargs):
+        planned.append(provider)
+        return real_plan(self, provider, *args, **kwargs)
+
+    def discovery_plan(owner, provider, *args, **kwargs):
+        planned.append(provider)
+        return real_discovery_plan(owner, provider, *args, **kwargs)
+
+    def owner_tick(*args, **kwargs):
+        projected.append(True)
+        return real_owner_tick(*args, **kwargs)
+
+    monkeypatch.setattr(frontier_mod.DashboardIngestFrontier,
+                        "plan_provider", plan_provider)
+    monkeypatch.setattr(env.cache, "discovery_plan", discovery_plan)
+    monkeypatch.setattr(_cctally_read_model_owner, "owner_tick", owner_tick)
+
+    def tick():
+        planned.clear()
+        projected.clear()
+        with _cctally_core.establish_authority("process"):
+            locked(skip_sync=False)
+        return ref.get()
+
+    prior = tick()
+    assert prior.last_sync_at is not None and not prior.last_sync_error, (
+        prior.last_sync_error)
+    assert "codex" in planned and projected
+    core, spy, writer, record = _1195_held_world(world, monkeypatch,
+                                                 warm=False)
+    try:
+        failed = tick()
+    finally:
+        writer.close()
+    _1195_assert_mid_walk_refusal(spy, record)
+    assert "database is locked" in (failed.last_sync_error or ""), (
+        failed.last_sync_error)
+    assert failed.last_sync_at == prior.last_sync_at
+    assert "codex" not in planned, planned
+    assert projected == []
+    spy.on_commit = spy.on_busy = None
+    later = tick()
+    assert not later.last_sync_error, later.last_sync_error
+    assert "codex" in planned and projected
+    assert later.last_sync_at is not None
+    assert later.last_sync_at != prior.last_sync_at
+
+
+def test_1195_t5_setup_warns_and_continues(
+        env, claude_world, monkeypatch, capsys):
+    """#1195 T5 (A7). Detects: `setup` whose bootstrap Claude sync meets a
+    mid-walk busy and either aborts the install or reports the cache as
+    synced; it keeps its existing warning and finishes. Settings and
+    symlinks land under the test's own HOME."""
+    import _cctally_core
+
+    core, spy, writer, record = _1195_held_world(claude_world, monkeypatch)
+    home = pathlib.Path(os.environ["HOME"])
+    settings = home / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_cctally_core, "CLAUDE_SETTINGS_PATH", settings)
+    monkeypatch.setitem(env.ns, "_resolve_oauth_token", lambda *a, **k: None)
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](["setup", "--force-dev"])
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    _1195_assert_mid_walk_refusal(spy, record)
+    text = captured.out + captured.err
+    assert "sync_cache during bootstrap failed: database is locked" in text, (
+        text)
+    assert "Synced session cache" not in text, text
+    assert code == 0, (code, text)
+    assert _1195_flock_free(core)
+
+
+# -- T7: record-usage keeps a refused observation for replay ----------------
+
+
+def _1195_usage_obs(at_seconds: int, five: float) -> dict:
+    import _lib_journal as J
+
+    at = _ts(at_seconds)
+    return J.make_obs(at=at, src="record-usage", provider="claude", payload={
+        "captured_at": at, "source": "statusline", "weekly_percent": 7.0,
+        "resets_at": int((BASE + dt.timedelta(days=5)).timestamp()),
+        "five_hour_percent": five,
+        "five_hour_resets_at": (BASE + dt.timedelta(hours=4)).isoformat(
+            timespec="seconds")})
+
+
+def _1195_stats_state(core) -> tuple:
+    conn = sqlite3.connect(f"file:{core.DB_PATH}?mode=ro", uri=True)
+    try:
+        return (conn.execute("SELECT segment, offset FROM journal_cursor "
+                             "WHERE id = 1").fetchone(),
+                conn.execute("SELECT * FROM weekly_usage_snapshots "
+                             "ORDER BY id").fetchall())
+    finally:
+        conn.close()
+
+
+def _1195_journal_obs_ids(core) -> list:
+    ids = []
+    for segment in sorted(core.JOURNAL_DIR.glob("*.jsonl")):
+        for line in segment.read_text().splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if record.get("t") == "obs":
+                ids.append(record.get("id"))
+    return ids
+
+
+def test_1195_t7_an_aborted_stats_cycle_keeps_the_observation_for_replay(
+        env, claude_world, monkeypatch):
+    """#1195 T7 (A10). A mid-walk busy inside record-usage's passed-connection
+    five-hour derivation. Detects: a cycle that commits the observation's
+    snapshot (or moves the stats cursor) without its five-hour totals, a
+    refused observation that is lost instead of replayed, and a replay that
+    applies it twice or appends a replacement observation."""
+    import _cctally_journal as jr
+
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    core = world.activate("store")
+    jr.append_record(_1195_usage_obs(60, 3.0))
+    jr.run_stats_ingest(mode="authoritative")
+    world.write("s1", 2)
+    world.write("s2", 2)
+    refused = _1195_usage_obs(120, 4.0)
+    jr.append_record(refused)
+    before = _1195_stats_state(core)
+    ids_before = _1195_journal_obs_ids(core)
+    # Two minutes into the window, so no close is owed and only the derivation
+    # under test syncs the cache (#876 spec 4.4).
+    monkeypatch.setenv("CCTALLY_AS_OF", _ts(180))
+    cctally = sys.modules["cctally"]
+    real = cctally.maybe_update_five_hour_block
+    raised: list = []
+
+    def derivation(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        except BaseException as exc:
+            raised.append(exc)
+            raise
+
+    monkeypatch.setattr(cctally, "maybe_update_five_hour_block", derivation)
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    try:
+        _1195_hold_after_first_batch(spy, writer, {})
+        result = jr.run_stats_ingest(mode="opportunistic")
+    finally:
+        writer.close()
+    assert [type(e).__name__ for e in raised] == ["ClaudeCacheBusy"], raised
+    assert type(result.error).__name__ == "ClaudeCacheBusy", result
+    assert spy.refusing().sql == "BEGIN IMMEDIATE"
+    assert _1195_stats_state(core) == before
+    assert refused["id"] in _1195_journal_obs_ids(core)
+    spy.on_commit = spy.on_busy = None
+    jr.run_stats_ingest(mode="authoritative")
+    cursor, rows = _1195_stats_state(core)
+    assert cursor != before[0]
+    assert len(rows) == len(before[1]) + 1, rows
+    assert _1195_journal_obs_ids(core) == ids_before
+
+
+# -- T1: every Claude report refuses a whole-call busy (Task 5) --------------
+
+#: Inside the seeded subscription week (BASE - 2 d .. BASE + 5 d).
+_1195_AS_OF = "2026-07-21T00:00:00Z"
+_1195_WINDOW = ["-s", "2026-07-19T00:00:00Z", "-e", "2026-07-21T00:00:00Z"]
+_1195_CODEX_SENTENCE = (
+    "Codex totals are unavailable because cache.db stayed busy; try again.")
+
+
+def _1195_seed_usage(core) -> None:
+    """One recorded weekly reading for the week that resets at BASE + 5 d,
+    ingested before any competitor (its milestone cost sync warms the
+    store)."""
+    import _cctally_journal as jr
+
+    jr.append_record(_1195_usage_obs(60, 3.0))
+    jr.run_stats_ingest(mode="authoritative")
+
+
+def _1195_seed_reset_week(core) -> None:
+    """The seeded week split by a same-window mid-week reset at BASE, so
+    `report`'s trend view live-computes the post-reset segment's cost from
+    session_entries (`build_trend_view`)."""
+    _1195_seed_usage(core)
+    conn = sqlite3.connect(core.DB_PATH)
+    try:
+        end = conn.execute(
+            "SELECT week_end_at FROM weekly_usage_snapshots "
+            "ORDER BY id DESC LIMIT 1").fetchone()[0]
+        conn.execute(
+            "INSERT INTO week_reset_events (detected_at_utc, old_week_end_at,"
+            " new_week_end_at, effective_reset_at_utc) VALUES (?, ?, ?, ?)",
+            # The in-place credit shape: old end == effective moment.
+            (BASE.isoformat(), BASE.isoformat(), end, BASE.isoformat()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _1195_main_ok(env, argv) -> None:
+    assert env.ns["main"](argv) == 0, argv
+
+
+#: Seeds by name: what each T1 row needs before the competitor holds.
+_1195_SEEDS = {
+    "none": lambda env, core: None,
+    "usage": lambda env, core: _1195_seed_usage(core),
+    "reset": lambda env, core: _1195_seed_reset_week(core),
+    # The configured project leg runs first (Claude decides the sentence);
+    # the Codex and global Claude legs come after it.
+    "projects": lambda env, core: (
+        _1195_seed_usage(core),
+        _1195_main_ok(env, ["config", "set", "budget.projects",
+                            json.dumps({"/synthetic/g10/claude": 10})]),
+        _1195_main_ok(env, ["budget", "set", "50"]),
+        _1195_main_ok(env, ["budget", "set", "20", "--vendor", "codex",
+                            "--period", "calendar-month"])),
+    "global": lambda env, core: (
+        _1195_seed_usage(core),
+        _1195_main_ok(env, ["budget", "set", "50"])),
+}
+
+#: (id, argv builder over the scratch output path, seed, multi-leg).
+_1195_T1_ROWS = [
+    ("monthly", lambda out: ["monthly", "--since", "20260701", "--until",
+                             "20260731", "--json"], "none", False),
+    ("weekly", lambda out: ["weekly", "--json"], "none", False),
+    ("session-account", lambda out: ["session", "--account", "unattributed",
+                                     "--json"], "none", False),
+    ("blocks", lambda out: ["blocks", "--json"], "none", False),
+    ("claude-daily", lambda out: ["claude", "daily", "--since", "20260701",
+                                  "--until", "20260731", "--json"],
+     "none", False),
+    ("daily-instances", lambda out: ["daily", "--instances", "--since",
+                                     "20260701", "--until", "20260731",
+                                     "--json"], "none", False),
+    ("cache-report-session", lambda out: ["cache-report", "--by-session",
+                                          "--json"], "none", False),
+    ("project-all", lambda out: ["project", "--source", "all", "--json"],
+     "none", True),
+    ("diff-sync-all", lambda out: ["diff", "--a", "this-week", "--b",
+                                   "last-week", "--sync", "--source", "all",
+                                   "--json"], "none", True),
+    ("range-cost-all", lambda out: ["range-cost", "--source", "all",
+                                    *_1195_WINDOW, "--json"], "none", True),
+    ("cache-report-all", lambda out: ["cache-report", "--source", "all",
+                                      "--json"], "none", True),
+    ("forecast", lambda out: ["forecast", "--json"], "usage", False),
+    ("report-reset-week", lambda out: ["report", "--json"], "reset", False),
+    ("report-sync-current", lambda out: ["report", "--sync-current",
+                                         "--json"], "usage", False),
+    ("report-sync-current-all", lambda out: ["report", "--sync-current",
+                                             "--source", "all", "--json"],
+     "usage", True),
+    ("budget-projects", lambda out: ["budget", "--json"], "projects", True),
+    ("budget-global", lambda out: ["budget"], "global", False),
+    ("sync-week", lambda out: ["sync-week"], "usage", False),
+    ("range-cost-output", lambda out: ["range-cost", *_1195_WINDOW,
+                                       "--format", "md", "--output",
+                                       str(out)], "none", False),
+]
+
+
+def _1195_leg_spy(monkeypatch) -> list:
+    """Record every later provider leg a multi-leg report starts: the Codex
+    entry read, the Antigravity leg and the budget vendor builders."""
+    import _cctally_forecast
+    import _cctally_source_analytics as analytics
+
+    legs: list = []
+
+    def wrap(module, name):
+        real = getattr(module, name)
+
+        def leg(*args, **kwargs):
+            legs.append(name if name != "_build_vendor_budget_inputs"
+                        else f"{name}:{kwargs.get('vendor')}")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(module, name, leg)
+
+    for name in ("_source_entries", "_attach_antigravity_leg",
+                 "_antigravity_report_result"):
+        wrap(analytics, name)
+    wrap(_cctally_forecast, "_build_vendor_budget_inputs")
+    return legs
+
+
+def _1195_whole_call_store(env, world, monkeypatch, seed: str):
+    """A warm store seeded as the row needs, with unapplied lines in both
+    transcripts, a statement spy and a competing writer (not yet held)."""
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    core = world.activate("store")
+    monkeypatch.setenv("CCTALLY_AS_OF", _1195_AS_OF)
+    _1195_SEEDS[seed](env, core)
+    world.write("s1", 2)
+    world.write("s2", 2)
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    return core, spy, _CacheWriter(core.CACHE_DB_PATH)
+
+
+@pytest.mark.parametrize("store_state", ["cold", "delta"])
+def test_1195_t1_daily_refuses_a_whole_call_busy(
+        env, claude_world, monkeypatch, capsys, store_state):
+    """#1195 T1 (A1). Detects: `daily` whose sync meets cache.db held by
+    another writer for the whole call and exits 1 with the untyped
+    `Error: database is locked` (or prints totals) instead of exit 3 with
+    the Claude sentence and nothing on stdout, on a cold (schema-only) and
+    on an incremental store."""
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    if store_state == "delta":
+        world.sync("store")
+        world.write("s1", 2)
+        world.write("s2", 2)
+    core = world.activate("store")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    env.ns["open_cache_db"]().close()
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    writer.hold()
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](_1195_DAILY)
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    _1195_assert_refused(code, captured.out, captured.err)
+    assert spy.refusing().elapsed >= _1195_BUSY_MS / 1000 * 0.8
+    assert _1195_flock_free(core)
+
+
+@pytest.mark.parametrize("row", _1195_T1_ROWS, ids=[r[0] for r in _1195_T1_ROWS])
+def test_1195_t1_every_claude_report_boundary_refuses_a_whole_call_busy(
+        env, claude_world, monkeypatch, capsys, tmp_path, row):
+    """#1195 T1 (A1, A6). One row per §6.9 boundary. Detects: a Claude report
+    whose sync meets a whole-call busy and exits 1 with `Error: database is
+    locked`, prints totals or writes its `--output` file, instead of exit 3
+    with the Claude sentence as the last stderr line and nothing on stdout;
+    and a multi-leg report that runs a later provider leg (Codex, Antigravity
+    or another budget vendor) after the Claude refusal."""
+    name, argv, seed, multi_leg = row
+    out = tmp_path / "share" / "range-cost.md"
+    core, spy, writer = _1195_whole_call_store(env, claude_world, monkeypatch,
+                                               seed)
+    legs = _1195_leg_spy(monkeypatch)
+    writer.hold()
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](argv(out))
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    _1195_assert_refused(code, captured.out, captured.err)
+    assert spy.refusing().elapsed >= _1195_BUSY_MS / 1000 * 0.8
+    if multi_leg:
+        assert legs == [], legs
+    assert not out.exists()
+    assert _1195_flock_free(core)
+
+
+def test_1195_t1_budget_keeps_the_codex_sentence_when_codex_comes_first(
+        env, claude_world, monkeypatch, capsys):
+    """#1195 T1 preservation control (A6, A9). `budget` with a global Claude
+    budget and a Codex budget evaluates Codex spend before the global Claude
+    spend. Detects: a Claude boundary that re-types or pre-empts the Codex
+    refusal, so the first typed busy no longer decides the sentence."""
+    env.rollout("c1", "conv-1195", 2)
+    core, spy, writer = _1195_whole_call_store(env, claude_world, monkeypatch,
+                                               "global")
+    _1195_main_ok(env, ["budget", "set", "20", "--vendor", "codex",
+                        "--period", "calendar-month"])
+    legs = _1195_leg_spy(monkeypatch)
+    writer.hold()
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](["budget"])
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    assert (code, captured.out) == (3, ""), captured.err
+    assert captured.err.splitlines()[-1:] == [_1195_CODEX_SENTENCE]
+    assert legs == ["_build_vendor_budget_inputs:codex"], legs
+
+
+# -- T1d: a debug loader never swallows the refusal (Task 5) ------------------
+
+
+_1195_T1D_ROWS = [
+    ("five-hour-blocks", ["five-hour-blocks", "--debug"]),
+    ("cache-report", ["cache-report", "--debug"]),
+    ("diff-sync", ["diff", "--a", "this-week", "--b", "last-week", "--sync",
+                   "--debug"]),
+]
+
+
+@pytest.mark.parametrize("name,argv", _1195_T1D_ROWS,
+                         ids=[r[0] for r in _1195_T1D_ROWS])
+def test_1195_t1d_debug_loaders_refuse_instead_of_swallowing(
+        env, claude_world, monkeypatch, capsys, name, argv):
+    """#1195 T1d (A1). Release-at-first-busy, the first busy met inside the
+    `--debug` loader. Detects: a debug loader that turns the typed busy into
+    `report unavailable` (its own SQLite catch), so the main path syncs after
+    the release and prints totals with exit 0."""
+    import _cctally_diff
+
+    core, spy, writer = _1195_whole_call_store(env, claude_world, monkeypatch,
+                                               "usage")
+    monkeypatch.setitem(env.ns, "_DEBUG_REPORT_EMITTED", False)
+    loader_runs: list = []
+
+    def watched(inner):
+        def loader(*args, **kwargs):
+            before = spy.refusal is None
+            try:
+                return inner(*args, **kwargs)
+            finally:
+                loader_runs.append((before, spy.refusal is not None))
+        return loader
+
+    real_emit = env.ns["_emit_debug_samples_if_set"]
+
+    def emit(args, entries_or_loader, **kwargs):
+        if callable(entries_or_loader):
+            entries_or_loader = watched(entries_or_loader)
+        return real_emit(args, entries_or_loader, **kwargs)
+
+    monkeypatch.setitem(env.ns, "_emit_debug_samples_if_set", emit)
+    monkeypatch.setattr(_cctally_diff, "_emit_diff_debug_samples",
+                        watched(_cctally_diff._emit_diff_debug_samples))
+    spy.on_busy = writer.release
+    writer.hold()
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](argv)
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    assert loader_runs and loader_runs[0] == (True, True), loader_runs
+    _1195_assert_refused(code, captured.out, captured.err)
+    assert _1195_flock_free(core)
+
+
+# -- T3 report-owned rows: a replayed milestone cost sync refuses (Task 6) ---
+
+
+def _1195_weekly_obs(at_seconds: int, weekly: float) -> dict:
+    """A Claude weekly reading for the week that resets at BASE + 5 d, with
+    no five-hour fields (so its only Claude sync is the milestone cost
+    sync)."""
+    import _lib_journal as J
+
+    at = _ts(at_seconds)
+    return J.make_obs(at=at, src="record-usage", provider="claude", payload={
+        "captured_at": at, "source": "statusline", "weekly_percent": weekly,
+        "resets_at": int((BASE + dt.timedelta(days=5)).timestamp())})
+
+
+def _1195_milestone_spy(monkeypatch, spy) -> list:
+    """Per call of the milestone cost sync (`maybe_record_milestone`'s
+    `cmd_sync_week`): whether no busy had refused before it, whether one had
+    after it, and the exception it raised (None on success)."""
+    import _cctally_record
+
+    calls: list = []
+    real = _cctally_record.cmd_sync_week
+
+    def cost_sync(*args, **kwargs):
+        before = spy.refusal is None
+        try:
+            result = real(*args, **kwargs)
+        except BaseException as exc:
+            calls.append((before, spy.refusal is not None, type(exc).__name__))
+            raise
+        calls.append((before, spy.refusal is not None, None))
+        return result
+
+    monkeypatch.setattr(_cctally_record, "cmd_sync_week", cost_sync)
+    return calls
+
+
+@pytest.mark.parametrize("mode", _1195_MODES)
+@pytest.mark.parametrize("argv", [["sync-week"],
+                                  ["report", "--sync-current", "--json"]],
+                         ids=["sync-week", "report-sync-current"])
+def test_1195_t3_a_report_owned_cycle_refuses_at_the_milestone_cost_sync(
+        env, claude_world, monkeypatch, capsys, mode, argv):
+    """#1195 T3 report-owned rows (A3, R-c). A pending Claude observation that
+    crosses a weekly milestone precedes the report's own `sync_week`
+    operation in the same authoritative cycle. Detects: the milestone cost
+    sync's catch-all swallowing the cache busy inside a report-owned cycle,
+    so the report waits a second time at the operation's own sync (whole
+    call) or prints totals after the competitor releases; and a report-owned
+    mark that leaks, so a later unmarked (record-usage) cycle in the same
+    process re-raises instead of swallowing as before."""
+    import _cctally_journal as jr
+
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    core = world.activate("store")
+    monkeypatch.setenv("CCTALLY_AS_OF", _1195_AS_OF)
+    jr.append_record(_1195_weekly_obs(60, 7.0))
+    jr.run_stats_ingest(mode="authoritative")
+    jr.append_record(_1195_weekly_obs(120, 9.0))   # pending: crosses 8%, 9%
+    world.write("s1", 2)
+    world.write("s2", 2)
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    milestone = _1195_milestone_spy(monkeypatch, spy)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    if mode == "release_at_first_busy":
+        spy.on_busy = writer.release
+    writer.hold()
+    try:
+        capsys.readouterr()
+        code = env.ns["main"](argv)
+        captured = capsys.readouterr()
+    finally:
+        writer.release()
+    try:
+        _1195_assert_refused(code, captured.out, captured.err)
+        assert milestone[:1] == [(True, True, "ClaudeCacheBusy")], milestone
+        assert spy.refusing().elapsed >= _1195_BUSY_MS / 1000 * 0.8
+        spy.assert_nothing_waits_after_refusal()
+        assert _1195_flock_free(core)
+        # The same process, unmarked (the record-usage path): the milestone
+        # cost sync swallows the busy exactly as before.
+        assert env.cache.is_report_owned() is False
+        milestone.clear()
+        spy.on_busy = None
+        writer.hold()
+        jr.run_stats_ingest(mode="opportunistic")
+        err = capsys.readouterr().err
+        assert [call[2] for call in milestone[:1]] == ["ClaudeCacheBusy"], (
+            milestone)
+        assert "[milestone] cost sync failed: database is locked" in err, err
+    finally:
+        writer.close()
+
+
+# -- T10 (Claude routes): a busy inside the correction-recovery retry --------
+
+
+@pytest.mark.parametrize("retry", ["claude-busy", "unrelated"])
+@pytest.mark.parametrize("argv", [["sync-week"],
+                                  ["report", "--sync-current", "--json"]],
+                         ids=["sync-week", "report-sync-current"])
+def test_1195_t10_a_claude_report_refuses_a_busy_in_the_recovery_retry(
+        env, claude_world, monkeypatch, capsys, argv, retry):
+    """#1195 T10 (A1), the Claude routes. The report's own authoritative
+    cycle meets a recovery-eligible correction signal; the single
+    correction-recovery retry replays the report's `sync_week` operation,
+    whose Claude sync meets a competitor holding cache.db, and wraps the
+    busy as `CorrectionRecoveryError`. Detects: the Claude boundary missing
+    the typed busy in the explicit cause chain (exit 1 with the recovery
+    guidance instead of the busy sentence), and an unrelated retry failure
+    being re-typed as a busy."""
+    import _cctally_journal as jr
+    from test_codex_quota_cli import _t8_hold_at_replay, _t10_retry_seam
+
+    world = claude_world
+    world.write("s1", 2)
+    world.write("s2", 2)
+    world.sync("store")
+    core = world.activate("store")
+    monkeypatch.setenv("CCTALLY_AS_OF", _1195_AS_OF)
+    _1195_seed_usage(core)
+    world.write("s1", 2)
+    world.write("s2", 2)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(core.CACHE_DB_PATH)
+    replays = _t8_hold_at_replay(monkeypatch, env.ns, writer)
+    seen = _t10_retry_seam(
+        monkeypatch, jr,
+        None if retry == "claude-busy"
+        else sqlite3.OperationalError("disk I/O error"))
+    capsys.readouterr()
+    try:
+        code = env.ns["main"](argv)
+        captured = capsys.readouterr()
+    finally:
+        writer.close()
+    last = captured.err.strip().splitlines()[-1]
+    if retry == "claude-busy":
+        assert (code, captured.out, last) == (3, "", _1195_SENTENCE), (
+            captured.err)
+        assert replays == ["ClaudeCacheBusy"], replays
+    else:
+        assert (code, captured.out) == (1, ""), (code, captured.err)
+        assert last.startswith("Error: ") and (
+            "single correction-recovery retry failed: disk I/O error"
+            in last), last
+        assert replays == []
+    assert seen["recovered"] == 1, seen
+    assert seen["attempts"].count("authoritative") == 2, seen
+    wrapped = [exc for exc in seen["raised"]
+               if isinstance(exc, jr.CorrectionRecoveryError)]
+    assert len(wrapped) == 1, seen["raised"]
+    busy = env.cache.find_cache_busy_cause(wrapped[0])
+    assert (type(busy).__name__ if busy is not None else None) == (
+        "ClaudeCacheBusy" if retry == "claude-busy" else None)
+    assert _1195_flock_free(core)
+
+
+# ── #1187 S2 D8 (A6): outside the bulk context the applier is today's ───────
+
+
+def _s2_journal_quota_obs(env: Env, offset: int) -> None:
+    """Journal one Codex quota observation the stats cursor has not consumed,
+    so the flow's next ingest cycle hands its cache leg a quota family."""
+    import _cctally_journal as journal
+    import _lib_journal
+    journal.append_record(_lib_journal.make_obs(
+        at="2026-07-28T10:00:00Z", src="codex-quota", provider="codex",
+        account=None,
+        payload={
+            "kind": "quota_window_snapshot", "source": "codex",
+            "source_root_key": "root-s2", "source_path": "/codex/s2.jsonl",
+            "line_offset": offset, "captured_at_utc": "2026-07-28T10:00:00Z",
+            "observed_slot": "primary",
+            "logical_limit_key": '{"limitId":"native-primary"}',
+            "limit_id": "native-primary", "limit_name": "Primary",
+            "window_minutes": 300, "used_percent": 42.0,
+            "resets_at_utc": "2026-07-28T15:00:00+00:00", "plan_type": "pro",
+            "individual_limit_json": None, "reached_type": None,
+            "observed_model": MODEL,
+        }))
+
+
+class _S2ApplierSpy:
+    """Wraps the ingest cycle's cache leg: records the bulk-context state at
+    each call (``None`` where the module has no context), the Codex families
+    it carried, every statement its own connection issued, and the
+    candidate's applier record after it returned."""
+
+    def __init__(self, journal) -> None:
+        self.journal = journal
+        self.real = journal._cache_applier
+        self.calls: list[tuple] = []
+        self.statements: list[str] = []
+
+    def __call__(self, decoded, **kwargs):
+        jr = self.journal
+        context = getattr(jr, "CODEX_APPLIER_PLANNED", None)
+        state = None if context is None else context.get()
+        carried = sum(
+            1 for rec, _seg, _off in decoded
+            if jr._is_codex_quota_obs(rec) or jr._is_codex_file_account_op(rec)
+            or jr._is_codex_window_attribution_record(rec))
+        real_sqlite3 = jr.sqlite3
+        statements = self.statements
+
+        class Tracing(types.ModuleType):
+            def __getattr__(self, name):
+                return getattr(real_sqlite3, name)
+
+            def connect(self, *args, **kw):
+                conn = real_sqlite3.connect(*args, **kw)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+        jr.sqlite3 = Tracing("sqlite3")
+        try:
+            return self.real(decoded, **kwargs)
+        finally:
+            jr.sqlite3 = real_sqlite3
+            self.calls.append((state, carried, getattr(
+                jr, "LAST_CODEX_APPLIER_RECORD", None)))
+
+
+def _s2_codex_hook(env: Env, store: CacheStore) -> None:
+    store.activate()
+    env.mp.setitem(env.ns, "_hook_tick_read_stdin_event", lambda: {
+        "event": "Stop", "session_id": "s2-tick", "transcript_path": "",
+        "cwd": ""})
+    import argparse
+    assert env.ns["cmd_hook_tick"](argparse.Namespace(
+        explain=False, foreground=True, no_oauth=True, throttle_seconds=None,
+        event=None, mock_oauth_response=None, source="codex")) == 0
+
+
+def _s2_hook_tick(env: Env, store: CacheStore, rollout: Rollout) -> None:
+    """A Codex hook tick over new rollout bytes."""
+    _append_turn_and_quota(env, rollout, 30.0)
+    _s2_codex_hook(env, store)
+
+
+def _s2_idle_tick(env: Env, store: CacheStore, rollout: Rollout) -> None:
+    """A Codex hook tick with no new rollout bytes; its budget leg's ingest
+    cycle still hands the cache leg a pending journaled observation."""
+    store.activate()
+    _s2_journal_quota_obs(env, 10)
+    _s2_codex_hook(env, store)
+
+
+def _s2_budgeted_sync(env: Env, store: CacheStore, rollout: Rollout) -> None:
+    _append_turn_and_quota(env, rollout, 30.0)
+    store.sync(budget_seconds=1e6)
+
+
+def _s2_targeted_sync(env: Env, store: CacheStore, rollout: Rollout) -> None:
+    """A targeted sync never reconciles (its walk defers the projection), so
+    it must not reach the cache leg at all."""
+    _append_turn_and_quota(env, rollout, 30.0)
+    store.sync(only_paths={str(rollout.path)})
+    assert store.file_row(rollout)[1] == rollout.path.stat().st_size
+
+
+def _s2_reconcile(env: Env, store: CacheStore, rollout: Rollout) -> None:
+    """A plain projection reconcile over a sync whose reconcile was
+    deferred, so the projection is stale and its ingest cycle runs."""
+    _append_turn_and_quota(env, rollout, 30.0)
+    store.sync(quota_reconcile="defer")
+    store.activate()
+    sys.modules["_cctally_quota"].reconcile_codex_quota_projection()
+
+
+_S2_FLOWS = {
+    "hook_tick": _s2_hook_tick,
+    "idle_tick": _s2_idle_tick,
+    "budgeted_sync": _s2_budgeted_sync,
+    "targeted_sync": _s2_targeted_sync,
+    "reconcile": _s2_reconcile,
+}
+
+
+@pytest.mark.parametrize("flow", sorted(_S2_FLOWS))
+def test_s2_shared_unchanged(env, flow):
+    """#1187 S2 D8 (A6; spec §6.2, §8 T-unchanged). Detects: the planned
+    applier's bulk context leaking into an ordinary writer — a Codex hook
+    tick, an idle dashboard tick, a budgeted or targeted sync, or a plain
+    projection reconcile — which would change those paths' transactions
+    (an extra read snapshot) and stored state outside the measured bulk pass.
+    Every cache-leg call these flows make must run outside the context,
+    issue no `BEGIN DEFERRED`, and leave no applier record. Witness: every
+    flow but the targeted sync (which defers its reconcile) reached the cache
+    leg with a Codex family at least once."""
+    import _cctally_journal as journal
+
+    store = CacheStore(env, "store")
+    try:
+        rollout = _accounting_rollout(env, "s2", "conv-s2")
+        _settle(store)
+        spy = _S2ApplierSpy(journal)
+        env.mp.setattr(journal, "QUOTA_APPLIER", spy)
+        _S2_FLOWS[flow](env, store, rollout)
+    finally:
+        store.close()
+    reached = any(carried for _state, carried, _record in spy.calls)
+    assert reached is (flow != "targeted_sync"), (
+        "the flow's cache-leg witness", spy.calls)
+    assert all(state in (False, None) for state, _c, _r in spy.calls), (
+        spy.calls)
+    assert all(record is None for _s, _c, record in spy.calls), spy.calls
+    assert not [s for s in spy.statements
+                if " ".join(s.split()).upper().startswith("BEGIN DEFERRED")]

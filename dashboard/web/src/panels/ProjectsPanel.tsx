@@ -36,13 +36,18 @@ import { useSyncExternalStore, type CSSProperties, type MouseEvent } from 'react
 import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { PanelGrip } from '../components/PanelGrip';
+import { PanelReadFailure } from '../components/PanelReadFailure';
 import { PanelSkeleton } from '../components/PanelSkeleton';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { openShareModal } from '../store/shareSlice';
 import { cardRegionClick } from '../lib/cardRegion';
 import { fmt } from '../lib/fmt';
-import { presentationProjects, presentationProviders } from '../lib/dashboardPresentation';
+import {
+  panelReadState,
+  presentationProjects,
+  presentationProviders,
+} from '../lib/dashboardPresentation';
 import { formatSpan } from '../lib/projectWindow';
 import { withheldMessage } from '../lib/withheldCopy';
 import { useDisplayTz } from '../hooks/useDisplayTz';
@@ -135,7 +140,13 @@ export function ProjectsPanel() {
     env?.sync_failure?.kind === 'maintenance_active'
     || (env?.projects_retry_pending === true && retryCoversView)
   );
-  const showLoadingSub = (hydrating && rows.length === 0) || awaitingRecovery;
+  // #1179 — a read the server reports as failed is retried or repeated by Sync
+  // now, so neither a restart nor an endless skeleton is the right answer.
+  const failedRead = isUnavailable
+    ? panelReadState(env, activeSource, 'projects').find((read) => read.status === 'failed')
+    : undefined;
+  const showLoadingSub = (hydrating && rows.length === 0 && failedRead == null)
+    || awaitingRecovery;
 
   // ShareIcon + PanelGrip render in BOTH the populated and the
   // unavailable-envelope branches per spec §2.6 ("ShareIcon still
@@ -231,12 +242,17 @@ export function ProjectsPanel() {
               that does not exist and prescribing an action. #278 §1.4 added
               this branch precisely so a first paint shows a skeleton rather
               than copy implying a broken instance. */}
-          {hydrating || awaitingRecovery ? (
+          {(hydrating && failedRead == null) || awaitingRecovery ? (
             <PanelSkeleton />
           ) : withheld ? (
             <div className="panel-empty panel-withheld" data-withheld-code={withheld.code}>
               {withheldMessage(withheld, 'ranking')}
             </div>
+          ) : failedRead ? (
+            <PanelReadFailure
+              source={failedRead.source} noun="projects"
+              retrying={failedRead.retrying} hasRows={false}
+            />
           ) : (
             <div className="panel-empty">
               Projects data unavailable — restart the dashboard.

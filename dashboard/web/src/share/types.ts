@@ -91,6 +91,10 @@ export interface ShareSnapshot {
   // anonymizes the label unless reveal_projects was explicitly enabled.
   account?: string;
   account_label?: string;
+  // #960 — the same pair for a Current Week report scoped to one Claude
+  // account. `renderShare` refuses a body whose key is not the one it asked for.
+  claude_account?: string;
+  claude_account_label?: string;
 }
 
 export interface ShareRenderResponse {

@@ -2008,10 +2008,11 @@ def test_the_committed_golden_states_the_boundary_by_value():
     # value), #583 S3 to 10 (the All provider mirror publishes null), and #565
     # to 11 (certified decorated account-cycle legs), and #834 S2 to 12 (the
     # typed three-state Codex metadata-health result), and #1018 twin to 13
-    # (Current Week freshness from the confirming weekly reading). The
+    # (Current Week freshness from the confirming weekly reading), and #1074 to
+    # 14 (a Codex 5-hour block counts only the entries its window owns). The
     # assertion is kept rather than deleted: it is what tells a reader which
     # wire version this golden was captured against.
-    assert golden["source_schema_version"] == 13
+    assert golden["source_schema_version"] == 14
     aggregates = golden["sources"]["all"]["data"]["aggregates"]
     assert aggregates["range"] == {
         "kind": "absolute_range",

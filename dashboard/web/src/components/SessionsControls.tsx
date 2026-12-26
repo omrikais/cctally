@@ -15,7 +15,10 @@ function nextSort(cur: SessionSortKey): SessionSortKey {
   return next.key;
 }
 
-export function SessionsControls() {
+export function SessionsControls({ unavailable = false }: {
+  // #1179 — the list could not be read, so the search has no count to state.
+  unavailable?: boolean;
+}) {
   const filterText = useSyncExternalStore(subscribeStore, () => getState().filterText);
   const searchText = useSyncExternalStore(subscribeStore, () => getState().searchText);
   const searchMatches = useSyncExternalStore(subscribeStore, () => getState().searchMatches);
@@ -92,14 +95,18 @@ export function SessionsControls() {
       key: 'f',
       scope: 'sessions',
       action: openFilter,
-      // chromeOverlayOpen === 0 keeps `f` inert under Settings/Help (#207 D2).
-      when: () => !getState().openModal && !filterExpanded && getState().chromeOverlayOpen === 0,
+      // chromeOverlayOpen === 0 keeps `f` inert under Settings/Help (#207 D2);
+      // #1198: the Codex/All source-detail modal is its own slot, so it is
+      // checked too — otherwise focus left the dialog for this hidden input.
+      when: () => !getState().openModal && getState().openSourceDetail == null
+        && !filterExpanded && getState().chromeOverlayOpen === 0,
     },
     {
       key: '/',
       scope: 'sessions',
       action: openSearch,
-      when: () => !getState().openModal && !searchExpanded && getState().chromeOverlayOpen === 0,
+      when: () => !getState().openModal && getState().openSourceDetail == null
+        && !searchExpanded && getState().chromeOverlayOpen === 0,
     },
   ]);
   // NOTE: main does not bind `s` to sort cycling — `s` is the global
@@ -109,7 +116,7 @@ export function SessionsControls() {
   const matchCount = searchMatches.length;
   const matchLabel = matchCount > 0
     ? `${searchIndex + 1} / ${matchCount}`
-    : '0 / 0';
+    : unavailable ? 'unavailable' : '0 / 0';
 
   const navSearch = (dir: 1 | -1) => {
     if (matchCount === 0) return;

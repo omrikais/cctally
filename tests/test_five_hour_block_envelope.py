@@ -1596,3 +1596,403 @@ def test_836_an_undecorated_current_week_is_byte_stable(ctx, real_alice):
     assert "account_key" not in cw and "account_label" not in cw
     assert json.dumps(cw, sort_keys=True) == json.dumps(
         _836_UNDECORATED_BASELINE, sort_keys=True)
+
+
+# ── #960: one coherent Current Week child per Claude account ─────────────
+#
+# On a decorated store the envelope published ONE card, the owner's, so a
+# client focused on another account could only show the owner's figures under
+# that account's name. `claude_current_weeks` carries each account's own.
+
+_960_RESET = "2026-04-30T15:30:00+00:00"
+_960_KEY = 1777563000
+
+
+def _seed_960_past_week(conn, account, percent):
+    """A finished 2026-04-20 cycle of ``account`` with one crossing."""
+    conn.execute(
+        "INSERT INTO weekly_usage_snapshots "
+        "(week_start_date, week_end_date, week_start_at, week_end_at, "
+        " captured_at_utc, weekly_percent, weekly_observation_held, "
+        " account_key, payload_json) "
+        "VALUES ('2026-04-20', '2026-04-27', '2026-04-20T00:00:00+00:00', "
+        " '2026-04-27T00:00:00+00:00', '2026-04-26T20:00:00Z', ?, 0, ?, '{}')",
+        (percent, account))
+    conn.execute(
+        "INSERT INTO percent_milestones "
+        "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
+        " week_end_at, percent_threshold, cumulative_cost_usd, "
+        " marginal_cost_usd, usage_snapshot_id, cost_snapshot_id, "
+        " reset_event_id, account_key) "
+        "VALUES ('2026-04-26T19:00:00Z', '2026-04-20', '2026-04-27', "
+        " '2026-04-20T00:00:00+00:00', '2026-04-27T00:00:00+00:00', ?, 1.0, "
+        " 1.0, 0, 0, 0, ?)", (int(percent), account))
+    conn.commit()
+
+
+def _seed_960_cost(conn, account, usd):
+    conn.execute(
+        "INSERT INTO weekly_cost_snapshots (captured_at_utc, week_start_date,"
+        " week_end_date, week_start_at, week_end_at, cost_usd, account_key)"
+        " VALUES ('2026-04-30T09:00:00Z', '2026-04-27', '2026-05-04',"
+        " '2026-04-27T00:00:00+00:00', '2026-05-04T00:00:00+00:00', ?, ?)",
+        (usd, account))
+
+
+def _seed_960_five_hour_milestone(conn, block, account, threshold, reset=0):
+    conn.execute(
+        "INSERT INTO five_hour_milestones (block_id, five_hour_window_key,"
+        " percent_threshold, captured_at_utc, usage_snapshot_id,"
+        " block_cost_usd, reset_event_id, account_key)"
+        " VALUES (?, ?, ?, '2026-04-30T10:45:00Z', 0, 2.0, ?, ?)",
+        (block, _960_KEY, threshold, reset, account))
+
+
+def _seed_960_alice(conn):
+    """The owner: 21% weekly, 20% five-hour after an in-place 70 -> 20
+    five-hour credit; snapshotted cost 9 against 10.50 of live entries."""
+    for pct, five, captured in ((20.0, 70.0, "2026-04-30T10:40:00Z"),
+                                (21.0, 20.0, "2026-04-30T11:00:00Z")):
+        _seed_839_snapshot(conn, "alice", pct, _960_KEY, captured,
+                           five_hour_percent=five, resets_at=_960_RESET,
+                           observation_id=f"obs-960-a-{pct}")
+    block = _seed_839_block(conn, "alice", _960_KEY, start_pct=18.0)
+    credit = conn.execute(
+        "INSERT INTO five_hour_reset_events (detected_at_utc,"
+        " effective_reset_at_utc, five_hour_window_key, prior_percent,"
+        " post_percent, account_key) VALUES ('2026-04-30T10:50:00Z',"
+        " '2026-04-30T10:50:00Z', ?, 70.0, 20.0, 'alice')",
+        (_960_KEY,)).lastrowid
+    _seed_960_five_hour_milestone(conn, block, "alice", 70)
+    _seed_960_five_hour_milestone(conn, block, "alice", 20, credit)
+    for t in (19, 20, 21):
+        _seed_836_weekly_milestone(conn, "alice", t,
+                                   f"2026-04-30T0{t - 15}:00:00Z")
+    _seed_960_cost(conn, "alice", 9.0)
+    _seed_960_past_week(conn, "alice", 55.0)
+
+
+def _seed_960_bob(conn):
+    """41% weekly and 50% five-hour, older than Alice's newest reading;
+    snapshotted cost 30 against 41 of live entries."""
+    _seed_839_snapshot(conn, "zbob", 41.0, _960_KEY, "2026-04-30T10:45:00Z",
+                       five_hour_percent=50.0, resets_at=_960_RESET,
+                       observation_id="obs-960-b")
+    block = _seed_839_block(conn, "zbob", _960_KEY, start_pct=39.0)
+    _seed_960_five_hour_milestone(conn, block, "zbob", 50)
+    for t in (39, 40, 41):
+        _seed_836_weekly_milestone(conn, "zbob", t,
+                                   f"2026-04-30T0{t - 35}:00:00Z")
+    _seed_960_cost(conn, "zbob", 30.0)
+    _seed_960_past_week(conn, "zbob", 88.0)
+
+
+def _seed_960_store(ns, conn, order=("alice", "zbob")):
+    _register_839_accounts(conn)
+    for account in order:
+        (_seed_960_alice if account == "alice" else _seed_960_bob)(conn)
+    conn.commit()
+    _seed_836_entries(ns, [
+        ("a1", "2026-04-28T12:00:00Z", 6.0, 100, "alice"),
+        ("a2", "2026-04-30T10:30:00Z", 4.5, 50, "alice"),
+        ("b1", "2026-04-29T12:00:00Z", 30.0, 700, "zbob"),
+        ("b2", "2026-04-30T10:35:00Z", 11.0, 500, "zbob"),
+    ])
+
+
+@_ORDERS
+def test_960_each_account_publishes_its_own_current_week(ctx, order):
+    """#960 A1/A2. Detects: a focused B served the owner's percentage, spend,
+    five-hour block, crossings, 70 -> 20 credit or history, or an owner's
+    child computed apart from `current_week`."""
+    ns, conn = ctx
+    _seed_960_store(ns, conn, order)
+    snapshot, envelope = _836_build(ns, precompute=True)
+    owner = envelope["current_week"]
+    assert (owner["account_key"], owner["used_pct"]) == ("alice", 21.0)
+    assert [c["post_percent"] for c in owner["five_hour_block"]["credits"]] \
+        == [20.0], "non-vacuity: Alice's credit is in her block"
+    weeks = envelope["claude_current_weeks"]
+    assert list(weeks) == ["alice", "zbob"]
+
+    children = {c.account_key: c for c in snapshot.claude_account_weeks}
+    assert children["alice"].current_week is snapshot.current_week
+    assert json.dumps(weeks["alice"]["current_week"]) == json.dumps(owner)
+    assert weeks["alice"]["week_label"] == envelope["header"]["week_label"]
+
+    bob = weeks["zbob"]
+    assert set(bob) == {"state", "account_label", "week_label", "current_week"}
+    assert bob["state"] == "available"
+    assert bob["account_label"] == "zbob"
+    assert bob["week_label"] == "Apr 27–May 04"
+    cw = bob["current_week"]
+    from _lib_forecast import corrected_percent_point
+    assert (cw["account_key"], cw["account_label"]) == ("zbob", "zbob")
+    assert (cw["used_pct"], cw["five_hour_pct"]) == (41.0, 50.0)
+    assert cw["five_hour_resets_in_sec"] == 4 * 3600
+    assert cw["spent_usd"] == pytest.approx(41.0)
+    assert cw["total_tokens"] == 2 * 10 + 700 + 500
+    assert cw["dollar_per_pct"] == pytest.approx(
+        41.0 / (corrected_percent_point(41.0) or 41.0))
+    assert cw["five_hour_block"]["account_key"] == "zbob"
+    assert cw["five_hour_block"]["seven_day_pct_at_block_start"] == 39.0
+    assert cw["five_hour_block"]["credits"] == []
+    assert [m["percent"] for m in cw["milestones"]] == [39, 40, 41]
+    assert [m["percent_threshold"] for m in cw["five_hour_milestones"]] == [50]
+    assert cw["freshness"]["captured_at"] == "2026-04-30T10:45:00Z"
+    assert [(e["is_current"], e["start_at_utc"]) for e in cw["week_index"]] \
+        == [(True, "2026-04-27T00:00:00Z"), (False, "2026-04-20T00:00:00Z")]
+    _assert_836_index_agrees_with_the_card(ns, cw, "zbob")
+    assert "alice" not in json.dumps(bob)
+
+
+def _960_raw_snapshot(conn, account, *, week, percent, captured, five=None,
+                      held=0):
+    """``week`` = (start instant, end instant); a five-hour reading stored
+    with its window key and no reset instant."""
+    start, end = week
+    conn.execute(
+        "INSERT INTO weekly_usage_snapshots "
+        "(week_start_date, week_end_date, week_start_at, week_end_at, "
+        " captured_at_utc, weekly_percent, five_hour_percent, "
+        " five_hour_window_key, weekly_observation_held, account_key, "
+        " payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')",
+        (start[:10], end[:10], start, end, captured, percent, five,
+         None if five is None else _960_KEY, held, account))
+    conn.commit()
+
+
+_960_WEEK = ("2026-04-27T00:00:00+00:00", "2026-05-04T00:00:00+00:00")
+_960_ENDED = ("2026-04-23T10:00:00+00:00", "2026-04-30T10:00:00+00:00")
+
+
+def _960_case_ended_today(conn):
+    _960_raw_snapshot(conn, "zbob", week=_960_ENDED, percent=63.0,
+                      captured="2026-04-30T09:00:00Z")
+
+
+def _960_case_credit(conn):
+    _960_raw_snapshot(conn, "zbob", week=_960_WEEK, percent=41.0,
+                      captured="2026-04-30T10:45:00Z")
+    _seed_836_reset(conn, "zbob", detected="2026-04-30T11:10:00Z",
+                    effective="2026-04-30T11:10:00Z")
+
+
+def _960_case_zero(conn):
+    _960_raw_snapshot(conn, "zbob", week=_960_WEEK, percent=0.0,
+                      captured="2026-04-30T10:45:00Z", five=0.0)
+
+
+def _960_case_held(captured):
+    def seed(conn):
+        _960_raw_snapshot(conn, "zbob", week=_960_WEEK, percent=41.0,
+                          captured="2026-04-30T06:00:00Z", five=10.0)
+        _960_raw_snapshot(conn, "zbob", week=_960_WEEK, percent=41.0,
+                          captured=captured, five=33.0, held=1)
+    return seed
+
+
+@pytest.mark.parametrize("seed, state, figures, past", [
+    pytest.param(_960_case_ended_today, "no_current_reading", None,
+                 ["2026-04-30T10:00:00Z"], id="ended-today"),
+    pytest.param(lambda conn: None, "no_current_reading", None, [],
+                 id="no-sample"),
+    pytest.param(_960_case_credit, "no_current_reading", None,
+                 ["2026-04-30T11:10:00Z"], id="credit-without-later-reading"),
+    pytest.param(_960_case_zero, "available", (0.0, 0.0), None, id="zero"),
+    pytest.param(_960_case_held("2026-04-30T06:30:01Z"), "available",
+                 (41.0, 33.0), None, id="held-five-hour-before-expiry"),
+    pytest.param(_960_case_held("2026-04-30T06:30:00Z"), "available",
+                 (41.0, None), None, id="held-five-hour-at-expiry"),
+])
+def test_960_an_account_without_a_current_reading_says_so(
+        ctx, seed, state, figures, past):
+    """#960 A3. Detects: an ended cycle or an expired five-hour reading
+    published as current usage, a zero treated as absent, or the open segment
+    after a credit offered as finished history."""
+    ns, conn = ctx
+    _register_839_accounts(conn)
+    _seed_960_alice(conn)
+    seed(conn)
+    _snap, envelope = _836_build(ns, precompute=True)
+    assert envelope["current_week"]["account_key"] == "alice"
+    child = envelope["claude_current_weeks"]["zbob"]
+    assert child["state"] == state
+    if state == "available":
+        cw = child["current_week"]
+        assert (cw["used_pct"], cw["five_hour_pct"]) == figures
+        assert "week_index" not in child
+        return
+    assert child["current_week"] is None and child["week_label"] is None
+    assert [e["end_at_utc"] for e in child["week_index"]] == past
+    assert not any(e["is_current"] for e in child["week_index"])
+
+
+def test_960_an_owner_whose_cycle_ended_keeps_its_card_but_not_its_child(ctx):
+    """#960 spec 4.2 / G4. On the end date the unfocused owner card is still
+    published (#836); the same account's child is not current. Detects: an
+    ended owner cycle served as a focused account's current week."""
+    ns, conn = ctx
+    _register_839_accounts(conn)
+    _960_case_ended_today(conn)
+    _snap, envelope = _836_build(ns, precompute=True)
+    assert envelope["current_week"]["account_key"] == "zbob"
+    assert envelope["current_week"]["used_pct"] == 63.0
+    child = envelope["claude_current_weeks"]["zbob"]
+    assert child["state"] == "no_current_reading"
+    assert [(e["end_at_utc"], e["is_current"]) for e in child["week_index"]] \
+        == [("2026-04-30T10:00:00Z", False)]
+
+
+def test_960_the_unattributed_bucket_has_no_quota_cycle(ctx):
+    """Detects: retained unattributed rows published as an account's week, or
+    the bucket missing from (or ahead of) the roster order."""
+    ns, conn = ctx
+    _seed_960_store(ns, conn)
+    _960_raw_snapshot(conn, "unattributed", week=_960_WEEK, percent=5.0,
+                      captured="2026-04-30T10:00:00Z")
+    snapshot, envelope = _836_build(ns, precompute=True)
+    weeks = envelope["claude_current_weeks"]
+    assert list(weeks) == [
+        a["accountKey"] for a in
+        snapshot.source_bundle.sources["claude"].data["accounts"]]
+    assert weeks["unattributed"] == {
+        "state": "unattributed", "account_label": "Unattributed",
+        "week_label": None, "current_week": None}
+
+
+@pytest.mark.parametrize("account, leg", [
+    ("zbob", "current-week"), ("zbob", "milestones"),
+    ("zbob", "five-hour-milestones"), ("zbob", "week-index"),
+    ("alice", "milestones"), ("alice", "week-index"),
+])
+def test_960_a_failed_read_is_a_failed_child_and_only_that_one(
+        ctx, monkeypatch, account, leg):
+    """#960 spec 4.2. Detects: a failed read published as an empty history or
+    a missing reading, one account's failure blanking another's week, a
+    failure outside the retry legs, or exception text on the wire."""
+    ns, conn = ctx
+    _seed_960_store(ns, conn)
+    import _cctally_milestone_history as mh
+    import _cctally_tui as tui
+    mh.reset_week_index_memo()
+
+    def failing(real, names_account):
+        def call(*args, **kwargs):
+            if names_account(args, kwargs):
+                raise RuntimeError("secret-960-detail")
+            return real(*args, **kwargs)
+        return call
+
+    def by_keyword(args, kwargs):
+        return kwargs.get("account_key") == account
+
+    if leg == "current-week":
+        monkeypatch.setattr(tui, "_sum_cost_and_tokens_for_range", failing(
+            tui._sum_cost_and_tokens_for_range, by_keyword))
+    elif leg == "milestones":
+        monkeypatch.setattr(tui, "_tui_build_percent_milestones", failing(
+            tui._tui_build_percent_milestones, by_keyword))
+    elif leg == "five-hour-milestones":
+        monkeypatch.setattr(tui, "_tui_build_five_hour_milestones", failing(
+            tui._tui_build_five_hour_milestones,
+            lambda args, kwargs: account in args))
+    else:
+        monkeypatch.setitem(ns, "build_claude_week_index", failing(
+            ns["build_claude_week_index"], by_keyword))
+    snapshot, envelope = _836_build(ns, precompute=True)
+    weeks = envelope["claude_current_weeks"]
+    other = "alice" if account == "zbob" else "zbob"
+    assert weeks[account] == {
+        "state": "build_failed", "account_label": account,
+        "week_label": None, "current_week": None}
+    assert weeks[other]["state"] == "available"
+    assert [f.leg for f in snapshot.sync_failures].count(leg) == 1
+    assert "secret-960-detail" in envelope["last_sync_error"], "non-vacuity"
+    assert "secret-960-detail" not in json.dumps(weeks)
+
+
+def test_960_a_terminal_build_publishes_no_children(ctx):
+    """Detects: the terminal UI paying for per-account cards it never
+    shows."""
+    ns, conn = ctx
+    _seed_960_store(ns, conn)
+    snapshot, envelope = _836_build(ns)
+    assert snapshot.current_week.account_key == "alice"
+    assert snapshot.claude_account_weeks == ()
+    assert "claude_current_weeks" not in envelope
+
+
+def _960_published_bytes(ns, monkeypatch):
+    """The eager envelope and the filled delivery template of one dashboard
+    build, with every input that is not the store pinned. The one part that
+    names this run's store file, the 24-hex digest inside the source
+    versions, is masked."""
+    import dataclasses
+    import re
+
+    import _cctally_dashboard as dash
+    import _lib_pricing
+    import _lib_snapshot_cache
+    from _lib_dashboard_json import DeliveryContext
+    monkeypatch.setattr(_lib_pricing, "live_pricing_revision_identity",
+                        lambda: "pinned")
+    # `data_version` carries the process-wide cache generation, which any
+    # earlier test in the same worker may have advanced.
+    monkeypatch.setattr(_lib_snapshot_cache, "_GENERATION", 0)
+    handler = ns["DashboardHTTPHandler"]
+    monkeypatch.setattr(handler, "display_tz_pref_override", "utc")
+    monkeypatch.setattr(handler, "cctally_host", "127.0.0.1")
+    snapshot, _envelope = _836_build(ns, precompute=True)
+    snapshot = dataclasses.replace(
+        snapshot, last_sync_at=1000.0,
+        doctor_payload={"severity": "ok",
+                        "counts": {"ok": 1, "warn": 0, "fail": 0},
+                        "generated_at": "2026-04-30T11:30:00Z",
+                        "fingerprint": "pinned"})
+    eager = json.dumps(ns["snapshot_to_envelope"](
+        snapshot, now_utc=_PINNED_NOW, monotonic_now=1012.5,
+        display_tz_pref_override="utc", runtime_bind="127.0.0.1"),
+        ensure_ascii=False)
+    bound = dash._snapshot_wire_bound(
+        snapshot, now_utc=_PINNED_NOW, monotonic_now=1012.5)
+    template = dash._publication_template(snapshot, bound)
+    assert template is not None, "non-vacuity: the publication has a template"
+    filled = b"".join(template.chunks(DeliveryContext(
+        now_utc=_PINNED_NOW, monotonic_now=1012.5, oauth_usage_cfg=None,
+        visible=False)))
+    return tuple(re.sub(r"(?<=:)[0-9a-f]{24}(?=[:\"])", "<store>", body)
+                 for body in (eager, filled.decode("utf-8")))
+
+
+#: SHA-256 of `_960_published_bytes` for both `_seed_836_undecorated` controls,
+#: recorded from the code of `f173e9c0e` (before the per-account children).
+#: A change that deliberately alters the single-account envelope re-records
+#: them with the same helper. #876 did: only the content-revision token inside
+#: `data_version` moved, because it hashes the stats epoch. #1074 changed
+#: only `source_schema_version` from 13 to 14 in all four bodies (compared
+#: byte for byte with `34b3234ce`).
+_960_UNDECORATED_DIGESTS = {
+    False: (
+        "4d7e7ff5bb08f2d32763611868581a94d538639c1c13253a120dca38690ba782",
+        "31e9d6801d912cdd3fac67f12768bdcd9918c59b8f10cffab9c3377e7fab7ead"),
+    True: (
+        "425833228a7270e5fc98ec5c43c871fdd1740550f674a372b0c64051a1cf96de",
+        "d19646ae41885703ca7418d5f10e8db94a814d7c8f7e1ffae1c00e1318281388"),
+}
+
+
+@pytest.mark.parametrize("real_alice", [False, True])
+def test_960_a_single_account_publication_keeps_its_bytes(
+        ctx, monkeypatch, real_alice):
+    """#960 A5 / R8. Detects: any byte of the whole envelope or of the filled
+    delivery template moving on a store with at most one real account."""
+    import hashlib
+    ns, conn = ctx
+    _seed_836_undecorated(ns, conn, real_alice=real_alice)
+    bodies = _960_published_bytes(ns, monkeypatch)
+    assert "claude_current_weeks" not in bodies[0]
+    assert '"used_pct": 43.0' in bodies[0], "non-vacuity"
+    digests = tuple(hashlib.sha256(body.encode("utf-8")).hexdigest()
+                    for body in bodies)
+    assert digests == _960_UNDECORATED_DIGESTS[real_alice]

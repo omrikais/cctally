@@ -265,3 +265,28 @@ def test_699_the_parser_still_rejects_an_unknown_axis(ns):
     parser = ns["build_parser"]()
     with pytest.raises(SystemExit):
         parser.parse_args(["alerts", "test", "--axis", "not-an-axis"])
+
+
+@pytest.mark.parametrize("axis,title,logged_axis,window", [
+    ("antigravity-quota", "Antigravity Gemini 5h quota 90%", "quota",
+     "antigravity:gemini-5h@"),
+    ("antigravity-budget", "Antigravity budget 90%", "antigravity_budget",
+     "antigravity:budget@"),
+])
+def test_1145_antigravity_axes_rehearse_the_real_title_and_log_line(
+    ns, dispatched_titles, axis, title, logged_axis, window,
+):
+    """#1145 S2 §6.12: `alerts test` gains the Antigravity quota and budget
+    cases. Detects a rehearsal that names the wrong provider or window: the
+    title comes from the real dispatch, the window from its `alerts.log`
+    line (the eight-field log keeps its shape)."""
+    import _cctally_core
+    args = ns["build_parser"]().parse_args(
+        ["alerts", "test", "--axis", axis, "--threshold", "90"])
+    ns["cmd_alerts_test"](args)
+    assert dispatched_titles == [title]
+    fields = (_cctally_core.LOG_DIR / "alerts.log").read_text(
+        encoding="utf-8").splitlines()[-1].split("\t")
+    assert len(fields) == 8, fields
+    assert fields[1] == logged_axis and fields[3].startswith(window), fields
+    assert fields[4] == "test"

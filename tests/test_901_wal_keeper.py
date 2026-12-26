@@ -245,6 +245,20 @@ def test_i_ingesting_passes_keep_one_wal_generation_until_the_timer(
     passive = PassiveSpy(wal, monkeypatch)
     product.write(2)
     product.cycle()  # creates and arms both stores
+    # Start the observed generation from an empty WAL. A pass's own commits
+    # before its writer arms (its opener's open-time work) keep SQLite's
+    # automatic checkpoint, which fires once the WAL holds 1,000 frames, on
+    # as on main. Creating the stores and the first pass leave ~930 frames
+    # in cache.db's WAL (45 more since #973's two cache tables), so the
+    # passes below crossed that threshold. The guard is about a pass's
+    # close, not where store creation left the WAL.
+    for path in product.stores().values():
+        drain = sqlite3.connect(str(path))
+        try:
+            assert drain.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        finally:
+            drain.close()
     product.write()
     product.cycle()  # settles what a first pass legitimately completes
     baseline = product.state()

@@ -101,6 +101,24 @@ def _raw_append_tail(records):
             fh.write(J.encode_line(record))
 
 
+def _append_divergent_batch(J, at):
+    """A correction batch whose begin marker exists twice with different
+    bytes: one structural violation `db journal-repair` can acknowledge."""
+    import copy
+    begin, action, commit = J.make_correction_batch(
+        batch_id="batch:invalid-marker", family="claude-usage", at=at,
+        actions=[{"action": "replace", "id": "sa:missing", "rev": 1, "at": at,
+                  "payload": {"kind": "snapshot_accept",
+                              "captured_at_utc": at,
+                              "week_start_date": "2026-01-01",
+                              "week_start_at": "2026-01-01T00:00:00Z",
+                              "weekly_percent": 50.0, "source": "fixture",
+                              "account_key": "unattributed"}}])
+    divergent = copy.deepcopy(begin)
+    divergent["protocol_extension"] = "divergent"
+    _raw_append_tail([begin, divergent, action, commit])
+
+
 def _records():
     jr, J, core = _mods()
     out = []
@@ -2456,24 +2474,12 @@ def test_a_journal_repair_that_lost_its_obligation_reports_the_published_index(
     obligation. The JSON said plain failure. It keeps the `failed` status,
     exits 3, adds `indexPublished: true`, and text mode prints message
     N2."""
-    import copy
     import json
     monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
     jr, J, core = _mods()
     at = "2026-01-04T09:00:00Z"
-    begin, action, commit = J.make_correction_batch(
-        batch_id="batch:invalid-marker", family="claude-usage", at=at,
-        actions=[{"action": "replace", "id": "sa:missing", "rev": 1, "at": at,
-                  "payload": {"kind": "snapshot_accept",
-                              "captured_at_utc": at,
-                              "week_start_date": "2026-01-01",
-                              "week_start_at": "2026-01-01T00:00:00Z",
-                              "weekly_percent": 50.0, "source": "fixture",
-                              "account_key": "unattributed"}}])
-    divergent = copy.deepcopy(begin)
-    divergent["protocol_extension"] = "divergent"
     jr.append_record(_obs(J, at, 7.0))
-    _raw_append_tail([begin, divergent, action, commit])
+    _append_divergent_batch(J, at)
     capsys.readouterr()
     assert _cli(["db", "journal-repair", "--json"]) == 0
     [violation] = json.loads(capsys.readouterr().out)[
@@ -2716,3 +2722,982 @@ def test_owed_legacy_decision_folds_under_the_cutover_account(ns):
     finally:
         conn.close()
     assert rows == [(_CUTOVER_REAL, 5.0)], rows
+
+
+# --------------------------------------------------------------------------
+# #1238 — completion from the origin over a previous release's stale
+# status-line replays: one reset per real drop, nothing recorded retired
+# --------------------------------------------------------------------------
+
+_T0 = dt.datetime(2026, 1, 4, 9, tzinfo=dt.timezone.utc)
+#: The five-hour window the readings below fall in.
+_FIVE_RESET = "2026-01-04T13:00:00Z"
+_ACCOUNT_B = "claude:acct-1238-b"
+
+
+def _at(seconds):
+    return (_T0 + dt.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _old_reading(seconds, pct, source="statusline", five=10.0, *,
+                 reset=_FIVE_RESET, account=None):
+    """A previous release's raw reading, ``seconds`` after 09:00."""
+    _jr, J, _core = _mods()
+    payload = {"weekly_percent": pct, "resets_at": _W1, "source": source,
+               "captured_at": _at(seconds)}
+    if five is not None:
+        payload.update(five_hour_percent=five, five_hour_resets_at=reset)
+    return _legacy(J.make_obs(at=_at(seconds), src="record-usage",
+                              provider="claude", payload=payload,
+                              account=account))
+
+
+def _snapshot_of(reading, **columns):
+    """The snapshot decision a previous release journaled for ``reading``."""
+    import json
+    _jr, J, _core = _mods()
+    raw = reading["payload"]
+    five = {}
+    if "five_hour_percent" in raw:
+        key = int(dt.datetime.fromisoformat(
+            raw["five_hour_resets_at"].replace("Z", "+00:00")).timestamp())
+        five = {"five_hour_percent": raw["five_hour_percent"],
+                "five_hour_resets_at": raw["five_hour_resets_at"],
+                "five_hour_window_key": key - key % 600}
+    payload = {
+        "captured_at_utc": raw["captured_at"],
+        "week_start_date": "2026-01-01", "week_end_date": "2026-01-08",
+        "week_start_at": "2026-01-01T00:00:00+00:00",
+        "week_end_at": "2026-01-08T00:00:00+00:00",
+        "weekly_percent": raw["weekly_percent"], "page_url": None,
+        "source": raw["source"],
+        "five_hour_percent": None, "five_hour_resets_at": None,
+        "five_hour_window_key": None, **five,
+        "account_key": reading.get("account") or "unattributed",
+        "weekly_observation_held": 0, **columns}
+    payload.setdefault("payload_json", json.dumps(
+        {"source": raw["source"], "capturedAt": raw["captured_at"],
+         "weeklyPercent": payload["weekly_percent"]}, separators=(",", ":")))
+    return _legacy(J.make_evt(
+        kind="snapshot_accept", id="sa:" + reading["id"],
+        at=raw["captured_at"], payload=payload))
+
+
+def _spend(ns):
+    """One priced request every ten minutes from 08:00, so each crossing's
+    cumulative and marginal cost says which instant made it."""
+    cache = ns["open_cache_db"]()
+    try:
+        for n in range(80):
+            cache.execute(
+                "INSERT INTO session_entries (source_path, line_offset, "
+                "timestamp_utc, model, input_tokens, output_tokens, "
+                "cache_create_tokens, cache_read_tokens, "
+                "cache_create_1h_tokens, account_key) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("/retained/session.jsonl", n, _at(600 * n - 3600),
+                 "claude-3-5-sonnet-20241022", 1000 * (n + 1), 10, 0, 0, 0,
+                 "unattributed"))
+        cache.execute(
+            "INSERT INTO session_files (path, size_bytes, mtime_ns, "
+            "last_byte_offset, last_ingested_at, session_id, project_path) "
+            "VALUES (?,?,?,?,?,?,?)",
+            ("/retained/session.jsonl", 100, 1, 100, "2026-01-01T00:00:00Z",
+             "retained", "/retained"))
+        cache.commit()
+    finally:
+        cache.close()
+
+
+def _old_decisions(ns, monkeypatch, path, readings, keys=()):
+    """What a previous release that evaluated exactly ``readings``, in this
+    order, journaled for each: ``{reading id: [events]}``. Each is ingested
+    as its current twin (an unstamped one past the account-bound cutover is
+    excluded) and its decisions take the reading's own id. ``keys`` gives the
+    five-hour window key that release had anchored for each, if not its own."""
+    import json
+    redirect_paths(ns, monkeypatch, path)
+    jr, J, _core = _mods()
+    _spend(ns)
+    out = {}
+    for index, reading in enumerate(readings):
+        fields = {key: reading.get(key) for key in (
+            "at", "src", "provider", "payload", "account")}
+        if keys:
+            fields["payload"] = {
+                **fields["payload"], "five_hour_window_key": keys[index]}
+        twin = J.make_obs(**fields)
+        jr.append_record(twin)
+        before = len(_records())
+        jr.run_stats_ingest(mode="authoritative")
+        out[reading["id"]] = [
+            _legacy(json.loads(json.dumps(record).replace(
+                twin["id"], reading["id"])))
+            for record in _records()[before:] if record.get("t") == "evt"]
+    return out
+
+
+def _origin_store(ns, monkeypatch, path, lines, *, current=(), pending=()):
+    """A store of a previous release's journal ``lines`` that this release
+    took over, and whose index then lost its derivation frontier. The one
+    current reading always ingested belongs to the next week, so it decides
+    nothing in the week under test. ``pending`` current records are appended
+    and never ingested."""
+    redirect_paths(ns, monkeypatch, path)
+    jr, J, core = _mods()
+    _spend(ns)
+    core.JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+    (core.JOURNAL_DIR / "observations-2026-01.jsonl").write_bytes(
+        b"".join(J.encode_line(line) for line in lines))
+    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
+    jr.ensure_account_bound_cutover()
+    later = J.make_obs(
+        at="2026-01-08T12:00:00Z", src="record-usage", provider="claude",
+        payload={"weekly_percent": 1.0, "resets_at": _W1 + 7 * 86400,
+                 "source": "api", "captured_at": "2026-01-08T12:00:00Z"})
+    for reading in (*current, later):
+        jr.append_record(reading)
+        jr.run_stats_ingest(mode="authoritative")
+    for reading in pending:
+        jr.append_record(reading)
+
+
+def _accounting():
+    """What a completion may not lose or move: resets, snapshots, crossings
+    with the snapshot each refers to, and retained money, by journal id."""
+    import _cctally_five_hour
+    _jr, J, core = _mods()
+    conn = core.open_db()
+    try:
+        effective = _cctally_five_hour.effective_weekly_value_sql(conn, "u")
+
+        def rows(sql):
+            return [tuple(row) for row in conn.execute(sql)]
+
+        return types.SimpleNamespace(
+            resets=rows(
+                "SELECT journal_id FROM week_reset_events "
+                " ORDER BY effective_reset_at_utc, journal_id"),
+            snapshots={row[0]: row[1:] for row in rows(
+                "SELECT journal_id, account_key, weekly_percent, "
+                "       weekly_observation_held, five_hour_percent, "
+                "       five_hour_window_key, "
+                "       json_extract(payload_json, '$.weeklyObservationHeld')"
+                "  FROM weekly_usage_snapshots")},
+            weekly={row[0]: row[1:] for row in rows(
+                "SELECT m.journal_id, u.journal_id, r.journal_id, "
+                "       m.percent_threshold, u.weekly_percent, "
+                f"      {effective}, m.cumulative_cost_usd, "
+                "       m.marginal_cost_usd "
+                "  FROM percent_milestones m "
+                "  LEFT JOIN weekly_usage_snapshots u "
+                "    ON u.id = m.usage_snapshot_id "
+                "  LEFT JOIN week_reset_events r ON r.id = m.reset_event_id")},
+            five_hour={row[0]: row[1:] for row in rows(
+                "SELECT m.journal_id, u.journal_id, m.five_hour_window_key, "
+                "       m.percent_threshold, m.seven_day_pct_at_crossing, "
+                f"      {effective}, m.block_cost_usd, m.marginal_cost_usd "
+                "  FROM five_hour_milestones m "
+                "  LEFT JOIN weekly_usage_snapshots u "
+                "    ON u.id = m.usage_snapshot_id")},
+            blocks={row[0]: row[1:] for row in rows(
+                "SELECT five_hour_window_key || ':' || account_key, "
+                "       journal_id, five_hour_resets_at, is_closed, "
+                "       total_cost_usd FROM five_hour_blocks")},
+            costs={row[0]: row[1:] for row in rows(
+                "SELECT journal_id, cost_usd FROM weekly_cost_snapshots")},
+            effective={
+                event_id: (item.status, item.rev) for event_id, item in
+                J.resolve_effective_events(_records()).by_id.items()})
+    finally:
+        conn.close()
+
+
+def _complete_from_origin(ns):
+    """One rebuild of a store with no derivation frontier. Returns the ids
+    its gap inputs derive and no retained decision answers."""
+    import _cctally_completion
+    from unittest import mock
+    _jr, _J, core = _mods()
+    with open(core.DB_PATH, "r+b") as handle:
+        handle.write(b"not a database " * 200)
+    real, missing = _cctally_completion._gap_inputs, []
+
+    def spy(by_input, selection, legacy):
+        gap = real(by_input, selection, legacy)
+        missing.append({
+            event["id"] for index in gap for event in by_input[index]
+            if event["id"] not in selection.by_id})
+        return gap
+
+    with mock.patch.object(_cctally_completion, "_gap_inputs", spy):
+        assert _rebuild(ns) == 0
+    assert missing, "no completion ran"
+    return missing[-1]
+
+
+def _converge(ns):
+    """Complete from the origin twice. Returns the state after the first;
+    the second must append nothing and change nothing. ``undecided`` is what
+    the second still found missing (a decision both replays derive alike is
+    never journaled, so that alone is no failure)."""
+    _complete_from_origin(ns)
+    state, journal = _accounting(), _journal_bytes()
+    undecided = _complete_from_origin(ns)
+    assert _journal_bytes() == journal, (
+        "a repeated completion appended lines",
+        [(r.get("t"), r.get("action"), r.get("id"))
+         for r in _records()[journal.count(b"\n"):]])
+    assert _accounting() == state
+    for name, crossings in (("weekly", state.weekly),
+                            ("five-hour", state.five_hour)):
+        assert all(row[0] is not None for row in crossings.values()), (
+            f"a {name} crossing names no snapshot", crossings)
+    state.undecided = undecided
+    return state
+
+
+def _origin_reset(reading, account="unattributed"):
+    return (f"wr:{account}:origin:{reading['id']}",)
+
+
+@pytest.mark.parametrize("pairs, shape", [
+    (1, "provider"), (5, "provider"), (20, "provider"),
+    (5, "status-line baseline"), (5, "second account")])
+def test_stale_replay_storm_gives_one_reset(
+        ns, monkeypatch, tmp_path, capsys, pairs, shape):
+    """#1238 (spec test 1), detects a history whose one real drop turns into
+    a journaled weekly reset per stale status-line repeat: the previous
+    release recorded each replayed 63 % and none of the provider's zeros, so
+    completion derived every zero as a fresh drop from the replay before
+    it."""
+    high = _old_reading(
+        0, 63.0, "statusline" if shape == "status-line baseline" else "api")
+    lines = [high, _snapshot_of(high)]
+    first_zero, replays = None, []
+    for n in range(pairs):
+        zero = _old_reading(60 * n + 30, 0.0, "api")
+        first_zero = first_zero or zero
+        replay = _old_reading(60 * n + 60, 63.0)
+        replays.append(replay)
+        lines += [zero, replay, _snapshot_of(replay)]
+        if shape == "second account":
+            other = _old_reading(60 * n + 45, 70.0 + n, "api",
+                                 account=_ACCOUNT_B)
+            lines += [other, _snapshot_of(other)]
+    if shape == "status-line baseline":
+        lines.append(_old_reading(60 * pairs + 30, 0.0, "api"))
+    _origin_store(ns, monkeypatch, tmp_path, lines)
+
+    state = _converge(ns)
+    assert state.resets == [_origin_reset(first_zero)]
+    for replay in replays:
+        row = state.snapshots["sa:" + replay["id"]]
+        assert row[1:3] == (0.0, 1), row
+    others = [row[1:3] for row in state.snapshots.values()
+              if row[0] == _ACCOUNT_B]
+    assert others == ([(70.0 + n, 0) for n in range(pairs)]
+                      if shape == "second account" else [])
+
+
+def _recorded_reset(detected, pre, *, effective, suppression=()):
+    """An in-place reset in the previous release's spelling: no origin
+    observation, and an effective instant floored to the hour."""
+    _jr, J, _core = _mods()
+    old = _at(effective).replace("Z", "+00:00")
+    new = "2026-01-08T00:00:00+00:00"
+    return _legacy(J.make_evt(
+        kind="week_reset", id=f"wr:unattributed:{old}:{new}",
+        at=_at(detected), payload={
+            "detected_at_utc": _at(detected), "old_week_end_at": old,
+            "new_week_end_at": new, "effective_reset_at_utc": old,
+            "observed_pre_credit_pct": pre, "account_key": "unattributed",
+            "suppression": list(suppression)}))
+
+
+def _tombstone_batch(event):
+    _jr, J, _core = _mods()
+    return [_legacy(record) for record in J.make_correction_batch(
+        batch_id="batch:1238", family="claude-usage", at=event["at"],
+        actions=[{"action": "tombstone", "id": event["id"], "rev": 1,
+                  "at": event["at"], "payload": None}])]
+
+
+def _origin_form_reset(reading, pre):
+    """The reset the current pipeline derives for the drop that starts at
+    ``reading``, stamped as an earlier completion or `db rederive` journals
+    it."""
+    _jr, J, _core = _mods()
+    at = reading["at"]
+    moment = at.replace("Z", "+00:00")
+    return J.make_evt(
+        kind="week_reset", id=_origin_reset(reading)[0], at=at, payload={
+            "detected_at_utc": at, "old_week_end_at": moment,
+            "new_week_end_at": "2026-01-08T00:00:00+00:00",
+            "effective_reset_at_utc": moment, "observed_pre_credit_pct": pre,
+            "account_key": "unattributed",
+            "origin_observation_id": reading["id"], "suppression": []})
+
+
+@pytest.mark.parametrize("recorded", ["active", "tombstoned", "rederived"])
+@pytest.mark.parametrize("pre, before, lows, second", [
+    # Two confirmed pairs of zeros: the row kept inside the floored hour
+    # lets the second pair confirm the same drop again.
+    (14.0, "row", (0.0, 0.0, 0.0, 0.0), None),
+    # Use after the drop: each reading is still far below what stood before
+    # it, also past a zero that does not last.
+    (63.0, "row", (0.0, 0.0, 1.0, 3.0, 5.0, 8.0), None),
+    (63.0, "nothing", (0.0, 0.0, 1.0, 3.0, 5.0, 8.0), None),
+    (63.0, "row", (0.0, 0.0, 5.0, 0.0, 6.0, 7.0), None),
+    # An idle session repeats a lower value just before the drop.
+    (63.0, "idle", (0.0, 0.0, 1.0), None),
+    # The recorded drop went to 30 %; the next descent is another drop, also
+    # when it is measured past a reading the detector clamped.
+    (63.0, "row", (30.0, 0.0), 1),
+    (63.0, "row", (30.0, 29.0, 5.0), 2),
+    # Small use, then a second drop that a second zero confirms.
+    (63.0, "row", (0.0, 0.0, 8.0, 0.0, 0.0), 3)])
+def test_a_recorded_reset_answers_the_one_drop_it_stands_for(
+        ns, monkeypatch, tmp_path, capsys, recorded, pre, before, lows,
+        second):
+    """#1238 (spec test 5), detects a drop the previous release recorded in
+    its own spelling and completion journals again under the origin form, at
+    the drop or at a later climb; a tombstoned reset that comes back that
+    way; a drop `db rederive` moved to the origin form that gets a second
+    one; and a later genuine drop swallowed by the link."""
+    row = _old_reading(33 * 60, pre - 1.0, "api")
+    high = _old_reading(50 * 60, pre, "api")
+    idle = _old_reading(54 * 60, pre - 3.0)
+    readings = [_old_reading(58 * 60 + 60 * n, low, "api")
+                for n, low in enumerate(lows)]
+    detected = 1 if lows[0] == 0.0 else 0
+    reset = _recorded_reset(
+        58 * 60 + 60 * detected, pre, effective=0,
+        suppression=["sa:" + high["id"]])
+    lines = [*([row, _snapshot_of(row)] if before == "row" else []),
+             high, _snapshot_of(high), *([idle] if before == "idle" else []),
+             *readings[:detected + 1], reset, *readings[detected + 1:]]
+    if recorded != "active":
+        lines += _tombstone_batch(reset)
+    _origin_store(ns, monkeypatch, tmp_path, lines, pending=(
+        [_origin_form_reset(readings[0], pre)] if recorded == "rederived"
+        else []))
+
+    expected = {"active": [(reset["id"],)], "tombstoned": [],
+                "rederived": [_origin_reset(readings[0])]}[recorded]
+    if second is not None:
+        expected.append(_origin_reset(readings[second]))
+    state = _converge(ns)
+    assert state.resets == expected
+    # Only a reset that still stands suppresses the row it names.
+    assert (state.snapshots.get("sa:" + high["id"], (None,) * 3)[2] == 0) is (
+        recorded != "active")
+
+
+@pytest.mark.parametrize("stamped, recorded, shifted, expected", [
+    (False, 1, False, [1]), (True, 1, False, [1]),
+    # The release recorded the drop twice, around a stale repeat.
+    (False, 2, False, [1, 2]), (True, 2, False, [1, 2]),
+    # A moved week boundary is another event, not this drop's reset.
+    (True, 1, True, [0, 1])])
+def test_an_undecided_first_low_joins_the_drop_recorded_after_it(
+        ns, monkeypatch, tmp_path, capsys, stamped, recorded, shifted,
+        expected):
+    """#1238 (spec D3), detects one drop with one reset too many: the release
+    that recorded the reset under its origin observation never evaluated the
+    drop's first zero, so completion starts the same drop there. Also the
+    recorded low's own snapshot retired for that zero's, and a drop left
+    without a reset because a boundary shift was taken for one."""
+    high = _old_reading(0, 63.0, "api")
+    lows = [_old_reading(at, 0.0, "api") for at in (600, 660, 760)]
+    replay = _old_reading(700, 63.0)
+    resets = [_origin_form_reset(low, 63.0) for low in lows[1:1 + recorded]]
+    if shifted:
+        resets[0]["payload"]["old_week_end_at"] = "2026-01-07T00:00:00+00:00"
+    lines = [high, _snapshot_of(high), *lows[:2], _snapshot_of(lows[1])]
+    if recorded == 2:
+        lines += [replay, _snapshot_of(replay), lows[2],
+                  _snapshot_of(lows[2])]
+    _origin_store(ns, monkeypatch, tmp_path, [
+        *lines, *([] if stamped else [_legacy(reset) for reset in resets])],
+        pending=resets if stamped else [])
+
+    state = _converge(ns)
+    assert state.resets == [_origin_reset(lows[n]) for n in expected]
+    for low in lows[1:1 + recorded]:
+        assert state.snapshots["sa:" + low["id"]][1:3] == (0.0, 0)
+
+
+@pytest.mark.parametrize("dead", [False, True])
+def test_a_drop_after_a_recorded_one_gets_one_reset(
+        ns, monkeypatch, tmp_path, capsys, dead):
+    """#1238 (spec D3), detects a second real drop that gets one reset per
+    reading, or a pre-credit value from before the first drop: the previous
+    release's hour-floored reset left the 62 % row in its segment, so each
+    zero after the second drop still falls from 62 %."""
+    row, high = (_old_reading(at * 60, pct, "api")
+                 for at, pct in ((33, 62.0), (50, 63.0)))
+    first = [_old_reading(58 * 60 + 60 * n, 0.0, "api") for n in range(2)]
+    replay = _old_reading(3620, 63.0)
+    use = [_old_reading(at * 60, pct, "api", five) for at, pct, five in (
+        (61, 0.0, 10.0), (90, 4.0, 20.0), (100, 9.0, 30.0))]
+    second = [_old_reading(7200 + 60 * n, 0.0, "api", 30.0) for n in range(6)]
+    reset = _recorded_reset(59 * 60, 63.0, effective=0,
+                            suppression=["sa:" + high["id"]])
+    _origin_store(ns, monkeypatch, tmp_path, [
+        row, _snapshot_of(row), high, _snapshot_of(high), *first, reset,
+        *(_tombstone_batch(reset) if dead else []),
+        replay, _snapshot_of(replay), *use, *second])
+
+    assert _converge(ns).resets == [
+        *([] if dead else [(reset["id"],)]), _origin_reset(second[0])]
+    assert [record["payload"]["observed_pre_credit_pct"]
+            for record in _records()
+            if (record["id"],) == _origin_reset(second[0])] == [9.0]
+
+
+@pytest.mark.parametrize("late", [0.0, 63.0])
+def test_a_reading_journaled_late_belongs_to_its_own_drop(
+        ns, monkeypatch, tmp_path, capsys, late):
+    """#1238 (spec D3), detects a second real drop without a reset, or dated
+    a reading late, because a reading captured before the first drop's reset
+    was journaled after the second drop."""
+    high = _old_reading(50 * 60, 63.0, "api")
+    first = [_old_reading(58 * 60 + 60 * n, 0.0, "api") for n in range(2)]
+    use = [_old_reading(at * 60, pct, "api") for at, pct in (
+        (70, 4.0), (90, 40.0))]
+    second = [_old_reading(7200 + 60 * n, 0.0, "api") for n in range(3)]
+    delayed = _old_reading(58 * 60 + (30 if late == 0.0 else -30), late,
+                           "api")
+    reset = _recorded_reset(59 * 60, 63.0, effective=0,
+                            suppression=["sa:" + high["id"]])
+    _origin_store(ns, monkeypatch, tmp_path, [
+        high, _snapshot_of(high), *first, reset, *use, second[0], delayed,
+        *second[1:]])
+
+    assert _converge(ns).resets == [(reset["id"],), _origin_reset(second[0])]
+
+
+def test_a_withheld_reset_leaves_no_crossing_behind(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec D3), detects a rebuild that fails: a reading the previous
+    release decided confirms a drop again, and its crossing names a reset
+    that the completion withholds."""
+    readings = [_old_reading(600 * n, pct, source, 10.0 + n)
+                for n, (pct, source) in enumerate((
+                    (8.0, "api"), (10.0, "api"), (0.0, "api"),
+                    (6.0, "statusline"), (0.0, "api"), (1.0, "api"),
+                    (3.0, "api"), (6.0, "api"), (36.0, "api")))]
+    lines = []
+    for n, reading in enumerate(readings):
+        lines += [reading, *([_snapshot_of(reading)] if n not in (2, 4)
+                             else [])]
+    _origin_store(ns, monkeypatch, tmp_path, [
+        *lines, _legacy(_origin_form_reset(readings[4], 10.0))])
+
+    assert _converge(ns).resets == [_origin_reset(readings[4])]
+
+
+@pytest.mark.parametrize("pcts, recorded", [
+    ((14.0, 14.0, 0.0, 0.0, 1.0, 31.0, 31.0), (0, 3, 4, 5)),
+    ((14.0, 14.0, 0.0, 0.0, 0.0, 15.0, 17.0, 17.0), (0, 4, 5, 6))])
+def test_a_repeated_completion_keeps_what_the_first_one_added(
+        ns, monkeypatch, tmp_path, capsys, pcts, recorded):
+    """#1238 (spec D5), detects a second rebuild that retires a weekly cost
+    or rewrites a crossing which the first one journaled: a repeated reading
+    whose decision both replays derive alike stays a gap on every rebuild."""
+    readings = [_old_reading(60 * n * (1 if n < 5 else 5), pct, "api")
+                for n, pct in enumerate(pcts)]
+    lows = [reading for reading, pct in zip(readings, pcts) if pct == 0.0]
+    reset = _recorded_reset(180, 14.0, effective=0)
+    lines = []
+    for n, reading in enumerate(readings):
+        lines += [reading, *([_snapshot_of(reading)] if n in recorded
+                             else []), *([reset] if n == 3 else [])]
+    _origin_store(ns, monkeypatch, tmp_path,
+                  [*lines, *_tombstone_batch(reset)])
+
+    assert lows and _converge(ns).resets == []
+
+
+def _assert_history_stands(state, events):
+    """Every decision the previous release journaled is still effective, its
+    snapshots still say what it recorded, and its crossings keep their window
+    and, unless an earlier reading now makes them, their cumulative cost."""
+    for event in events:
+        status, rev = state.effective[event["id"]]
+        assert status == "active", (event["id"], status)
+        payload = event["payload"]
+        if payload["kind"] == "snapshot_accept":
+            assert rev == 0, event["id"]
+            assert state.snapshots[event["id"]][:5] == (
+                payload["account_key"], payload["weekly_percent"],
+                payload["weekly_observation_held"],
+                payload["five_hour_percent"], payload["five_hour_window_key"])
+        elif payload["kind"] == "weekly_cost_snapshot":
+            assert state.costs[event["id"]] == (payload["cost_usd"],)
+        elif payload["kind"] == "five_hour_milestone":
+            row = state.five_hour[event["id"]]
+            assert row[1] == payload["five_hour_window_key"], event["id"]
+            _assert_cost_stands(state, event, row[0], row[5],
+                                payload["block_cost_usd"])
+        elif payload["kind"] == "percent_milestone":
+            row = state.weekly[event["id"]]
+            _assert_cost_stands(state, event, row[0], row[5],
+                                payload["cumulative_cost_usd"])
+
+
+def _assert_cost_stands(state, event, snapshot, cost, recorded):
+    """The crossing still costs what was recorded, or an earlier reading,
+    which the previous release never decided, now makes it."""
+    if snapshot == event["payload"]["usage_snapshot_ref"]:
+        assert cost == recorded, event["id"]
+    else:
+        assert snapshot in state.snapshots and cost <= recorded, event["id"]
+
+
+@pytest.mark.parametrize("five", [10.0, 14.0])
+@pytest.mark.parametrize("lows, resets", [((0.0, 0.0), 1), ((5.0,), 0)])
+def test_an_undecided_higher_reading_never_replaces_the_recorded_one(
+        ns, monkeypatch, tmp_path, capsys, five, lows, resets):
+    """#1238 (spec test 6), detects a recorded snapshot and its cost retired
+    or turned into a held row because completion now derives an earlier,
+    higher reading the previous release never evaluated; the next completion
+    then measures the drop from another value and appends again."""
+    undecided = _old_reading(600, 30.0, "api")
+    recorded = _old_reading(1200, 20.0, "api", five)
+    decided = _old_decisions(
+        ns, monkeypatch, tmp_path / "old", [recorded])[recorded["id"]]
+    assert {event["payload"]["kind"] for event in decided} >= {
+        "snapshot_accept", "weekly_cost_snapshot"}
+    falls = [_old_reading(1800 + 60 * n, low, "api", five)
+             for n, low in enumerate(lows)]
+    _origin_store(ns, monkeypatch, tmp_path / "new",
+                  [undecided, recorded, *decided, *falls])
+
+    state = _converge(ns)
+    assert "sa:" + undecided["id"] in state.snapshots
+    _assert_history_stands(state, decided)
+    assert state.resets == [_origin_reset(falls[0])] * resets
+    # The recorded 20 % is what the drop is measured from (R6).
+    assert [row[4] for row in _in_place_credits()] == [20.0] * resets
+
+
+_NEXT_RESET = "2026-01-04T18:00:00Z"
+
+
+@pytest.mark.parametrize("shared, undecided, recorded", [
+    ("five_hour_milestone", (900, 9.0, 12.0, _FIVE_RESET),
+     (1200, 9.0, 12.0, _FIVE_RESET)),
+    ("percent_milestone", (900, 9.0, 10.0, _FIVE_RESET),
+     (1200, 9.0, 10.0, _FIVE_RESET)),
+    ("five_hour_block_close", (14700, 9.0, 1.0, _NEXT_RESET),
+     (15000, 9.0, 2.0, _NEXT_RESET)),
+    # The recorded reading and the undecided one share a second.
+    ("five_hour_milestone", (1200, 9.0, 12.0, _FIVE_RESET),
+     (1200, 9.0, 13.0, _FIVE_RESET))])
+def test_an_undecided_reading_that_shares_a_recorded_id_gets_its_snapshot(
+        ns, monkeypatch, tmp_path, capsys, shared, undecided, recorded):
+    """#1238 (spec test 7), detects an undecided reading that completion
+    takes for history because a later recorded reading's crossing or block
+    close has the id the reading derives: its own snapshot is then missing
+    for good."""
+    def reading(at, pct, five, reset):
+        return _old_reading(at, pct, "api", five, reset=reset)
+
+    first = _old_reading(300, 7.0, "api", 10.0)
+    missing, later = reading(*undecided), reading(*recorded)
+    old = _old_decisions(ns, monkeypatch, tmp_path / "old", [first, later])
+    assert shared in {
+        event["payload"]["kind"] for event in old[later["id"]]}
+    _origin_store(ns, monkeypatch, tmp_path / "new", [
+        first, *old[first["id"]], missing, later, *old[later["id"]]])
+
+    state = _converge(ns)
+    assert "sa:" + missing["id"] in state.snapshots
+    _assert_history_stands(state, old[first["id"]] + old[later["id"]])
+
+
+@pytest.mark.parametrize("kind", ["five_hour_milestone", "percent_milestone"])
+def test_a_retired_crossing_is_never_revived(
+        ns, monkeypatch, tmp_path, capsys, kind):
+    """#1238 (spec D5), detects a crossing that an earlier completion or a
+    reviewed correction retired and an undecided reading brings back with
+    another cost, which also moves the marginal cost of the crossing after
+    it."""
+    first = _old_reading(300, 7.0, "api", 10.0)
+    missing = _old_reading(900, 9.0, "api", 12.0)
+    later = _old_reading(1200, 9.0, "api", 12.0)
+    last = _old_reading(1800, 11.0, "api", 14.0)
+    old = _old_decisions(
+        ns, monkeypatch, tmp_path / "old", [first, later, last])
+    retired, = [event for event in old[later["id"]]
+                if event["payload"]["kind"] == kind
+                and event["payload"]["percent_threshold"] in (9, 12)]
+    _origin_store(ns, monkeypatch, tmp_path / "new", [
+        first, *old[first["id"]], missing, later, *old[later["id"]],
+        last, *old[last["id"]], *_tombstone_batch(retired)])
+
+    state = _converge(ns)
+    assert "sa:" + missing["id"] in state.snapshots
+    assert state.effective[retired["id"]][0] == "tombstone"
+    crossings = {**state.weekly, **state.five_hour}
+    after = [event for event in old[last["id"]]
+             if event["payload"]["kind"] == kind]
+    assert after
+    for event in after:
+        assert crossings[event["id"]][-1] == pytest.approx(
+            event["payload"]["marginal_cost_usd"], abs=1e-9)
+
+
+def test_a_recorded_block_close_keeps_its_zero_history(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec D4, R2), detects crossings keyed to a reset that is never
+    journaled: the first zero after a drop is history because the previous
+    release closed a five-hour block at it, so the reset it derives is
+    withheld, and the gap must be computed without that reset too, or every
+    repeated completion finds the same false gaps."""
+    high = _old_reading(300, 63.0, "api", 10.0)
+    zero = _old_reading(14700, 0.0, "api", 1.0, reset=_NEXT_RESET)
+    old = _old_decisions(ns, monkeypatch, tmp_path / "old", [high, zero])
+    kept = [event for event in old[zero["id"]] if event["payload"]["kind"]
+            in ("five_hour_block_close", "five_hour_block_open")]
+    assert len(kept) == 2, kept
+    later = [_old_reading(14760 + 600 * n, pct, "api", 2.0 + n,
+                          reset=_NEXT_RESET)
+             for n, pct in enumerate((0.0, 2.0, 4.0))]
+    _origin_store(ns, monkeypatch, tmp_path / "new", [
+        high, *old[high["id"]], zero, *kept, *later])
+
+    state = _converge(ns)
+    assert state.resets == [_origin_reset(later[0])]
+    _assert_history_stands(state, old[high["id"]] + kept)
+    # Every crossing after the drop belongs to its segment.
+    after = {"sa:" + reading["id"] for reading in later}
+    assert {row[1] for row in state.weekly.values() if row[0] in after} == {
+        state.resets[0][0]}
+    assert not state.undecided, "a repeated completion plans the same gaps"
+
+
+def _key(clock):
+    return int(dt.datetime.fromisoformat(
+        f"2026-01-04T{clock}+00:00").timestamp())
+
+
+@pytest.mark.parametrize("missing, recorded, other, pending, joins", [
+    # One second across the ten-minute floor, in both directions.
+    ("12:59:59", [("13:00:00", "13:00:00")], None, None, "13:00:00"),
+    ("13:00:00", [("12:59:59", "12:50:00")], None, None, "12:50:00"),
+    # The neighbouring key belongs to another account.
+    ("12:59:59", [("13:00:00", "13:00:00")], ("12:59:59", "12:50:00"), None,
+     "13:00:00"),
+    # Two raw resets of one key are one candidate.
+    ("12:59:59", [("13:00:00", "13:00:00"), ("12:59:59", "13:00:00")], None,
+     None, "13:00:00"),
+    # Two keys are none, also when a current reading not yet derived brings
+    # the second.
+    ("13:05:00", [("13:00:00", "12:50:00"), ("13:10:00", "13:10:00")], None,
+     None, "13:00:00"),
+    ("13:05:00", [("13:00:00", "12:50:00")], None, ("13:10:00", "13:10:00"),
+     "13:00:00")])
+def test_an_undecided_reading_joins_the_window_its_history_names(
+        ns, monkeypatch, tmp_path, capsys, missing, recorded, other, pending,
+        joins):
+    """#1238 (spec test 12), detects one physical five-hour window split into
+    two blocks, with the recorded snapshots and crossings moved to the wrong
+    one, because an undecided reading floors its jittered raw reset before
+    the reading that anchored the window."""
+    _jr, J, _core = _mods()
+
+    def reading(at, five, clock, account=None):
+        return _old_reading(at, 7.0 + at / 600, "api", five, account=account,
+                            reset=f"2026-01-04T{clock}Z")
+
+    undecided = reading(600, 8.0, missing)
+    known = [(reading(1200 + 600 * n, 9.0 + n, clock), _key(key))
+             for n, (clock, key) in enumerate(recorded)]
+    if other is not None:
+        known.insert(0, (reading(300, 5.0, other[0], _ACCOUNT_B),
+                         _key(other[1])))
+    old = _old_decisions(
+        ns, monkeypatch, tmp_path / "old", [item for item, _key in known],
+        keys=[key for _item, key in known])
+    lines = []
+    for item, _window in known:
+        lines += [item, *old[item["id"]]]
+    if other is None:
+        lines.insert(0, undecided)
+    else:
+        lines.insert(1 + len(old[known[0][0]["id"]]), undecided)
+    current = []
+    if pending is not None:
+        at = _at(3000)
+        current = [J.make_obs(
+            at=at, src="record-usage", provider="claude", payload={
+                "weekly_percent": 13.0, "resets_at": _W1, "source": "api",
+                "captured_at": at, "five_hour_percent": 12.0,
+                "five_hour_resets_at": f"2026-01-04T{pending[0]}Z",
+                "five_hour_window_key": _key(pending[1])})]
+    _origin_store(ns, monkeypatch, tmp_path / "new", lines, pending=current)
+
+    state = _converge(ns)
+    for item, window in known:
+        assert state.snapshots["sa:" + item["id"]][4] == window
+        _assert_history_stands(state, old[item["id"]])
+    assert state.snapshots["sa:" + undecided["id"]][4] == _key(joins)
+
+
+@pytest.mark.parametrize("readings, drops, genuine", [
+    # Spec test 2: the provider confirms the climb back to the old level.
+    (((0, 63.0, "api", 10.0), (60, 0.0, "api", 10.0), (120, 0.0, "api", 10.0),
+      (3600, 30.0, "api", 20.0), (7200, 60.0, "statusline", 30.0),
+      (7260, 63.0, "api", 30.0), (7320, 0.0, "api", 30.0),
+      (7380, 0.0, "api", 30.0)), (1, 6), 4),
+    # Spec test 3: a five-hour credit between the provider's readings hides
+    # the use the status line saw before the second credit.
+    *[(((0, 63.0, "api", before), (60, 0.0, "api", 1.0),
+        (120, 0.0, "api", 1.0), (1800, 4.0, "statusline", seen),
+        (1860, 0.0, "api", 1.0), (1920, 0.0, "api", 1.0)), (1, 4), 3)
+      for before, seen in ((1.0, 32.0), (40.0, 32.0), (1.0, None))],
+    # Spec test 4: a transient first provider zero, then a new maximum.
+    (((0, 14.0, "statusline", 10.0), (60, 0.0, "api", 10.0),
+      (600, 15.0, "statusline", 10.0), (1200, 0.0, "api", 10.0),
+      (1260, 0.0, "api", 10.0)), (3,), 2),
+    # Spec test 4: the status line borrowed an old five-hour value, and
+    # nothing dropped again.
+    (((0, 63.0, "api", 40.0), (60, 0.0, "api", 40.0),
+      (120, 0.0, "api", 40.0), (1800, 4.0, "statusline", 40.0),
+      (1860, 5.0, "api", 55.0)), (1,), 3)],
+    ids=["confirmed climb", "hidden five-hour credit",
+         "hidden five-hour credit in a used window", "no five-hour value",
+         "transient first zero", "borrowed five-hour value"])
+def test_genuine_use_after_a_drop_is_kept(
+        ns, monkeypatch, tmp_path, capsys, readings, drops, genuine):
+    """#1238 (spec tests 2 to 4), detects genuine use after a drop that is
+    taken for a stale replay: its reading is stored as held, and the real
+    drop after it is lost or dated at another reading."""
+    raws = [_old_reading(*reading) for reading in readings]
+    _origin_store(ns, monkeypatch, tmp_path,
+                  [raws[0], _snapshot_of(raws[0]), *raws[1:]])
+
+    state = _converge(ns)
+    assert state.resets == [_origin_reset(raws[index]) for index in drops]
+    row = state.snapshots["sa:" + raws[genuine]["id"]]
+    assert row[1:3] == (readings[genuine][1], 0)
+
+
+def test_a_week_without_provider_readings_holds_and_retires_nothing(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec test 8; its trailing replay is the one-pair case of test
+    1), detects readings held, or recorded decisions retired, where no
+    provider reading proves any drop: here an undecided reading also takes a
+    recorded crossing and names its window by a jittered reset."""
+    first = _old_reading(300, 7.0)
+    missing = _old_reading(900, 9.0, five=12.0, reset="2026-01-04T12:59:59Z")
+    later = _old_reading(1200, 9.0, five=12.0)
+    high = _old_reading(1800, 63.0, five=14.0)
+    old = _old_decisions(
+        ns, monkeypatch, tmp_path / "old", [first, later, high])
+    lines = [first, *old[first["id"]], missing, later, *old[later["id"]],
+             high, *old[high["id"]]]
+    stands = [event for events in old.values() for event in events]
+    for n in range(3):
+        replay = _old_reading(1890 + 60 * n, 63.0, five=14.0)
+        lines += [_old_reading(1860 + 60 * n, 0.0, five=14.0), replay,
+                  _snapshot_of(replay)]
+        stands.append(lines[-1])
+    _origin_store(ns, monkeypatch, tmp_path / "new", lines)
+
+    state = _converge(ns)
+    assert [row for row in state.snapshots.values() if row[2]] == []
+    assert "sa:" + missing["id"] in state.snapshots
+    _assert_history_stands(state, stands)
+
+
+def _payload_json(event_id):
+    import json
+    _jr, J, _core = _mods()
+    item = J.resolve_effective_events(_records()).by_id[event_id]
+    return json.loads(item.record["payload"]["payload_json"])
+
+
+def test_a_hold_completes_when_its_predecessors_were_all_suppressed(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec test 9), detects a rebuild that fails, or a held row
+    without a value, when no accepted snapshot is left before a stale
+    replay: the five-hour crossing the replay makes then shows no weekly
+    value."""
+    high = _old_reading(3000, 63.0, "api")
+    zeros = [_old_reading(3480, 0.0, "api"), _old_reading(3540, 0.0, "api")]
+    replay = _old_reading(3570, 63.0, five=12.0)
+    reset = _recorded_reset(
+        3540, 63.0, effective=0, suppression=["sa:" + high["id"]])
+    retired = _snapshot_of(zeros[1])
+    _origin_store(ns, monkeypatch, tmp_path, [
+        high, _snapshot_of(high), *zeros, retired, reset,
+        *_tombstone_batch(retired), replay,
+        _old_reading(3600, 0.0, "api", 12.0)])
+
+    state = _converge(ns)
+    event_id = "sa:" + replay["id"]
+    assert state.resets == [(reset["id"],)]
+    assert state.snapshots[event_id][1:3] == (0.0, 1)
+    assert state.snapshots[event_id][5] == 1, "no held-row marker"
+    crossings = [row for row in state.five_hour.values()
+                 if row[0] == event_id]
+    assert crossings and {row[4] for row in crossings} == {0.0}
+
+
+@pytest.mark.parametrize("columns, expected", [
+    ({}, (0.0, 1, 1)),
+    # The previous release clamped this replay to an older one.
+    ({"weekly_percent": 63.0, "weekly_observation_held": 1,
+      "payload_json": '{"weeklyObservationHeld":true,"rawWeeklyPercent":48.0,'
+                      '"weeklyPercent":63.0}'}, (0.0, 1, 1)),
+    # A suppression-retired row carries no marker.
+    ({"weekly_observation_held": 1}, (48.0, 1, None))],
+    ids=["accepted", "held at the old high", "suppression-retired"])
+def test_a_retained_stale_replay_takes_the_basis(
+        ns, monkeypatch, tmp_path, capsys, columns, expected):
+    """#1238 (spec test 9), detects a retained replay that keeps showing the
+    percentage from before the drop, and a suppression-retired row turned
+    into a held one that readers trust again."""
+    high = _old_reading(0, 63.0, "api")
+    replay = _old_reading(60, 48.0)
+    recorded = _snapshot_of(replay, **columns)
+    _origin_store(ns, monkeypatch, tmp_path, [
+        high, _snapshot_of(high), _old_reading(30, 0.0, "api"), replay,
+        recorded, _old_reading(90, 0.0, "api")])
+
+    state = _converge(ns)
+    row = state.snapshots[recorded["id"]]
+    assert (row[1], row[2], row[5]) == expected
+    if expected[2]:
+        assert _payload_json(recorded["id"])["rawWeeklyPercent"] == 48.0
+    else:
+        assert state.effective[recorded["id"]] == ("active", 0)
+
+
+@pytest.mark.parametrize("version, disposition", [
+    (1, "accept"), (1, "hold"), (3, "accept"), (3, "hold"), (3, "retract")])
+def test_a_reviewed_reading_is_never_reclassified(
+        ns, monkeypatch, tmp_path, capsys, version, disposition):
+    """#1238 (spec test 10), detects an operator's reviewed decision about a
+    reading overwritten by the inferred one: an accepted replay held after
+    all, or a reviewed hold moved to the plan's basis."""
+    import _cctally_rederive
+    import _lib_rederive
+    _jr, J, _core = _mods()
+    high = _old_reading(0, 63.0, "api")
+    zeros = [_old_reading(60 * n + 30, 0.0, "api") for n in range(4)]
+    replays = [_old_reading(60 * n + 60, 63.0) for n in range(3)]
+    lines = [high, _snapshot_of(high), zeros[0]]
+    for replay, zero in zip(replays, zeros[1:]):
+        lines += [replay, _snapshot_of(replay), zero]
+    reviewed = _snapshot_of(replays[1])
+    lines.append(_legacy(J.make_op(
+        at=_at(600), src="rederive", payload=(
+            _lib_rederive.reviewed_weekly_payload(
+                version=version, decisions=[{
+                    "observationId": replays[1]["id"],
+                    "disposition": disposition}],
+                base={"kind": (
+                    _cctally_rederive._REVIEWED_WEEKLY_LEGACY_KIND
+                    if version == 1
+                    else _cctally_rederive._REVIEWED_WEEKLY_KIND),
+                    "schema_version": version, "reason": "reviewed"})))))
+    if disposition != "accept":
+        # What the reviewed correction made of it, at its own basis.
+        held = _snapshot_of(
+            replays[1], weekly_percent=0.5, weekly_observation_held=1,
+            payload_json='{"weeklyObservationHeld":true,'
+                         '"rawWeeklyPercent":63.0,"weeklyPercent":0.5}')
+        lines += [_legacy(record) for record in J.make_correction_batch(
+            batch_id="batch:reviewed", family="claude-usage", at=_at(600),
+            actions=[{"action": "replace", "id": held["id"], "rev": 1,
+                      "at": held["at"], "payload": held["payload"]}])]
+    _origin_store(ns, monkeypatch, tmp_path, lines)
+
+    state = _converge(ns)
+    accepted = disposition == "accept"
+    row = state.snapshots[reviewed["id"]]
+    assert row[1:3] == ((63.0, 0) if accepted else (0.5, 1))
+    assert state.effective[reviewed["id"]] == (
+        "active", 0 if accepted else 1)
+    assert state.resets == [
+        _origin_reset(zero)
+        for zero in ([zeros[0], zeros[2]] if accepted else [zeros[0]])]
+
+
+def test_a_trusted_frontier_builds_no_origin_plan(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec test 11), detects the origin-only rules applied to an
+    ordinary completion, which would hold readings, or keep decisions, that
+    live ingest treats otherwise."""
+    import _cctally_completion
+    jr, J, core = _mods()
+
+    def current(seconds, pct, source="api"):
+        raw = _old_reading(seconds, pct, source)
+        return J.make_obs(at=raw["at"], src=raw["src"], provider="claude",
+                          payload=raw["payload"])
+
+    readings = [current(0, 63.0), current(30, 0.0), current(90, 0.0)]
+    outcomes = []
+    for name, interrupted in (("live", False), ("completed", True)):
+        redirect_paths(ns, monkeypatch, tmp_path / name)
+        _spend(ns)
+        jr.append_record(readings[0])
+        jr.run_stats_ingest(mode="authoritative")
+        if interrupted:
+            assert jr.read_trusted_derivation_state(core.DB_PATH) is not None
+            jr.append_record(readings[1])
+            _raw_append_tail([_old_reading(60, 63.0)])
+            jr.append_record(readings[2])
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    _cctally_completion, "_origin_plan",
+                    lambda *_args: pytest.fail("an origin plan was built"))
+                assert _rebuild(ns) == 0
+        else:
+            for reading in readings[1:]:
+                jr.append_record(reading)
+                jr.run_stats_ingest(mode="authoritative")
+        outcomes.append(_accounting())
+    live, completed = outcomes
+    assert live.resets == [_origin_reset(readings[1])]
+    assert completed == live
+
+
+def test_resets_the_unfixed_completion_journaled_stay_as_they_are(
+        ns, monkeypatch, tmp_path, capsys):
+    """#1238 (spec test 13), detects a rebuild that fails on, removes or
+    multiplies the false resets an earlier completion already journaled, or
+    that records the use after them a second time under an earlier one."""
+    import _cctally_completion
+    high = _old_reading(0, 63.0, "api")
+    lines = [high, _snapshot_of(high)]
+    for n in range(4):
+        replay = _old_reading(60 * n + 60, 63.0)
+        lines += [_old_reading(60 * n + 30, 0.0, "api"), replay,
+                  _snapshot_of(replay)]
+    lines += [_old_reading(300 + 1200 * n, pct, "api", 10.0 + n)
+              for n, pct in enumerate((0.0, 1.0, 2.0, 4.0))]
+    _origin_store(ns, monkeypatch, tmp_path, lines)
+    real = _cctally_completion._complete_window
+    with monkeypatch.context() as patch:
+        # Without the origin plan this is the completion before #1238.
+        patch.setattr(
+            _cctally_completion, "_complete_window",
+            lambda *args, **kwargs: real(
+                *args, **{**kwargs, "from_origin": False}))
+        _complete_from_origin(ns)
+    contaminated = _accounting()
+    assert len(contaminated.resets) > 1, "the store is not contaminated"
+    assert contaminated.weekly
+
+    state = _converge(ns)
+    assert state.resets == contaminated.resets
+    # The replays' own snapshots become held ones; no crossing's money moves.
+    assert ({key: row[-2:] for key, row in state.weekly.items()}
+            == {key: row[-2:] for key, row in contaminated.weekly.items()})

@@ -17,6 +17,7 @@ import type {
   AllCombinedLeg,
   AllCombinedPeriod,
   AllSourceData,
+  ClaudeAccountWeekEnvelope,
   ClaudeBudgetDomain,
   ClaudeSourceData,
   CodexAccountScope,
@@ -584,10 +585,12 @@ function makeDecoratedCodexParentOnly(): CodexSourceData {
     ...base.quota.summary,
     window_count: base.quota.summary.window_count + 1,
     active_window_count: base.quota.summary.active_window_count + 1,
+    // #429 — under decoration the server stamps the owner on active rows too.
     active: [
-      ...base.quota.summary.active,
+      ...base.quota.summary.active.map((row) => ({ ...row, account_key: ACCOUNT_A })),
       {
         key: siblingWeekly.key,
+        account_key: ACCOUNT_B,
         current_percent: 12.0,
         captured_at: '2026-04-24T13:00:00Z',
         resets_at: '2026-04-29T00:00:00Z',
@@ -758,6 +761,92 @@ export function withAccountScopedQuotaHistories(
   return { ...data, account_scopes: scopes };
 }
 
+// ---- #1222: one scope with TWO live weekly windows ---------------------
+//
+// One account used from two `$CODEX_HOME` roots: a fresh 25% window the server
+// resolved, and a stale 80% one it did not. The loser is listed first, is
+// higher and has the same reset, so every choice a client could make for itself
+// (first, highest, matching the cycle's reset) picks the wrong row. `resolved:
+// false` publishes the server's `null`. Without `account` the undecorated
+// parent carries the pair.
+export const FRESH_WEEKLY_KEY = 'quota:codex-weekly-fresh';
+export const STALE_WEEKLY_KEY = 'quota:codex-weekly-stale';
+
+export function withTwoLiveWeeklyWindows(
+  data: CodexSourceData,
+  { account, resolved = true }: { account?: string; resolved?: boolean } = {},
+): CodexSourceData {
+  type Quota = CodexSourceData['quota'];
+  const mine = (row: { account_key?: string }) => row.account_key === account;
+  const template = data.quota.histories.find(
+    (row) => row.window_minutes === 10080 && mine(row),
+  )!;
+  const windowOf = (key: string, percent: number, freshness: 'fresh' | 'stale') => {
+    const status = freshness === 'fresh' ? 'ok' as const : 'stale' as const;
+    return {
+      history: {
+        ...template,
+        key,
+        freshness,
+        current_percent: percent,
+        forecast: {
+          ...template.forecast,
+          status,
+          current_percent: percent,
+          projected_percent: status === 'ok' ? 40 : null,
+        },
+      },
+      active: {
+        key,
+        ...(account == null ? {} : { account_key: account }),
+        current_percent: percent,
+        captured_at: template.captured_at!,
+        resets_at: template.forecast.resets_at!,
+        freshness,
+        stale_after_seconds: template.stale_after_seconds,
+      },
+    };
+  };
+  const windows = [
+    windowOf(STALE_WEEKLY_KEY, 80, 'stale'), windowOf(FRESH_WEEKLY_KEY, 25, 'fresh'),
+  ];
+  const withPair = (quota: Quota): Quota => {
+    const active = [
+      ...quota.summary.active.filter((row) => row.key !== template.key),
+      ...windows.map((w) => w.active),
+    ];
+    return {
+      ...quota,
+      histories: [
+        ...quota.histories.filter((row) => row.key !== template.key),
+        ...windows.map((w) => w.history),
+      ],
+      summary: {
+        ...quota.summary,
+        window_count: active.length,
+        active_window_count: active.length,
+        latest_percent: Math.max(...active.map((row) => row.current_percent)),
+        freshness: 'stale',
+        active,
+      },
+    };
+  };
+  const publish = (quota: Quota): Quota => ({
+    ...withPair(quota), current_weekly_key: resolved ? FRESH_WEEKLY_KEY : null,
+  });
+  const quota = account == null ? publish(data.quota) : withPair(data.quota);
+  const next = { ...data, quota, hero: { ...data.hero, quota: quota.summary } };
+  if (account == null) return next;
+  const child = data.account_scopes![account];
+  return {
+    ...next,
+    account_scopes: {
+      ...data.account_scopes,
+      [account]: { ...child, quota: publish(child.quota) },
+    },
+  };
+}
+
 // ---- #416 QA P2-1: two accounts sharing ONE `$CODEX_HOME` root ---------
 //
 // The quota row key is `dashboard_resource_key("quota", "codex",
@@ -826,6 +915,7 @@ export function withSharedRootWeeklyWindows(data: CodexSourceData): CodexSourceD
   };
   const liveActive = {
     key: SHARED_ROOT_WEEKLY_KEY,
+    account_key: ACCOUNT_A,
     current_percent: 78.2,
     captured_at: '2026-04-24T13:00:00Z',
     resets_at: '2026-04-30T00:00:00Z',
@@ -1139,6 +1229,64 @@ export function makeDecoratedClaudeSourceData(): ClaudeSourceData {
       }),
     ],
   } satisfies ClaudeSourceData;
+}
+
+// #960 — the per-account current cycles a decorated server publishes beside
+// `makeDecoratedClaudeSourceData()`. Every value differs from that roster's and
+// from the other child's, so a surface that reads the wrong one shows it.
+export function makeClaudeWeek(
+  over: Partial<CurrentWeekEnvelope> & { account_key: string; account_label: string },
+): ClaudeAccountWeekEnvelope {
+  return {
+    state: 'available',
+    account_label: over.account_label,
+    week_label: 'Apr 21–Apr 28',
+    current_week: {
+      used_pct: 51,
+      five_hour_pct: 12,
+      five_hour_resets_in_sec: 3600,
+      spent_usd: 90.5,
+      dollar_per_pct: 1.77,
+      reset_at_utc: '2026-04-28T00:00:00Z',
+      reset_in_sec: 298_380,
+      last_snapshot_age_sec: 60,
+      milestones: [],
+      freshness: {
+        label: 'fresh', captured_at: '2026-04-24T13:06:00Z', age_seconds: 60,
+      },
+      five_hour_block: null,
+      five_hour_milestones: [],
+      week_index: [],
+      week_start_at: '2026-04-21T00:00:00Z',
+      total_tokens: 1000,
+      ...over,
+    },
+  };
+}
+
+export function makeClaudeCurrentWeeks(
+  overrides?: Record<string, ClaudeAccountWeekEnvelope>,
+): Record<string, ClaudeAccountWeekEnvelope> {
+  return {
+    [CLAUDE_ACCOUNT_MAIN]: makeClaudeWeek({
+      account_key: CLAUDE_ACCOUNT_MAIN, account_label: 'claude-main',
+    }),
+    [CLAUDE_ACCOUNT_ALT]: makeClaudeWeek({
+      account_key: CLAUDE_ACCOUNT_ALT,
+      account_label: 'claude-alt',
+      used_pct: 23,
+      five_hour_pct: 9,
+      spent_usd: 21.25,
+      dollar_per_pct: 0.92,
+      reset_at_utc: '2026-04-29T00:00:00Z',
+      reset_in_sec: 384_780,
+      week_start_at: '2026-04-22T00:00:00Z',
+      freshness: {
+        label: 'stale', captured_at: '2026-04-24T11:07:00Z', age_seconds: 7200,
+      },
+    }),
+    ...overrides,
+  };
 }
 
 export function makeClaudeSourceEntry(
@@ -1505,10 +1653,22 @@ export function makeSourceEnvelope(
   return {
     // #556 S2 §3.9 — tracks the server's current `SOURCE_SCHEMA_VERSION`. No
     // production client branches on it; the number is a signal, not a gate.
-    source_schema_version: 13,
+    source_schema_version: 14,
     default_source: 'claude',
     source_order: ['claude', 'codex', 'all'],
     sources: makeSourcesMap(),
     ...overrides,
   };
 }
+
+// #1179 — everything a reader can see or hear in a rendered surface: its text,
+// its accessible names and its titles. A failed read must state a zero or an
+// absence in none of them.
+export function readerText(root: Element): string {
+  const spoken = Array.from(root.querySelectorAll('[aria-label], [title]')).flatMap(
+    (el) => [el.getAttribute('aria-label') ?? '', el.getAttribute('title') ?? ''],
+  );
+  return [root.textContent ?? '', ...spoken].join('\n');
+}
+
+export const FALSE_EMPTY = /\(0 |\b0c\b|\b0 (?:blocks|cycles|crossed|months|\/ 0)|\$0\.00|no data|nothing to open yet|(?:No|✓ No) [^.]*\byet\b|You're at/i;

@@ -323,3 +323,30 @@ def resolve_account_ref(conn, ref: str, provider: Optional[str] = None) -> str:
         raise AccountRefError(ref, [r.account_key for r in prefix_matches])
 
     raise AccountRefError(ref, [r.account_key for r in rows])
+
+
+def resolve_registry_wide_ref(conn, ref: str, provider: str) -> str:
+    """Resolve a ``provider``-scoped ref over the WHOLE registry (#1145 S2
+    §6.8, Antigravity references).
+
+    The tiers are :func:`resolve_account_ref`'s, applied to every provider's
+    rows: a tier tied across accounts — of one provider or of several — is
+    ambiguous (the tied keys are the candidates; a longer key prefix
+    disambiguates), and a unique match of another provider is unknown here
+    (the candidates are ``provider``'s accounts)."""
+    if not isinstance(ref, str) or not ref:
+        raise AccountRefError(ref, [])
+    if ref == UNATTRIBUTED:
+        return UNATTRIBUTED
+    rows = _load_account_rows(conn, None)
+    needle = ref.strip().lower()
+    for matches in ([r for r in rows if (r.label or "").lower() == needle],
+                    [r for r in rows if (r.email or "").lower() == needle],
+                    [r for r in rows if r.account_key.startswith(ref)]):
+        if len(matches) > 1:
+            raise AccountRefError(ref, [r.account_key for r in matches])
+        if matches:
+            if matches[0].provider == provider:
+                return matches[0].account_key
+            break
+    raise AccountRefError(ref, [r.account_key for r in rows if r.provider == provider])

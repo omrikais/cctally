@@ -54,6 +54,7 @@ def _cost(model: str, speed):
 @pytest.mark.parametrize(
     ("model", "multiplier"),
     [
+        ("claude-opus-5-6", 2.0),
         ("claude-opus-5-5", 2.0),
         ("claude-opus-5", 2.0),
         ("claude-fable-5-2", 2.0),
@@ -83,6 +84,27 @@ def test_claude_52_prices_a_positive_total_at_each_speed(model, speed, factor):
     standard = (100 * 8.00 + 200 * 40.00 + 180 * 10.00 + 120 * 16.00
                 + 400 * 0.20) / 1e6
     assert _cost(model, speed) == pytest.approx(factor * standard, abs=1e-12)
+    assert _cost(model, speed) > 0
+
+
+@pytest.mark.parametrize(
+    ("model", "speed", "factor"),
+    [
+        ("claude-opus-5-6", "standard", 1),
+        ("claude-opus-5-6", "fast", 2),
+        ("claude-sonnet-5-6", "standard", 0.5),
+        # Anthropic lists no fast mode for Sonnet 5.6, so no premium applies.
+        ("claude-sonnet-5-6", "fast", 0.5),
+    ],
+)
+def test_claude_56_prices_a_positive_total_at_each_speed(model, speed, factor):
+    """Absolute dollars for the 2026-12-21 cards: the ratio matrix above also
+    holds for an unpriced model. TOKENS per MTok at Opus 5.6 standard: 100 x $4
+    + 200 x $20 + 180 5m-write x $5 + 120 1h-write x $8 + 400 read x $0.20 =
+    $0.00634. Every Sonnet 5.6 rate is half of that."""
+    opus = (100 * 4.00 + 200 * 20.00 + 180 * 5.00 + 120 * 8.00
+            + 400 * 0.20) / 1e6
+    assert _cost(model, speed) == pytest.approx(factor * opus, abs=1e-12)
     assert _cost(model, speed) > 0
 
 

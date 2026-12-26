@@ -8,9 +8,11 @@ import {
   resolveViewAccountFocus,
   sourceAccounts,
 } from '../store/accountFocus';
+import { selectClaudeAccountWeek } from '../store/claudeWeek';
 import type {
   AccountCard,
   DashboardSelection,
+  Envelope,
   SourceEntry,
   SourceName,
 } from '../types/envelope';
@@ -33,7 +35,7 @@ import type {
 // by tooltip. The two effects genuinely differ: only Codex publishes
 // `account_scopes`, so only a Codex focus can narrow a panel.
 const ROW_QUALIFIER: Record<SourceName, string> = {
-  claude: 'hero and alerts only',
+  claude: 'cycle and alerts only',
   codex: 'filters every panel',
 };
 
@@ -49,13 +51,26 @@ interface Chip {
   dimmed: boolean;
 }
 
-function buildChips(accounts: AccountCard[]): Chip[] {
+// #960 — a Claude hint comes from the account's own current cycle, so an ended
+// cycle's percentage is never printed as if it were live.
+function weeklyPercent(
+  env: Envelope | null, provider: SourceName, card: AccountCard,
+): number | null {
+  return provider === 'claude'
+    ? selectClaudeAccountWeek(env, card.accountKey).currentWeek?.used_pct ?? null
+    : card.weeklyPercent;
+}
+
+function buildChips(
+  env: Envelope | null, provider: SourceName, accounts: AccountCard[],
+): Chip[] {
   const chips: Chip[] = [{ key: ALL_ACCOUNTS, label: 'All accounts', hint: null, dimmed: false }];
   for (const a of accounts) {
+    const percent = weeklyPercent(env, provider, a);
     chips.push({
       key: a.accountKey,
       label: a.label,
-      hint: a.weeklyPercent != null ? `${Math.round(a.weeklyPercent)}%` : null,
+      hint: percent != null ? `${Math.round(percent)}%` : null,
       dimmed: a.unattributed === true,
     });
   }
@@ -123,7 +138,7 @@ function AccountChipProviderRow({
   // Hooks first, then the conditional-render early return.
   if (accounts == null) return null; // undecorated → no chip row.
 
-  const chips = buildChips(accounts);
+  const chips = buildChips(env, provider, accounts);
   const labelId = `account-focus-${provider}-label`;
 
   const select = (i: number): void => {

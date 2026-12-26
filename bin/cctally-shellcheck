@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Fail-closed ShellCheck gate over the explicit cctally shell estate (#546)."""
+"""Fail-closed ShellCheck gate over the explicit cctally shell estate (#546).
+
+Exit status: 0 clean, 2 usage, 3 otherwise. With --quick-gate (#1134) a run
+that could not run or verify ShellCheck itself exits 4 instead: the binary is
+absent, its --version is unreadable or not the pinned version, or a target's
+ShellCheck process cannot start or exits with anything but 0 or 1. Defects
+(manifest, drift, rejected directives, findings) stay 3, and a run with both
+exits 4, printing both, because it could not be certified.
+"""
 from __future__ import annotations
 
 import argparse
@@ -13,45 +21,43 @@ import sys
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_DEFECT = 3
+EXIT_TOOL = 4
 EXPECTED_VERSION = "0.11.0"
 MANIFEST = pathlib.Path("tests/shellcheck-targets.txt")
 _DIRECTIVE = re.compile(r"^\s*# shellcheck (disable|source)=([^\s]+)\s*$")
 _ALLOWED_WARNING_SUPPRESSIONS = {"SC1090", "SC1091", "SC1094", "SC2034"}
 
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _lib_shell_targets import dialect  # noqa: E402
+
+
 class Defect(Exception):
-    pass
+    """The estate or its manifest is wrong: a product failure."""
 
 
-def _shebang(path: pathlib.Path) -> str:
+class ToolFailure(Exception):
+    """ShellCheck itself could not be run or verified (#1134)."""
+
+
+def _first_line(path: pathlib.Path) -> str:
     try:
         with path.open("rb") as handle:
             first = handle.readline(512)
     except OSError:
         return ""
-    return first.decode("utf-8", "replace").strip() if first.startswith(b"#!") else ""
+    return first.decode("utf-8", "replace")
 
 
 def _shell_dialect(path: pathlib.Path) -> str:
-    shebang = _shebang(path)
-    if path.suffix != ".sh" and not any(
-        os.path.basename(token) in {"bash", "sh", "dash", "ksh", "zsh"}
-        for token in shebang.replace("#!", "").split()
-    ):
-        return ""
-    for token in reversed(shebang.replace("#!", "").split()):
-        if os.path.basename(token) in {"sh", "dash"}:
-            return "sh"
-        if os.path.basename(token) in {"bash", "ksh", "zsh"}:
-            return "bash"
-    return "bash"
+    return dialect(path.name, _first_line(path))
 
 
 def _load_manifest(root: pathlib.Path, surface: str) -> list[pathlib.Path]:
     path = root / MANIFEST
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise Defect(f"{MANIFEST} could not be read: {exc}") from exc
     rows: list[tuple[str, pathlib.Path]] = []
     seen: set[pathlib.Path] = set()
@@ -98,14 +104,14 @@ def _version(shellcheck: str) -> str:
         proc = subprocess.run(
             [shellcheck, "--version"], capture_output=True, text=True, check=False
         )
-    except OSError as exc:
-        raise Defect(f"could not run ShellCheck at {shellcheck}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ToolFailure(f"could not run ShellCheck at {shellcheck}: {exc}") from exc
     match = re.search(r"^version:\s*(\S+)\s*$", proc.stdout, re.MULTILINE)
     if proc.returncode != 0 or not match:
-        raise Defect(f"could not read ShellCheck version from {shellcheck}")
+        raise ToolFailure(f"could not read ShellCheck version from {shellcheck}")
     version = match.group(1)
     if version != EXPECTED_VERSION:
-        raise Defect(
+        raise ToolFailure(
             f"ShellCheck version {version} is not the pinned {EXPECTED_VERSION}"
         )
     return version
@@ -191,29 +197,45 @@ def run(root: pathlib.Path, surface: str, shellcheck: str) -> tuple[int, str]:
 
     _audit_directives(root, targets)
 
+    # Every target is checked even after a tool failure, so the run reports
+    # all of them; the tool failure then decides the exit (module docstring).
     diagnostics: list[str] = []
+    failures: list[str] = []
     for rel in targets:
-        dialect = _shell_dialect(root / rel)
-        proc = subprocess.run(
-            [
-                shellcheck,
-                "--severity=warning",
-                "--external-sources",
-                "--source-path=SCRIPTDIR",
-                "--format=gcc",
-                f"--shell={dialect}",
-                rel.as_posix(),
-            ],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode:
-            detail = (proc.stdout + proc.stderr).strip()
-            diagnostics.append(detail or f"{rel}: ShellCheck exited {proc.returncode}")
+        try:
+            proc = subprocess.run(
+                [
+                    shellcheck,
+                    "--norc",
+                    "--severity=warning",
+                    "--external-sources",
+                    "--source-path=SCRIPTDIR",
+                    "--format=gcc",
+                    f"--shell={_shell_dialect(root / rel)}",
+                    rel.as_posix(),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+        except (OSError, ValueError) as exc:
+            failures.append(f"{rel}: ShellCheck could not start: {exc}")
+            continue
+        detail = (proc.stdout + proc.stderr).strip()
+        if proc.returncode == 1:
+            diagnostics.append(detail or f"{rel}: ShellCheck exited 1")
+        elif proc.returncode:
+            failures.append(f"{rel}: ShellCheck exited {proc.returncode}" + (f": {detail}" if detail else ""))
+    report = []
     if diagnostics:
-        raise Defect("ShellCheck diagnostics:\n" + "\n".join(diagnostics))
+        report.append("ShellCheck diagnostics:\n" + "\n".join(diagnostics))
+    if failures:
+        report.append("ShellCheck could not check every target:\n" + "\n".join(failures))
+        raise ToolFailure("\n".join(report))
+    if diagnostics:
+        raise Defect(report[0])
     return EXIT_OK, f"clean ({len(targets)} targets, ShellCheck {version}, {surface})"
 
 
@@ -222,7 +244,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repo-root", metavar="DIR")
     parser.add_argument("--surface", choices=("auto", "private", "public"), default="auto")
     parser.add_argument("--shellcheck", metavar="PATH")
+    parser.add_argument(
+        "--quick-gate",
+        action="store_true",
+        help="exit 4 instead of 3 when ShellCheck itself could not be run or verified",
+    )
     args = parser.parse_args(argv)
+    tool_exit = EXIT_TOOL if args.quick_gate else EXIT_DEFECT
     root = pathlib.Path(args.repo_root).resolve() if args.repo_root else pathlib.Path(__file__).resolve().parents[1]
     if not root.is_dir():
         parser.error(f"repository root is not a directory: {root}")
@@ -232,9 +260,12 @@ def main(argv: list[str]) -> int:
     shellcheck = args.shellcheck or shutil.which("shellcheck")
     if not shellcheck:
         sys.stderr.write("shellcheck: pinned ShellCheck executable is absent from PATH\n")
-        return EXIT_DEFECT
+        return tool_exit
     try:
         code, message = run(root, surface, shellcheck)
+    except ToolFailure as exc:
+        sys.stderr.write(f"shellcheck: {exc}\n")
+        return tool_exit
     except Defect as exc:
         sys.stderr.write(f"shellcheck: {exc}\n")
         return EXIT_DEFECT

@@ -22,6 +22,7 @@ import json
 import pathlib
 import sqlite3
 import sys
+import threading
 import types
 from zoneinfo import ZoneInfo
 
@@ -1539,38 +1540,121 @@ def test_idle_rebuild_recomputes_after_new_usage(monkeypatch, tmp_path):
 def test_idle_rebuild_refreshes_doctor_on_ttl(monkeypatch, tmp_path):
     """The doctor TTL is an INDEPENDENT invalidation (Codex F6): on a long-idle
     dashboard, once the doctor memo TTL elapses an idle tick still re-gathers
-    doctor and republishes, so the doctor chip never freezes."""
+    doctor and republishes, so the doctor chip never freezes.
+
+    #1216 §5.7 (A3) tightens it to the actual narrowed dashboard build (owner
+    authority, no ingest), just before and at 30 s. Detects a doctor block
+    served past its TTL, or computed over a store no owner open in the same
+    build has validated, which the deferred owner open could cause: the
+    gather runs on the build's (owner) thread after that build's deferred
+    owner open, its `generated_at` is regenerated, and its time-dependent
+    and marker-dependent inputs are current: the Claude cache's 24-hour age
+    crosses into WARN, an unpriced model leaves the 30-day window, and a
+    repair marker that appeared since the last gather suppresses the cache
+    probes."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     import _lib_snapshot_cache as sc
+    import _lib_doctor as ld
 
     sc.reset_dispatch_state()
     sc.reset_group_a_state()
     sc.reset_session_cache_state()
     sc.reset_doctor_memo()
-    _seed_multiday_jsonl(tmp_path)
-    calls = _spy_doctor_gather_local(monkeypatch)
+    # The newest entry is 2026-07-04T09:00:00Z; one unpriced entry sits just
+    # inside the 30-day window at t0 and just outside it 30 s later.
+    _seed_multiday_jsonl(tmp_path, extra=[
+        ("u1", "um", "ur", "old", "2026-06-05T09:00:00Z", "claude-unpriced-9"),
+    ])
+    t0 = dt.datetime(2026, 7, 5, 8, 59, 45, tzinfo=dt.timezone.utc)
+    ttl = dt.timedelta(seconds=sc.DOCTOR_MEMO_TTL_S)
+    core = sys.modules["_cctally_core"]
+    cc = sys.modules["cctally"]
+    cache = sys.modules["_cctally_cache"]
+    real_gather, real_open = cc.doctor_gather_state, cache.open_cache_db
+    events: list = []
 
-    # Full build gathers doctor once.
-    ns["_tui_build_snapshot"](
-        now_utc=NOW_UTC, skip_sync=False,
-        precompute_envelope=True, runtime_bind="127.0.0.1",
-    )
-    assert calls["n"] == 1
-    # Idle within TTL → memo hit, no re-gather.
-    ns["_tui_build_snapshot"](
-        now_utc=NOW_UTC + dt.timedelta(seconds=5), skip_sync=False,
-        precompute_envelope=True, runtime_bind="127.0.0.1",
-    )
-    assert calls["n"] == 1, "within the TTL the idle tick must not re-fork doctor"
-    # Idle PAST the TTL → doctor refreshes on the idle tick.
-    past_ttl = NOW_UTC + dt.timedelta(seconds=sc.DOCTOR_MEMO_TTL_S + 5)
-    snap3 = ns["_tui_build_snapshot"](
-        now_utc=past_ttl, skip_sync=False,
-        precompute_envelope=True, runtime_bind="127.0.0.1",
-    )
-    assert calls["n"] == 2, "an idle tick past the doctor TTL must re-gather doctor"
-    assert snap3.doctor_payload is not None
+    def gather(*a, **k):
+        state = real_gather(*a, **k)
+        events.append(("gather", state, threading.get_ident()))
+        return state
+
+    def open_cache_db(*a, **k):
+        events.append(("open", sys._getframe(1).f_code.co_name))
+        return real_open(*a, **k)
+
+    monkeypatch.setitem(cc.__dict__, "doctor_gather_state", gather)
+    monkeypatch.setattr(cache, "open_cache_db", open_cache_db)
+    monkeypatch.setitem(cc.__dict__, "open_cache_db", open_cache_db)
+
+    def build(now, *, skip_sync=True):
+        events.clear()
+        with core.establish_authority("process"):
+            with core.operation_boundary("snapshot-build") as latch:
+                snap = ns["_tui_build_snapshot"](
+                    now_utc=now, skip_sync=skip_sync,
+                    precompute_envelope=True, runtime_bind="127.0.0.1")
+        assert not latch.violated, latch.events
+        gathers = [e for e in events if e[0] == "gather"]
+        return snap, gathers, list(events)
+
+    def checks(state):
+        return {
+            "age": ld._check_data_cache_sync_state(state).severity,
+            "pricing": ld._check_pricing_coverage(state).severity,
+            "file": ld._check_db_cache_file(state).summary,
+        }
+
+    owner = threading.get_ident()
+    snap0, gathered, _ = build(t0, skip_sync=False)     # ingests, gathers
+    assert len(gathered) == 1 and gathered[0][2] == owner
+    assert checks(gathered[0][1])["age"] == "ok"
+    assert checks(gathered[0][1])["pricing"] == "warn"
+    stamp0 = snap0.doctor_payload["generated_at"]
+    # The ingest's migrations and rows sit in the WAL; once checkpointed the
+    # store's file header is current, so the idle builds' owner phase finds
+    # no owner work and defers its open (the dashboard's checkpoint keeper
+    # and SQLite's auto-checkpoint do this on a running dashboard).
+    ckpt = sqlite3.connect(core.CACHE_DB_PATH)
+    try:
+        ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        ckpt.close()
+
+    # Just before the TTL: the memo serves; no gather and no owner open.
+    snap1, gathered, seen = build(t0 + ttl - dt.timedelta(seconds=1))
+    assert gathered == [], "within the TTL the idle tick must not re-gather"
+    assert ("open", "_tui_build_owner_phase") not in seen, seen
+    assert ("open", "_tui_deferred_cache_owner_open") not in seen, seen
+    assert snap1.doctor_payload["generated_at"] == stamp0
+
+    # At the TTL: the deferred owner open, then the gather on this thread.
+    snap2, gathered, seen = build(t0 + ttl)
+    assert len(gathered) == 1 and gathered[0][2] == owner
+    opens = [i for i, e in enumerate(seen)
+             if e == ("open", "_tui_deferred_cache_owner_open")]
+    assert opens and opens[0] < seen.index(gathered[0]), seen
+    assert snap2.doctor_payload["generated_at"] == (
+        t0 + ttl).strftime("%Y-%m-%dT%H:%M:%SZ") != stamp0
+    assert checks(gathered[0][1])["age"] == "warn", "the 24 h transition"
+    assert checks(gathered[0][1])["pricing"] == "ok", "the 30-day cutoff"
+
+    # A live repair marker appears; the next expiry's gather reflects it.
+    db = sys.modules["_cctally_db"]
+    claim, why = db._claim_repair_marker(core.CACHE_DB_PATH)
+    assert claim is not None, why
+    try:
+        _snap, gathered, _ = build(t0 + 2 * ttl - dt.timedelta(seconds=1))
+        assert gathered == []
+        snap3, gathered, _ = build(t0 + 2 * ttl)
+    finally:
+        db._release_repair_marker(core.CACHE_DB_PATH, claim)
+    assert len(gathered) == 1 and gathered[0][2] == owner
+    state3 = gathered[0][1]
+    assert checks(state3)["file"] == "repair in progress"
+    assert state3.pricing_coverage is None, "the marker suppresses the probes"
+    assert snap3.doctor_payload["generated_at"] == (
+        t0 + 2 * ttl).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_idle_path_off_for_tui_rebuild(monkeypatch, tmp_path):
@@ -1974,6 +2058,59 @@ def test_trend_view_cached_reuses_closed_reset_week(monkeypatch, tmp_path):
     # unchanged signature is a pure cache hit — zero further computes.
     assert first >= 1
     assert calls["n"] - first == 0
+
+
+def test_trend_view_prices_a_reset_week_after_its_read_unit(
+        monkeypatch, tmp_path):
+    """#1218 §5.15: the trend view reads stats.db in one unit per week.
+    Detects a reset week priced from cache.db inside its unit, which would
+    keep the lock a `record-usage` commit waits for held over a cost
+    computation; later weeks read before it is priced, whose failure would
+    then hide the pricing's own; and a grouped read that gives other rows
+    than a plain connection. The view without groups passed this too."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    access = ns["_load_sibling"]("_cctally_store_access")
+    core = ns["_load_sibling"]("_cctally_core")
+    _seed_jsonl(tmp_path)
+    _prime_cache(ns)
+    stats = ns["open_db"]()
+    try:
+        _seed_closed_reset_event_week(ns, stats)
+        stats.commit()
+        plain = ns["build_trend_view"](
+            stats, now_utc=NOW_UTC, n=8, skip_sync=True)
+    finally:
+        stats.close()
+
+    open_units, steps = [], []
+    real = ns["_compute_cost_for_weekref"]
+    real_reset = ns["_week_ref_has_reset_event"]
+
+    def reset_spy(conn, ref):
+        steps.append("read")
+        return real_reset(conn, ref)
+
+    with core.establish_authority("process"):
+        reader = access.statement_reader(
+            "stats", startup=False, reuse_connection=True)
+
+        def spy(ref, **kw):
+            open_units.append(reader.in_transaction)
+            steps.append("priced")
+            return real(ref, **kw)
+
+        monkeypatch.setitem(ns, "_compute_cost_for_weekref", spy)
+        monkeypatch.setitem(ns, "_week_ref_has_reset_event", reset_spy)
+        try:
+            grouped = ns["build_trend_view"](
+                reader, now_utc=NOW_UTC, n=8, skip_sync=True)
+        finally:
+            reader.close()
+    assert open_units, "non-vacuity: no reset week was priced"
+    assert not any(open_units)
+    assert steps == ["read", "read", "priced", "read", "read"]
+    assert grouped == plain
 
 
 def _seed_forecast_4wk(ns, stats_conn):
@@ -4637,6 +4774,182 @@ def test_regroup_lifecycle_unchanged_sweeps_are_free_and_a_second_change_regroup
     remove_worktree(h.tree)
     h.assert_regrouped(h.build(advance=61))
     assert sc.project_regroup_pending() is None
+
+
+# #888 S2 (V3, W1): a malformed Codex partial is retained for up to 120 s
+# (the partial-retry interval), so its project resolution must join the
+# #1059 sweep and a flip must force its rebuild, and a regroup Codex already
+# serviced must not keep forcing it while Claude's acknowledgment waits.
+
+
+def _888_codex_only_partial(monkeypatch, tmp_path, path):
+    """The regroup harness with Codex in the malformed state from the start:
+    its rollout's cwd is a valid worktree no Claude session uses, beside an
+    unrelated token-only rollout with no project metadata. ``path`` selects
+    the projected capture or the cold fallback (the projected read declines).
+    Returns ``(h, worktree, counter)``."""
+    h = _RegroupDashboard(monkeypatch, tmp_path, codex=True)
+    worktree = h.tree.main / ".worktrees" / "codexonly"
+    (worktree / "src").mkdir(parents=True)
+    (worktree / ".git").write_text(
+        f"gitdir: {h.tree.main}/.git/worktrees/codexonly\n")
+    h.write_codex(worktree)
+    corpus = [json.loads(line) for line in
+              h._CODEX_CORPUS.read_text().splitlines()]
+    token = next(value for value in corpus
+                 if value.get("payload", {}).get("type") == "token_count")
+    token["timestamp"] = "2026-07-02T11:02:00Z"
+    token["payload"]["info"].pop("rate_limits", None)
+    orphan = (tmp_path / "codex-home" / "sessions" / "2026" / "07" / "02"
+              / "rollout-2026-07-02T11-00-00-"
+                "88800000-0000-4000-8000-000000000003.jsonl")
+    orphan.write_text("".join(json.dumps(value, sort_keys=True) + "\n" for value in (
+        {"timestamp": "2026-07-02T11:01:00Z", "type": "turn_context",
+         "payload": {"model": "gpt-synthetic-codex", "turn_id": "issue-888"}},
+        token)))
+    sources = sys.modules["_cctally_dashboard_sources"]
+    if path == "cold":
+        monkeypatch.setattr(sources, "_capture_projected_codex_accounting",
+                            lambda *a, **k: None)
+    counter = {"n": 0}
+    real = h.tui.capture_codex_source_state
+
+    def counted(*args, **kwargs):
+        counter["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(h.tui, "capture_codex_source_state", counted)
+    first = h.build()
+    codex = first.source_bundle.sources["codex"]
+    assert "codex_metadata_incomplete" in {w.code for w in codex.warnings}, (
+        "precondition: the malformed partial", codex.metadata_health)
+    projected = sources._CODEX_BUDGET_PROJECTED_KEY in codex.clock_data
+    assert projected == (path == "projected"), (
+        "precondition: the selected capture path served Codex")
+    assert "codexonly" in h.codex_labels(first), (
+        "non-vacuity: the Codex-only worktree is a published project")
+    return h, worktree, counter
+
+
+def _888_build(h, counter, advance):
+    before = counter["n"]
+    snap = h.build(advance=advance)
+    return snap, counter["n"] - before
+
+
+def _888_arm(h, counter):
+    """Build one second apart until the planner's first admission of the
+    unchanged partial arms its Codex key (an earlier build may still see
+    the stats evidence settle); returns the clock it armed at."""
+    for _ in range(3):
+        _snap, captured = _888_build(h, counter, 1)
+        if "codex" in h.tui._PARTIAL_RETRY_STATE:
+            assert captured == 1, "the first planner admission rebuilds"
+            entry = h.tui._PARTIAL_RETRY_STATE["codex"]
+            assert entry.cause == "metadata_incomplete", entry
+            return h.clock
+    raise AssertionError("the planner never armed the Codex partial")
+
+
+def _888_to_sweep(h):
+    """The advance that lands the next build on the sweep deadline armed
+    by the first build (60 s after it)."""
+    return 1060.0 - h.clock
+
+
+@pytest.mark.parametrize("path", ["projected", "cold"])
+def test_888_a_retained_codex_partial_regroups_at_the_first_due_sweep(
+    monkeypatch, tmp_path, path,
+):
+    """#888 S2 (V3, #1059's bound): a Codex-only worktree removed while the
+    malformed partial is retained must be regrouped by the first due sweep's
+    build, not 120 s later, then stay quietly retained; a failed publication
+    of that build must not let the old grouping regain admission. Detects a
+    regroup the partial-retry throttle delays past #1059's bound."""
+    import shutil
+    h, worktree, counter = _888_codex_only_partial(monkeypatch, tmp_path, path)
+    _888_arm(h, counter)
+    _snap, captured = _888_build(h, counter, 10)
+    assert captured == 0, "precondition: the partial is retained"
+
+    shutil.rmtree(worktree)
+    real_build = h.tui.build_codex_source_state_from_capture
+    failures = {"left": 1}
+
+    def fail_once(*args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise RuntimeError("888 codex publication failed")
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(h.tui, "build_codex_source_state_from_capture",
+                        fail_once)
+    failed, captured = _888_build(h, counter, _888_to_sweep(h))
+    assert failures["left"] == 0 and captured == 1, (
+        "the first due sweep's build did not capture Codex")
+    assert "codexonly" in h.codex_labels(failed), (
+        "precondition: the failed build kept the old grouping")
+    regrouped, captured = _888_build(h, counter, 5)
+    assert captured == 1, "the old grouping regained admission"
+    labels = h.codex_labels(regrouped)
+    assert "codexonly" not in labels and "mainrepo" in labels, labels
+    for _ in range(2):
+        quiet, captured = _888_build(h, counter, 10)
+        assert captured == 0, "the regrouped partial was not retained"
+        assert "codexonly" not in h.codex_labels(quiet)
+
+
+@pytest.mark.parametrize("path", ["projected", "cold"])
+def test_888_a_claude_only_regroup_failure_never_forces_the_codex_partial(
+    monkeypatch, tmp_path, path,
+):
+    """#888 S2 W1: after the build that regrouped Codex, a failed Claude
+    range commit keeps the global regroup generation pending; Codex already
+    serviced it, so unchanged builds before the next sweep capture Codex zero
+    times. The next due sweep is a #1059 cadence retry while Claude still
+    waits (it marks a newer generation), so Codex captures once there, never
+    between sweeps, and that capture picks up the newer flip. Detects a
+    malformed Codex partial rebuilt on every tick while only Claude's
+    acknowledgment waits."""
+    import shutil
+    h, worktree, counter = _888_codex_only_partial(monkeypatch, tmp_path, path)
+    armed_at = _888_arm(h, counter)
+    h.cold_range(monkeypatch)
+    real_fold = h.dash._fold_prepared_daily_entries
+    armed = {"on": False, "failed": 0}
+
+    def failing_fold(*args, **kwargs):
+        if armed["on"]:
+            armed["failed"] += 1
+            raise RuntimeError("888 daily fold failed")
+        return real_fold(*args, **kwargs)
+
+    monkeypatch.setattr(h.dash, "_fold_prepared_daily_entries", failing_fold)
+    shutil.rmtree(worktree)
+    armed["on"] = True
+    regrouped, captured = _888_build(h, counter, _888_to_sweep(h))
+    assert captured == 1 and "codexonly" not in h.codex_labels(regrouped)
+    assert armed["failed"] >= 1, "non-vacuity: the Claude range fold failed"
+    assert h.sc.project_regroup_pending() is not None, (
+        "precondition: Claude left the global regroup pending")
+    assert not h.sc.codex_regroup_pending()
+    for _ in range(2):
+        _snap, captured = _888_build(h, counter, 10)
+        assert captured == 0, (
+            "a regroup Codex already serviced forced another Codex capture")
+    (worktree / "src").mkdir(parents=True)
+    (worktree / ".git").write_text(
+        f"gitdir: {h.tree.main}/.git/worktrees/codexonly\n")
+    # The next due sweep, still inside the armed retry interval, so the
+    # partial-retry key cannot be what captures: the sweep's cadence retry
+    # (Claude still pending) and the flip both mark a newer generation.
+    reflipped, captured = _888_build(h, counter, 1120.0 - h.clock)
+    assert h.clock < armed_at + 120, "precondition: before the key expires"
+    assert h.sc.project_regroup_pending() is not None, (
+        "precondition: Claude still waits at this sweep")
+    assert captured == 1, "the due sweep did not capture Codex once"
+    assert "codexonly" in h.codex_labels(reflipped), (
+        "the sweep's capture missed the newer flip")
 
 
 # ===========================================================================

@@ -570,8 +570,46 @@ def _apply(requested, initial_preview):
         return preview, 0
 
 
+def _report_failed(args, message: str) -> None:
+    """A failure that has no preview to report on: the JSON payload with every
+    preview key empty, or one stderr line."""
+    if not bool(getattr(args, "json", False)):
+        print(f"cctally: db journal-repair failed: {message}", file=sys.stderr)
+        return
+    try:
+        high_water = _read_only_high_water()
+    except OSError:
+        high_water = None
+    payload = stamp_schema_version(
+        {
+            "status": "failed",
+            "journalHighWater": _high_water_dict(high_water),
+            "journalPrefixHash": None,
+            "unacknowledgedViolations": None,
+            "acknowledgedViolations": None,
+            "selectedViolations": [],
+            "auditId": None,
+            "rebuild": None,
+            "errors": [message],
+        },
+        version=1,
+    )
+    print(json.dumps(payload, separators=(",", ":")))
+
+
 def cmd_db_journal_repair(args) -> int:
     """Preview structural violations without mutating the journal or indexes."""
+    if (bool(getattr(args, "yes", False))
+            and list(getattr(args, "violation", ()) or ())):
+        import _cctally_db
+
+        if not _cctally_db._would_block_prod_stats(_cctally_core.DB_PATH):
+            try:
+                # #1220: before the first append below; the rebuild repeats it.
+                _cctally_db.refuse_active_stats_controls()
+            except _cctally_db.StatsDbMaintenanceError as exc:
+                _report_failed(args, str(exc))
+                return 3
     if (bool(getattr(args, "yes", False))
             and list(getattr(args, "violation", ()) or ())
             and _journal.account_bound_cutover_enforced()):
@@ -588,28 +626,7 @@ def cmd_db_journal_repair(args) -> int:
         requested = list(getattr(args, "violation", ()) or ())
         payload, _snapshot = _preview_payload(requested)
     except (OSError, _lib_journal.JournalProtocolError) as exc:
-        if bool(getattr(args, "json", False)):
-            try:
-                high_water = _read_only_high_water()
-            except OSError:
-                high_water = None
-            payload = stamp_schema_version(
-                {
-                    "status": "failed",
-                    "journalHighWater": _high_water_dict(high_water),
-                    "journalPrefixHash": None,
-                    "unacknowledgedViolations": None,
-                    "acknowledgedViolations": None,
-                    "selectedViolations": [],
-                    "auditId": None,
-                    "rebuild": None,
-                    "errors": [str(exc)],
-                },
-                version=1,
-            )
-            print(json.dumps(payload, separators=(",", ":")))
-        else:
-            print(f"cctally: db journal-repair failed: {exc}", file=sys.stderr)
+        _report_failed(args, str(exc))
         return 2
     if bool(getattr(args, "yes", False)) and not list(
         getattr(args, "violation", ()) or ()

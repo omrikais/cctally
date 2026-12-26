@@ -7,8 +7,8 @@ Two scenarios under tests/fixtures/speed/:
   - fallback-model: all gpt-5 entries     -> fast == standard * 2.0 (fallback)
 
 Single-model so `Sigma(--speed fast) == Sigma(--speed standard) * multiplier`
-is an exact scalar check (no per-model breakdown parsing). The fake HOME has
-NO ~/.codex/config.toml, so default `auto` resolves to `standard`.
+is an exact scalar check (no per-model breakdown parsing). The seeded rows
+have no tier evidence, so automatic pricing uses the base rate.
 
 Run: bin/build-speed-fixtures.py (idempotent; overwrites DBs).
 

@@ -17,15 +17,16 @@ Hooks
   ✓ Codex hooks installed    not applicable
   ✓ Codex recent activity    not applicable
   ✓ Codex hook liveness (7d) not applicable
+  ✓ Antigravity status line  not applicable (no Antigravity)
 Auth
   ✓ OAuth token              present
 Database
-  ✓ stats.db                 version 1024 / 13 known
-  ✓ cache.db                 version 58 / 58 known
+  ✓ stats.db                 version 1026 / 13 known
+  ✓ cache.db                 version 62 / 62 known
   ✓ Integrity                quick_check ok
   ✓ Version ahead            none ahead
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               71/71 applied
+  ✓ Migrations               75/75 applied
   ✓ Pending migrations       none pending
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit
@@ -59,6 +60,8 @@ Data
   ✓ Forked week buckets      none
   ✓ Post-credit milestones   no credited weeks
   ✓ Conversation rollup      no data
+  ✓ Antigravity quota        not applicable (status line not installed)
+  ✓ Antigravity store formats not applicable (no Antigravity)
 Accounts
   ✓ Account identity source  active Claude account readable (fixture@example.test)
   ✓ Codex account identity   no deferred Codex ingest
@@ -90,4 +93,4 @@ Telemetry
 Performance
   ✓ Dashboard disk writes    No dashboard is running.
 
-Summary: 69 OK · 3 WARN · 0 FAIL
+Summary: 72 OK · 3 WARN · 0 FAIL

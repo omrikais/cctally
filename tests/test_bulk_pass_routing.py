@@ -1133,6 +1133,13 @@ def test_a_sliced_child_stops_and_the_next_tick_readmits(routing):
     conn = env.ns["open_conversations_db"]()
     try:
         env.cache.sync_codex_conversations(conn, maintenance="caller")
+        # The forced visit's deletions are metered by the process's measured
+        # writes (#1136), which include an automatic checkpoint that lands in
+        # one. Where the WAL crosses that threshold depends only on how many
+        # frames the store's creation wrote (#973 added two cache tables that
+        # the conversations schema creates and drops once), so start the
+        # slices from a drained WAL: this test is about slicing and the debt.
+        conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
         for rollout in env.rollouts.values():
             _replace(rollout.path)
         routed = env.ops.dispatch(conn, "codex-conversations")

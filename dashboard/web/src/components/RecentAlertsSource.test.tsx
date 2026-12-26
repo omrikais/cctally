@@ -2,13 +2,16 @@
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { RecentAlertsPanel } from './RecentAlertsPanel';
+import { RecentAlertsModal } from './RecentAlertsModal';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import {
   makeClaudeSourceData,
   makeClaudeSourceEntry,
   makeCodexSourceData,
   makeCodexSourceEntry,
+  FALSE_EMPTY,
   makeAllSourceEntry,
+  readerText,
   type SourceEnvelopeSlice,
 } from '../test-utils/sourceEnvelope';
 import type { CodexAlertRow, Envelope } from '../types/envelope';
@@ -250,5 +253,66 @@ describe('RecentAlertsPanel — All empty union copy', () => {
     expect(container.querySelector('.ra-gauge')).not.toBeNull();
     expect(container.querySelector('.ra-gauge-bar')).not.toBeNull();
     expect(container.textContent).toContain('90% / 95%');
+  });
+});
+
+// #1179 — a check mark over a list nobody could read says "you are clear".
+describe('a failed or pending alert read (#1179)', () => {
+  function show(
+    source: 'claude' | 'codex' | 'all',
+    bundle: SourceEnvelopeSlice,
+    over: Partial<Envelope>,
+  ) {
+    act(() => {
+      updateSnapshot({ ...env(bundle), ...over });
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    });
+  }
+
+  it.each([
+    ['panel', RecentAlertsPanel],
+    ['modal', RecentAlertsModal],
+  ] as const)('draws no gauge or check mark for a failed read in the %s', (_name, Surface) => {
+    show('all', makeBundle({ codexAlerts: [] }), {
+      panel_read_failures: { claude: { retrying: true, source: ['alerts'] } },
+    });
+    render(<Surface />);
+    expect(document.querySelector('[data-read-failure="claude"]'))
+      .toHaveTextContent("Couldn't read Claude alerts. Retrying automatically.");
+    expect(document.querySelector('.ra-gauge')).toBeNull();
+    expect(readerText(document.body)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects the check mark appearing before the first frame has been built.
+  it.each([
+    ['panel', RecentAlertsPanel],
+    ['modal', RecentAlertsModal],
+  ] as const)('draws no gauge while the first read is still running in the %s', (_name, Surface) => {
+    show('claude', makeBundle(), { hydrating: true });
+    render(<Surface />);
+    expect(document.querySelector('.ra-gauge')).toBeNull();
+    expect(document.querySelector('.panel-skeleton')).not.toBeNull();
+  });
+
+  // Detects the failure hidden by the other provider's rows.
+  it('states a failed provider above the other provider\'s alerts', () => {
+    show('all', makeBundle({ claudeAlerts: [claudeAlert], codexAlerts: [] }), {
+      panel_read_failures: { codex: { retrying: true, source: ['alerts'] } },
+    });
+    render(<RecentAlertsPanel />);
+    expect(document.querySelector('[data-read-failure="codex"]'))
+      .toHaveTextContent("Couldn't read Codex alerts.");
+    expect(screen.getByText('WEEKLY')).toBeInTheDocument();
+  });
+
+  // Detects a failed rate-change read leaving no trace when no threshold fired.
+  it('states a failed rate-change read when there are no threshold alerts', () => {
+    show('claude', makeBundle(), {
+      panel_read_failures: { claude: { retrying: true, legacy: ['meter-rate-changes'] } },
+    });
+    render(<RecentAlertsModal />);
+    const section = screen.getByTestId('alerts-rate-change');
+    expect(within(section).getByRole('status')).toHaveTextContent("Couldn't read rate changes.");
+    expect(within(section).queryByRole('table')).toBeNull();
   });
 });

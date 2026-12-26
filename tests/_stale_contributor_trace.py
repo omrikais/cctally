@@ -548,9 +548,9 @@ def _mutate(monkeypatch, name: str) -> None:
             # only those requested after its earliest bound.
             real_scope = sl._stale_scope
 
-            def scope(account_key, candidates, transition):
+            def scope(account_key, candidates, transition, evaluations):
                 _after, receipts_held, work = real_scope(account_key, candidates,
-                                                         transition)
+                                                         transition, evaluations)
                 return sl._EVERY_SAMPLE, receipts_held, work
             monkeypatch.setattr(sl, "_stale_scope", scope)
     elif name == "drop-received-at-as-sigma":

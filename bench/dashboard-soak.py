@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 import dataclasses
 import datetime as dt
+import errno
 import fcntl
 import fractions
 import functools
@@ -31,6 +32,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import locale
 import math
 import os
 import pathlib
@@ -73,7 +75,9 @@ DISK_IO_OPS_PER_SECOND_CEILING = 500
 PROCESS_CPU_PERCENT_CEILING = 50.0
 IDLE_CPU_PERCENT_CEILING = 5.0
 IDLE_READINESS_TIMEOUT_SECONDS = 3 * 60 * 60
-RETENTION_PREPASS_TIMEOUT_SECONDS = 4 * 60 * 60
+# #888 S1 §4.13 (Q5): the R20 setup bound. #862 F3.7 measured the smallest
+# admissible stated bound at 14,429–14,443 s, which the old 14,400 s refused.
+RETENTION_PREPASS_TIMEOUT_SECONDS = 18_000
 # Setup bound for one `cctally db vacuum --db conversations` of a copied store.
 # Measured 368 s for the 23.1 GB full-size copy on 2026-09-25 (#857 Task B);
 # the bound sits outside every measured interval.
@@ -415,8 +419,13 @@ def _quiet_record_verdict(tick: dict, start_ns: int, end_ns: int) -> dict:
     }
 
 
-def _measure_quiet_window(port: int, proc: subprocess.Popen, seconds: float) -> dict:
-    """No harness HTTP, refresh or source mutation during the measured span."""
+def _measure_quiet_window(port: int, proc: subprocess.Popen, seconds: float,
+                          *, record_coverage: bool = False) -> dict:
+    """No harness HTTP, refresh or source mutation during the measured span.
+
+    ``record_coverage`` (the idle regime, #888 S1) adds the rails discovery
+    covers in the one post-window debug body as ``coveredRailsAfterWindow``.
+    """
     time.sleep(10)  # settle the preceding manual refresh outside the interval
     started_cpu = _process_cpu_seconds(proc.pid)
     started_ns = time.monotonic_ns()
@@ -436,11 +445,15 @@ def _measure_quiet_window(port: int, proc: subprocess.Popen, seconds: float) -> 
     status, raw, _latency = _request(port, "/api/debug/backend")
     if status != 200:
         raise RuntimeError("debug endpoint unavailable after quiet interval")
-    tick = json.loads(raw).get("tick") or {}
+    body = json.loads(raw)
+    tick = body.get("tick") or {}
     # R20 protocol 3: the measured process's own maintenance ring, retained
     # so the validator recomputes that no retention ran inside the arm.
     ring = [row for row in tick.get("maintenance") or () if isinstance(row, dict)]
+    coverage = ({"coveredRailsAfterWindow": sorted(_covered_rails(body))}
+                if record_coverage else {})
     return {
+        **coverage,
         "durationSeconds": wall_seconds,
         "maintenanceRing": ring,
         "retentionRingProblems": _arm_retention_ring_problems(ring),
@@ -466,26 +479,69 @@ def _finite_positive_series(values, minimum: int = 1) -> bool:
         _finite_nonnegative(value) and float(value) > 0 for value in values)
 
 
+def _valid_legacy_graph_counters(owner: dict) -> bool:
+    """The graph's zero ceilings are meaningful only as explicit counters."""
+    return isinstance(owner, dict) and all(
+        type(owner.get(field)) is int and owner[field] >= 0
+        for field in ("estimatedBytes", "entryCount", "maxBytes", "maxEntries"))
+
+
 def evaluate_receipt(receipt: dict) -> list[str]:
     """Return every numeric gate breach; empty means the receipt passes."""
+    return [problem for _verdict, problem in _receipt_problem_entries(receipt)]
+
+
+def _receipt_problem_classes(receipt: dict, *, certifying: bool = True
+                             ) -> "tuple[list[str], list[str], list[str]]":
+    """`evaluate_receipt`'s problems split by #888 S1 §4.14 verdict class:
+    (fail, invalid, nonCertifying). A `fail` is an observed value over an
+    absolute ceiling or a broken product invariant (SQLite settings, clean
+    shutdown, RSS release, exercised stress); an `invalid` is missing,
+    unmeasured or malformed evidence, which carries no product verdict. A
+    non-certifying run (`--rehearsal`, §4.1, §5.2 step 4) records the size
+    and certification checks as `nonCertifying` instead of `invalid`; a
+    certifying run's third list is always empty."""
+    entries = _receipt_problem_entries(receipt, certifying=certifying)
+    return ([p for verdict, p in entries if verdict == "fail"],
+            [p for verdict, p in entries if verdict == "invalid"],
+            [p for verdict, p in entries if verdict == "nonCertifying"])
+
+
+def _receipt_problem_entries(receipt: dict, *, certifying: bool = True
+                             ) -> "list[tuple[str, str]]":
+    """(verdict class, problem) for every gate problem, in gate order; each
+    problem is classified where it is raised (#888 S1 §4.14). The size and
+    certification checks are `invalid` for a certifying run and
+    `nonCertifying` for a `--rehearsal` one (§4.1)."""
     ceilings = receipt.get("ceilings") or {}
-    problems: list[str] = []
+    classified: "list[tuple[str, str]]" = []
+
+    def fail(problem: str) -> None:
+        classified.append(("fail", problem))
+
+    def invalid(problem: str) -> None:
+        classified.append(("invalid", problem))
+
+    def certification(problem: str) -> None:
+        classified.append(
+            ("invalid" if certifying else "nonCertifying", problem))
+
     samples = receipt.get("samples") or []
     if len(samples) < 4:
-        problems.append("fewer than four process samples; plateau is unmeasured")
+        invalid("fewer than four process samples; plateau is unmeasured")
     else:
         valid_rss = all(
             _finite_nonnegative(row.get("rssBytes"))
             and _finite_nonnegative(row.get("elapsedSeconds"))
             for row in samples)
         if not valid_rss:
-            problems.append("RSS samples are missing or non-finite")
+            invalid("RSS samples are missing or non-finite")
         else:
             peak = max(int(row["rssBytes"]) for row in samples)
             maximum = min(int(ceilings.get("processRssBytes", PROCESS_CEILING_BYTES)),
                           PROCESS_CEILING_BYTES)
             if peak > maximum:
-                problems.append(f"process RSS {peak} exceeds {maximum}")
+                fail(f"process RSS {peak} exceeds {maximum}")
             warm = samples[len(samples) // 2:]
             slope_bound = linear_slope_confidence_bound(
                 warm, "elapsedSeconds", "rssBytes")
@@ -493,17 +549,17 @@ def evaluate_receipt(receipt: dict) -> list[str]:
                 "rssSlopeBytesPerSecond", RSS_SLOPE_CEILING_BYTES_PER_SECOND)),
                 RSS_SLOPE_CEILING_BYTES_PER_SECOND)
             if slope_bound is None:
-                problems.append(
+                invalid(
                     "post-warmup RSS slope confidence bound is unmeasured")
             elif float(slope_bound["upper"]) > slope_max:
-                problems.append(
+                fail(
                     "post-warmup RSS slope 95% upper bound "
                     f"{float(slope_bound['upper']):.1f} exceeds {slope_max:.1f} B/s "
                     f"(estimate {float(slope_bound['estimate']):.1f})")
         valid_cpu = all(_finite_nonnegative(row.get("cpuPercent"))
                         for row in samples)
         if not valid_cpu:
-            problems.append("CPU samples are missing or non-finite")
+            invalid("CPU samples are missing or non-finite")
         else:
             # Gated: the nearest-rank p99 of the samples (#862, operator
             # decision 2026-11-23); the maximum is reported beside it.
@@ -513,45 +569,56 @@ def evaluate_receipt(receipt: dict) -> list[str]:
                 "processCpuPercentP99", PROCESS_CPU_PERCENT_CEILING)),
                 PROCESS_CPU_PERCENT_CEILING)
             if cpu_p99 > cpu_max:
-                problems.append(
+                fail(
                     f"whole-process CPU p99 {cpu_p99:.3f}% exceeds "
                     f"{cpu_max:.3f}% (maximum {cpu_peak:.3f}%)")
     owners = receipt.get("owners") or {}
     if not owners:
-        problems.append("no retained-memory owners were reported")
-    owner_total = sum(int(owner.get("estimatedBytes", 0) or 0)
-                      for owner in owners.values())
-    if owner_total > OWNER_TOTAL_CEILING_BYTES:
-        problems.append(
-            f"retained-owner bytes {owner_total} exceed {OWNER_TOTAL_CEILING_BYTES}")
+        invalid("no retained-memory owners were reported")
+    owner_total = 0
     for name, owner in owners.items():
+        if name == "legacySourceGraph" and not _valid_legacy_graph_counters(owner):
+            invalid(f"owner {name} has missing or malformed memory counters")
+            # A bad ceiling cannot hide a measured aggregate overrun.
+            measured = owner.get("estimatedBytes") if isinstance(owner, dict) else None
+            if type(measured) is int and measured >= 0:
+                owner_total += measured
+            continue
         estimated = int(owner.get("estimatedBytes", 0) or 0)
+        owner_total += estimated
         maximum = int(owner.get("maxBytes", 0) or 0)
         entries = int(owner.get("entryCount", 0) or 0)
         max_entries = int(owner.get("maxEntries", 0) or 0)
+        # The graph is a publication with no admission policy when both
+        # ceilings are zero. Its byte peak still counts above (#1212).
+        if name == "legacySourceGraph" and maximum == max_entries == 0:
+            continue
         if maximum <= 0 or max_entries <= 0:
-            problems.append(f"owner {name} has no positive byte/entry ceiling")
+            fail(f"owner {name} has no positive byte/entry ceiling")
         if estimated > maximum:
-            problems.append(f"owner {name} retains {estimated} over {maximum}")
+            fail(f"owner {name} retains {estimated} over {maximum}")
         if entries > max_entries:
-            problems.append(f"owner {name} retains {entries} entries over {max_entries}")
+            fail(f"owner {name} retains {entries} entries over {max_entries}")
+    if owner_total > OWNER_TOTAL_CEILING_BYTES:
+        fail(
+            f"retained-owner bytes {owner_total} exceed {OWNER_TOTAL_CEILING_BYTES}")
     combined = receipt.get("combinedCpuDuty")
     combined_max = min(float(ceilings.get(
         "combinedCpuDuty", COMBINED_CPU_DUTY_CEILING)),
         COMBINED_CPU_DUTY_CEILING)
     if not _finite_nonnegative(combined):
-        problems.append("combined CPU duty is unmeasured or non-finite")
+        invalid("combined CPU duty is unmeasured or non-finite")
     elif float(combined) > combined_max:
-        problems.append(f"combined CPU duty {float(combined):.3f} exceeds {combined_max:.3f}")
+        fail(f"combined CPU duty {float(combined):.3f} exceeds {combined_max:.3f}")
     api_latencies = receipt.get("apiLatencyMs") or []
     p95 = percentile(api_latencies, 0.95) if _finite_positive_series(
         api_latencies) else None
     api_max = min(float(ceilings.get("apiP95Ms", API_P95_CEILING_MS)),
                   API_P95_CEILING_MS)
     if p95 is None:
-        problems.append("API latency is unmeasured or non-finite")
+        invalid("API latency is unmeasured or non-finite")
     elif p95 > api_max:
-        problems.append(f"API p95 {p95:.1f}ms exceeds {api_max:.1f}ms")
+        fail(f"API p95 {p95:.1f}ms exceeds {api_max:.1f}ms")
     idle_cpu = receipt.get("idleCpuPercent")
     quiet = receipt.get("quietWindow") or {}
     if not (
@@ -565,12 +632,12 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         and _finite_nonnegative(idle_cpu)
         and abs(float(quiet["cpuPercent"]) - float(idle_cpu)) < 1e-6
     ):
-        problems.append(
+        invalid(
             "quiet idle interval is absent, busy, too short or insufficiently sampled")
     if not _finite_nonnegative(idle_cpu):
-        problems.append("true idle CPU is unmeasured")
+        invalid("true idle CPU is unmeasured")
     elif float(idle_cpu) > IDLE_CPU_PERCENT_CEILING:
-        problems.append(
+        fail(
             f"idle CPU {float(idle_cpu):.3f}% exceeds "
             f"{IDLE_CPU_PERCENT_CEILING:.3f}%")
     builds = receipt.get("fullBuildMs") or []
@@ -581,9 +648,9 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         value = percentile(builds, quantile) if _finite_positive_series(
             builds, minimum=2) else None
         if value is None:
-            problems.append(f"full-build {label} is unmeasured")
+            invalid(f"full-build {label} is unmeasured")
         elif value > maximum:
-            problems.append(
+            fail(
                 f"full-build {label} {value:.1f}ms exceeds {maximum:.1f}ms")
     for field, label in (
         ("publishPeriodsNs", "main publication cadence"),
@@ -595,7 +662,7 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         ("manualRefreshLatencyMs", "manual-refresh latency"),
     ):
         if not receipt.get(field):
-            problems.append(f"{label} is unmeasured")
+            invalid(f"{label} is unmeasured")
     for field, label, maximum in (
         ("publishPeriodsNs", "main publication cadence", PUBLISH_P95_CEILING_MS),
         ("conversationPeriodsNs", "conversation publication cadence",
@@ -606,39 +673,39 @@ def evaluate_receipt(receipt: dict) -> list[str]:
             periods_ms = [float(value) / 1_000_000 for value in values]
             p95_ms = percentile(periods_ms, 0.95)
             if p95_ms > maximum:
-                problems.append(
+                fail(
                     f"{label} p95 {p95_ms:.1f}ms exceeds {maximum:.1f}ms")
             longest = max(periods_ms)
             if longest > PUBLICATION_GAP_CEILING_MS:
-                problems.append(
+                fail(
                     f"{label} max {longest:.1f}ms exceeds "
                     f"{PUBLICATION_GAP_CEILING_MS:.1f}ms")
         else:
-            problems.append(f"{label} has too few or non-finite periods")
+            invalid(f"{label} has too few or non-finite periods")
     disk_duty = receipt.get("diskIoOpsPerSecond")
     disk_max = float(ceilings.get(
         "diskIoOpsPerSecond", DISK_IO_OPS_PER_SECOND_CEILING))
     if disk_duty is None:
-        problems.append("dashboard disk I/O duty is unmeasured")
+        invalid("dashboard disk I/O duty is unmeasured")
     elif float(disk_duty) > disk_max:
-        problems.append(
+        fail(
             f"disk I/O duty {float(disk_duty):.1f} exceeds {disk_max:.1f} ops/s")
     thread_peak = max(
         (int(row.get("threadCount", 0) or 0) for row in samples), default=0)
     thread_max = int(ceilings.get("threadCount", THREAD_COUNT_CEILING))
     if thread_peak <= 0:
-        problems.append("server thread count is unmeasured")
+        invalid("server thread count is unmeasured")
     elif thread_peak > thread_max:
-        problems.append(f"server thread count {thread_peak} exceeds {thread_max}")
+        fail(f"server thread count {thread_peak} exceeds {thread_max}")
     before = receipt.get("sqliteBefore") or {}
     after = receipt.get("sqliteAfter") or {}
     if before != after:
-        problems.append("SQLite cache_size/temp_store/page_size/mmap_size changed")
+        fail("SQLite cache_size/temp_store/page_size/mmap_size changed")
     shutdown = receipt.get("shutdown") or {}
     if not shutdown.get("clean"):
-        problems.append("dashboard did not shut down cleanly")
+        fail("dashboard did not shut down cleanly")
     if not shutdown.get("rssReleased"):
-        problems.append("dashboard process still owned RSS after shutdown")
+        fail("dashboard process still owned RSS after shutdown")
     stress = receipt.get("stress") or {}
     for name in (
         "privacyVariants", "providerSourceAddRemove", "accountIdentityRotation",
@@ -647,54 +714,54 @@ def evaluate_receipt(receipt: dict) -> list[str]:
         "memoryAdmissionMeasured",
     ):
         if not stress.get(name):
-            problems.append(f"stress regime {name} was not exercised")
+            fail(f"stress regime {name} was not exercised")
     if int(stress.get("diagnosisTransient503Count", 0) or 0) <= 0:
-        problems.append("diagnosis recovery did not observe an injected 503")
+        fail("diagnosis recovery did not observe an injected 503")
     admission = receipt.get("memoryAdmission") or {}
     targets = admission.get("targetGenerations") or {}
     observed = admission.get("measuredGenerations") or {}
     for name, target in targets.items():
         if int(observed.get(name, -1)) < int(target):
-            problems.append(
+            fail(
                 f"owner {name} was not measured after stress generation {target}")
     if receipt.get("fixtureKind") != "isolatedProductionCopy" or int(
         receipt.get("conversationStoreBytes") or 0) < MIN_PRODUCTION_CONVERSATION_BYTES:
-        problems.append("production-shaped multi-GB isolated copy is unmeasured")
+        certification("production-shaped multi-GB isolated copy is unmeasured")
     frontier = receipt.get("frontierPolicy") or {}
     expiry = frontier.get("expirySeconds")
     if not _finite_nonnegative(expiry) or not (0 < float(expiry) <= 120):
-        problems.append("production frontier expiry is absent or disabled")
+        invalid("production frontier expiry is absent or disabled")
     if frontier.get("trustEnabled") is not True:
-        problems.append("production frontier trust policy was not exercised")
+        invalid("production frontier trust policy was not exercised")
     retention = receipt.get("retention") or {}
     if not (int(retention.get("days") or 0) > 0
             and retention.get("protocol") == RETENTION_PROTOCOL
             and int(retention.get("dueGroups") or 0) > 0
             and retention.get("verified") is True):
-        problems.append("production retention when due was not exercised")
+        invalid("production retention when due was not exercised")
     upgrades = receipt.get("priorSchemaUpgrades") or []
     for required_head in ("cache-044", "conversations-009"):
         matches = [row for row in upgrades if isinstance(row, dict)
                    and row.get("from") == required_head]
         if not any(row.get("passed") is True and row.get("evidence")
                    for row in matches):
-            problems.append(
+            invalid(
                 f"prior-schema upgrade from {required_head} is unmeasured or failed")
     for name in REQUIRED_REGIMES:
         regime = (receipt.get("regimes") or {}).get(name) or {}
         if regime.get("passed") is not True or not regime.get("evidence"):
-            problems.append(f"regime {name} is unmeasured or failed")
+            invalid(f"regime {name} is unmeasured or failed")
     if receipt.get("externalEvidenceVerified") is not True:
-        problems.append(
+        certification(
             "verified external matrix is absent; receipt references alone cannot certify")
     freshness = receipt.get("mutationToRenderMs")
     if not _finite_nonnegative(freshness):
-        problems.append("mutation-to-render freshness is unmeasured")
+        invalid("mutation-to-render freshness is unmeasured")
     elif float(freshness) > FRESHNESS_CEILING_MS:
-        problems.append(
+        fail(
             f"mutation-to-render freshness {float(freshness):.1f}ms exceeds "
             f"{FRESHNESS_CEILING_MS:.1f}ms")
-    return problems
+    return classified
 
 
 def _request(port: int, path: str, *, host_header="127.0.0.1") -> tuple[int, bytes, float]:
@@ -744,6 +811,21 @@ def _post(port: int, path: str, body=b"{}") -> tuple[int, bytes, float]:
         conn.close()
 
 
+def _refresh_activity(port: int, debug: dict) -> "dict | None":
+    """The dashboard's refresh-request counters.
+
+    The pre-epic baseline has none on the debug route; it publishes the same
+    counters as `sync_activity` in `/api/data`. `{}` means the dashboard
+    publishes them nowhere, None that `/api/data` answered an error status."""
+    activity = debug.get("activity")
+    if activity:
+        return activity
+    status, raw, _latency = _request(port, "/api/data")
+    if status != 200:
+        return None
+    return json.loads(raw).get("sync_activity") or {}
+
+
 def _settle_manual_refresh(
     port: int, status: int, body: bytes, initial_latency_ms: float,
     initial_debug: dict,
@@ -783,12 +865,13 @@ def _settle_manual_refresh(
         debug_status, raw, _latency = _request(port, "/api/debug/backend")
         if debug_status == 200:
             debug = json.loads(raw)
-            activity = debug.get("activity") or {}
-            if int(activity.get("settled_id", 0) or 0) >= request_id:
-                return (time.perf_counter() - started) * 1000
-            tick_seq = int((debug.get("tick") or {}).get("tick_seq", 0))
-            if not activity and tick_seq > initial_tick_seq:
-                return (time.perf_counter() - started) * 1000
+            activity = _refresh_activity(port, debug)
+            if activity is not None:
+                if int(activity.get("settled_id", 0) or 0) >= request_id:
+                    return (time.perf_counter() - started) * 1000
+                tick_seq = int((debug.get("tick") or {}).get("tick_seq", 0))
+                if not activity and tick_seq > initial_tick_seq:
+                    return (time.perf_counter() - started) * 1000
         time.sleep(0.1)
     raise RuntimeError(f"manual refresh request {request_id} did not settle")
 
@@ -876,6 +959,37 @@ def _write_initial_sync_diagnostics(path: pathlib.Path, attempt: dict) -> None:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+
+
+#: A background tick refuses the manual refresh that meets it. The pre-epic
+#: baseline at full size (ticks of 2-3 s, 5 s apart) refused one post in three;
+#: 63 posts still give 21 samples when two in three are refused.
+MANUAL_REFRESH_SAMPLES = 21
+MANUAL_REFRESH_ATTEMPTS = 63
+
+
+def _synchronous_refreshes(port: int) -> "tuple[list[float], list[float]]":
+    """The latencies of `MANUAL_REFRESH_SAMPLES` refreshes the dashboard ran
+    synchronously (204), and those of the posts it refused on the way (202,
+    until their queued request settled). Only the first list is graded."""
+    latencies: list[float] = []
+    refused: list[float] = []
+    for _attempt in range(MANUAL_REFRESH_ATTEMPTS):
+        debug_status, debug_raw, _ = _request(port, "/api/debug/backend")
+        if debug_status != 200:
+            raise RuntimeError("debug endpoint unavailable before manual refresh")
+        status, body, response_latency = _post(port, "/api/sync?refresh=0")
+        settled_latency = _settle_manual_refresh(
+            port, status, body, response_latency, json.loads(debug_raw))
+        if status != 204:
+            refused.append(settled_latency)
+            continue
+        latencies.append(settled_latency)
+        if len(latencies) == MANUAL_REFRESH_SAMPLES:
+            return latencies, refused
+    raise RuntimeError(
+        f"manual refresh did not produce {MANUAL_REFRESH_SAMPLES} synchronous "
+        "samples")
 
 
 def _wait_for_initial_sync(
@@ -994,6 +1108,11 @@ def _peak_memory_owners(diagnostics: list[dict]) -> dict:
     for diagnostic in diagnostics:
         owners = (diagnostic.get("memory") or {}).get("owners") or {}
         for name, owner in owners.items():
+            # Reject bad graph evidence before max() can turn it into a
+            # declaration of zero ceilings or hide it behind a valid sample.
+            if name == "legacySourceGraph" and not _valid_legacy_graph_counters(owner):
+                raise RuntimeError(
+                    f"owner {name} has missing or malformed memory counters")
             peak = peaks.setdefault(name, {})
             for field in (
                 "estimatedBytes", "maxBytes", "entryCount", "maxEntries",
@@ -1278,7 +1397,7 @@ def _disk_bytes(data_dir: pathlib.Path) -> int:
 def _build_fixture(root: pathlib.Path, scale: str, seed: int, *,
                    env: "dict | None" = None,
                    builder: "pathlib.Path | None" = None) -> None:
-    subprocess.run(
+    _launch_run(
         [sys.executable, str(builder or FIXTURE_BUILDER), "--scale", scale,
          "--seed", str(seed), "--out", str(root)],
         check=True, env=env,
@@ -1307,7 +1426,7 @@ def _prepare_fixture(
         for name in (*directories, *files):
             if (pathlib.Path(walk_root) / name).is_symlink():
                 raise ValueError("fixture copy contains a symlink")
-    shutil.copytree(source, root)
+    shutil.copytree(source, root, copy_function=_clone_or_copy2)
     return "isolatedProductionCopy"
 
 
@@ -1452,6 +1571,2106 @@ def _fixture_identity_problems(before: dict, after: dict) -> list[str]:
         problems.append(
             "baseline and candidate measurement hosts differ or are missing")
     return problems
+
+
+# -- #888 S1: shared primitives -----------------------------------------------
+# Exclusive outputs, disjoint paths, clone copies, content digests and
+# population captures (spec §4.1, §4.2, §4.8, §4.10).
+
+#: The errnos for which a fixture copy may fall back from clonefile(2) to a
+#: byte copy (spec §4.8); any other failure propagates.
+_CLONE_FALLBACK_ERRNOS = frozenset({errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+#: The long job active in this process (#888 S1 §4.11), or None.
+_ACTIVE_JOB = None
+
+
+_INHERITED_JOB = None
+
+
+def _active_job():
+    """The `_LongJob` this process runs, else the job this harness process
+    was launched inside (`_InheritedJob`, from the registry path and token
+    its parent's launch set), else None."""
+    global _INHERITED_JOB
+    if _ACTIVE_JOB is not None:
+        return _ACTIVE_JOB
+    registry = os.environ.get(JOB_PROCS_ENV)
+    if not registry:
+        return None
+    token = os.environ.get(_runner_process().TOKEN_ENV)
+    if not token:
+        return None
+    if _INHERITED_JOB is None or (_INHERITED_JOB.registry,
+                                  _INHERITED_JOB.token) != (registry, token):
+        _INHERITED_JOB = _InheritedJob(registry, token)
+    return _INHERITED_JOB
+
+
+def _job_check_stop() -> None:
+    """Raise `JobDeadline` once an active job's stop flag is set; a no-op
+    outside a job. The copier, the hashers and the long waits call it."""
+    job = _active_job()
+    if job is not None:
+        job.check_stop()
+
+
+def _clone_or_copy2(src: str, dst: str) -> str:
+    """`shutil.copytree`'s `copy_function` at every fixture copy site (#888
+    S1 §4.8): one clonefile(2), falling back to `shutil.copy2` only when
+    cloning is unsupported (EXDEV, ENOTSUP, EOPNOTSUPP). Every other error,
+    a full disk or an existing target included, propagates instead of
+    leaving a partial copy."""
+    _job_check_stop()
+    try:
+        _clonefile(pathlib.Path(src), pathlib.Path(dst))
+    except OSError as exc:
+        if exc.errno not in _CLONE_FALLBACK_ERRNOS:
+            raise
+        shutil.copy2(src, dst)
+    return dst
+
+
+def _create_exclusive(path: pathlib.Path, data: bytes) -> str:
+    """Create `path` with `data`, never replacing anything (#888 S1 §4.10):
+    an existing path raises FileExistsError. Returns the SHA-256 of `data`.
+    A write that fails removes the file this call created."""
+    path = pathlib.Path(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        fd = None
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _create_exclusive_json(path: pathlib.Path, document: dict) -> str:
+    """`_create_exclusive` of a strict JSON document; its SHA-256."""
+    return _create_exclusive(path, (json.dumps(
+        document, indent=2, sort_keys=True, allow_nan=False) + "\n").encode())
+
+
+def _dangling_link_on(path: pathlib.Path) -> "pathlib.Path | None":
+    """The first symlink along absolute `path` whose target is missing."""
+    current = pathlib.Path(path.anchor)
+    for part in path.parts[1:]:
+        current = current / part
+        if os.path.islink(current) and not os.path.exists(current):
+            return current
+    return None
+
+
+def _require_disjoint_paths(*, inputs, outputs, output_dirs=()) -> None:
+    """#888 S1 §4.10: refuse (ValueError, every problem named) an output that
+    exists, a dangling link along any path, an output or output directory
+    that equals or contains an input or lies inside one, two outputs where
+    one contains the other, and two output directories where one contains
+    the other. Paths are compared resolved; nothing is created."""
+    problems = []
+
+    def resolve(label, value):
+        given = pathlib.Path(value).expanduser().absolute()
+        link = _dangling_link_on(given)
+        if link is not None:
+            problems.append(f"{label} {given} has a dangling link along its "
+                            f"path: {link}")
+        return given, pathlib.Path(os.path.realpath(given))
+
+    def related(a, b):
+        return a == b or a in b.parents or b in a.parents
+
+    ins = [resolve("input", p)[1] for p in inputs]
+    outs = [resolve("output", p) for p in outputs]
+    dirs = [resolve("output directory", p)[1] for p in output_dirs]
+    for given, out in outs:
+        if os.path.lexists(given) or os.path.lexists(out):
+            problems.append(f"output {out} exists; an output is never "
+                            "overwritten")
+    for label, paths in (("output", [o for _g, o in outs]),
+                         ("output directory", dirs)):
+        for path in paths:
+            for source in ins:
+                if related(path, source):
+                    problems.append(f"{label} {path} overlaps the input "
+                                    f"{source}")
+        for index, first in enumerate(paths):
+            for second in paths[index + 1:]:
+                if related(first, second):
+                    problems.append(f"{label}s {first} and {second} contain "
+                                    "one another")
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def _sha256_path(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_inventory(root: pathlib.Path) -> "list[dict]":
+    """Every regular file under `root`: {path, size, mtimeNs, sha256}, sorted
+    by path bytes. A symlink or any other non-regular entry raises; a long
+    job's stop flag is checked per file."""
+    root = pathlib.Path(root)
+    entries = []
+    for walk_root, directories, files in os.walk(root, followlinks=False):
+        directories.sort()
+        for name in directories:
+            if os.path.islink(os.path.join(walk_root, name)):
+                raise ValueError(f"symlink in {root}: "
+                                 f"{os.path.join(walk_root, name)}")
+        for name in sorted(files):
+            path = pathlib.Path(walk_root) / name
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"not a regular file: {path}")
+            _job_check_stop()
+            entries.append({"path": path.relative_to(root).as_posix(),
+                            "size": st.st_size, "mtimeNs": st.st_mtime_ns,
+                            "sha256": _sha256_path(path)})
+    entries.sort(key=lambda entry: os.fsencode(entry["path"]))
+    return entries
+
+
+def _digest_of_inventory(inventory: "list[dict]") -> str:
+    """SHA-256 over the sorted `relative path NUL size NUL sha256` lines."""
+    digest = hashlib.sha256()
+    for entry in sorted(inventory, key=lambda e: os.fsencode(e["path"])):
+        digest.update(os.fsencode(entry["path"]) + b"\0"
+                      + str(entry["size"]).encode() + b"\0"
+                      + entry["sha256"].encode() + b"\n")
+    return digest.hexdigest()
+
+
+def _content_digest(root: pathlib.Path) -> str:
+    """F44's content digest (#888 S1 §4.1): `_digest_of_inventory` of
+    `_tree_inventory(root)`."""
+    return _digest_of_inventory(_tree_inventory(root))
+
+
+class PopulationCaptureError(RuntimeError):
+    """A population capture that cannot be taken: INVALID, never skipped."""
+
+
+#: (provider, conversations.db table) the population model counts (§4.2).
+_POPULATION_TABLES = (("claude", "conversation_messages"),
+                      ("codex", "codex_conversation_events"))
+
+
+def _population_digest(providers: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        providers, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _population_capture(data_dir: pathlib.Path, root: pathlib.Path, *,
+                        exclude=()) -> dict:
+    """#888 S1 §4.2: per provider, `source_path -> row count` of the Claude
+    message and Codex event tables in `data_dir/conversations.db`, each path
+    relative to the clone `root`, without the `exclude`d sources (the soak's
+    stress sources, absolute or relative). Raises PopulationCaptureError on a
+    missing or unreadable store, a missing table or a path outside `root`."""
+    data_dir, root = pathlib.Path(data_dir), pathlib.Path(root)
+    prefixes = sorted({str(root.absolute()).rstrip("/"),
+                       os.path.realpath(root).rstrip("/")},
+                      key=len, reverse=True)
+
+    def relative(stored: str) -> "str | None":
+        for prefix in prefixes:
+            if stored.startswith(prefix + "/"):
+                return stored[len(prefix) + 1:]
+        return None
+
+    excluded = set()
+    for item in exclude:
+        item = str(item)
+        rel = relative(item) if os.path.isabs(item) else item
+        if rel is None:
+            raise PopulationCaptureError(
+                f"the excluded source {item} lies outside the clone root {root}")
+        excluded.add(rel)
+    store = data_dir / "conversations.db"
+    if not store.is_file():
+        raise PopulationCaptureError(f"{store} is missing")
+    providers = {}
+    try:
+        conn = sqlite3.connect(
+            f"file:{urllib.parse.quote(str(store))}?mode=ro", uri=True)
+        try:
+            for provider, table in _POPULATION_TABLES:
+                if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = ?", (table,)).fetchone() is None:
+                    raise PopulationCaptureError(
+                        f"{store} has no {table} table")
+                counts = {}
+                for stored, count in conn.execute(
+                        f"SELECT source_path, COUNT(*) FROM {table} "
+                        "GROUP BY source_path"):
+                    rel = relative(stored) if isinstance(stored, str) else None
+                    if rel is None:
+                        raise PopulationCaptureError(
+                            f"{table} source {stored!r} lies outside the "
+                            f"clone root {root}")
+                    if rel not in excluded:
+                        counts[rel] = counts.get(rel, 0) + int(count)
+                providers[provider] = dict(sorted(counts.items()))
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise PopulationCaptureError(f"{store} is unreadable: {exc}") from exc
+    return {"schemaVersion": 1, "providers": providers,
+            "totals": {p: sum(m.values()) for p, m in providers.items()},
+            "digest": _population_digest(providers),
+            "excluded": sorted(excluded)}
+
+
+def _population_problems(boundary: str, actual: dict,
+                         reference: dict) -> "list[str]":
+    """#888 S1 §4.2: an exact per-provider comparison of a capture against
+    its reference at `boundary`. A missing, malformed or empty capture or
+    reference is a problem; each difference names the boundary, the provider
+    and the first differing sources. Stored digests are recomputed."""
+    captures = (("capture", actual), ("reference", reference))
+    for label, capture in captures:
+        if (not isinstance(capture, dict) or capture.get("schemaVersion") != 1
+                or not isinstance(capture.get("providers"), dict)):
+            return [f"{boundary}: the population {label} is missing or "
+                    "malformed"]
+    problems = []
+    for provider, _table in _POPULATION_TABLES:
+        got = actual["providers"].get(provider)
+        want = reference["providers"].get(provider)
+        if not isinstance(got, dict) or not got:
+            problems.append(f"{boundary}: the {provider} population is empty "
+                            "or missing")
+            continue
+        if not isinstance(want, dict) or not want:
+            problems.append(f"{boundary}: the {provider} population reference "
+                            "is empty or missing")
+            continue
+        differ = sorted(k for k in set(got) | set(want)
+                        if got.get(k) != want.get(k))
+        if differ:
+            shown = ", ".join(f"{k} ({want.get(k)} -> {got.get(k)})"
+                              for k in differ[:5])
+            problems.append(f"{boundary}: the {provider} population differs "
+                            f"from its reference at {len(differ)} source(s); "
+                            f"first {shown}")
+    for label, capture in captures:
+        if capture.get("digest") != _population_digest(capture["providers"]):
+            problems.append(f"{boundary}: the population {label}'s digest "
+                            "does not match its map")
+    return problems
+
+
+def _parser_delta(baseline: dict, candidate: dict) -> dict:
+    """The recorded (never gated) source differences between two binaries'
+    population references (#888 S1 §3.3): per provider, the sources only one
+    side has and the sources whose counts differ."""
+    delta = {}
+    for provider, _table in _POPULATION_TABLES:
+        b = (baseline.get("providers") or {}).get(provider) or {}
+        c = (candidate.get("providers") or {}).get(provider) or {}
+        delta[provider] = {
+            "onlyBaseline": sorted(set(b) - set(c)),
+            "onlyCandidate": sorted(set(c) - set(b)),
+            "countDiffers": {k: [b[k], c[k]] for k in sorted(set(b) & set(c))
+                             if b[k] != c[k]}}
+    return delta
+
+
+# -- #888 S1 §4.1: F44, the pre-epic-headed full-size fixture -------------------
+
+PRE_EPIC_FIXTURE_KIND = "preEpicFixture"
+PRE_EPIC_JOB_STEP = "f44"
+#: F44's heads: cache.db and conversations.db `user_version`, and stats.db's
+#: index epoch (its `user_version`), as `2eb71fe`'s fresh install stamps them.
+PRE_EPIC_HEADS = {"cache.db": 44, "conversations.db": 7, "stats.db": 1011}
+PRE_EPIC_HELD_KEY = "weekly_observation_held"
+_HELD_KEY_BYTES = b'"weekly_observation_held"'
+_HELD_TOKEN = re.compile(rb'"weekly_observation_held":([01])(?=[,}])')
+_PRE_EPIC_RED_MESSAGE = "no column named weekly_observation_held"
+_SEGMENT_SIDECAR = ".segment-summaries"
+#: Provider tables that must each hold rows in F44 (§4.1 verification).
+_PRE_EPIC_NONEMPTY = (("cache.db", "session_entries"),
+                      ("cache.db", "codex_session_entries"),
+                      ("conversations.db", "conversation_messages"),
+                      ("conversations.db", "codex_conversation_events"))
+_PRE_EPIC_REBUILD = ("db", "rebuild", "--db", "stats", "--json")
+_PRE_EPIC_CACHE_REBUILD = ("cache-sync", "--rebuild", "--source", "all")
+#: renamex_np(2)'s no-clobber flag.
+_RENAME_EXCL = 0x00000004
+
+
+def _parse_job_deadline(text: str) -> dt.datetime:
+    """`--job-deadline`: a UTC ISO time (`Z` or `+00:00`), aware."""
+    try:
+        value = dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        value = None
+    if value is None or value.utcoffset() != dt.timedelta(0):
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a UTC ISO time such as 2026-12-18T20:00:00Z")
+    return value.astimezone(dt.timezone.utc)
+
+
+def _parse_expect_projection(text: str) -> "dict[int, int]":
+    """`--expect-projection 0=134,1=1` as {0: 134, 1: 1}."""
+    histogram = {}
+    for part in str(text).split(","):
+        key, sep, count = part.strip().partition("=")
+        if not sep or key not in ("0", "1") or not count.isdigit() \
+                or int(key) in histogram:
+            raise argparse.ArgumentTypeError(
+                f"{text!r} is not a histogram such as 0=134,1=1")
+        histogram[int(key)] = int(count)
+    return histogram
+
+
+def _normalize_histogram(expect) -> "dict[int, int]":
+    out = {0: 0, 1: 0}
+    for key, count in dict(expect).items():
+        if int(key) not in out or type(count) is not int or count < 0:
+            raise ValueError(f"the expected projection {expect!r} is not a "
+                             "histogram over the values 0 and 1")
+        out[int(key)] = count
+    return out
+
+
+def _project_line_span(line: bytes):
+    """(projected line, removed value or None, removed byte span or None)
+    for one journal line; ValueError for every shape §4.1 refuses."""
+    count = line.count(_HELD_KEY_BYTES)
+    if count == 0:
+        return line, None, None
+    body = line[:-1] if line.endswith(b"\n") else line
+    try:
+        record = json.loads(body)
+    except ValueError as exc:
+        raise ValueError(f"a line carrying {PRE_EPIC_HELD_KEY} is not JSON: "
+                         f"{exc}") from None
+    payload = record.get("payload") if isinstance(record, dict) else None
+    ident = record.get("id") if isinstance(record, dict) else None
+    if not (isinstance(record, dict) and record.get("t") == "evt"
+            and isinstance(payload, dict)
+            and payload.get("kind") == "snapshot_accept"
+            and PRE_EPIC_HELD_KEY in payload):
+        raise ValueError(f"{PRE_EPIC_HELD_KEY} appears outside an "
+                         f"evt/snapshot_accept payload key (id {ident!r})")
+    if count != 1:
+        raise ValueError(f"{PRE_EPIC_HELD_KEY} occurs {count} times in one "
+                         f"line (id {ident!r})")
+    value = payload[PRE_EPIC_HELD_KEY]
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError(f"{PRE_EPIC_HELD_KEY} is {value!r}, not an integer "
+                         f"0 or 1 (id {ident!r})")
+    matches = list(_HELD_TOKEN.finditer(body))
+    if len(matches) != 1:
+        raise ValueError(f"{PRE_EPIC_HELD_KEY} is not in the journal's compact "
+                         f"form (id {ident!r})")
+    start, end = matches[0].span()
+    if start > 0 and body[start - 1:start] == b",":
+        start -= 1
+    elif body[end:end + 1] == b",":
+        end += 1
+    projected = body[:start] + body[end:]
+    expected = dict(record)
+    expected["payload"] = {k: v for k, v in payload.items()
+                           if k != PRE_EPIC_HELD_KEY}
+    try:
+        reparsed = json.loads(projected)
+    except ValueError as exc:
+        raise ValueError(f"the projected line does not parse (id {ident!r}): "
+                         f"{exc}") from None
+    if reparsed != expected:
+        raise ValueError(f"the projected line is not the record minus "
+                         f"{PRE_EPIC_HELD_KEY} (id {ident!r})")
+    return projected + line[len(body):], value, (start, end)
+
+
+def _project_journal_line(line: bytes) -> "tuple[bytes, int | None]":
+    """#888 S1 §4.1's one projection of one journal line: an evt/
+    snapshot_accept line loses exactly its `"weekly_observation_held":<v>`
+    token and one adjacent comma, every other byte unchanged; any other line
+    carrying the key's token refuses (ValueError). Returns (line, removed
+    value), the line unchanged and None when it holds no token."""
+    projected, value, _span = _project_line_span(line)
+    return projected, value
+
+
+def _journal_files(journal: pathlib.Path):
+    """(relative path, path) of every regular file under `journal`, the
+    segment-summary sidecar excluded; a symlink or special file raises."""
+    journal = pathlib.Path(journal)
+    files, excluded = [], []
+    for walk_root, directories, names in os.walk(journal, followlinks=False):
+        directories.sort()
+        for name in list(directories):
+            if os.path.islink(os.path.join(walk_root, name)):
+                raise ValueError(f"symlink in the journal: "
+                                 f"{os.path.join(walk_root, name)}")
+            if pathlib.Path(walk_root) == journal and name == _SEGMENT_SIDECAR:
+                directories.remove(name)
+                excluded.append(name)
+        for name in sorted(names):
+            path = pathlib.Path(walk_root) / name
+            rel = path.relative_to(journal).as_posix()
+            if rel == _SEGMENT_SIDECAR:
+                excluded.append(rel)
+                continue
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise ValueError(f"not a regular file in the journal: {path}")
+            files.append((rel, path))
+    return files, excluded
+
+
+def _project_journal(src: pathlib.Path, dst: pathlib.Path,
+                     expect: "dict[int, int]") -> dict:
+    """#888 S1 §4.1: the projected copy of journal `src` at the new directory
+    `dst`. Every `*.jsonl` segment is read and projected line by line; the
+    removed values must equal `expect` exactly before anything is written.
+    Unchanged segments and the other carriers are cloned byte for byte; the
+    segment-summary sidecar is never copied. Returns the projection receipt:
+    each segment's sha256 and size before and after, and each changed line's
+    file, line number, id, removed value and byte range."""
+    src, dst = pathlib.Path(src), pathlib.Path(dst)
+    expected = _normalize_histogram(expect)
+    files, excluded = _journal_files(src)
+    histogram = {0: 0, 1: 0}
+    changes, plan = [], {}
+    for rel, path in files:
+        if not rel.endswith(".jsonl"):
+            continue
+        _job_check_stop()
+        digest, offset, edits = hashlib.sha256(), 0, 0
+        with open(path, "rb") as fh:
+            for number, line in enumerate(fh, start=1):
+                digest.update(line)
+                try:
+                    _new, value, span = _project_line_span(line)
+                except ValueError as exc:
+                    raise ValueError(f"journal {rel} line {number}: "
+                                     f"{exc}") from None
+                if value is not None:
+                    histogram[value] += 1
+                    edits += 1
+                    changes.append({
+                        "file": rel, "line": number,
+                        "id": json.loads(line).get("id"), "value": value,
+                        "byteRange": [offset + span[0], offset + span[1]]})
+                offset += len(line)
+        plan[rel] = {"file": rel, "changedLines": edits,
+                     "before": {"sha256": digest.hexdigest(), "size": offset}}
+    if histogram != expected:
+        raise ValueError(
+            f"the projection histogram 0={histogram[0]},1={histogram[1]} is "
+            f"not the expected 0={expected[0]},1={expected[1]}; nothing was "
+            "written")
+    dst.mkdir(exist_ok=False)
+    copied = []
+    for rel, path in files:
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        entry = plan.get(rel)
+        if entry is None or not entry["changedLines"]:
+            _clone_or_copy2(str(path), str(target))
+            if entry is None:
+                copied.append(rel)
+            else:
+                entry["after"] = dict(entry["before"])
+            continue
+        _job_check_stop()
+        digest, size = hashlib.sha256(), 0
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with open(path, "rb") as fh, os.fdopen(fd, "wb") as out:
+            for line in fh:
+                projected, _value, _span = _project_line_span(line)
+                out.write(projected)
+                digest.update(projected)
+                size += len(projected)
+            out.flush()
+            os.fsync(out.fileno())
+        entry["after"] = {"sha256": digest.hexdigest(), "size": size}
+    return {"schemaVersion": 1, "key": PRE_EPIC_HELD_KEY,
+            "expected": {str(k): v for k, v in expected.items()},
+            "histogram": {str(k): v for k, v in histogram.items()},
+            "segments": [plan[rel] for rel in sorted(plan)],
+            "changes": changes, "copied": sorted(copied),
+            "excluded": sorted(excluded)}
+
+
+def _pre_epic_verify_source(src: pathlib.Path, checkpoint_path, *,
+                            rehearsal: bool) -> dict:
+    """#888 S1 §4.1 source identity. A bundle clone is verified against #937's
+    P0 extracted checkpoint (`--source-checkpoint`): the original detached
+    bundle's seal read-only first, then the resume path's image-internal
+    inventory, fingerprint and content digest (`_p0_resume_verify`), never
+    the outer bundle's inodes. Under `--rehearsal` a plain directory with no
+    checkpoint is `synthetic`, recorded with its own fingerprint and digest."""
+    src = pathlib.Path(src).expanduser().resolve()
+    if checkpoint_path is None:
+        if not rehearsal:
+            raise ValueError("--source-checkpoint (#937's P0 extracted "
+                             "checkpoint) is required unless --rehearsal")
+        return {"kind": "synthetic", "path": str(src), "checkpoint": None,
+                "fingerprint": _fixture_source_fingerprint(src),
+                "contentDigest": _content_digest(src), "verification": None}
+    si = _soak_image()
+    path = pathlib.Path(checkpoint_path).expanduser().resolve()
+    checkpoint, sha = _read_p0_checkpoint(path)
+    if checkpoint["stage"] != "extracted":
+        raise ValueError(f"{path} is a {checkpoint['stage']} checkpoint, not "
+                         "the extracted one")
+    bundle = pathlib.Path(checkpoint["bundle"])
+    if not bundle.is_dir():
+        raise ValueError(f"the checkpoint's original bundle {bundle} is "
+                         "missing, so its seal cannot be checked")
+    seal_problems = si.seal_metadata_problems(checkpoint["seal"], bundle)
+    if seal_problems:
+        raise ValueError(f"the original bundle {bundle} does not match its "
+                         "seal: " + "; ".join(seal_problems))
+    record = {}
+    _p0_resume_verify(types.SimpleNamespace(si=si, canonical_root=src),
+                      checkpoint, record)
+    verification = record["resumeVerification"]
+    return {"kind": "bundleClone", "path": str(src),
+            "checkpoint": {"path": str(path), "sha256": sha,
+                           "stage": checkpoint["stage"],
+                           "bundle": str(bundle),
+                           "sealSha256": checkpoint["seal"].get("sealSha256")},
+            "fingerprint": verification["fingerprint"],
+            "contentDigest": verification["digest"]["sha256"],
+            "verification": verification}
+
+
+def _pre_epic_source_fingerprint(source: dict) -> str:
+    """The source fingerprint re-taken the way `source` recorded it."""
+    path = pathlib.Path(source["path"])
+    if source["kind"] == "bundleClone":
+        return _image_fixture_fingerprint(path)
+    return _fixture_source_fingerprint(path)
+
+
+def _pre_epic_copy_inputs(src: pathlib.Path, staging: pathlib.Path) -> dict:
+    """#888 S1 §4.1's copy (inputs only): `claude/`, every `codex-*/` and
+    `home/` without the generated hook documents, and `data/config.json`
+    with its bytes. The journal is copied by `_project_journal`; nothing
+    else under `data/` (stores, WAL, locks, logs) is copied."""
+    src, staging = pathlib.Path(src), pathlib.Path(staging)
+    for walk_root, directories, files in os.walk(src, followlinks=False):
+        for name in (*directories, *files):
+            if (pathlib.Path(walk_root) / name).is_symlink():
+                raise ValueError(f"the source contains a symlink: "
+                                 f"{pathlib.Path(walk_root) / name}")
+    codex = sorted(p.name for p in src.glob("codex-*") if p.is_dir())
+    if not (src / "claude").is_dir() or not codex:
+        raise ValueError("the source needs Claude and Codex source roots")
+    if not (src / "data" / "config.json").is_file():
+        raise ValueError("the source has no data/config.json")
+    excluded = []
+
+    def ignore_generated(directory, names):
+        relative = pathlib.Path(directory).relative_to(src)
+        skip = set()
+        if relative == pathlib.Path("home/.claude") and "settings.json" in names:
+            skip.add("settings.json")
+        if relative.parent == pathlib.Path(".") and \
+                relative.name.startswith("codex-"):
+            skip |= {"hooks.json", "config.toml"} & set(names)
+        excluded.extend((relative / name).as_posix() for name in sorted(skip))
+        return skip
+
+    roots = ["claude", *codex] + (["home"] if (src / "home").is_dir() else [])
+    for name in roots:
+        shutil.copytree(src / name, staging / name, ignore=ignore_generated,
+                        copy_function=_clone_or_copy2)
+    _clone_or_copy2(str(src / "data" / "config.json"),
+                    str(staging / "data" / "config.json"))
+    left = sorted(p.name for p in src.iterdir()
+                  if p.name not in (*roots, "data"))
+    left_data = sorted(p.name for p in (src / "data").iterdir()
+                       if p.name not in ("journal", "config.json"))
+    return {"copied": [*roots, "data/config.json", "data/journal"],
+            "generatedHooksExcluded": sorted(excluded),
+            "notCopied": left + [f"data/{name}" for name in left_data]}
+
+
+def _pre_epic_scratch_root(parent: pathlib.Path, name: str,
+                           journal: "pathlib.Path | None",
+                           config_bytes: bytes) -> pathlib.Path:
+    """A new scratch fixture under `parent` for one baseline command: empty
+    provider roots, `journal` cloned without its sidecar (or empty) and the
+    given config bytes."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
+    for directory in ("claude/projects", "codex-scratch/sessions", "home",
+                      "data"):
+        (root / directory).mkdir(parents=True)
+    if journal is None:
+        (root / "data" / "journal").mkdir()
+    else:
+        shutil.copytree(
+            journal, root / "data" / "journal",
+            ignore=lambda d, names: {_SEGMENT_SIDECAR} & set(names)
+            if pathlib.Path(d) == pathlib.Path(journal) else set(),
+            copy_function=_clone_or_copy2)
+    (root / "data" / "config.json").write_bytes(config_bytes)
+    return root
+
+
+def _pre_epic_command(binary: pathlib.Path, root: pathlib.Path, argv,
+                      *, timeout=None):
+    """One baseline command on fixture `root`: (completed, seconds)."""
+    started = time.monotonic()
+    done = _launch_run(
+        [str(binary), *argv], env=_fixture_env(root, production_shaped=True),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        errors="replace", timeout=timeout)
+    return done, round(time.monotonic() - started, 3)
+
+
+def _pre_epic_replay_oracle(binary: pathlib.Path, *,
+                            source_journal: pathlib.Path,
+                            projected_journal: pathlib.Path,
+                            config_bytes: bytes, scratch_parent: pathlib.Path,
+                            red_required: bool) -> dict:
+    """#888 S1 §4.1: the baseline's own verdict. With a non-empty histogram,
+    `db rebuild --db stats --json` on a scratch clone of the unprojected
+    journal must refuse with the unknown-column message (RED); on the
+    projected copy it must exit 0 with `malformed` 0 and no journal
+    conflicts or protocol violations (GREEN). Anything else refuses
+    (ValueError naming the reason). The scratch is always removed."""
+    result = {"command": list(_PRE_EPIC_REBUILD)}
+    roots = []
+    try:
+        if red_required:
+            root = _pre_epic_scratch_root(scratch_parent, "red", source_journal,
+                                          config_bytes)
+            roots.append(root)
+            done, seconds = _pre_epic_command(
+                binary, root, _PRE_EPIC_REBUILD,
+                timeout=STATS_INDEX_REBUILD_TIMEOUT_SECONDS)
+            result["red"] = {"exitCode": done.returncode,
+                             "durationSeconds": seconds,
+                             "stderrTail": done.stderr[-2000:]}
+            if done.returncode == 0 or _PRE_EPIC_RED_MESSAGE not in done.stderr:
+                raise ValueError(
+                    "the baseline's RED replay of the unprojected journal did "
+                    f"not refuse with '{_PRE_EPIC_RED_MESSAGE}' (exit "
+                    f"{done.returncode}): {done.stderr[-500:]!r}")
+        else:
+            result["red"] = {"skipped": "the expected projection is empty"}
+        root = _pre_epic_scratch_root(scratch_parent, "green",
+                                      projected_journal, config_bytes)
+        roots.append(root)
+        done, seconds = _pre_epic_command(
+            binary, root, _PRE_EPIC_REBUILD,
+            timeout=STATS_INDEX_REBUILD_TIMEOUT_SECONDS)
+        green = {"exitCode": done.returncode, "durationSeconds": seconds,
+                 "stderrTail": done.stderr[-2000:]}
+        result["green"] = green
+        if done.returncode != 0:
+            raise ValueError(f"the baseline's GREEN replay of the projected "
+                             f"journal exited {done.returncode}: "
+                             f"{done.stderr[-500:]!r}")
+        try:
+            document = _strict_json(done.stdout.encode())
+        except ValueError as exc:
+            raise ValueError(f"the baseline's GREEN replay printed no JSON "
+                             f"document: {exc}") from None
+        malformed = document.get("malformed")
+        conflicts = document.get("journalConflicts")
+        violations = document.get("journalProtocolViolations")
+        green.update({"malformed": malformed,
+                      "segmentsRead": document.get("segmentsRead"),
+                      "linesFolded": document.get("linesFolded"),
+                      "journalConflicts": conflicts,
+                      "journalProtocolViolations": violations})
+        problems = []
+        if type(malformed) is not int or malformed != 0:
+            problems.append(f"malformed is {malformed!r}, not 0")
+        if conflicts != []:
+            problems.append(f"journalConflicts is {conflicts!r}")
+        if violations != []:
+            problems.append(f"journalProtocolViolations is {violations!r}")
+        if problems:
+            raise ValueError("the baseline's GREEN replay of the projected "
+                             "journal is not clean: " + "; ".join(problems))
+    finally:
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
+    return result
+
+
+def _journal_sizes(journal: pathlib.Path) -> "dict[str, int]":
+    files, _excluded = _journal_files(journal)
+    return {rel: path.stat().st_size for rel, path in files
+            if rel.endswith(".jsonl")}
+
+
+def _journal_appends(journal: pathlib.Path,
+                     before: "dict[str, int]") -> "list[dict]":
+    """Lines the baseline appended to the journal since `before` (§4.1):
+    segment, offset range, sha256, line count and record kinds. A segment
+    that shrank or vanished refuses."""
+    after = _journal_sizes(journal)
+    missing = sorted(set(before) - set(after))
+    if missing:
+        raise ValueError(f"journal segment(s) vanished during normalization: "
+                         f"{missing}")
+    appends = []
+    for rel in sorted(after):
+        start, end = before.get(rel, 0), after[rel]
+        if end < start:
+            raise ValueError(f"journal segment {rel} shrank during "
+                             "normalization")
+        if end == start:
+            continue
+        with open(pathlib.Path(journal) / rel, "rb") as fh:
+            fh.seek(start)
+            data = fh.read(end - start)
+        kinds = set()
+        for line in data.splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                kinds.add("<unparseable>")
+                continue
+            payload = record.get("payload") if isinstance(record, dict) else None
+            kind = payload.get("kind") if isinstance(payload, dict) else None
+            kinds.add(f"{record.get('t') if isinstance(record, dict) else None}"
+                      f"/{kind}")
+        appends.append({"file": rel, "offsets": [start, end],
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "lines": len(data.splitlines()),
+                        "kinds": sorted(kinds)})
+    return appends
+
+
+def _pre_epic_normalize(binary: pathlib.Path, staging: pathlib.Path) -> dict:
+    """#888 S1 §4.1's fresh-store normalization by the baseline, in staging:
+    save config.json's bytes, apply the offline configuration, set
+    `conversation.retention_days` to 0, run `db rebuild --db stats --json`
+    and `cache-sync --rebuild --source all`, restore the original bytes on
+    success and on failure, checkpoint every store and remove the sidecar
+    the rebuild wrote. No retention stamp is written. Returns the record."""
+    staging = pathlib.Path(staging)
+    data = staging / "data"
+    config_path = data / "config.json"
+    original = config_path.read_bytes()
+    journal = data / "journal"
+    sizes = _journal_sizes(journal)
+    env = _fixture_env(staging, production_shaped=True)
+    record = {"configSha256": hashlib.sha256(original).hexdigest(),
+              "commands": []}
+    try:
+        _set_offline_config(env, binary)
+        config = _strict_json(config_path.read_bytes())
+        if not isinstance(config, dict) or not isinstance(
+                config.setdefault("conversation", {}), dict):
+            raise ValueError("the fixture's conversation config is not an "
+                             "object")
+        config["conversation"]["retention_days"] = 0
+        config_path.write_text(json.dumps(config, sort_keys=True) + "\n")
+        for argv in (_PRE_EPIC_REBUILD, _PRE_EPIC_CACHE_REBUILD):
+            done, seconds = _pre_epic_command(binary, staging, argv)
+            entry = {"argv": list(argv), "exitCode": done.returncode,
+                     "durationSeconds": seconds,
+                     "stderrTail": done.stderr[-2000:]}
+            if argv == _PRE_EPIC_REBUILD and done.returncode == 0:
+                with contextlib.suppress(ValueError):
+                    entry["result"] = _strict_json(done.stdout.encode())
+            record["commands"].append(entry)
+            if done.returncode != 0:
+                raise RuntimeError(
+                    f"the baseline's {' '.join(argv[:2])} failed during F44 "
+                    f"normalization (exit {done.returncode}): "
+                    f"{done.stderr[-1500:]}")
+    finally:
+        config_path.write_bytes(original)
+    record["configRestored"] = config_path.read_bytes() == original
+    if not record["configRestored"]:
+        raise RuntimeError("the fixture's config.json bytes were not restored")
+    record["checkpoint"] = _checkpoint_stores(data)
+    sidecar = journal / _SEGMENT_SIDECAR
+    record["sidecarRemoved"] = os.path.lexists(sidecar)
+    if sidecar.is_dir() and not sidecar.is_symlink():
+        shutil.rmtree(sidecar)
+    elif record["sidecarRemoved"]:
+        sidecar.unlink()
+    record["journalAppends"] = _journal_appends(journal, sizes)
+    return record
+
+
+def _store_schema(data_dir: pathlib.Path) -> dict:
+    """Each store's `user_version`, `schema_migrations` names and every
+    table's columns (read-only); None for a missing store."""
+    out = {}
+    for name in PRE_EPIC_HEADS:
+        path = pathlib.Path(data_dir) / name
+        if not path.is_file():
+            out[name] = None
+            continue
+        conn = sqlite3.connect(
+            f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
+        try:
+            tables = {}
+            for (table,) in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+                tables[table] = [row[1] for row in conn.execute(
+                    f'PRAGMA table_info("{table}")')]
+            migrations = (sorted(row[0] for row in conn.execute(
+                "SELECT name FROM schema_migrations"))
+                if "schema_migrations" in tables else None)
+            out[name] = {
+                "userVersion": conn.execute(
+                    "PRAGMA user_version").fetchone()[0],
+                "migrations": migrations, "tables": tables}
+        finally:
+            conn.close()
+    return out
+
+
+def _pre_epic_fresh_schema(binary: pathlib.Path,
+                           scratch_parent: pathlib.Path) -> dict:
+    """The baseline's fresh-store schema (§4.1 verification), read from a
+    scratch fresh install by the baseline: the normalization's two commands
+    on an empty fixture. The scratch is removed."""
+    root = _pre_epic_scratch_root(scratch_parent, "fresh", None, b"{}\n")
+    try:
+        for argv in (_PRE_EPIC_REBUILD, _PRE_EPIC_CACHE_REBUILD):
+            done, _seconds = _pre_epic_command(binary, root, argv)
+            if done.returncode != 0:
+                raise RuntimeError(
+                    f"the baseline's fresh install ({' '.join(argv[:2])}) "
+                    f"failed (exit {done.returncode}): {done.stderr[-1500:]}")
+        return _store_schema(root / "data")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _pre_epic_verification_problems(data_dir: pathlib.Path, reference: dict,
+                                    *, rehearsal: bool) -> "list[str]":
+    """#888 S1 §4.1's verification before F44 is finalized: the baseline
+    heads, each store's migration ledger and every table's columns equal to
+    the baseline's fresh install (`reference`), no post-epic column, an
+    `ok` integrity check, no segment-summary sidecar, the four provider
+    tables non-empty, and (unless a rehearsal) a production-size
+    conversations.db. Returns every problem."""
+    data_dir = pathlib.Path(data_dir)
+    try:
+        actual = _store_schema(data_dir)
+    except sqlite3.Error as exc:
+        return [f"the stores are unreadable: {exc}"]
+    problems = []
+    for name, head in PRE_EPIC_HEADS.items():
+        store, want = actual.get(name), (reference or {}).get(name)
+        if store is None:
+            problems.append(f"{name} is missing")
+            continue
+        label = "stats index epoch" if name == "stats.db" else "user_version"
+        if store["userVersion"] != head:
+            problems.append(f"{name} {label} is {store['userVersion']}, not "
+                            f"{head}")
+        for table, columns in sorted(store["tables"].items()):
+            if PRE_EPIC_HELD_KEY in columns:
+                problems.append(f"{name} table {table} carries the post-epic "
+                                f"column {PRE_EPIC_HELD_KEY}")
+        if want is None:
+            problems.append(f"the baseline's fresh install has no {name}")
+        else:
+            if store["migrations"] != want["migrations"]:
+                problems.append(f"{name}'s schema_migrations ledger differs "
+                                "from the baseline registry")
+            for table in sorted(set(store["tables"]) | set(want["tables"])):
+                if store["tables"].get(table) != want["tables"].get(table):
+                    problems.append(
+                        f"{name} table {table} has columns "
+                        f"{store['tables'].get(table)}, not the baseline's "
+                        f"{want['tables'].get(table)}")
+        conn = sqlite3.connect(
+            f"file:{urllib.parse.quote(str(data_dir / name))}?mode=ro",
+            uri=True)
+        try:
+            check = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        finally:
+            conn.close()
+        if check != ["ok"]:
+            problems.append(f"{name} integrity_check: {check[:5]}")
+    if os.path.lexists(data_dir / "journal" / _SEGMENT_SIDECAR):
+        problems.append(f"data/journal/{_SEGMENT_SIDECAR} remains after "
+                        "normalization")
+    for name, table in _PRE_EPIC_NONEMPTY:
+        store = actual.get(name)
+        if store is None or table not in store["tables"]:
+            problems.append(f"{name} has no {table} table")
+            continue
+        conn = sqlite3.connect(
+            f"file:{urllib.parse.quote(str(data_dir / name))}?mode=ro",
+            uri=True)
+        try:
+            rows = conn.execute(
+                f'SELECT EXISTS (SELECT 1 FROM "{table}")').fetchone()[0]
+        finally:
+            conn.close()
+        if not rows:
+            problems.append(f"{name} table {table} is empty")
+    size = (data_dir / "conversations.db").stat().st_size if (
+        data_dir / "conversations.db").exists() else 0
+    if not rehearsal and size < MIN_PRODUCTION_CONVERSATION_BYTES:
+        problems.append(f"conversations.db is {size} bytes, below the "
+                        f"{MIN_PRODUCTION_CONVERSATION_BYTES}-byte production "
+                        "minimum")
+    return problems
+
+
+def _rename_exclusive(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """renamex_np(2) with RENAME_EXCL: `dst` existing refuses (EEXIST)."""
+    if sys.platform != "darwin":
+        raise OSError(errno.ENOTSUP, "renamex_np(2) needs macOS")
+    rename = _soak_image()._libc().renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(str(src)), os.fsencode(str(dst)), _RENAME_EXCL) != 0:
+        err = ctypes.get_errno() or errno.EIO
+        raise OSError(err, f"renamex_np({src}, {dst}, RENAME_EXCL) failed: "
+                           f"{os.strerror(err)}")
+
+
+def _prepare_pre_epic_fixture(args) -> pathlib.Path:
+    """`--prepare-pre-epic-fixture` (#888 S1 §4.1): build F44 at `--output`
+    from the read-only source `--fixture-copy`, write its provenance receipt
+    exclusively at `--receipt`, and return the receipt's path. Staging is a
+    sibling of F44; F44 is published by a no-clobber rename and never
+    written again."""
+    rehearsal = bool(getattr(args, "rehearsal", False))
+    if getattr(args, "work_root", None) is None:
+        raise ValueError("--prepare-pre-epic-fixture requires --work-root")
+    if not rehearsal and getattr(args, "job_deadline", None) is None:
+        raise ValueError("a certifying F44 runs inside the long-job envelope "
+                         "(--job-deadline, --job-min-seconds); pass "
+                         "--rehearsal for a non-certifying fixture")
+    src = pathlib.Path(args.fixture_copy).expanduser().absolute()
+    output = pathlib.Path(args.output).expanduser().absolute()
+    receipt_path = pathlib.Path(args.receipt).expanduser().absolute()
+    work_root = pathlib.Path(args.work_root).expanduser().resolve()
+    checkpoint = getattr(args, "source_checkpoint", None)
+    expect = _normalize_histogram(args.expect_projection)
+    if not src.is_dir():
+        raise ValueError(f"--fixture-copy {src} is not a directory")
+    if not output.parent.is_dir():
+        raise ValueError(f"F44's parent {output.parent} does not exist")
+    for label, path in (("--output", output), ("--receipt", receipt_path)):
+        if work_root not in pathlib.Path(os.path.realpath(path)).parents:
+            raise ValueError(f"{label} {path} is not inside --work-root "
+                             f"{work_root}")
+    staging = output.parent / f".{output.name}.staging-{secrets.token_hex(6)}"
+    _require_disjoint_paths(
+        inputs=[src, *([checkpoint] if checkpoint is not None else [])],
+        outputs=[output, receipt_path, staging])
+    tmp = work_root / "tmp" / PRE_EPIC_JOB_STEP
+    tmp.mkdir(parents=True, exist_ok=True)
+    # The job holds the host lock from before the first hash or copy until
+    # its verified teardown; the receipt names it and its record binds the
+    # receipt (§4.10, §4.11).
+    with _job_context(args, step=PRE_EPIC_JOB_STEP, work_root=work_root,
+                      preflight=_job_preflight(
+                          browser=False, candidate_sha=None,
+                          fixture=src)) as job:
+        source = _pre_epic_verify_source(src, checkpoint, rehearsal=rehearsal)
+        receipt = {"schemaVersion": 1, "kind": PRE_EPIC_FIXTURE_KIND,
+                   "certifying": not rehearsal, "startedAt": _utc_now(),
+                   "baselineSha": PRE_EPIC_BASELINE, "source": source,
+                   "job": None if job is None else {
+                       "jobId": job.job_id, "workRoot": str(work_root)}}
+        staging.mkdir()
+        try:
+            built = _build_pre_epic_fixture(
+                src, staging, output, receipt_path, tmp, checkpoint, expect,
+                source, receipt, rehearsal=rehearsal)
+        finally:
+            # Staging is this run's own directory: gone after the rename,
+            # and removed when the build refuses part-way.
+            if staging.is_dir() and not staging.is_symlink():
+                shutil.rmtree(staging)
+        if job is not None:
+            job.record_output(built, _sha256_path(built))
+    return built
+
+
+def _build_pre_epic_fixture(src, staging, output, receipt_path, tmp,
+                            checkpoint, expect, source, receipt, *,
+                            rehearsal) -> pathlib.Path:
+    """`_prepare_pre_epic_fixture`'s steps inside its new staging root."""
+    (staging / "data").mkdir()
+    receipt["copy"] = _pre_epic_copy_inputs(src, staging)
+    receipt["projection"] = _project_journal(
+        src / "data" / "journal", staging / "data" / "journal", expect)
+    if _pre_epic_source_fingerprint(source) != source["fingerprint"]:
+        raise ValueError("the source fingerprint changed during the copy")
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="baseline-", dir=tmp))
+    try:
+        checkout = materialize_checkout_ref(PRE_EPIC_BASELINE,
+                                            scratch / "checkout")
+        binary = checkout / "bin" / "cctally"
+        receipt["replay"] = _pre_epic_replay_oracle(
+            binary, source_journal=src / "data" / "journal",
+            projected_journal=staging / "data" / "journal",
+            config_bytes=(staging / "data" / "config.json").read_bytes(),
+            scratch_parent=tmp, red_required=sum(expect.values()) > 0)
+        normalization = _pre_epic_normalize(binary, staging)
+        reference = _pre_epic_fresh_schema(binary, tmp)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    receipt["journalAppends"] = normalization.pop("journalAppends")
+    receipt["normalization"] = normalization
+    problems = _pre_epic_verification_problems(
+        staging / "data", reference, rehearsal=rehearsal)
+    if problems:
+        raise ValueError("F44 verification refused: " + "; ".join(problems))
+    receipt["verification"] = {"heads": dict(PRE_EPIC_HEADS),
+                               "baselineFreshSchema": reference,
+                               "problems": problems}
+    r0 = _population_capture(staging / "data", staging)
+    problems = _population_problems("F44 R0", r0, r0)
+    if problems:
+        raise ValueError("; ".join(problems))
+    receipt["r0"] = r0
+    receipt["exclusions"] = {
+        "generatedHooks": receipt["copy"]["generatedHooksExcluded"],
+        "sidecar": {"copied": False,
+                    "removedAfterNormalization": normalization["sidecarRemoved"]}}
+    _create_exclusive_json(staging / _NORMALIZED_MARKER, {
+        "schemaVersion": 1, "root": str(staging.resolve()),
+        "fixtureSourceFingerprint": source["fingerprint"]})
+    _rename_exclusive(staging, output)
+    final = output.resolve()
+    _refuse_surviving_foreign_corpus(final)
+    _fixture_marker_roots(final)
+    inventory = _tree_inventory(final)
+    receipt["fixture"] = {"path": str(final),
+                          "fingerprint": _fixture_source_fingerprint(final),
+                          "contentDigest": _digest_of_inventory(inventory),
+                          "inventory": inventory}
+    receipt["finishedAt"] = _utc_now()
+    _create_exclusive_json(receipt_path, receipt)
+    return receipt_path
+
+
+def _load_fixture_receipt(path: pathlib.Path, fixture_copy: pathlib.Path, *,
+                          rehearsal: bool) -> "tuple[dict, str]":
+    """#888 S1 §4.6 input binding: the F44 receipt at `path`, loaded strictly,
+    and its SHA-256. Its F44 path must equal `fixture_copy` resolved, its
+    fingerprint and content digest must equal values recomputed now, and it
+    must be certifying unless `rehearsal`. Anything else raises ValueError."""
+    raw = pathlib.Path(path).expanduser().read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    document = _strict_json(raw)
+    if (not isinstance(document, dict) or document.get("schemaVersion") != 1
+            or document.get("kind") != PRE_EPIC_FIXTURE_KIND):
+        raise ValueError(f"{path} is not a schemaVersion 1 "
+                         f"{PRE_EPIC_FIXTURE_KIND} receipt")
+    fixture = document.get("fixture")
+    if not isinstance(fixture, dict):
+        raise ValueError(f"{path} records no fixture")
+    copy = pathlib.Path(fixture_copy).expanduser().resolve()
+    if fixture.get("path") != str(copy):
+        raise ValueError(f"{path} describes F44 at {fixture.get('path')}, not "
+                         f"--fixture-copy {copy}")
+    if document.get("certifying") is not True and not rehearsal:
+        raise ValueError(f"{path} is a non-certifying (rehearsal) F44 receipt; "
+                         "only a --rehearsal run accepts it")
+    if _fixture_source_fingerprint(copy) != fixture.get("fingerprint"):
+        raise ValueError(f"F44 {copy}'s fingerprint differs from its receipt's")
+    if _content_digest(copy) != fixture.get("contentDigest"):
+        raise ValueError(f"F44 {copy}'s content digest differs from its "
+                         "receipt's")
+    job = document.get("job")
+    if job is None:
+        if not rehearsal:
+            raise ValueError(f"{path} names no job record, so its "
+                             "eligibility cannot be shown")
+    elif not isinstance(job, dict) or not isinstance(job.get("workRoot"), str):
+        raise ValueError(f"{path}'s job binding is malformed")
+    else:
+        problems = _eligibility_problems(job["workRoot"],
+                                         job_id=job.get("jobId"),
+                                         artifact_sha256=sha)
+        if problems:
+            raise ValueError(f"{path} is not eligible: " + "; ".join(problems))
+    return document, sha
+
+
+# -- #888 S1 §4.10, §4.11: the long-job envelope and evidence binding ----------
+
+JOB_RECORD_KIND = "jobRecord"
+PRODUCER_RECORD_KIND = "producerRecord"
+JOB_TEARDOWNS = ("clean", "deadlineStop", "uncertain")
+INVALIDATION_REASONS = ("overlap", "boundaryMismatch", "armFailure",
+                        "superseded")
+#: The teardown allowance before a job's deadline (§4.11).
+JOB_TEARDOWN_ALLOWANCE_SECONDS = 600
+#: Foreign-load samples during a measured interval (§4.11, diagnostics only).
+JOB_SAMPLE_SECONDS = 30
+#: TERM grace, then KILL, for one teardown pass (one shared budget).
+JOB_TERM_GRACE_SECONDS = 10
+JOB_KILL_SECONDS = 5
+#: Where a job's children register their identities: the job's
+#: `W/jobs/<job>.procs`, inherited by every child so a nested harness
+#: process (an `--execute-regime` child) registers its own launches too.
+JOB_PROCS_ENV = "CCTALLY_BENCH_JOB_PROCS"
+#: The job's `W/tmp/<step>/`, inherited by every child the same way, so a
+#: nested harness process keeps its fixture commands' and its own temporary
+#: files in W (§4.11, §4.12).
+JOB_TMP_ENV = "CCTALLY_BENCH_JOB_TMP"
+#: The variables a job routes to its `W/tmp/<step>/` (§4.11).
+_JOB_TMP_VARS = ("TMPDIR", "SQLITE_TMPDIR")
+#: Provider-root overrides a fixture command must never inherit (§4.11): the
+#: roots the candidate's ingest legs read besides CLAUDE_CONFIG_DIR,
+#: CODEX_HOME and HOME, which `_fixture_env` sets.
+_PROVIDER_ROOT_OVERRIDES = ("ANTIGRAVITY_DATA_DIR", "CLAUDE_PROJECTS_DIR",
+                            "CLAUDE_SETTINGS_PATH", "CLAUDE_JSON_PATH")
+_JOB_STEP = re.compile(r"[a-z0-9][a-z0-9-]*")
+_JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]*-\d{8}T\d{6}Z")
+_RUNNER_MODULES = {}
+
+
+class JobDeadline(RuntimeError):
+    """The long job's stop flag is set: the deadline less the teardown
+    allowance has passed, so no new work starts."""
+
+
+class JobRefused(ValueError):
+    """A long job refused before any work (§4.11): a busy host lock, a
+    screen that is cut off or not healthy, or a preflight problem. A setup
+    problem, so a paired or `--compare` run grades it `invalid`, exit 2
+    (§4.14), and the producer and F44 report it as a refusal, exit 2."""
+
+
+def _runner_module(name: str):
+    """A runner module of this checkout's bin/ (its process primitives and
+    its host screen), loaded once; the job's process ownership and host
+    screen are the runner's own, never re-implemented here."""
+    if name not in _RUNNER_MODULES:
+        bindir = str(REPO / "bin")
+        if bindir not in sys.path:
+            sys.path.insert(0, bindir)
+        _RUNNER_MODULES[name] = importlib.import_module(name)
+    return _RUNNER_MODULES[name]
+
+
+def _runner_process():
+    return _runner_module(
+        "_lib_runner_process")  # mirror-private-ok: runner tooling the mirror leaves out
+
+
+def _runner_host():
+    return _runner_module(
+        "_lib_runner_host")  # mirror-private-ok: runner tooling the mirror leaves out
+
+
+def _job_host_lock() -> int:
+    """The runner host lock, taken at once or refused (§4.11)."""
+    return _soak_image().acquire_host_lock(wait_s=0)
+
+
+def _job_release_lock(fd: int) -> None:
+    os.close(fd)
+
+
+def _job_host_screen() -> dict:
+    """One strict host-screen document from the runner's own sampler."""
+    rh = _runner_host()
+    return rh.screen_host(
+        "strict", install_dir=rh.INSTALL_DIR,
+        deadline_mono=time.monotonic() + rh.HOST_SCREEN_BUDGET_S + 1,
+        cancelled=None)
+
+
+def _job_discover(root, pgids, token):
+    """`(owned identities, unknown pids)` of the runner's own discovery."""
+    return _runner_process().discover_partial(root, pgids, token)
+
+
+def _append_registry_line(path, ident, argv, by: str) -> None:
+    """One `{pid, startUs, at, argv0, by}` line, appended and synced before
+    the registered child's start barrier opens."""
+    line = (json.dumps({"pid": ident.pid, "startUs": ident.start_us,
+                        "at": _utc_now(), "argv0": str(argv[0]), "by": by},
+                       sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _job_popen(launched, *, text, encoding, errors, bufsize):
+    """`launched.popen` with `subprocess.Popen`'s text mode emulated, since
+    the runner's spawn hands back byte pipes."""
+    popen = launched.popen
+    if text:
+        encoding = encoding or locale.getpreferredencoding(False)
+        errors = errors or "strict"
+        if popen.stdin is not None:
+            popen.stdin = io.TextIOWrapper(
+                popen.stdin, encoding=encoding, errors=errors,
+                line_buffering=bufsize == 1, write_through=True)
+        for name in ("stdout", "stderr"):
+            stream = getattr(popen, name)
+            if stream is not None:
+                setattr(popen, name, io.TextIOWrapper(
+                    stream, encoding=encoding, errors=errors))
+        popen.text_mode = True
+    return popen
+
+
+def _route_job_tmp(env: dict, tmp: pathlib.Path) -> None:
+    """Keep a job child's temporary files in W (§4.11, §4.12): a TMPDIR or
+    SQLITE_TMPDIR already under the job's work root (a step's own
+    `W/tmp/<name>/`, a clone's `tmp`) is kept; any other value, the
+    operator's inherited one included, becomes the job's `W/tmp/<step>/`.
+    `JOB_TMP_ENV` carries the step's directory to a nested harness."""
+    tmp = pathlib.Path(tmp)
+    work_root = tmp.parent.parent
+    env[JOB_TMP_ENV] = str(tmp)
+    for name in _JOB_TMP_VARS:
+        value = env.get(name)
+        resolved = (pathlib.Path(os.path.realpath(value)) if value else None)
+        if resolved is None or not (resolved == work_root
+                                    or work_root in resolved.parents):
+            env[name] = str(tmp)
+
+
+def _spawn_registered(registry, token, argv, env, cwd, kw, *, by,
+                      register=None, stop=None, tmp=None):
+    """Start `argv` through the runner's `spawn` with `token`, registering its
+    identity in `registry` before its start barrier opens; `stop()` true at
+    registration kills it before it runs (JobDeadline). With the job's
+    `tmp`, the child's temporary files stay in W (`_route_job_tmp`)."""
+    text = bool(kw.pop("text", False) or kw.pop("universal_newlines", False))
+    encoding, errors = kw.pop("encoding", None), kw.pop("errors", None)
+    text = text or encoding is not None or errors is not None
+    bufsize = kw.pop("bufsize", -1)
+    kw.pop("start_new_session", None)  # spawn always starts a new session
+    kw.pop("close_fds", None)
+    streams = {name: kw.pop(name, None) for name in ("stdin", "stdout",
+                                                     "stderr")}
+    pass_fds = kw.pop("pass_fds", ())
+    if kw:
+        raise TypeError(f"a job launch does not support {sorted(kw)}")
+    child_env = dict(os.environ if env is None else env)
+    child_env[JOB_PROCS_ENV] = str(registry)
+    if tmp is not None:
+        _route_job_tmp(child_env, tmp)
+
+    def on_identity(ident):
+        (register or functools.partial(_append_registry_line, registry))(
+            ident, argv, by)
+        if stop is not None and stop():
+            raise JobDeadline("the job stopped while this child launched; it "
+                              "was registered and is killed before it runs")
+
+    launched = _runner_process().spawn(
+        [str(a) for a in argv], child_env, None if cwd is None else str(cwd),
+        token, pass_fds=tuple(pass_fds), on_identity=on_identity, **streams)
+    return launched, _job_popen(launched, text=text, encoding=encoding,
+                                errors=errors, bufsize=bufsize)
+
+
+class _InheritedJob:
+    """A harness process started inside a job (a regime child): its launches
+    register in the parent job's registry with the inherited token, so the
+    parent's teardown finds them; the parent owns the stop and the record.
+    Its `tmp` is the parent job's `W/tmp/<step>/` (`JOB_TMP_ENV`), so its
+    fixture commands and its launches keep their temporary files in W."""
+
+    def __init__(self, registry: str, token: str):
+        self.registry, self.token = registry, token
+        tmp = os.environ.get(JOB_TMP_ENV)
+        self.tmp = pathlib.Path(tmp) if tmp else None
+
+    def check_stop(self) -> None:
+        return None
+
+    def spawn(self, argv, env=None, cwd=None, **kw):
+        _launched, popen = _spawn_registered(
+            self.registry, self.token, argv, env, cwd, kw, by="inherited",
+            tmp=self.tmp)
+        return popen
+
+
+class _LongJob:
+    """#888 S1 §4.11's envelope around one long step: the runner host lock
+    taken at once, a strict host screen, a registry of every launched child,
+    a watchdog that stops the job at `deadline` less the teardown allowance,
+    a teardown through the runner's own discovery and identity-bound
+    termination, then the exclusive job record, then the lock's release."""
+
+    def __init__(self, *, step: str, work_root: pathlib.Path,
+                 deadline: dt.datetime, min_seconds: float, preflight=None):
+        if not _JOB_STEP.fullmatch(str(step)):
+            raise ValueError(f"job step {step!r} is not a lowercase name")
+        if deadline.tzinfo is None:
+            raise ValueError("the job deadline must be an aware UTC time")
+        self.step = step
+        self.work_root = pathlib.Path(work_root).expanduser().resolve()
+        self.deadline = deadline.astimezone(dt.timezone.utc)
+        self.min_seconds = float(min_seconds)
+        self.job_id = f"{step}-{_utc_stamp()}"
+        self.token = secrets.token_hex(16)
+        self.outputs = []
+        self.samples = []
+        self.jobs_dir = self.work_root / "jobs"
+        self.registry = self.jobs_dir / f"{self.job_id}.procs"
+        self.record_path = self.jobs_dir / f"{self.job_id}.json"
+        self.tmp = self.work_root / "tmp" / step
+        #: `preflight(job)` returns §4.11's preflight reading; it runs under
+        #: the lock before any work, and its reading lands in the record.
+        self._preflight = preflight
+        self.preflight = None
+        self._saved_tmp = None
+        self._stop = threading.Event()
+        self._stopped_at = None
+        self._timer = None
+        self._lock_fd = None
+        self._acquired_at = None
+        self._screen = None
+        self._launched = []
+        self._watchdog = None
+        self._mutex = threading.Lock()
+
+    # -- entry ------------------------------------------------------------
+
+    def __enter__(self):
+        global _ACTIVE_JOB
+        if _ACTIVE_JOB is not None:
+            raise ValueError("a long job is already active in this process")
+        if self.min_seconds < JOB_TEARDOWN_ALLOWANCE_SECONDS:
+            raise ValueError(
+                f"--job-min-seconds {self.min_seconds:g} does not include the "
+                f"{JOB_TEARDOWN_ALLOWANCE_SECONDS} s teardown allowance")
+        window = (self.deadline - dt.datetime.now(dt.timezone.utc)
+                  ).total_seconds()
+        if window < self.min_seconds:
+            raise ValueError(
+                f"the job window ({window:.0f} s to {self.deadline:%Y-%m-%dT%H:%M:%SZ}) "
+                f"is shorter than --job-min-seconds {self.min_seconds:g}")
+        if not self.work_root.is_dir():
+            raise ValueError(f"--work-root {self.work_root} is not a directory")
+        for path in (self.registry, self.record_path):
+            if os.path.lexists(path):
+                raise ValueError(f"{path} exists; a job id is never reused")
+        try:
+            self._lock_fd = _job_host_lock()
+        except _soak_image().ImageRefusal as exc:
+            # A busy lock ends the job; the Mac checks again later.
+            raise JobRefused(
+                f"the runner host lock is unavailable: {exc}") from exc
+        self._acquired_at = _utc_now()
+        try:
+            try:
+                self._screen = _job_host_screen()
+            except _runner_host().ScreenCutoff as exc:
+                raise JobRefused(
+                    f"the strict host screen was cut off: {exc}") from exc
+            verdict = (self._screen or {}).get("verdict")
+            if verdict != "healthy":
+                raise JobRefused(
+                    f"the strict host screen reads {verdict!r}, not healthy: "
+                    f"{(self._screen or {}).get('reasons')}")
+            if self._preflight is not None:
+                self.preflight = self._preflight(self)
+                problems = (self.preflight or {}).get("problems")
+                if problems:
+                    raise JobRefused("the job preflight refused: "
+                                     + "; ".join(problems))
+            self.jobs_dir.mkdir(exist_ok=True)
+            _create_exclusive(self.registry, b"")
+            self.tmp.mkdir(parents=True, exist_ok=True)
+        except BaseException:
+            _job_release_lock(self._lock_fd)
+            self._lock_fd = None
+            raise
+        delay = max(0.0, (self.deadline - dt.datetime.now(dt.timezone.utc)
+                          ).total_seconds() - JOB_TEARDOWN_ALLOWANCE_SECONDS)
+        self._timer = threading.Timer(delay, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+        self._route_tmp()
+        _ACTIVE_JOB = self
+        return self
+
+    # -- temporary files (§4.11, §4.12: nothing outside W) ------------------
+
+    def _route_tmp(self) -> None:
+        """For the job's life, every temporary file goes to `W/tmp/<step>/`:
+        the harness's own `tempfile` directories and every child, launched
+        or not, through the inherited TMPDIR and SQLITE_TMPDIR."""
+        self._saved_tmp = (tempfile.tempdir, {
+            name: os.environ.get(name) for name in (*_JOB_TMP_VARS,
+                                                    JOB_TMP_ENV)})
+        tempfile.tempdir = str(self.tmp)
+        for name in (*_JOB_TMP_VARS, JOB_TMP_ENV):
+            os.environ[name] = str(self.tmp)
+
+    def _restore_tmp(self) -> None:
+        if self._saved_tmp is None:
+            return
+        tempdir, saved = self._saved_tmp
+        self._saved_tmp = None
+        tempfile.tempdir = tempdir
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    # -- the stop flag ----------------------------------------------------
+
+    def _expire(self) -> None:
+        """The watchdog: set the stop flag, then stop every owned process so
+        a controller blocked on a child returns and meets the flag."""
+        self._stopped_at = _utc_now()
+        self._stop.set()
+        try:
+            self._watchdog = self._terminate(popens=())
+        except Exception as exc:  # noqa: BLE001 - recorded; teardown decides
+            self._watchdog = {"error": repr(exc)}
+
+    def check_stop(self) -> None:
+        if self._stop.is_set():
+            raise JobDeadline(
+                f"job {self.job_id} stopped at its deadline less the "
+                f"{JOB_TEARDOWN_ALLOWANCE_SECONDS} s teardown allowance")
+
+    def wait(self, seconds: float) -> None:
+        """Sleep up to `seconds`, raising JobDeadline once the flag is set."""
+        self.check_stop()
+        self._stop.wait(max(0.0, seconds))
+        self.check_stop()
+
+    # -- launches ---------------------------------------------------------
+
+    def _register(self, ident, argv, by: str) -> None:
+        _append_registry_line(self.registry, ident, argv, by)
+
+    def spawn(self, argv, env=None, cwd=None, **kw):
+        """`subprocess.Popen`'s contract through the runner's `spawn`: a new
+        session behind a start barrier, the job token in the environment,
+        the identity registered before the barrier opens."""
+        self.check_stop()
+        with self._mutex:
+            launched, popen = _spawn_registered(
+                self.registry, self.token, argv, env, cwd, dict(kw),
+                by="harness", register=self._register,
+                stop=self._stop.is_set, tmp=self.tmp)
+            self._launched.append(launched)
+            return popen
+
+    def record_output(self, path, sha256: str) -> None:
+        """Bind an output's path and sha256 into the job record; an output
+        lies under the work root."""
+        resolved = pathlib.Path(os.path.realpath(path))
+        if self.work_root not in resolved.parents:
+            raise ValueError(f"output {resolved} is not under the work root "
+                             f"{self.work_root}")
+        if not isinstance(sha256, str) or not _HEX64.fullmatch(sha256):
+            raise ValueError(f"output {resolved} has no sha256")
+        self.outputs.append({"path": str(resolved), "sha256": sha256})
+
+    def sample_foreign_load(self) -> dict:
+        """The top processes by CPU now (diagnostics, never graded)."""
+        done = subprocess.run(["ps", "-A", "-r", "-o", "pid=,pcpu=,comm="],
+                              capture_output=True, text=True, errors="replace",
+                              timeout=30)
+        top = []
+        for line in done.stdout.splitlines()[:10]:
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                with contextlib.suppress(ValueError):
+                    top.append({"pid": int(parts[0]), "cpu": float(parts[1]),
+                                "command": parts[2]})
+        sample = {"at": _utc_now(), "top": top, "exitCode": done.returncode}
+        self.samples.append(sample)
+        return sample
+
+    @contextlib.contextmanager
+    def sampling(self, interval: float = JOB_SAMPLE_SECONDS):
+        """Foreign-load samples every `interval` seconds while the block runs
+        (a measured interval)."""
+        done = threading.Event()
+
+        def run():
+            while True:
+                with contextlib.suppress(Exception):
+                    self.sample_foreign_load()
+                if done.wait(interval):
+                    return
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            yield self
+        finally:
+            done.set()
+            thread.join(timeout=60)
+
+    # -- teardown ---------------------------------------------------------
+
+    def _read_registry(self):
+        rp = _runner_process()
+        entries, malformed = [], 0
+        for line in self.registry.read_bytes().splitlines():
+            try:
+                entry = json.loads(line)
+                rp.Identity(int(entry["pid"]), int(entry["startUs"]))
+            except (ValueError, KeyError, TypeError):
+                malformed += 1
+                continue
+            entries.append(entry)
+        return entries, malformed
+
+    def _find(self):
+        """(owned, unknown) identity sets: the registered children still the
+        same process, plus the runner's discovery by recorded group and
+        token; a pid whose ownership cannot be proven is unknown."""
+        rp = _runner_process()
+        entries, _malformed = self._read_registry()
+        owned, unknown = set(), set()
+        for entry in entries:
+            recorded = rp.Identity(int(entry["pid"]), int(entry["startUs"]))
+            try:
+                current = rp.identity(recorded.pid)
+            except rp.OwnershipUnknown:
+                unknown.add(recorded.pid)
+                continue
+            if current == recorded:
+                owned.add(recorded)
+        root = rp.identity(os.getpid())
+        found, pids = _job_discover(root, {int(e["pid"]) for e in entries},
+                                    self.token)
+        owned |= set(found)
+        owned_pids = {ident.pid for ident in owned}
+        unknown |= {int(pid) for pid in pids}
+        return owned, {rp.Identity(pid, -1) for pid in unknown
+                       if pid not in owned_pids}
+
+    def _terminate(self, *, popens) -> dict:
+        rp = _runner_process()
+        now = time.monotonic()
+        termination, timing = rp.terminate_within(
+            self._find, grace_end=now + JOB_TERM_GRACE_SECONDS,
+            end=now + JOB_TERM_GRACE_SECONDS + JOB_KILL_SECONDS,
+            popens=popens)
+        return {"at": _utc_now(),
+                "survivors": sorted(i.pid for i in termination.survivors),
+                "unknown": sorted(i.pid for i in termination.unknown),
+                "timing": {key: None if value is None else round(value, 3)
+                           for key, value in dict(timing).items()}}
+
+    def __exit__(self, exc_type, exc, tb):
+        global _ACTIVE_JOB
+        if self._timer is not None:
+            self._timer.cancel()
+            # A watchdog pass already running finishes before the teardown.
+            self._timer.join(timeout=JOB_TERM_GRACE_SECONDS
+                             + JOB_KILL_SECONDS + 60)
+        try:
+            try:
+                popens = [launched.popen for launched in self._launched
+                          if launched.popen.returncode is None]
+                discovery = self._terminate(popens=popens)
+            except Exception as error:  # noqa: BLE001 - uncertain, recorded
+                discovery = {"error": repr(error), "survivors": [],
+                             "unknown": []}
+            entries, malformed = self._read_registry()
+            uncertain = bool(discovery.get("error") or discovery["survivors"]
+                             or discovery["unknown"] or malformed)
+            if uncertain:
+                teardown = "uncertain"
+            elif self._stop.is_set():
+                teardown = "deadlineStop"
+            else:
+                teardown = "clean"
+            if exc_type is None:
+                outcome, error_text = "complete", None
+            else:
+                outcome, error_text = "failed", f"{exc_type.__name__}: {exc}"
+            record = {
+                "schemaVersion": 1, "kind": JOB_RECORD_KIND,
+                "jobId": self.job_id, "step": self.step,
+                "teardown": teardown, "outcome": outcome, "error": error_text,
+                "workRoot": str(self.work_root),
+                "lock": {"acquiredAt": self._acquired_at,
+                         "releasedAt": None},
+                "screen": self._screen, "preflight": self.preflight,
+                "deadline": self.deadline.isoformat().replace("+00:00", "Z"),
+                "minSeconds": self.min_seconds,
+                "stoppedAt": self._stopped_at, "watchdog": self._watchdog,
+                "samples": self.samples, "registry": entries,
+                "registryMalformedLines": malformed,
+                "discovery": discovery, "outputs": self.outputs}
+            # The release follows the record's creation; the record carries
+            # the time it was written as the release bound.
+            record["lock"]["releasedAt"] = _utc_now()
+            _create_exclusive_json(self.record_path, record)
+        finally:
+            _ACTIVE_JOB = None
+            self._restore_tmp()
+            if self._lock_fd is not None:
+                fd, self._lock_fd = self._lock_fd, None
+                _job_release_lock(fd)
+        return False
+
+
+def _job_context(args, *, step: str, work_root: "pathlib.Path | None",
+                 preflight=None):
+    """The step's `_LongJob` when `--job-deadline` is given, else a context
+    yielding None (no lock, plain launches). `preflight(job)` is §4.11's
+    preflight (`_job_preflight`), run under the lock before any work."""
+    deadline = getattr(args, "job_deadline", None)
+    if deadline is None:
+        return contextlib.nullcontext(None)
+    root = work_root if work_root is not None else getattr(args, "work_root",
+                                                           None)
+    if root is None:
+        raise ValueError("--job-deadline needs --work-root")
+    minimum = getattr(args, "job_min_seconds", None)
+    if minimum is None:
+        raise ValueError("--job-deadline needs --job-min-seconds (the step "
+                         "estimate plus the 600 s teardown allowance)")
+    return _LongJob(step=step, work_root=root, deadline=deadline,
+                    min_seconds=minimum, preflight=preflight)
+
+
+def _job_sleep(seconds: float) -> None:
+    """`time.sleep` for the controller's long loops (census and sampling
+    waits): inside a job it raises JobDeadline once the stop flag is set."""
+    job = _active_job()
+    if isinstance(job, _LongJob):
+        job.wait(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def _launch(argv, env=None, cwd=None, **kw):
+    """Every harness launch site: a plain `subprocess.Popen` outside a job,
+    the job's registered `spawn` inside one (§4.11)."""
+    job = _active_job()
+    if job is None:
+        if env is not None:
+            kw["env"] = env
+        if cwd is not None:
+            kw["cwd"] = cwd
+        return subprocess.Popen(argv, **kw)
+    return job.spawn(argv, env, cwd, **kw)
+
+
+def _launch_run(argv, **kw):
+    """`subprocess.run` through `_launch`: unchanged outside a job."""
+    job = _active_job()
+    if job is None:
+        return subprocess.run(argv, **kw)
+    stdin_data = kw.pop("input", None)
+    timeout = kw.pop("timeout", None)
+    check = kw.pop("check", False)
+    if kw.pop("capture_output", False):
+        kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    if stdin_data is not None:
+        kw["stdin"] = subprocess.PIPE
+    env, cwd = kw.pop("env", None), kw.pop("cwd", None)
+    proc = job.spawn(argv, env, cwd, **kw)
+    try:
+        stdout, stderr = proc.communicate(stdin_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
+    done = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    if check:
+        done.check_returncode()
+    return done
+
+
+# -- eligibility and the invalidation ledger (§4.10) --------------------------
+
+def _invalidation_ledger(work_root) -> pathlib.Path:
+    return pathlib.Path(work_root).expanduser().resolve() / "jobs" / \
+        "invalidations.jsonl"
+
+
+def _append_invalidation(work_root, *, reason: str, job_id: "str | None",
+                         artifact_sha256: "str | None", note: str,
+                         since: "str | None" = None) -> None:
+    """Append one entry to `W/jobs/invalidations.jsonl` (never edited).
+    `overlap` names a job; `armFailure` an artifact; `superseded` an artifact
+    or a job; `boundaryMismatch` a job or, with `since` (the last good
+    check's UTC time), every job that ran after it."""
+    if reason not in INVALIDATION_REASONS:
+        raise ValueError(f"invalidation reason {reason!r} is not one of "
+                         f"{INVALIDATION_REASONS}")
+    if job_id is not None and not _JOB_ID.fullmatch(str(job_id)):
+        raise ValueError(f"{job_id!r} is not a job id")
+    if artifact_sha256 is not None and not _HEX64.fullmatch(
+            str(artifact_sha256)):
+        raise ValueError("the artifact digest is not 64 lowercase hex digits")
+    if since is not None and _parse_stamp(since) is None:
+        raise ValueError(f"since {since!r} is not a UTC ISO time")
+    needs = {"overlap": job_id is not None,
+             "armFailure": artifact_sha256 is not None,
+             "superseded": job_id is not None or artifact_sha256 is not None,
+             "boundaryMismatch": job_id is not None or since is not None}
+    if not needs[reason]:
+        raise ValueError(f"a {reason} entry does not name what it invalidates")
+    if not str(note).strip():
+        raise ValueError("an invalidation needs a note")
+    entry = {"schemaVersion": 1, "at": _utc_now(), "reason": reason,
+             "jobId": job_id, "artifactSha256": artifact_sha256,
+             "note": str(note), "since": since}
+    path = _invalidation_ledger(work_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _load_job_record(work_root, job_id: str) -> "tuple[dict | None, list[str]]":
+    """The job record `W/jobs/<job_id>.json`, loaded strictly, and its
+    problems."""
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        return None, [f"{job_id!r} is not a job id"]
+    path = pathlib.Path(work_root).expanduser().resolve() / "jobs" / \
+        f"{job_id}.json"
+    try:
+        record = _strict_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        return None, [f"job record {path} is unreadable: {exc}"]
+    problems = []
+    if record.get("schemaVersion") != 1 or record.get("kind") != JOB_RECORD_KIND:
+        problems.append(f"{path} is not a schemaVersion 1 {JOB_RECORD_KIND}")
+    if record.get("jobId") != job_id:
+        problems.append(f"{path} names job {record.get('jobId')!r}")
+    if record.get("teardown") != "clean":
+        problems.append(f"job {job_id}'s teardown is "
+                        f"{record.get('teardown')!r}, not clean")
+    if record.get("outcome") != "complete":
+        problems.append(f"job {job_id}'s outcome is "
+                        f"{record.get('outcome')!r}, not complete")
+    if not isinstance(record.get("outputs"), list):
+        problems.append(f"job {job_id} binds no outputs")
+    return record, problems
+
+
+def _eligibility_problems(work_root, *, job_id: str,
+                          artifact_sha256: str) -> "list[str]":
+    """#888 S1 §4.10: why an artifact of `job_id` may not be used: a job
+    record that is missing, not clean or does not bind the artifact, or a
+    ledger entry naming the artifact or its job. Empty means eligible.
+    A `boundaryMismatch` entry with `since` has no upper bound: it voids every
+    job of this W released after `since`, later ones included, because a
+    failed boundary check retires W. A re-prepared F44 goes into a new W
+    (`W/f44` is never overwritten)."""
+    record, problems = _load_job_record(work_root, job_id)
+    if record is None:
+        return problems
+    outputs = record.get("outputs") if isinstance(record.get("outputs"),
+                                                  list) else []
+    if artifact_sha256 not in {o.get("sha256") for o in outputs
+                               if isinstance(o, dict)}:
+        problems.append(f"job {job_id}'s record does not bind the artifact "
+                        f"{str(artifact_sha256)[:12]}…")
+    released = _parse_stamp((record.get("lock") or {}).get("releasedAt"))
+    path = _invalidation_ledger(work_root)
+    try:
+        lines = path.read_bytes().splitlines() if path.exists() else []
+    except OSError as exc:
+        return problems + [f"the invalidation ledger {path} is unreadable: "
+                           f"{exc}"]
+    for number, line in enumerate(lines, start=1):
+        try:
+            entry = _strict_json(line)
+            reason = entry["reason"]
+        except (ValueError, KeyError) as exc:
+            problems.append(f"invalidation ledger line {number} is malformed: "
+                            f"{exc}")
+            continue
+        named_job = entry.get("jobId") == job_id
+        named_artifact = entry.get("artifactSha256") == artifact_sha256
+        hit = False
+        if reason == "overlap":
+            hit = named_job
+        elif reason == "armFailure":
+            hit = named_artifact
+        elif reason == "superseded":
+            hit = named_artifact or (entry.get("artifactSha256") is None
+                                     and named_job)
+        elif reason == "boundaryMismatch":
+            since = _parse_stamp(entry.get("since"))
+            hit = named_job or (since is not None and (
+                released is None or released > since))
+        else:
+            problems.append(f"invalidation ledger line {number} has the "
+                            f"unknown reason {reason!r}")
+        if hit:
+            problems.append(f"invalidated by a {reason} entry at "
+                            f"{entry.get('at')}: {entry.get('note')}")
+    return problems
+
+
+# -- the producer record (§4.6) -------------------------------------------------
+
+def _producer_record_problems(document) -> "list[str]":
+    """Shape problems of a producer-record document."""
+    if not isinstance(document, dict):
+        return ["the producer record is not an object"]
+    problems = []
+    if document.get("schemaVersion") != 1 or \
+            document.get("kind") != PRODUCER_RECORD_KIND:
+        problems.append(f"not a schemaVersion 1 {PRODUCER_RECORD_KIND}")
+    if not isinstance(document.get("jobId"), str) or not _JOB_ID.fullmatch(
+            document["jobId"]):
+        problems.append("jobId is not a job id")
+
+    def bound(value, label, *keys):
+        if not isinstance(value, dict):
+            problems.append(f"{label} is missing")
+            return
+        for key in keys:
+            text = value.get(key)
+            if key in ("sha256", "digest"):
+                if not isinstance(text, str) or not _HEX64.fullmatch(text):
+                    problems.append(f"{label}.{key} is not a sha256")
+            elif not isinstance(text, str) or not os.path.isabs(text):
+                problems.append(f"{label}.{key} is not an absolute path")
+
+    bound(document.get("manifest"), "manifest", "path", "sha256")
+    bound(document.get("p0"), "p0", "path", "sha256", "digest")
+    if not isinstance(document.get("fixtureReceiptSha256"), str) or \
+            not _HEX64.fullmatch(document["fixtureReceiptSha256"]):
+        problems.append("fixtureReceiptSha256 is not a sha256")
+    if not isinstance(document.get("candidateSha"), str) or not re.fullmatch(
+            r"[0-9a-f]{40}", document["candidateSha"]):
+        problems.append("candidateSha is not a full commit id")
+    if type(document.get("certifying")) is not bool:
+        problems.append("certifying is not a boolean")
+    if "r20Schedule" not in document:
+        problems.append("r20Schedule is missing")
+    direct = document.get("directSoak")
+    if not isinstance(direct, dict) or not {"regimeQuiet",
+                                            "statsRebuild"} <= set(direct):
+        problems.append("directSoak needs regimeQuiet and statsRebuild")
+    probes = document.get("probes")
+    if not isinstance(probes, dict):
+        problems.append("probes is not an object")
+    else:
+        for name, probe in sorted(probes.items()):
+            bound(probe, f"probes.{name}", "measurementFile", "sha256")
+    return problems
+
+
+def _write_producer_record(path: pathlib.Path, document: dict) -> str:
+    """Create the producer record exclusively (§4.6) after checking its
+    schema; its sha256."""
+    problems = _producer_record_problems(document)
+    if problems:
+        raise ValueError("producer record refused: " + "; ".join(problems))
+    return _create_exclusive_json(path, document)
+
+
+def _load_producer_record(path, *, manifest_path,
+                          fixture_receipt_sha256: str, candidate_sha: str,
+                          work_root, rehearsal: bool = False,
+                          expect_sha256: "str | None" = None) -> dict:
+    """#888 S1 §4.6's consumer validation, steps 1-4 (and 5 with
+    `expect_sha256`, the digest the preflight bound): load the record
+    strictly; recompute P0's digest from p0.json's map and every raw
+    document's sha256 from its file; match the manifest, the F44 receipt
+    and the candidate SHA; and require the producer's eligible job record to
+    bind this record, the manifest and p0.json at their paths. Returns
+    `{"path", "sha256", "record"}`; any problem raises ValueError."""
+    path = pathlib.Path(path).expanduser().resolve()
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    try:
+        record = _strict_json(raw)
+    except ValueError as exc:
+        raise ValueError(f"producer record {path}: {exc}") from None
+    problems = _producer_record_problems(record)
+    if problems:
+        raise ValueError(f"producer record {path}: " + "; ".join(problems))
+    if expect_sha256 is not None and sha != expect_sha256:
+        problems.append("the producer record changed since the preflight "
+                        "bound it")
+
+    def file_sha(label, file_path, expected):
+        try:
+            actual = _sha256_path(file_path)
+        except OSError as exc:
+            problems.append(f"{label} {file_path} is unreadable: {exc}")
+            return None
+        if actual != expected:
+            problems.append(f"{label} {file_path}'s sha256 differs from the "
+                            "record's")
+        return actual
+
+    manifest = pathlib.Path(manifest_path).expanduser().resolve()
+    if str(manifest) != record["manifest"]["path"]:
+        problems.append(f"the record names manifest {record['manifest']['path']}, "
+                        f"not {manifest}")
+    file_sha("manifest", manifest, record["manifest"]["sha256"])
+    if record["fixtureReceiptSha256"] != fixture_receipt_sha256:
+        problems.append("the record binds a different F44 receipt")
+    if record["candidateSha"] != candidate_sha:
+        problems.append(f"the record is for candidate {record['candidateSha']}, "
+                        f"not {candidate_sha}")
+    if record["certifying"] is not True and not rehearsal:
+        problems.append("a non-certifying producer record without --rehearsal")
+    p0_path = pathlib.Path(record["p0"]["path"])
+    if file_sha("p0.json", p0_path, record["p0"]["sha256"]) is not None:
+        try:
+            p0 = _strict_json(p0_path.read_bytes())
+            digest = _population_digest(p0["providers"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            problems.append(f"p0.json {p0_path} is malformed: {exc}")
+        else:
+            if digest != record["p0"]["digest"] or digest != p0.get("digest"):
+                problems.append("P0's digest does not recompute from its map")
+    for name, probe in sorted(record["probes"].items()):
+        file_sha(f"probe {name} measurement file",
+                 pathlib.Path(probe["measurementFile"]), probe["sha256"])
+    job_id = record["jobId"]
+    problems.extend(_eligibility_problems(work_root, job_id=job_id,
+                                          artifact_sha256=sha))
+    job, _job_problems = _load_job_record(work_root, job_id)
+    bound = {(o.get("path"), o.get("sha256")) for o in (
+        (job or {}).get("outputs") or []) if isinstance(o, dict)}
+    for label, item in (("the producer record", (str(path), sha)),
+                        ("the manifest", (record["manifest"]["path"],
+                                          record["manifest"]["sha256"])),
+                        ("p0.json", (record["p0"]["path"],
+                                     record["p0"]["sha256"]))):
+        if item not in bound:
+            problems.append(f"job record {job_id} does not bind {label} "
+                            f"{item[0]} at the presented digest")
+    if problems:
+        raise ValueError(f"producer record {path} refused: "
+                         + "; ".join(problems))
+    return {"path": str(path), "sha256": sha, "record": record}
+
+
+def _job_preflight_problems(*, checkout, candidate_sha: "str | None", volume,
+                            needed_bytes: int, browser: bool = True
+                            ) -> "list[str]":
+    """#888 S1 §4.11's preflight before a job measures: the sustained
+    observer's browser dependencies (`browser`), the candidate tree exactly
+    at `candidate_sha` (when the step has a candidate), the baseline commit
+    object present, and the free space on `volume`."""
+    problems = []
+    checkout = pathlib.Path(checkout)
+    if browser:
+        if shutil.which("node") is None:
+            problems.append("node is not on PATH (the sustained observer)")
+        else:
+            resolved = subprocess.run(
+                ["node", "-e", "require('module').createRequire(require("
+                 "'path').resolve('dashboard/web/package.json'))"
+                 ".resolve('@playwright/test')"],
+                cwd=REPO, capture_output=True, text=True, errors="replace",
+                timeout=60)
+            if resolved.returncode != 0:
+                problems.append("@playwright/test does not resolve from "
+                                "dashboard/web: " + resolved.stderr[-300:])
+        if not (REPO / "bench" / "dashboard-soak-browser.mjs").is_file():
+            problems.append("bench/dashboard-soak-browser.mjs is missing")
+        browsers = pathlib.Path(_sustained_observer_env(dict(os.environ))[
+            "PLAYWRIGHT_BROWSERS_PATH"])
+        if not any(browsers.glob("chromium*")):
+            problems.append(f"no Chromium under {browsers}")
+    if candidate_sha is not None:
+        tree = _candidate_tree_identity_problem(checkout, candidate_sha)
+        if tree:
+            problems.append(tree)
+    present = subprocess.run(
+        ["git", "-C", str(checkout), "cat-file", "-e",
+         f"{PRE_EPIC_BASELINE}^{{commit}}"], capture_output=True, text=True)
+    if present.returncode != 0:
+        problems.append(f"the baseline commit {PRE_EPIC_BASELINE} is absent")
+    try:
+        free = shutil.disk_usage(volume).free
+    except OSError as exc:
+        problems.append(f"free space on {volume} is unreadable: {exc}")
+    else:
+        if free < int(needed_bytes):
+            problems.append(f"{volume} has {free} bytes free, below the "
+                            f"{int(needed_bytes)} the step needs")
+    return problems
+
+
+def _job_free_space_need(fixture) -> int:
+    """The free space a step needs on its job volume (§4.11): twice the
+    fixture's apparent size, one full copy-on-write divergence of the step's
+    retained roots plus a vacuum's rewrite. A floor, not a bound; 0 for a
+    step with no fixture (a synthetic or `--small-pipeline` run)."""
+    if fixture is None:
+        return 0
+    total = 0
+    for directory, _dirs, files in os.walk(pathlib.Path(fixture)):
+        for name in files:
+            with contextlib.suppress(OSError):
+                info = os.lstat(os.path.join(directory, name))
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+    return 2 * total
+
+
+def _job_preflight(*, browser: bool, candidate_sha: "str | None", fixture):
+    """The `preflight(job)` a step passes to `_job_context` (§4.11). The
+    paired, `--compare` and producer jobs run every check; F44 preparation
+    launches no browser and measures no candidate, so it checks the baseline
+    object and the free space only. Returns the recorded reading; any
+    problem refuses the job (`JobRefused`) before it does any work."""
+
+    def preflight(job) -> dict:
+        needed = _job_free_space_need(fixture)
+        problems = _job_preflight_problems(
+            checkout=REPO, candidate_sha=candidate_sha, volume=job.work_root,
+            needed_bytes=needed, browser=browser)
+        try:
+            free = shutil.disk_usage(job.work_root).free
+        except OSError:
+            free = None
+        return {"at": _utc_now(), "browser": browser,
+                "candidateSha": candidate_sha, "volume": str(job.work_root),
+                "freeBytes": free, "neededBytes": needed,
+                "problems": list(problems)}
+
+    return preflight
 
 
 def _retention_state(data_dir: pathlib.Path, now_utc: dt.datetime) -> dict:
@@ -1724,7 +3943,7 @@ def _settle_reclaim_backlog(
                     pass
                 else:
                     break
-                time.sleep(0.5)
+                _job_sleep(0.5)
             else:
                 raise RuntimeError(
                     "compacted reclaim record was not cleared before setup bound")
@@ -1982,6 +4201,175 @@ def _retention_choice(census: dict) -> dict:
             "statedBoundSeconds": bound}
 
 
+#: #888 S1 §4.12: the census sweep's coarse step, and the finer step it
+#: refines to between two coarse visits whose answers differ.
+R20_SWEEP_STEP_SECONDS = 30 * 60
+R20_SWEEP_REFINED_STEP_SECONDS = 5 * 60
+#: The producer's work after R20 (template staging, the direct soak, every
+#: regime and upgrade probe) that the sweep must leave room for before the
+#: job deadline. A stated estimate, not a measured bound: the job deadline
+#: still stops the run if the work takes longer.
+R20_REMAINING_PRODUCER_ESTIMATE_SECONDS = 8 * 60 * 60
+
+
+def _r20_census_arg(visit_at: dt.datetime) -> dict:
+    return {"visitAt": visit_at.isoformat(), "maxDays": RETENTION_MAX_DAYS,
+            "marginSeconds": RETENTION_CENSUS_MARGIN_SECONDS,
+            "marginRetries": 8}
+
+
+def _r20_sweep_row(visit_at: dt.datetime, census: dict) -> dict:
+    """One hypothetical visit's answer: admissible when `_retention_choice`
+    accepts the census at that visit."""
+    try:
+        choice = _retention_choice(census)
+    except (KeyError, TypeError, ValueError) as exc:
+        choice, refusal = None, str(exc)
+    else:
+        refusal = None
+    return {
+        "visitAt": visit_at.isoformat(), "admissible": choice is not None,
+        "days": census.get("days"),
+        "groupKeys": sorted(list(group["key"])
+                            for group in census.get("groups") or []),
+        "statedBoundSeconds": None if choice is None
+        else choice["statedBoundSeconds"],
+        "debtBytes": (census.get("pacing") or {}).get("debtBytes"),
+        "pacing": census.get("pacing"),
+        "refusal": refusal,
+    }
+
+
+def _r20_signature(row: dict):
+    return (row["admissible"], row["days"],
+            json.dumps(row["groupKeys"], sort_keys=True))
+
+
+def _r20_census_schedule(checkout: pathlib.Path, env: dict,
+                         data_dir: pathlib.Path, *, start: dt.datetime,
+                         end: dt.datetime, run=None) -> dict:
+    """#888 S1 §4.12 step 1: sweep the candidate's R20 census over
+    hypothetical visits from ``start`` to ``end`` on one read-only snapshot,
+    at 30-minute steps refined to 5 minutes between two visits whose answers
+    differ, and choose the earliest admissible visit. The admissible window
+    runs to the next sampled visit with a different answer (or one refined
+    step past the sweep's end). Refuses, before anything is deleted, when no
+    visit is admissible."""
+    data_dir = pathlib.Path(data_dir)
+    scratch = pathlib.Path(tempfile.mkdtemp(
+        prefix="retention-sweep-", dir=data_dir.parent.parent))
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            source = pathlib.Path(f"{data_dir / 'conversations.db'}{suffix}")
+            if source.exists():
+                _clone_or_copy2(str(source),
+                                str(scratch / f"conversations.db{suffix}"))
+        db = scratch / "conversations.db"
+        rows = {}
+
+        def sample(visit_at):
+            key = visit_at.isoformat()
+            if key not in rows:
+                rows[key] = (visit_at, _r20_sweep_row(visit_at, _retention_census(
+                    checkout, env, db, "census", _r20_census_arg(visit_at),
+                    run=run)))
+            return rows[key][1]
+
+        coarse = [start]
+        step = dt.timedelta(seconds=R20_SWEEP_STEP_SECONDS)
+        while coarse[-1] + step <= end:
+            coarse.append(coarse[-1] + step)
+        if coarse[-1] < end:
+            coarse.append(end)
+        for visit_at in coarse:
+            sample(visit_at)
+        fine = dt.timedelta(seconds=R20_SWEEP_REFINED_STEP_SECONDS)
+        for before, after in zip(coarse, coarse[1:]):
+            if _r20_signature(sample(before)) == _r20_signature(sample(after)):
+                continue
+            visit_at = before + fine
+            while visit_at < after:
+                sample(visit_at)
+                visit_at += fine
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    ordered = [rows[key] for key in sorted(rows, key=lambda k: rows[k][0])]
+    sweep = [row for _visit, row in ordered]
+    chosen = next((index for index, row in enumerate(sweep)
+                   if row["admissible"]), None)
+    if chosen is None:
+        raise ValueError(
+            f"no admissible R20 visit between {start.isoformat()} and "
+            f"{end.isoformat()}: " + "; ".join(sorted({
+                str(row["refusal"]) for row in sweep})))
+    row = sweep[chosen]
+    signature = _r20_signature(row)
+    until = next((ordered[index][0] for index in range(chosen + 1, len(ordered))
+                  if _r20_signature(sweep[index]) != signature), None)
+    if until is None:
+        until = ordered[-1][0] + fine
+    return {
+        "schemaVersion": 1, "window": {"start": start.isoformat(),
+                                       "end": end.isoformat()},
+        "stepSeconds": R20_SWEEP_STEP_SECONDS,
+        "refinedStepSeconds": R20_SWEEP_REFINED_STEP_SECONDS,
+        "sweep": [{k: v for k, v in item.items() if k != "pacing"}
+                  for item in sweep],
+        "visitAt": row["visitAt"], "admissibleUntil": until.isoformat(),
+        "days": row["days"], "groupKeys": row["groupKeys"],
+        "statedBoundSeconds": row["statedBoundSeconds"],
+        "pacing": row["pacing"],
+        "setupBoundSeconds": RETENTION_PREPASS_TIMEOUT_SECONDS,
+    }
+
+
+def _r20_visit_recheck(schedule: dict, census: dict, *,
+                       visit_at: dt.datetime) -> dict:
+    """#888 S1 §4.12 step 2: the census at the actual visit must give the
+    chosen group set, `D` (the margin held) and the allowance's durable state
+    (policy version, balance and its stamp), a stated bound no larger than
+    the chosen one, inside the setup bound, at a visit inside the admissible
+    window. Raises before any deletion otherwise. Allowance accrued between
+    the chosen and the actual visit only lowers the debt, so the bound is
+    compared as an upper limit, not for equality."""
+    problems = []
+    start = _parse_stamp(schedule.get("visitAt"))
+    until = _parse_stamp(schedule.get("admissibleUntil"))
+    if start is None or until is None or not start <= visit_at < until:
+        problems.append(
+            f"the visit {visit_at.isoformat()} is outside the admissible window "
+            f"{schedule.get('visitAt')} to {schedule.get('admissibleUntil')}")
+    try:
+        choice = _retention_choice(census)
+    except (KeyError, TypeError, ValueError) as exc:
+        choice = None
+        problems.append(f"the census at the visit is not admissible: {exc}")
+    keys = sorted(list(group["key"]) for group in census.get("groups") or [])
+    if keys != schedule.get("groupKeys"):
+        problems.append("the due group set changed since the census sweep")
+    if census.get("days") != schedule.get("days") or census.get("marginRefused"):
+        problems.append("the retention setting D or its margin changed")
+    chosen, now = schedule.get("pacing") or {}, census.get("pacing") or {}
+    # Without a durable record the allowance starts at full credit as of
+    # each census's own visit, so only a recorded state carries its stamp.
+    fields = ("policyVersion", "balanceBytes") + (
+        ("asOf",) if chosen.get("policyVersion") is not None else ())
+    if any(chosen.get(field) != now.get(field) for field in fields):
+        problems.append("the pacing allowance's durable state changed")
+    if choice is not None and not (
+            choice["statedBoundSeconds"] <= float(
+                schedule.get("statedBoundSeconds") or 0)
+            and choice["statedBoundSeconds"]
+            <= RETENTION_PREPASS_TIMEOUT_SECONDS):
+        problems.append("the stated bound grew past the chosen bound")
+    if problems:
+        raise ValueError("R20 visit recheck refused: " + "; ".join(problems))
+    return {"matched": True, "visitAt": visit_at.isoformat(),
+            "groupKeys": keys, "days": census.get("days"),
+            "statedBoundSeconds": choice["statedBoundSeconds"],
+            "pacing": now}
+
+
 def _retention_durable_state(data_dir: pathlib.Path) -> dict:
     """The conversation store's retention facts, read-only: the visit stamp,
     the applied cutoff, the reclaim record and the freelist."""
@@ -2075,11 +4463,13 @@ def _retention_deletion_complete(state: dict, started: dt.datetime,
 
 
 def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=False,
-                            census_run=None) -> dict:
+                            census_run=None, schedule=None) -> dict:
     """#862 §9.1 R20 protocol 2 on the isolated copy, then protocol 3's
     configuration restore. ``stop_after_first_delete`` is the deliberately
     unfinished control: the dashboard stops after its first deletion, and
-    the validator must reject the receipt."""
+    the validator must reject the receipt. With a ``schedule`` (#888 S1
+    §4.12) the pass waits for the chosen visit and rechecks the census there
+    before it changes anything."""
     root = pathlib.Path(args.root).expanduser().resolve()
     data_dir = root / "data"
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
@@ -2097,6 +4487,13 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
     family_before = _conversation_family_bytes(data_dir)
     # The census runs on a pre-pass snapshot (a CoW clone where available),
     # read-only, through the candidate's own module.
+    if schedule is not None:
+        chosen_visit = _parse_stamp(schedule.get("visitAt"))
+        if chosen_visit is None:
+            raise ValueError("the R20 schedule names no visit")
+        while dt.datetime.now(dt.timezone.utc) < chosen_visit:
+            _job_sleep(min(60.0, (chosen_visit - dt.datetime.now(
+                dt.timezone.utc)).total_seconds() + 0.01))
     snapshot_dir = pathlib.Path(tempfile.mkdtemp(
         prefix="retention-census-", dir=root.parent))
     try:
@@ -2104,10 +4501,7 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
             source = pathlib.Path(f"{data_dir / 'conversations.db'}{suffix}")
             if source.exists():
                 target = snapshot_dir / f"conversations.db{suffix}"
-                try:
-                    _clonefile(source, target)
-                except (OSError, AttributeError):
-                    shutil.copy2(source, target)
+                _clone_or_copy2(str(source), str(target))
         visit_at = dt.datetime.now(dt.timezone.utc)
         census = _retention_census(checkout, env, snapshot_dir / "conversations.db",
                                    "census", {
@@ -2118,6 +4512,8 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
                                    }, run=census_run)
     finally:
         shutil.rmtree(snapshot_dir, ignore_errors=True)
+    recheck = None if schedule is None else _r20_visit_recheck(
+        schedule, census, visit_at=visit_at)
     choice = _retention_choice(census)
     census_keys = {tuple(group["key"]) for group in census["groups"]}
     all_before = {tuple(group) for group in census["allGroups"]}
@@ -2144,7 +4540,7 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
                 state = _retention_durable_state(data_dir)
                 if _retention_deletion_complete(state, started_at, choice["cutoff"]):
                     break
-                time.sleep(0.5)
+                _job_sleep(0.5)
             else:
                 raise RuntimeError(
                     "the due deletion did not complete before its setup bound")
@@ -2164,7 +4560,7 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
                                 and int(row.get("pages_reclaimed") or 0) > 0
                                 for row in ring.rows.values())):
                             break
-                        time.sleep(0.5)
+                        _job_sleep(0.5)
                     else:
                         raise RuntimeError(
                             "the eligible reclaim did not finish before its setup bound")
@@ -2202,7 +4598,7 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
                             "recordEligible") is not True:
                         visit_flipped = True
                         break
-                    time.sleep(0.5)
+                    _job_sleep(0.5)
         settle_seconds = time.monotonic() - settle_started
     final = _retention_durable_state(data_dir)
     payload_after = _retention_payload_bytes(data_dir)
@@ -2241,6 +4637,8 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
             "marginSeconds": RETENTION_CENSUS_MARGIN_SECONDS,
         },
         "statedBoundSeconds": choice["statedBoundSeconds"],
+        "setupBoundSeconds": RETENTION_PREPASS_TIMEOUT_SECONDS,
+        "r20Recheck": recheck,
         "durationGate": {
             "toleranceSeconds": RETENTION_DURATION_TOLERANCE_SECONDS,
             "reclaimChargedBytes": reclaim_charged,
@@ -2265,8 +4663,15 @@ def _run_retention_when_due(args, receipt: dict, *, stop_after_first_delete=Fals
             "deletedPayloadBytes": payload_before - payload_after_delete,
             "deleteOperations": deletes,
             "okDeleteCount": sum(row.get("outcome") == "ok" for row in deletes),
-            "chargedBytes": sum(int(row.get("charged_bytes") or 0)
-                                for row in deletes),
+            # #1136 review F12: an unknown durable charge is never a zero
+            # one; any makes the total unknown.
+            "chargedBytes": (None if any(
+                row.get("outcome") == "ok" and row.get("charged_bytes") is None
+                for row in deletes) else sum(int(row.get("charged_bytes") or 0)
+                                             for row in deletes)),
+            "unknownCharges": sum(
+                1 for row in deletes if row.get("outcome") == "ok"
+                and row.get("charged_bytes") is None),
             "deletedRowsRing": sum(int(row.get("rows") or 0) for row in deletes),
             "opSeqBefore": before_state.get("opSeq"),
             "opSeqAfter": after_delete.get("opSeq"),
@@ -2351,6 +4756,16 @@ def _retention_when_due_problems(metrics: dict) -> "list[str]":
             and math.isclose(float(bound), expected_bound)
             and float(bound) <= RETENTION_PREPASS_TIMEOUT_SECONDS):
         problems.append("the stated paced bound is missing, wrong or over the setup bound")
+    # #888 S1 §4.13: the bound the pass ran under is recorded and checked on
+    # load, so a receipt cannot carry a relaxed bound.
+    setup = metrics.get("setupBoundSeconds")
+    if not (type(setup) is not bool and _finite_nonnegative(setup)
+            and setup == RETENTION_PREPASS_TIMEOUT_SECONDS
+            and _finite_nonnegative(bound) and float(setup) >= float(bound)):
+        problems.append(
+            f"setupBoundSeconds is missing or is not the "
+            f"{RETENTION_PREPASS_TIMEOUT_SECONDS} s setup bound at or above "
+            "the stated bound")
     if not (type(metrics.get("days")) is int and metrics["days"] >= 1):
         problems.append("the retention setting D is missing")
     if metrics.get("configurationRestored") is not True:
@@ -2555,6 +4970,15 @@ def _fixture_env(
         "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
         "CCTALLY_DISABLE_TELEMETRY": "1",
     })
+    # #888 S1 §4.11: a provider root the invoking shell pointed elsewhere
+    # must never reach a fixture command; inside a job its temporary files
+    # go to the job's W/tmp/<step>/ on the external volume.
+    for name in _PROVIDER_ROOT_OVERRIDES:
+        env.pop(name, None)
+    job = _active_job()
+    if job is not None and job.tmp is not None:
+        # A `_LongJob`, or a regime child inside one (`_InheritedJob`).
+        env["TMPDIR"] = env["SQLITE_TMPDIR"] = str(job.tmp)
     if production_shaped:
         # A production copy must exercise current retention, windows and
         # freshness. Inheriting a fixture pin can move all three out of the
@@ -2754,17 +5178,151 @@ def _restore_codex_accounts(originals: dict[pathlib.Path, bytes]) -> None:
 
 
 def _set_offline_config(env: dict[str, str], binary: pathlib.Path) -> None:
-    subprocess.run(
+    _launch_run(
         [str(binary), "config", "set", "update.check.enabled", "false"],
         env=env, stdout=subprocess.DEVNULL, check=True,
     )
 
 
+def _foreground_stats_rebuild(binary: pathlib.Path, env: dict[str, str],
+                              what: str):
+    """A copied store keeps its source build's stats epoch. The candidate's
+    first stats read would detach the product's epoch rebuild and refuse
+    with "retry shortly", so run the manual product form in the foreground
+    before anything reads the index. Returns the completed process."""
+    try:
+        stats = _launch_run(
+            [str(binary), "db", "rebuild", "--db", "stats", "--json"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=STATS_INDEX_REBUILD_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "stats index rebuild exceeded its setup bound") from exc
+    if stats.returncode != 0:
+        raise RuntimeError(
+            f"{what} stats index rebuild failed: "
+            + (stats.stderr or stats.stdout)[-2000:])
+    return stats
+
+
+# #888 S1 D7: the bound on the opens that finish a copied store's pending
+# cache migrations (050 saves 50,000 Claude rows per open, so the full-size
+# corpus's 550,054 rows need 11), and each open's own setup bound.
+CACHE_MIGRATION_DRAIN_MAX_OPENS = 120
+CACHE_MIGRATION_DRAIN_OPEN_TIMEOUT_SECONDS = 1800
+
+_CACHE_MIGRATION_DRAIN_BODY = r'''
+import hashlib
+c = _tree()
+cache = c._load_sibling("_cctally_cache")
+db = c._load_sibling("_cctally_db")
+conn = cache.open_cache_db()
+try:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    done = set()
+    for table in ("schema_migrations", "schema_migrations_skipped"):
+        done |= {row[0] for row in conn.execute(f"SELECT name FROM {table}")}
+    meta = conn.execute("SELECT key, value FROM cache_meta ORDER BY key").fetchall()
+finally:
+    conn.close()
+registry = [m.name for m in db._CACHE_MIGRATIONS]
+_emit({"userVersion": version, "registrySize": len(registry),
+       "pending": [name for name in registry if name not in done],
+       "metaDigest": hashlib.sha256(
+           json.dumps(meta, default=str).encode()).hexdigest()})
+'''
+
+
+def _drain_pending_cache_migrations(binary: pathlib.Path,
+                                    env: dict[str, str]) -> dict:
+    """#888 S1 D7: finish the build's own upgrade of a copied store.
+
+    A chunked cache migration stays pending across opens (050 saves 50,000
+    Claude rows per open), and while any migration is pending the dispatcher
+    holds user_version, so the candidate refuses Codex history
+    (`_require_codex_tier_migration`) and `cache-sync --rebuild` exits 3.
+    Opens the cache through the build's own opener, in a tree child bound to
+    `binary`'s checkout, until user_version reaches the registry: what a
+    user's next commands do after an upgrade. Raises when an open changes
+    nothing or the bound runs out. Returns the record of the opens."""
+    checkout = pathlib.Path(binary).parent.parent
+    started = time.monotonic()
+    states: list[dict] = []
+    for _ in range(CACHE_MIGRATION_DRAIN_MAX_OPENS):
+        try:
+            answer = _tree_child(
+                checkout, _CACHE_MIGRATION_DRAIN_BODY, [], env,
+                run=_launch_run,
+                timeout=CACHE_MIGRATION_DRAIN_OPEN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                "a cache migration open exceeded its setup bound") from exc
+        state = {key: answer.get(key) for key in
+                 ("userVersion", "registrySize", "pending", "metaDigest")}
+        if (isinstance(state["userVersion"], int)
+                and state["userVersion"] == state["registrySize"]):
+            record = {"opens": len(states) + 1,
+                      "seconds": round(time.monotonic() - started, 3),
+                      "first": (states or [state])[0], "last": state}
+            print(f"production clone cache migrations: {record['opens']} "
+                  f"open(s), user_version {record['first']['userVersion']}"
+                  f" -> {state['userVersion']} in {record['seconds']} s",
+                  file=sys.stderr, flush=True)
+            return record
+        if states and state == states[-1]:
+            raise RuntimeError(
+                f"a cache open made no progress: pending {state['pending']}, "
+                f"user_version {state['userVersion']} of "
+                f"{state['registrySize']}")
+        states.append(state)
+    raise RuntimeError(
+        f"pending cache migrations did not finish within "
+        f"{CACHE_MIGRATION_DRAIN_MAX_OPENS} opens: {states[-1]['pending']}")
+
+
+def _stats_rebuild_record(stats, *, sidecar_present: bool) -> dict:
+    """#888 S1 §4.6: the candidate's first `db rebuild --db stats --json` on
+    a clone, kept (no longer discarded) with whether the segment-summary
+    sidecar existed when it started. Its `segmentElision` counters are the
+    elision proof."""
+    try:
+        result = _strict_json((getattr(stats, "stdout", None) or "").encode())
+        parse_error = None
+    except ValueError as exc:
+        result, parse_error = None, str(exc)
+    return {"sidecarPresent": bool(sidecar_present),
+            "exitCode": getattr(stats, "returncode", None), "result": result,
+            "parseError": parse_error}
+
+
+def _stats_rebuild_problems(record) -> "list[str]":
+    """#888 S1 §4.6's elision proof over a retained `statsRebuild` record,
+    every problem INVALID: a missing record, a sidecar present when the
+    rebuild started, or an elision counter (`elidedSegments`) that is not
+    the integer 0. A segment with no summary is scanned, so a clone without
+    the sidecar proves every projected segment was read."""
+    if not isinstance(record, dict):
+        return ["the first stats rebuild's record is not retained"]
+    problems = []
+    if record.get("sidecarPresent") is not False:
+        problems.append("the journal's segment-summary sidecar existed (or was "
+                        "unrecorded) when the first stats rebuild started")
+    result = record.get("result")
+    elision = result.get("segmentElision") if isinstance(result, dict) else None
+    elided = elision.get("elidedSegments") if isinstance(elision, dict) else None
+    if type(elided) is not int or elided != 0:
+        problems.append(f"the first stats rebuild's elidedSegments is "
+                        f"{elided!r}, not the integer 0")
+    return problems
+
+
 def _initialize_production_clone(
     binary: pathlib.Path, env: dict[str, str], data_dir: pathlib.Path,
     fixture_fingerprint: str,
-) -> None:
-    """Rebuild relocated derived stores while preserving retention due state."""
+) -> dict:
+    """Rebuild relocated derived stores while preserving retention due state.
+    Returns the first stats rebuild's record (`_stats_rebuild_record`)."""
     conversations = data_dir / "conversations.db"
     marker = None
     marker_present = False
@@ -2777,25 +5335,13 @@ def _initialize_production_clone(
             marker_present = True
             marker = row[0]
 
-    # A copied store keeps its source build's stats epoch. The candidate's
-    # first stats read would detach the product's epoch rebuild and refuse
-    # with "retry shortly", so run the manual product form in the foreground
-    # before anything reads the index.
-    try:
-        stats = subprocess.run(
-            [str(binary), "db", "rebuild", "--db", "stats", "--json"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            timeout=STATS_INDEX_REBUILD_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            "stats index rebuild exceeded its setup bound") from exc
-    if stats.returncode != 0:
-        raise RuntimeError(
-            "production clone stats index rebuild failed: "
-            + (stats.stderr or stats.stdout)[-2000:])
+    sidecar_present = os.path.lexists(data_dir / "journal" / _SEGMENT_SIDECAR)
+    stats_rebuild = _stats_rebuild_record(
+        _foreground_stats_rebuild(binary, env, "production clone"),
+        sidecar_present=sidecar_present)
+    _drain_pending_cache_migrations(binary, env)
 
-    result = subprocess.run(
+    result = _launch_run(
         [str(binary), "cache-sync", "--rebuild", "--source", "all"],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
@@ -2823,12 +5369,13 @@ def _initialize_production_clone(
     }
     (data_dir.parent / ".cctally-soak-normalized.json").write_text(
         json.dumps(marker, sort_keys=True) + "\n")
+    return stats_rebuild
 
 
 def _initialize_deferred_retention_clone(
     binary: pathlib.Path, env: dict[str, str], data_dir: pathlib.Path,
     fixture_fingerprint: str,
-) -> None:
+) -> dict:
     """Keep the copied corpus intact until the recorded retention prepass.
 
     A from-zero cache rebuild forces transcript pruning even when the daily
@@ -2854,7 +5401,8 @@ def _initialize_deferred_retention_clone(
         conn.commit()
     config_path.write_text(json.dumps(config, sort_keys=True) + "\n")
     try:
-        _initialize_production_clone(binary, env, data_dir, fixture_fingerprint)
+        return _initialize_production_clone(
+            binary, env, data_dir, fixture_fingerprint)
     finally:
         config_path.write_bytes(original_config)
 
@@ -2869,7 +5417,7 @@ def _vacuum_small_fixture_rebuild_freelist(
     except ValueError as exc:
         if "freelist bytes" not in str(exc):
             raise
-    result = subprocess.run(
+    result = _launch_run(
         [str(binary), "db", "vacuum", "--db", "conversations"],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
@@ -3065,7 +5613,400 @@ def _prepared_source_cursor_evidence(root: pathlib.Path) -> dict:
     return evidence
 
 
-def run_soak(args) -> dict:
+# -- #888 S1 §4.3, §4.7, §4.9, §4.14: quiet paired arms and graded verdicts ----
+
+#: The quiet production-copy protocol of the paired arms (§4.3).
+QUIET_PROTOCOL = "pairedQuietV1"
+#: `run_soak` roles (§4.3). The paired roles measure the deferred-retention
+#: corpus; `producerDirect` the verified R20 root; `preparedRegime` is the
+#: `--execute-regime` child; anything else is `synthetic`.
+PAIRED_ROLES = ("pairedBefore", "pairedAfter", "compareCandidate")
+SOAK_ROLES = ("synthetic", *PAIRED_ROLES, "producerDirect", "preparedRegime")
+#: The candidate's forced-retention debt key
+#: (`bin/_lib_conversation_retention.py`); a tree whose source does not
+#: define it (`2eb71fe`) cannot arm it.
+FORCED_RETENTION_DEBT_KEY = "codex_conversation_forced_retention_owed"
+#: A quiet arm's admission budget beyond its quiet and measured seconds: the
+#: dashboard's initial sync (bounded at 1,800 s), the manual-refresh and
+#: memory-settle phases and the shutdown, all before the shutdown capture.
+QUIET_ARM_ALLOWANCE_SECONDS = 3600
+_RECLAIM_RECORD_KEY = "conversation_retention_reclaim_pending"
+
+
+def _module_constant(path: pathlib.Path, name: str):
+    """A literal module-level constant of a checkout's source, read without
+    importing it; None when the file or the assignment is absent."""
+    try:
+        tree = ast.parse(path.read_text())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets):
+            if isinstance(node.value, ast.Constant):
+                return node.value.value
+            return None
+    return None
+
+
+def _checkout_quiet_sources(checkout: pathlib.Path) -> dict:
+    """#888 S1 §4.3's source evidence for a tree: whether its dashboards
+    publish a maintenance ring (`_lib_tick_stats.record_maintenance_phase`)
+    and whether it defines the forced-retention debt. `2eb71fe` does
+    neither, so its ring checks are `notApplicable`."""
+    checkout = pathlib.Path(checkout)
+    try:
+        tick = ast.parse((checkout / "bin" / "_lib_tick_stats.py").read_text())
+        ring = any(isinstance(node, ast.FunctionDef)
+                   and node.name == "record_maintenance_phase"
+                   for node in tick.body)
+    except (OSError, SyntaxError, ValueError):
+        ring = False
+    debt = _module_constant(checkout / "bin" / "_lib_conversation_retention.py",
+                            "FORCED_RETENTION_DEBT_KEY")
+    if debt is not None and debt != FORCED_RETENTION_DEBT_KEY:
+        raise ValueError(f"{checkout} names the forced-retention debt "
+                         f"{debt!r}, not {FORCED_RETENTION_DEBT_KEY!r}")
+    return {"ringPublished": ring, "debtKeyDefined": debt is not None}
+
+
+def _conversation_freelist_bytes(data_dir: pathlib.Path) -> int:
+    uri = f"file:{urllib.parse.quote(str(data_dir / 'conversations.db'))}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        return (int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                * int(conn.execute("PRAGMA page_size").fetchone()[0]))
+
+
+def _quiet_state(data_dir: pathlib.Path) -> dict:
+    """The raw retention facts a quiet arm records at admission and at
+    shutdown, read-only: the visit stamp, the applied cutoff, the reclaim
+    record's text, the freelist and the forced-retention debt's value."""
+    uri = f"file:{urllib.parse.quote(str(data_dir / 'conversations.db'))}?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        def meta(name):
+            row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                               (name,)).fetchone()
+            return None if row is None else row[0]
+        freelist = (int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                    * int(conn.execute("PRAGMA page_size").fetchone()[0]))
+        return {"lastPruneAt": meta("conversation_retention_last_prune_at"),
+                "appliedCutoff": meta("conversation_retention_applied_cutoff"),
+                "reclaimRecordText": meta(_RECLAIM_RECORD_KEY),
+                "freelistBytes": freelist,
+                "debt": meta(FORCED_RETENTION_DEBT_KEY)}
+
+
+def _quiet_admission_facts(data_dir: pathlib.Path, arm_seconds: float, *,
+                           debt_key_defined: bool,
+                           now: "dt.datetime | None" = None) -> dict:
+    """The raw facts a validator needs to recompute an admission verdict:
+    the state, the admission time, the arm's budget and whether the tree
+    defines the forced-retention debt (§4.3)."""
+    now = dt.datetime.now(dt.timezone.utc) if now is None else now
+    return {**_quiet_state(data_dir),
+            "admittedAt": now.isoformat().replace("+00:00", "Z"),
+            "budgetSeconds": float(arm_seconds),
+            "debtKeyDefined": bool(debt_key_defined)}
+
+
+def _reclaim_record_of(facts: dict) -> "tuple[dict | None, str | None]":
+    text = facts.get("reclaimRecordText")
+    if text in (None, ""):
+        return None, None
+    try:
+        record = json.loads(text)
+    except (TypeError, ValueError):
+        return None, "the reclaim record is malformed"
+    if not isinstance(record, dict):
+        return None, "the reclaim record is malformed"
+    return record, None
+
+
+def _admission_verdict(facts, *, completed_pass: bool) -> "list[str]":
+    """An admission verdict recomputed from its raw facts. The deferred form
+    (paired roles, small regimes) refuses a continuation, eligible reclaim,
+    a non-zero freelist, a missing stamp, a stamp whose age plus the arm's
+    budget reaches the 24 h throttle, and an armed forced-retention debt on
+    a tree that defines it; `completed_pass` adds #862's completed-due-pass
+    requirement (`producerDirect`, full-size regimes). A deferral stamp is
+    never a completed pass."""
+    if not isinstance(facts, dict):
+        return ["the admission facts are not retained"]
+    problems = []
+    record, malformed = _reclaim_record_of(facts)
+    if malformed:
+        problems.append(malformed)
+    elif record is not None:
+        if record.get("continuation_cutoff") is not None:
+            problems.append("a retention continuation is pending")
+        try:
+            pending, _backlog = _reclaim_record_pending(record)
+        except ValueError:
+            problems.append("the reclaim record is malformed")
+        else:
+            if pending:
+                problems.append("reclaim is eligible")
+    freelist = facts.get("freelistBytes")
+    if type(freelist) is not int or freelist != 0:
+        problems.append(f"{freelist!r} freelist bytes remain")
+    if completed_pass and _parse_stamp(facts.get("appliedCutoff")) is None:
+        problems.append("no completed due retention pass applied a cutoff")
+    stamp = _parse_stamp(facts.get("lastPruneAt"))
+    admitted = _parse_stamp(facts.get("admittedAt"))
+    budget = facts.get("budgetSeconds")
+    if stamp is None:
+        problems.append("the retention visit stamp is absent")
+    elif admitted is None or isinstance(budget, bool) or \
+            not _finite_nonnegative(budget):
+        problems.append("the admission time or the arm's budget is unrecorded")
+    elif (admitted - stamp).total_seconds() + float(budget) >= \
+            RETENTION_THROTTLE_SECONDS:
+        problems.append("the visit throttle would expire inside the arm")
+    defined = facts.get("debtKeyDefined")
+    if type(defined) is not bool:
+        problems.append("whether the tree defines the forced-retention debt "
+                        "is unrecorded")
+    elif defined and facts.get("debt") not in (None, ""):
+        problems.append("the forced-retention debt is armed")
+    return problems
+
+
+def _deferred_quiet_admission_problems(data_dir: pathlib.Path,
+                                       arm_seconds: float, *,
+                                       debt_key_defined: bool) -> "list[str]":
+    """#888 S1 §4.3's deferred admission for the paired roles and small
+    regime clones, read from the store now (`_admission_verdict`)."""
+    return _admission_verdict(
+        _quiet_admission_facts(data_dir, arm_seconds,
+                               debt_key_defined=debt_key_defined),
+        completed_pass=False)
+
+
+def _ring_observation(phase: str, diagnostic) -> dict:
+    """One raw `tick.maintenance` read of a quiet arm's dashboard; `rows` is
+    None when the read carried no ring at all."""
+    tick = diagnostic.get("tick") if isinstance(diagnostic, dict) else None
+    rows = tick.get("maintenance") if isinstance(tick, dict) else None
+    return {"phase": phase,
+            "rows": json.loads(json.dumps(rows)) if isinstance(rows, list)
+            else None}
+
+
+def _quiet_ring_problems(ring) -> "list[str]":
+    """The ring verdict recomputed from the raw observations (§4.3): INVALID
+    on any `delete` or `reclaim` row of any outcome, a malformed row, a gap
+    (`_MaintenanceRingReader`'s rule, so a first observation above seq 1 is
+    one), a missing ring on a publishing tree, or observations that do not
+    run from the dashboard's first read to a final read before shutdown. A
+    tree that publishes no ring is `notApplicable`."""
+    if not isinstance(ring, dict) or type(ring.get("applicable")) is not bool:
+        return ["the maintenance ring's applicability is unrecorded"]
+    if ring["applicable"] is False:
+        return []
+    observations = ring.get("observations")
+    if not isinstance(observations, list) or not observations:
+        return ["the maintenance ring was never observed"]
+    problems = []
+    phases = [o.get("phase") if isinstance(o, dict) else None
+              for o in observations]
+    if phases[0] != "initial":
+        problems.append("the ring observations do not start at the "
+                        "dashboard's first read")
+    if phases[-1] != "final":
+        problems.append("no final ring observation follows the measured "
+                        "interval")
+    reader = _MaintenanceRingReader()
+    for phase, observation in zip(phases, observations):
+        rows = observation.get("rows") if isinstance(observation, dict) else None
+        if not isinstance(rows, list):
+            problems.append(f"the {phase} read carried no maintenance ring")
+            continue
+        malformed = [row for row in rows if not (
+            isinstance(row, dict) and type(row.get("seq")) is int
+            and isinstance(row.get("phase"), str))]
+        if malformed:
+            problems.append(f"the {phase} read carried {len(malformed)} "
+                            "malformed ring row(s)")
+        reader.fold(rows)
+    for low, high in reader.gaps:
+        problems.append(f"the ring lost records between seq {low} and {high}")
+    for row in reader.ordered():
+        if row.get("phase") in ("delete", "reclaim"):
+            problems.append(f"the ring shows a retention {row['phase']} phase "
+                            f"({row.get('outcome')!r}, seq {row['seq']})")
+    return problems
+
+
+def _quiet_checks(quiet: dict, role, reference) -> dict:
+    """Every check of a `pairedQuiet` or `regimeQuiet` object, recomputed
+    from its raw facts: admission, population, ring, stamps, recovery."""
+    checks = {}
+    paired = role in PAIRED_ROLES
+    checks["admission"] = _admission_verdict(
+        quiet.get("admission"), completed_pass=not paired)
+    population = []
+    stress = quiet.get("stressSources")
+    shutdown = quiet.get("populationShutdown")
+    if not isinstance(stress, list) or not all(isinstance(p, str)
+                                               for p in stress):
+        population.append("the stress-source exclusion list is missing")
+    elif not isinstance(shutdown, dict) or sorted(
+            shutdown.get("excluded") or []) != sorted(stress):
+        population.append("the shutdown capture does not exclude exactly the "
+                          "stress sources")
+    admission = quiet.get("populationAdmission")
+    if reference is not None:
+        population.extend(_population_problems(
+            f"{role} admission", admission, reference))
+    elif quiet.get("populationReferenceDigest") is not None:
+        population.append("no population reference was given to recompute "
+                          "the admission check against")
+    population.extend(_population_problems(f"{role} shutdown", shutdown,
+                                           admission))
+    checks["population"] = population
+    checks["ring"] = _quiet_ring_problems(quiet.get("ring"))
+    stamps = []
+    first = quiet.get("admission")
+    last = quiet.get("shutdownState")
+    if not isinstance(first, dict) or not isinstance(last, dict):
+        stamps.append("the admission or shutdown retention state is missing")
+    else:
+        for key, label in (("lastPruneAt", "prune stamp (lastPruneAt)"),
+                           ("appliedCutoff", "applied cutoff")):
+            if first.get(key) != last.get(key):
+                stamps.append(f"the {label} changed during the arm: "
+                              f"{first.get(key)!r} -> {last.get(key)!r}")
+        before_record, _bad = _reclaim_record_of(first)
+        after_record, _bad = _reclaim_record_of(last)
+        if (before_record or {}).get("op_seq") != (after_record or {}).get(
+                "op_seq"):
+            stamps.append("the reclaim record's op_seq changed during the arm")
+    checks["stamps"] = stamps
+    recovery = quiet.get("recovery")
+    checks["recovery"] = [] if recovery is None or not paired else (
+        [] if isinstance(recovery, dict)
+        and recovery.get("retentionDeferred") is True
+        and recovery.get("configRestored") is True
+        else ["the recovery rebuild did not run deferred with the "
+              "configuration restored"])
+    return checks
+
+
+def _paired_quiet_problems(receipt: dict, reference: "dict | None") -> "list[str]":
+    """#888 S1 §4.3: the quiet evidence of a paired arm (`pairedQuiet`) or
+    of the producer's direct soak (`regimeQuiet`), every verdict recomputed
+    from the raw facts against `reference` (R0 or P0), never trusted; a
+    stored verdict that disagrees with the recomputation is a problem."""
+    role = receipt.get("role") if isinstance(receipt, dict) else None
+    key = "regimeQuiet" if role == "producerDirect" else "pairedQuiet"
+    quiet = receipt.get(key) if isinstance(receipt, dict) else None
+    if not isinstance(quiet, dict):
+        return [f"the arm's {key} evidence is missing"]
+    problems = []
+    if quiet.get("protocol") != QUIET_PROTOCOL or quiet.get("role") != role:
+        problems.append(f"{key} is not {QUIET_PROTOCOL} evidence for the "
+                        f"{role} role")
+    checks = _quiet_checks(quiet, role, reference)
+    for name in sorted(checks):
+        problems.extend(checks[name])
+    if role in PAIRED_ROLES and quiet.get("recovery") is None and \
+            ((receipt.get("stress") or {}).get("cacheRebuild") is True):
+        problems.append("the arm's recovery rebuild left no deferral record")
+    if quiet.get("checks") != checks:
+        problems.append(f"the stored {key} verdict disagrees with its "
+                        "recomputation")
+    return problems
+
+
+def _arm_cpu_statistics(samples) -> dict:
+    """#888 S1 §4.7: an arm's nearest-rank p99 and maximum of `cpuPercent`
+    over its retained samples, with the count; `{"unmeasured": reason}`
+    when a sample is missing or non-finite."""
+    if not isinstance(samples, list) or not samples:
+        return {"unmeasured": "no process samples are retained"}
+    values = []
+    for row in samples:
+        value = row.get("cpuPercent") if isinstance(row, dict) else None
+        if isinstance(value, bool) or not _finite_nonnegative(value):
+            return {"unmeasured": "a CPU sample is missing or non-finite"}
+        values.append(float(value))
+    return {"p99": nearest_rank_p99(values), "max": max(values),
+            "sampleCount": len(values)}
+
+
+def _arm_cpu_problems(receipt: dict, label: str) -> "list[str]":
+    """INVALID problems of one arm's CPU record: samples that cannot give a
+    statistic, or a reported `armCpu` (a falsified p99 included) that is not
+    the recomputation. Gating the candidate's p99 stays `evaluate_receipt`'s."""
+    receipt = receipt if isinstance(receipt, dict) else {}
+    recomputed = _arm_cpu_statistics(receipt.get("samples"))
+    if "unmeasured" in recomputed:
+        return [f"the {label}'s CPU statistics are unmeasured: "
+                f"{recomputed['unmeasured']}"]
+    if receipt.get("armCpu") != recomputed:
+        return [f"the {label}'s reported armCpu {receipt.get('armCpu')!r} "
+                f"is not the recomputed {recomputed!r}"]
+    return []
+
+
+def _receipt_verdict(*, fail, invalid) -> "tuple[str, int]":
+    """#888 S1 §4.14: `invalid` (exit 2) on any invalid problem, whatever
+    else holds; else `fail` (exit 1) on any fail problem; else `pass`."""
+    if invalid:
+        return "invalid", 2
+    if fail:
+        return "fail", 1
+    return "pass", 0
+
+
+@contextlib.contextmanager
+def _retention_deferred_config(data_dir: pathlib.Path):
+    """`conversation.retention_days` 0 around a rebuild, the original
+    configuration bytes restored on success and on failure; yields the
+    record the receipt keeps."""
+    config_path = data_dir / "config.json"
+    original = config_path.read_bytes() if config_path.exists() else None
+    config = {} if original is None else _strict_json(original)
+    if not isinstance(config, dict) or not isinstance(
+            config.setdefault("conversation", {}), dict):
+        raise ValueError("the clone's retention configuration is not an object")
+    config["conversation"]["retention_days"] = 0
+    record = {"retentionDeferred": True, "configRestored": False,
+              "configSha256": None if original is None
+              else hashlib.sha256(original).hexdigest()}
+    config_path.write_text(json.dumps(config, sort_keys=True) + "\n")
+    try:
+        yield record
+    finally:
+        if original is None:
+            config_path.unlink(missing_ok=True)
+        else:
+            config_path.write_bytes(original)
+        current = config_path.read_bytes() if config_path.exists() else None
+        record["configRestored"] = current == original
+        if current != original:
+            raise RuntimeError("the clone's configuration was not restored")
+
+
+def run_soak(args, *, role: str = "synthetic",
+             population_reference: "dict | None" = None) -> dict:
+    """One measured dashboard arm. `role` (#888 S1 §4.3) selects how a
+    production copy is initialized, admitted, observed and recovered: the
+    paired roles defer retention through initialization and recovery, are
+    admitted deferred and capture their population against
+    `population_reference` (R0 or P0); `producerDirect` reuses the verified
+    R20 root (its `statsRebuild` is the prepass's,
+    `args.prepared_stats_rebuild`), is admitted against #862's completed
+    pass and keeps today's recovery, its shutdown capture checked against
+    its admission capture (and against `population_reference` when given);
+    `synthetic` and `preparedRegime` keep today's behaviour."""
+    if role not in SOAK_ROLES:
+        raise ValueError(f"unknown soak role {role!r}")
+    if role == "preparedRegime" and not getattr(args, "reuse_prepared_root",
+                                                 False):
+        raise ValueError("preparedRegime measures a prepared clone; it is "
+                         "never re-initialized")
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
     binary = checkout / "bin" / "cctally"
     if not binary.is_file():
@@ -3092,101 +6033,109 @@ def run_soak(args) -> dict:
         _prepare_isolated_frontier_hooks(binary, root)
     data_dir = root / "data"
     source_conversation_store_bytes = (data_dir / "conversations.db").stat().st_size
+    paired = role in PAIRED_ROLES
+    stats_rebuild = None
     if fixture_source is not None and not reuse_prepared:
-        if getattr(args, "defer_retention_for_evidence", False):
-            _initialize_deferred_retention_clone(
+        if paired or getattr(args, "defer_retention_for_evidence", False):
+            # #888 S1 §4.3: a paired arm measures the corpus as copied; it
+            # never ages the throttle (`_make_retention_due`).
+            stats_rebuild = _initialize_deferred_retention_clone(
                 binary, env, data_dir, source_fingerprint)
         else:
-            _initialize_production_clone(
+            stats_rebuild = _initialize_production_clone(
                 binary, env, data_dir, source_fingerprint)
             _make_retention_due(data_dir, dt.datetime.now(dt.timezone.utc))
+    elif reuse_prepared:
+        stats_rebuild = getattr(args, "prepared_stats_rebuild", None)
+    # #888 S1 §4.3: the quiet evidence of a production copy's paired arm or
+    # the producer's direct soak.
+    quiet = None
+    if fixture_source is not None and (paired or role == "producerDirect"):
+        quiet = _quiet_arm_admit(
+            args, role, binary, env, root, data_dir, checkout,
+            population_reference)
+    stress_sources: list[str] = []
+    ring_observations: list[dict] = []
     retention = _retention_state(data_dir, dt.datetime.now(dt.timezone.utc))
     sqlite_before = _sqlite_settings(data_dir)
     log_path = root / "dashboard-soak.log"
     log = log_path.open("w+", encoding="utf-8")
-    proc = subprocess.Popen(
+    created: list[pathlib.Path] = []
+    auth_originals: dict[pathlib.Path, bytes] = {}
+    sampling = contextlib.ExitStack()
+    proc = _launch(
         [sys.executable, str(binary), "dashboard", "--port", "0",
          "--host", "127.0.0.1", "--no-browser", "--sync-interval",
          str(args.sync_interval), "--tz", "Etc/UTC"],
         stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1, env=env,
     )
-    selector = selectors.DefaultSelector()
-    assert proc.stdout is not None
-    selector.register(proc.stdout, selectors.EVENT_READ)
-    port = None
-    startup = []
-    deadline = time.monotonic() + 180
-    while port is None and time.monotonic() < deadline:
-        if proc.poll() is not None:
-            break
-        for key, _mask in selector.select(timeout=0.2):
-            line = key.fileobj.readline()
-            if not line:
-                continue
-            startup.append(line.rstrip())
-            match = re.search(r"localhost:(\d+)", line)
-            if match:
-                port = int(match.group(1))
-                break
-    selector.close()
-    if port is None:
-        log.seek(0)
-        raise RuntimeError(
-            f"dashboard did not bind: stdout={startup!r} stderr={log.read()!r}")
-
-    initial_debug, initial_ready_latency = _wait_for_initial_sync(port)
-    diagnosis_503_count, initial_diagnosis_latency = _wait_for_diagnosis(port)
-    injected_503_count, recovery_latency = _exercise_diagnosis_recovery(
-        port, data_dir)
-    diagnosis_503_count += injected_503_count
-
-    samples = []
-    api_latency = [
-        initial_ready_latency, *initial_diagnosis_latency, *recovery_latency,
-    ]
-    reconnect_latency = []
-    rail_latency = []
-    live_tail_latency = []
-    reader_latency = []
-    diagnostics = [initial_debug]
-    created: list[pathlib.Path] = []
-    auth_originals: dict[pathlib.Path, bytes] = {}
-    added = rebuilt = rebuild_executed = False
-    rebuild_due = False
-    rebuild_recovery = None
-    mutation_started: float | None = None
-    mutation_from_tick_seq: int | None = None
-    mutation_to_render_ms: float | None = None
-    memory_admission_measured = False
-    memory_admission_targets: dict[str, int] = {}
-    memory_admission_observed: dict[str, int] = {}
-    initial_tick_seq = int(
-        (initial_debug.get("tick") or {}).get("tick_seq", 0))
-    queued_status, queued_body, queued_response_latency = _post(
-        port, "/api/sync?refresh=0&queue=1")
-    manual_queued_latency = _settle_manual_refresh(
-        port, queued_status, queued_body, queued_response_latency,
-        initial_debug)
-    manual_status = None
-    manual_refresh_latency: list[float] = []
-    for _attempt in range(30):
-        debug_status, debug_raw, _ = _request(port, "/api/debug/backend")
-        if debug_status != 200:
-            raise RuntimeError("debug endpoint unavailable before manual refresh")
-        debug = json.loads(debug_raw)
-        status, body, response_latency = _post(port, "/api/sync?refresh=0")
-        settled_latency = _settle_manual_refresh(
-            port, status, body, response_latency, debug)
-        manual_status = status
-        if status == 204:
-            manual_refresh_latency.append(settled_latency)
-            if len(manual_refresh_latency) == 21:
-                break
-    if len(manual_refresh_latency) < 21:
-        raise RuntimeError("manual refresh did not produce 21 synchronous samples")
-    large_reader_exercised = False
-    quiet_window = None
+    # §4.11: the dashboard start is inside the guarded region, so a startup
+    # failure also stops the dashboard.
     try:
+        selector = selectors.DefaultSelector()
+        assert proc.stdout is not None
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        port = None
+        startup = []
+        deadline = time.monotonic() + 180
+        while port is None and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            for key, _mask in selector.select(timeout=0.2):
+                line = key.fileobj.readline()
+                if not line:
+                    continue
+                startup.append(line.rstrip())
+                match = re.search(r"localhost:(\d+)", line)
+                if match:
+                    port = int(match.group(1))
+                    break
+        selector.close()
+        if port is None:
+            log.seek(0)
+            raise RuntimeError(
+                f"dashboard did not bind: stdout={startup!r} stderr={log.read()!r}")
+
+        initial_debug, initial_ready_latency = _wait_for_initial_sync(port)
+        diagnosis_503_count, initial_diagnosis_latency = _wait_for_diagnosis(port)
+        injected_503_count, recovery_latency = _exercise_diagnosis_recovery(
+            port, data_dir)
+        diagnosis_503_count += injected_503_count
+
+        samples = []
+        api_latency = [
+            initial_ready_latency, *initial_diagnosis_latency, *recovery_latency,
+        ]
+        reconnect_latency = []
+        rail_latency = []
+        live_tail_latency = []
+        reader_latency = []
+        diagnostics = [initial_debug]
+        ring_observations.append(_ring_observation("initial", initial_debug))
+        added = rebuilt = rebuild_executed = False
+        rebuild_due = False
+        rebuild_recovery = None
+        mutation_started: float | None = None
+        mutation_from_tick_seq: int | None = None
+        mutation_to_render_ms: float | None = None
+        memory_admission_measured = False
+        memory_admission_targets: dict[str, int] = {}
+        memory_admission_observed: dict[str, int] = {}
+        initial_tick_seq = int(
+            (initial_debug.get("tick") or {}).get("tick_seq", 0))
+        queued_status, queued_body, queued_response_latency = _post(
+            port, "/api/sync?refresh=0&queue=1")
+        manual_queued_latency = _settle_manual_refresh(
+            port, queued_status, queued_body, queued_response_latency,
+            initial_debug)
+        manual_refresh_latency, manual_refresh_refused = (
+            _synchronous_refreshes(port))
+        large_reader_exercised = False
+        quiet_window = None
+        job = _active_job()
+        if isinstance(job, _LongJob):
+            # §4.11: foreign-load samples during the measured interval.
+            sampling.enter_context(job.sampling())
         quiet_window = _measure_quiet_window(
             port, proc, getattr(args, "quiet_seconds", 180.0))
         started = time.monotonic()
@@ -3197,6 +6146,10 @@ def run_soak(args) -> dict:
                 mutation_from_tick_seq = int(
                     samples[-1]["tickSeq"] if samples else initial_tick_seq)
                 created = _copy_stress_sources(root)
+                # §4.2: the soak's only input writes, excluded from the
+                # shutdown capture and persisted with it.
+                stress_sources.extend(
+                    path.relative_to(root).as_posix() for path in created)
                 auth_originals = _rotate_codex_accounts(root)
                 added = True
             if not rebuilt and elapsed >= args.duration_seconds * 2 / 3:
@@ -3255,6 +6208,7 @@ def run_soak(args) -> dict:
             api_latency.append(latency)
             diagnostic = json.loads(raw)
             diagnostics.append(diagnostic)
+            ring_observations.append(_ring_observation("sample", diagnostic))
             process_sample = _process_sample(proc.pid)
             memory = diagnostic.get("memory") or {}
             latest_tick = ((diagnostic.get("tick") or {}).get("records") or [])
@@ -3280,7 +6234,7 @@ def run_soak(args) -> dict:
             remaining = args.sample_seconds
             while remaining > 0 and proc.poll() is None:
                 chunk = min(0.25, remaining)
-                time.sleep(chunk)
+                _job_sleep(chunk)
                 remaining -= chunk
             if proc.poll() is not None:
                 raise RuntimeError(f"dashboard exited early with {proc.returncode}")
@@ -3324,11 +6278,19 @@ def run_soak(args) -> dict:
                 ):
                     memory_admission_observed[name] = measured_generation
             diagnostics.append(diagnostic)
+            ring_observations.append(_ring_observation("settle", diagnostic))
             if set(memory_admission_observed) == set(memory_admission_targets):
                 memory_admission_measured = True
                 break
             time.sleep(0.25)
+        if quiet is not None:
+            # §4.3: the final ring observation, after the measured interval
+            # and before shutdown.
+            status, raw, _latency = _request(port, "/api/debug/backend")
+            ring_observations.append(_ring_observation(
+                "final", json.loads(raw) if status == 200 else None))
     finally:
+        sampling.close()
         _cleanup_stress_sources(created)
         _restore_codex_accounts(auth_originals)
         if proc.poll() is None:
@@ -3344,15 +6306,31 @@ def run_soak(args) -> dict:
         shutdown_seconds = time.monotonic() - shutdown_started
         log.close()
 
+    if quiet is not None:
+        # §4.2, §4.3: the shutdown capture, before any recovery rebuild.
+        _quiet_arm_shutdown(quiet, root, data_dir, stress_sources,
+                            ring_observations)
     # Transcript recovery deliberately refuses to replace conversations.db
     # while any process has the DB family open. Finish the live measurement,
     # stop its dashboard, then rebuild and prove a new dashboard can publish.
     if rebuild_due:
-        result = subprocess.run(
-            [str(binary), "cache-sync", "--rebuild", "--source", "all"],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True,
-        )
+        rebuild_command = [str(binary), "cache-sync", "--rebuild", "--source",
+                           "all"]
+        if paired and fixture_source is not None:
+            # §4.3: a paired arm's recovery rebuild runs with retention
+            # deferred; the original configuration bytes are back before
+            # the unmeasured recovery dashboard starts.
+            with _retention_deferred_config(data_dir) as deferral:
+                result = _launch_run(
+                    rebuild_command, env=env, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True)
+            if quiet is not None:
+                quiet["recovery"] = deferral
+        else:
+            result = _launch_run(
+                rebuild_command, env=env, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, text=True,
+            )
         if result.returncode != 0:
             raise RuntimeError(
                 "post-dashboard cache rebuild failed: "
@@ -3399,6 +6377,7 @@ def run_soak(args) -> dict:
         "checkout": str(checkout),
         "measurementHost": socket.gethostname(),
         "checkoutRef": getattr(args, "checkout_label", None),
+        "role": role,
         "scale": args.scale,
         "fixtureKind": fixture_kind,
         "fixtureSourceFingerprint": source_fingerprint,
@@ -3411,6 +6390,9 @@ def run_soak(args) -> dict:
         "seed": args.seed,
         "durationSeconds": args.duration_seconds,
         "sampleSeconds": args.sample_seconds,
+        # §4.9: the two settings a strict `--compare` also matches.
+        "syncInterval": args.sync_interval,
+        "quietSeconds": getattr(args, "quiet_seconds", 180.0),
         "ceilings": {
             "processRssBytes": PROCESS_CEILING_BYTES,
             "rssSlopeBytesPerSecond": RSS_SLOPE_CEILING_BYTES_PER_SECOND,
@@ -3460,6 +6442,7 @@ def run_soak(args) -> dict:
         "liveTailLatencyMs": live_tail_latency,
         "readerLatencyMs": reader_latency,
         "manualRefreshLatencyMs": manual_refresh_latency,
+        "manualRefreshRefusedLatencyMs": manual_refresh_refused,
         "queuedRefreshLatencyMs": [manual_queued_latency],
         "sqliteBefore": sqlite_before,
         "sqliteAfter": _sqlite_settings(data_dir),
@@ -3475,7 +6458,8 @@ def run_soak(args) -> dict:
             "bothProvidersConfigured": bool(env["CODEX_HOME"]),
             "largeReader": large_reader_exercised,
             "manualRefresh": (
-                len(manual_refresh_latency) == 21 and queued_status == 202),
+                len(manual_refresh_latency) == MANUAL_REFRESH_SAMPLES
+                and queued_status == 202),
             "dedicatedLiveTail": bool(live_tail_latency),
             "memoryAdmissionMeasured": memory_admission_measured,
         },
@@ -3485,8 +6469,86 @@ def run_soak(args) -> dict:
             "rssReleased": proc.poll() is not None,
         },
     }
+    # §4.7: this arm's own CPU statistics, recomputed by every consumer.
+    receipt["armCpu"] = _arm_cpu_statistics(samples)
+    # §4.6: the first stats rebuild on this clone (the prepass's for a
+    # reused root), the elision proof's evidence.
+    receipt["statsRebuild"] = stats_rebuild
+    if quiet is not None:
+        quiet["checks"] = _quiet_checks(quiet, role, population_reference)
+        quiet["problems"] = [problem for name in sorted(quiet["checks"])
+                             for problem in quiet["checks"][name]]
+        receipt["regimeQuiet" if role == "producerDirect" else
+                "pairedQuiet"] = quiet
     receipt["problems"] = evaluate_receipt(receipt)
     return receipt
+
+
+def _quiet_arm_admit(args, role: str, binary: pathlib.Path, env: dict,
+                     root: pathlib.Path, data_dir: pathlib.Path,
+                     checkout: pathlib.Path, reference) -> dict:
+    """#888 S1 §4.3 steps 2-4 before a quiet arm's dashboard starts: the
+    paired roles' settlement vacuum, the admission (refused with ValueError,
+    its raw facts kept) and the admission population capture."""
+    sources = _checkout_quiet_sources(checkout)
+    paired = role in PAIRED_ROLES
+    settlement = None
+    if paired:
+        freelist = _conversation_freelist_bytes(data_dir)
+        settlement = {"freelistBytesBefore": freelist, "vacuumed": False}
+        if freelist:
+            # Setup, applied symmetrically to both arms and recorded.
+            done = _launch_run(
+                [str(binary), "db", "vacuum", "--db", "conversations"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True)
+            settlement.update(vacuumed=True, exitCode=done.returncode)
+            if done.returncode != 0:
+                raise RuntimeError("the arm's settlement vacuum failed: "
+                                   + (done.stderr or "")[-2000:])
+        settlement["freelistBytesAfter"] = _conversation_freelist_bytes(data_dir)
+    budget = (float(args.duration_seconds)
+              + float(getattr(args, "quiet_seconds", 180.0))
+              + QUIET_ARM_ALLOWANCE_SECONDS)
+    facts = _quiet_admission_facts(
+        data_dir, budget, debt_key_defined=sources["debtKeyDefined"])
+    if paired:
+        problems = _admission_verdict(facts, completed_pass=False)
+    else:
+        problems = _quiet_arm_admission_problems(data_dir, budget)
+        if sources["debtKeyDefined"] and facts.get("debt") not in (None, ""):
+            problems.append("the forced-retention debt is armed")
+    if problems:
+        raise ValueError(f"{role} quiet admission refused: "
+                         + "; ".join(problems))
+    try:
+        admission_capture = _population_capture(data_dir, root)
+    except PopulationCaptureError as exc:
+        admission_capture = {"error": str(exc)}
+    return {
+        "protocol": QUIET_PROTOCOL, "role": role, "sources": sources,
+        "settlement": settlement, "admission": facts,
+        "populationAdmission": admission_capture,
+        "populationReferenceDigest": None if reference is None
+        else reference.get("digest"),
+        "ring": {"applicable": sources["ringPublished"], "observations": []},
+        "recovery": None,
+    }
+
+
+def _quiet_arm_shutdown(quiet: dict, root: pathlib.Path,
+                        data_dir: pathlib.Path, stress_sources: list,
+                        ring_observations: list) -> None:
+    """The shutdown half of a quiet arm's evidence: the retention state, the
+    population without the stress sources, and the ring observations."""
+    quiet["shutdownState"] = _quiet_state(data_dir)
+    quiet["stressSources"] = sorted(stress_sources)
+    try:
+        quiet["populationShutdown"] = _population_capture(
+            data_dir, root, exclude=stress_sources)
+    except PopulationCaptureError as exc:
+        quiet["populationShutdown"] = {"error": str(exc)}
+    quiet["ring"]["observations"] = list(ring_observations)
 
 
 def _comparison(before: dict, after: dict) -> dict:
@@ -3507,6 +6569,11 @@ def _comparison(before: dict, after: dict) -> dict:
         "afterCombinedCpuDuty": after.get("combinedCpuDuty"),
         "beforeGraphs": before.get("graphs"),
         "afterGraphs": after.get("graphs"),
+        # Reported, not graded: the graded refreshes are the accepted ones.
+        "beforeManualRefreshRefused": len(
+            before.get("manualRefreshRefusedLatencyMs") or ()),
+        "afterManualRefreshRefused": len(
+            after.get("manualRefreshRefusedLatencyMs") or ()),
     }
     for label, field in (
         ("Publish", "publishPeriodsNs"),
@@ -3525,6 +6592,18 @@ def _comparison(before: dict, after: dict) -> dict:
 
 def _comparison_problems(comparison: dict) -> list[str]:
     """Fail closed on a no-slower regression outside measurement resolution."""
+    return _comparison_problem_entries(comparison)
+
+
+def _comparison_problem_classes(comparison: dict) -> "tuple[list[str], list[str]]":
+    """The paired tolerances' problems as (fail, invalid) (#888 S1 §4.14): a
+    slowdown beyond tolerance is a `fail`; an unmeasured side is `invalid`."""
+    entries = _comparison_problem_entries(comparison, classified=True)
+    return ([p for verdict, p in entries if verdict == "fail"],
+            [p for verdict, p in entries if verdict == "invalid"])
+
+
+def _comparison_problem_entries(comparison: dict, *, classified: bool = False):
     problems = []
     for label in (
         "Publish", "Conversation", "Reconnect", "Rail", "LiveTail",
@@ -3534,7 +6613,8 @@ def _comparison_problems(comparison: dict) -> list[str]:
             before = comparison.get(f"before{label}{suffix}")
             after = comparison.get(f"after{label}{suffix}")
             if before is None or after is None:
-                problems.append(f"{label} {suffix} comparison is unmeasured")
+                problems.append(("invalid",
+                                 f"{label} {suffix} comparison is unmeasured"))
             else:
                 before_value = float(before)
                 after_value = float(after)
@@ -3562,10 +6642,10 @@ def _comparison_problems(comparison: dict) -> list[str]:
                         HTTP_TOLERANCE_FLOOR_MS, before_value * 0.05)
                 if after_value <= before_value + tolerance:
                     continue
-                problems.append(
+                problems.append(("fail",
                     f"{label} {suffix} slowed from {before_value:.3f}ms "
-                    f"to {after_value:.3f}ms beyond {tolerance:.3f}ms tolerance")
-    return problems
+                    f"to {after_value:.3f}ms beyond {tolerance:.3f}ms tolerance"))
+    return problems if classified else [problem for _v, problem in problems]
 
 
 def _strict_json(raw: bytes) -> dict:
@@ -3595,7 +6675,7 @@ def _evidence_execution(command: list[str], *, cwd: pathlib.Path,
                         env: dict[str, str] | None = None) -> dict:
     started_at = _utc_now()
     started = time.perf_counter()
-    completed = subprocess.run(
+    completed = _launch_run(
         command, cwd=cwd, env=env, capture_output=True, text=True,
         errors="replace",
     )
@@ -3680,7 +6760,7 @@ def _append_provider_event(
 
 def _sync_provider(binary: pathlib.Path, env: dict[str, str], provider: str) -> float:
     started = time.perf_counter()
-    completed = subprocess.run(
+    completed = _launch_run(
         [str(binary), "cache-sync", "--source", provider], env=env,
         capture_output=True, text=True,
     )
@@ -3695,7 +6775,15 @@ def _load_candidate_namespace(checkout: pathlib.Path, env: dict[str, str]) -> di
     os.environ.clear()
     os.environ.update(env)
     sys.path.insert(0, str(checkout / "bin"))
-    return runpy.run_path(str(checkout / "bin" / "cctally"))
+    namespace = runpy.run_path(str(checkout / "bin" / "cctally"))
+    # The calling thread is the candidate's process owner (#787 / #861), or
+    # its owner entries raise QueryAuthorityViolation (#888 S1 pricingSkew);
+    # a candidate older than the store-authority services has no such entry.
+    own = getattr(sys.modules.get("_cctally_core"), "establish_script_owner",
+                  None)
+    if own is not None:
+        own()
+    return namespace
 
 
 @contextlib.contextmanager
@@ -3720,7 +6808,7 @@ def _live_regime_dashboard(
     # root inside the image) and records the dashboard with the job.
     log_path = root / "regime-dashboard.log" if log_path is None else log_path
     log = log_path.open("w+", encoding="utf-8")
-    proc = subprocess.Popen(
+    proc = _launch(
         [sys.executable, str(binary), "dashboard", "--port", "0",
          "--host", "127.0.0.1", "--no-browser", "--sync-interval",
          str(sync_interval), "--tz", "Etc/UTC"],
@@ -4038,6 +7126,8 @@ def _measure_active_regime(name: str, _receipt: dict, root: pathlib.Path,
         # beyond one in-flight batch the arm is refused before it appends.
         attribution_lag = _admit_claude_attribution_lag(
             binary.parent.parent, env, name)
+        if "codex" in providers:
+            _admit_codex_prune_debt(root / "data", binary.parent.parent, name)
         initial, _latency = _live_debug(live.port)
         initial_tick = int((initial.get("tick") or {}).get("tick_seq", 0))
         initial_conversation = max((int(row.get("started_ns") or 0)
@@ -4854,7 +7944,7 @@ def _measure_sustained_regime(root: pathlib.Path, binary: pathlib.Path,
             observer_env = _sustained_observer_env(dict(os.environ))
             if diagnostic and shots_dir is not None:
                 observer_env[EARLY_VIEWER_SHOTS_ENV] = str(shots_dir)
-            observer = subprocess.Popen(
+            observer = _launch(
                 ["node", str(REPO / "bench" / "dashboard-soak-browser.mjs"),
                  f"http://127.0.0.1:{live.port}", targets.claude_session,
                  SUSTAINED_TOKEN_PATTERN, "100",
@@ -5423,7 +8513,7 @@ def _tui_snapshot_spent(binary: pathlib.Path, env: dict, data_dir: pathlib.Path,
                     _clonefile(source, snapshot_data / name)
                 except (OSError, AttributeError):
                     shutil.copy2(source, snapshot_data / name)
-        done = subprocess.run(
+        done = _launch_run(
             [str(binary), "range-cost", "-s", start.isoformat(), "--total-only"],
             env={**env, "CCTALLY_DATA_DIR": str(snapshot_data)},
             capture_output=True, text=True, timeout=3600)
@@ -5449,7 +8539,7 @@ def _tui_record_reading(binary: pathlib.Path, env: dict, week_end: dt.datetime,
                         used_percent: float) -> None:
     """One status-line reading through the product's own `record-usage`, so
     the Current Week card has a current week whatever the corpus's age."""
-    done = subprocess.run(
+    done = _launch_run(
         [str(binary), "record-usage", "--percent", str(used_percent),
          "--resets-at", str(int(week_end.timestamp()))],
         env=env, capture_output=True, text=True, timeout=600)
@@ -6105,12 +9195,275 @@ def _restore_frontier_complete_store(binary: pathlib.Path, env: dict[str, str]) 
     rebuild is setup outside the frontier measurement interval.
     """
     command = [str(binary), "cache-sync", "--source", "claude", "--rebuild"]
-    result = subprocess.run(
+    result = _launch_run(
         command, env=env, capture_output=True, text=True, errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(
             "frontier preparation Claude rebuild failed: " + result.stderr[-2000:])
+
+
+#: The regimes that run the 20 s preliminary soak before they measure, and so
+#: settle the Codex prune debt its stress deletion leaves (`codexPruneSettle`).
+#: `idle` and `sustained` measure directly and never settle.
+PRUNE_SETTLE_REGIMES = frozenset({
+    "claudeActive", "codexActive", "bothActive", "missingHook",
+    "ineffectiveHook", "mutationRace", "pricingSkew", "degradedConversation",
+    "requestOverload",
+})
+#: How long settlement polls for residual debt after its commands (setup,
+#: never measured). The commands themselves are bounded by the job deadline.
+PRUNE_SETTLE_POLL_SECONDS = 60.0
+#: Each settle launch's own bound outside a job, where no watchdog stops a
+#: stuck sync (a rehearsal without --job-deadline, a --small-pipeline
+#: trial). Inside a job its deadline bounds the launches instead.
+PRUNE_SETTLE_COMMAND_TIMEOUT_SECONDS = 1800.0
+#: The cache migration that creates `codex_prune_debt` (#968).
+PRUNE_DEBT_MIGRATION = "049_codex_rollout_containers"
+_PRUNE_SETTLE_KEYS = frozenset({
+    "initialDebt", "sync", "debtAfterSync", "drain", "finalDebt",
+    "commandSeconds", "pollSeconds", "seconds"})
+_PRUNE_SETTLE_SKIP = {"skipped": "noDebtTable"}
+_PRUNE_DRAIN_SKIP = {"skipped": "noDebtAfterSync"}
+
+
+def _candidate_predates_prune_debt(checkout: pathlib.Path) -> bool:
+    """True only when the candidate checkout's own cache-migration registry
+    (its ``bin/_cctally_db.py``, read as text, never this tree's module)
+    declares migrations but not `PRUNE_DEBT_MIGRATION`. An unreadable file
+    or one that declares no cache migration demonstrates nothing and raises."""
+    source = pathlib.Path(checkout) / "bin" / "_cctally_db.py"
+    try:
+        text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(
+            f"the candidate's cache-migration registry {source} is "
+            f"unreadable: {exc}") from exc
+    declared = re.findall(
+        r'^@cache_migration\(\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    if not declared:
+        raise RuntimeError(
+            f"the candidate's {source} declares no cache migration")
+    return PRUNE_DEBT_MIGRATION not in declared
+
+
+def _codex_prune_debt_count(data_dir: pathlib.Path, name: str) -> "int | None":
+    """Rows in ``cache.db``'s ``codex_prune_debt``, read-only. ``None`` only
+    when the store opens and holds no such table. A missing store or an
+    unreadable count (including a table that disappears between the
+    catalogue read and the count) raises, naming the regime."""
+    store = pathlib.Path(data_dir) / "cache.db"
+    if not store.is_file():
+        raise RuntimeError(
+            f"{name}: Codex prune debt is unreadable: {store} is missing")
+    try:
+        with contextlib.closing(sqlite3.connect(
+                f"file:{urllib.parse.quote(str(store))}?mode=ro",
+                uri=True)) as conn:
+            present = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='codex_prune_debt'").fetchone()
+            if present is None:
+                return None
+            row = conn.execute(
+                "SELECT COUNT(*) FROM codex_prune_debt").fetchone()
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"{name}: Codex prune debt is unreadable in {store}: "
+            f"codex_prune_debt: {exc}") from exc
+    count = row[0] if row else None
+    if type(count) is not int or count < 0:
+        raise RuntimeError(
+            f"{name}: Codex prune debt is unreadable in {store}: "
+            f"codex_prune_debt count {count!r}")
+    return count
+
+
+def _require_prune_debt_count(data_dir: pathlib.Path, name: str,
+                              when: str) -> int:
+    """The debt count once the table is known to exist: a table that
+    disappeared refuses the regime."""
+    count = _codex_prune_debt_count(data_dir, name)
+    if count is None:
+        raise RuntimeError(
+            f"{name}: the codex_prune_debt table disappeared {when}")
+    return count
+
+
+def _refuse_absent_prune_debt_table(checkout: pathlib.Path, name: str) -> None:
+    """A store without `codex_prune_debt` is admissible only when the
+    candidate's own registry demonstrably predates migration 049."""
+    if not _candidate_predates_prune_debt(checkout):
+        raise RuntimeError(
+            f"{name}: cache.db has no codex_prune_debt table, but the "
+            f"candidate registers cache migration {PRUNE_DEBT_MIGRATION}")
+
+
+def _settle_codex_prune_debt(binary: pathlib.Path, env: dict[str, str],
+                             data_dir: pathlib.Path, name: str, *,
+                             wait_seconds: float = PRUNE_SETTLE_POLL_SECONDS
+                             ) -> dict:
+    """Settle the Codex prune debt a regime's preliminary soak leaves behind.
+
+    The preliminary soak copies a Codex stress source and deletes it again.
+    The candidate's walk never deletes that orphan: it records it in
+    ``codex_prune_debt`` and requests the detached ``_codex-prune-drain``,
+    whose spawn is throttled to once per 600 s, so an earlier attempt in the
+    clone's life can block it. While the debt is pending the dashboard's
+    frontier answers ``debt_hold`` and new Codex activity is not ingested,
+    so the active regimes' Codex mutation never reaches a published tick
+    (#888 S1 rehearsal; bothActive bypasses the 12 s early exit, so its
+    observation deadline is ``max(30, sync_interval * 8 + 5)`` s, 45 s by
+    default, against the 10 s freshness ceiling).
+
+    Setup outside the measurement interval: one foreground ``cache-sync
+    --source codex`` (an explicit sync records any orphan no dashboard has
+    walked yet and drains the debt inline, ``maintenance="caller"``), then
+    ``_codex-prune-drain`` only if debt remains (the worker exits 0 even
+    when busy, so its exit decides nothing), then a read-only poll of up to
+    `wait_seconds` until the debt is positively read as zero. Both launches
+    go through `_launch_run`, so inside a job they are registered children
+    its deadline stops; outside one each is bounded by
+    `PRUNE_SETTLE_COMMAND_TIMEOUT_SECONDS`, and a hung one refuses the
+    regime. A failed sync, remaining or unreadable debt, a
+    missing store or a table that disappears refuses the regime; a table
+    absent from the start is skipped only for a candidate whose registry
+    predates migration 049.
+    """
+    started = time.monotonic()
+    initial = _codex_prune_debt_count(data_dir, name)
+    if initial is None:
+        _refuse_absent_prune_debt_table(pathlib.Path(binary).parent.parent,
+                                        name)
+        return dict(_PRUNE_SETTLE_SKIP)
+
+    def command(*argv):
+        began = time.monotonic()
+        timeout = (None if _active_job() is not None
+                   else PRUNE_SETTLE_COMMAND_TIMEOUT_SECONDS)
+        try:
+            done = _launch_run([str(binary), *argv], env=env,
+                               capture_output=True, text=True,
+                               errors="replace", timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"{name}: the pre-measurement {argv[0]} did not finish "
+                f"within {timeout:g} s") from exc
+        return done, {"exitCode": done.returncode,
+                      "seconds": round(time.monotonic() - began, 3)}
+
+    commands_started = time.monotonic()
+    sync, sync_record = command("cache-sync", "--source", "codex")
+    if sync.returncode != 0:
+        raise RuntimeError(
+            f"{name}: pre-measurement Codex sync failed (exit "
+            f"{sync.returncode}): " + (sync.stderr or "")[-2000:])
+    after_sync = _require_prune_debt_count(
+        data_dir, name, "after the pre-measurement Codex sync")
+    if after_sync:
+        _drain, drain_record = command("_codex-prune-drain")
+    else:
+        # The sync's inline drain left nothing: a worker run is redundant.
+        drain_record = dict(_PRUNE_DRAIN_SKIP)
+    command_seconds = time.monotonic() - commands_started
+    poll_started = time.monotonic()
+    deadline = poll_started + wait_seconds
+    while True:
+        remaining = _require_prune_debt_count(
+            data_dir, name, "while its debt settled")
+        if remaining == 0:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError(
+                f"{name}: inherited Codex prune debt was not settled before "
+                f"measurement: {remaining} codex_prune_debt row(s) remain "
+                f"{wait_seconds:g} s after the settle commands (sync exit 0, "
+                f"{after_sync} row(s) after the sync, drain {drain_record})")
+        _job_sleep(min(0.5, left))
+    finished = time.monotonic()
+    return {"initialDebt": initial, "sync": sync_record,
+            "debtAfterSync": after_sync, "drain": drain_record,
+            "finalDebt": remaining,
+            "commandSeconds": round(command_seconds, 3),
+            "pollSeconds": round(finished - poll_started, 3),
+            "seconds": round(finished - started, 3)}
+
+
+def _admit_codex_prune_debt(data_dir: pathlib.Path, checkout: pathlib.Path,
+                            name: str) -> None:
+    """Immediately before a Codex regime's first stimulus, once its live
+    dashboard runs: refuse remaining or unreadable prune debt. Its startup
+    walk can discover an orphan settlement never saw, and pending debt makes
+    the frontier hold the Codex mutation (``debt_hold``)."""
+    count = _codex_prune_debt_count(data_dir, name)
+    if count is None:
+        _refuse_absent_prune_debt_table(checkout, name)
+        return
+    if count:
+        raise RuntimeError(
+            f"{name} admission refused: {count} codex_prune_debt row(s) "
+            "pending after the live dashboard started; the frontier would "
+            "hold the Codex mutation (debt_hold)")
+
+
+def _prune_settle_problems(settle) -> list[str]:
+    """What is wrong with a recorded `codexPruneSettle`: its counts, its
+    finite nonnegative durations, its command outcomes and a final debt
+    positively read as zero. The table skip is accepted here; whether the
+    candidate may skip is the measurement document's check."""
+    if settle == _PRUNE_SETTLE_SKIP:
+        return []
+    if not isinstance(settle, dict) or set(settle) != _PRUNE_SETTLE_KEYS:
+        return ["the record is not a settlement record"]
+    problems = []
+
+    def count(field):
+        value = settle[field]
+        if type(value) is not int or value < 0:
+            problems.append(f"{field} {value!r} is not a debt count")
+            return None
+        return value
+
+    def duration(record, field, label):
+        try:
+            return float(_evidence_number(record, field, 0))
+        except (TypeError, ValueError):
+            problems.append(f"{label} {record.get(field)!r} is not a finite "
+                            "nonnegative duration")
+            return None
+
+    def outcome(record, label):
+        if (not isinstance(record, dict)
+                or set(record) != {"exitCode", "seconds"}
+                or type(record["exitCode"]) is not int):
+            problems.append(f"{label} record {record!r} is malformed")
+            return None
+        duration(record, "seconds", f"{label} seconds")
+        return record["exitCode"]
+
+    count("initialDebt")
+    after = count("debtAfterSync")
+    if type(settle["finalDebt"]) is not int or settle["finalDebt"] != 0:
+        problems.append(f"finalDebt {settle['finalDebt']!r} is not a "
+                        "positively observed zero")
+    sync_exit = outcome(settle["sync"], "sync")
+    if sync_exit not in (None, 0):
+        problems.append(f"sync exited {sync_exit}, so no settlement ran")
+    drain = settle["drain"]
+    if drain == _PRUNE_DRAIN_SKIP:
+        if after:
+            problems.append(f"drain was skipped while {after} row(s) "
+                            "remained after the sync")
+    elif outcome(drain, "drain") is not None and after == 0:
+        problems.append("drain ran although no debt remained after the sync; "
+                        "a redundant drain is recorded as skipped")
+    spans = [duration(settle, field, field)
+             for field in ("commandSeconds", "pollSeconds", "seconds")]
+    if None not in spans and spans[0] + spans[1] > spans[2] + 0.002:
+        problems.append("commandSeconds and pollSeconds exceed the total "
+                        "seconds")
+    return problems
 
 
 def _measure_mutation_race(root: pathlib.Path, binary: pathlib.Path,
@@ -6121,10 +9474,12 @@ def _measure_mutation_race(root: pathlib.Path, binary: pathlib.Path,
         before = _debug_entry_counts(initial, providers)
         initial_tick = int((initial.get("tick") or {}).get("tick_seq", 0))
         initial_ids = _published_provider_ids(initial, providers)
+        _admit_codex_prune_debt(root / "data", binary.parent.parent,
+                                "mutationRace")
         marker = secrets.token_hex(8)
         started = time.perf_counter()
         _append_provider_event(root, "claude", f"race-claude-{marker}")
-        first = subprocess.Popen(
+        first = _launch(
             [str(binary), "cache-sync", "--source", "all"], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
@@ -6350,38 +9705,46 @@ def _idle_reclaim_is_dormant(data_dir: pathlib.Path) -> bool:
 class _IdleReadiness:
     """The idle readiness state machine of ONE dashboard process (#862 T15).
 
-    The scheduled exhaustive revalidation is per rail: each provider's
-    120-second certificate expires on its own clock, so the two rails can
-    re-certify on one pass or on consecutive passes (M5 W5 #2: Claude on
-    passes 25 and 49, Codex on 26 and 50, so no pass was ``full`` on both
-    and the wait never completed). Ready means, in order: maintenance
-    settled and an ``ok`` pass with both rails ``caught_up``; then a later
-    successful ``full`` for EACH rail, on one pass or two; then two distinct
-    consecutive ``ok`` both-``caught_up`` passes at the same stable
-    maintenance sequence as those fulls.
+    The scheduled exhaustive revalidation is per rail: each uncovered
+    provider's 120-second certificate expires on its own clock, so the two
+    rails can re-certify on one pass or on consecutive passes (M5 W5 #2:
+    Claude on passes 25 and 49, Codex on 26 and 50, so no pass was ``full``
+    on both and the wait never completed). A rail that transcript-frontier
+    discovery covers (#789/#863 T3, `_covered_rails`) runs no scheduled
+    revalidation at all, so it owes none (#888 S1). Ready means, in order:
+    maintenance settled and an ``ok`` pass with both rails ``caught_up``;
+    then a later successful ``full`` for EACH uncovered rail, on one pass
+    or two; then two distinct consecutive ``ok`` both-``caught_up`` passes
+    at the same stable maintenance sequence as those fulls.
 
     Every ring record is judged once, by its pass ``seq``, in order, so a
     record polled again counts once and a pass between two polls is never
     skipped. Evidence is discarded across active maintenance (everything),
-    a maintenance-sequence step (the revalidation), a process restart (the
-    ring's seq going back) and a sequence discontinuity (records that left
-    the ring unseen could have been anything), and the next observation
-    starts from the ring's latest record only."""
+    a maintenance-sequence step (the revalidation and the caught-up
+    candidate, tracked whether or not any full has accumulated), a process
+    restart (the ring's seq going back), a sequence discontinuity (records
+    that left the ring unseen could have been anything) and a gain or loss
+    of discovery coverage (everything, even when no new pass arrived), and
+    the next observation starts from the ring's latest record only."""
 
     RAILS = frozenset({"claude", "codex"})
 
     def __init__(self) -> None:
         self.last_seq: "int | None" = None
+        self.covered: "frozenset | None" = None
         self._reset()
 
     def _reset(self) -> None:
         self.settled = False
         self.fulls: set = set()
-        self.fulls_maintenance: "int | None" = None
+        self.maintenance: "int | None" = None
         self.candidate: "int | None" = None
 
     def observe(self, records, *, maintenance_settled: bool,
-                maintenance_seq: int) -> bool:
+                maintenance_seq: int, covered=frozenset()) -> bool:
+        covered = frozenset(covered) & self.RAILS
+        changed = self.covered is not None and covered != self.covered
+        self.covered = covered
         records = sorted(
             (row for row in records if isinstance(row, dict)),
             key=lambda row: int(row.get("seq") or 0))
@@ -6391,6 +9754,8 @@ class _IdleReadiness:
             if latest is not None:
                 self.last_seq = latest
             return False
+        if changed:
+            self._reset()  # coverage gained or lost: nothing carries over
         if latest is None:
             return False
         if self.last_seq is not None and latest < self.last_seq:
@@ -6401,7 +9766,9 @@ class _IdleReadiness:
         else:
             fresh = [row for row in records
                      if int(row.get("seq") or 0) > self.last_seq]
-            if fresh and int(fresh[0].get("seq") or 0) != self.last_seq + 1:
+            if changed:
+                fresh = fresh[-1:]
+            elif fresh and int(fresh[0].get("seq") or 0) != self.last_seq + 1:
                 self._reset()  # passes left the ring unseen
                 fresh = fresh[-1:]
         for row in fresh:
@@ -6413,12 +9780,13 @@ class _IdleReadiness:
     def _pass(self, row: dict, maintenance_seq: int) -> bool:
         ok = row.get("status") == "ok"
         modes = {rail: row.get(f"{rail}_mode") for rail in self.RAILS}
-        if self.fulls and self.fulls_maintenance != maintenance_seq:
+        if self.maintenance is not None and self.maintenance != maintenance_seq:
             self.fulls, self.candidate = set(), None
+        self.maintenance = maintenance_seq
         if ok and all(mode == "caught_up" for mode in modes.values()):
             if not self.settled:
                 self.settled, self.candidate = True, None
-            elif self.fulls == self.RAILS:
+            elif self.fulls >= self.RAILS - self.covered:
                 if self.candidate is not None:
                     return True
                 self.candidate = self.last_seq
@@ -6429,8 +9797,39 @@ class _IdleReadiness:
         full = {rail for rail, mode in modes.items() if mode == "full"}
         if ok and full and self.settled:
             self.fulls |= full
-            self.fulls_maintenance = maintenance_seq
         return False
+
+
+def _covered_rails(body) -> frozenset:
+    """#888 S1 (Codex Q1): the rails whose transcript frontier discovery
+    covers in one ``/api/debug/backend`` body. A rail is covered when the
+    discovery coverage is ``live`` and its ONE ``conversations`` consumer
+    reports ``reason`` ``covered``, ``lastPlan`` ``caught_up`` and an
+    integer ``lagRecords`` of 0. Missing, malformed or ambiguous evidence
+    (no block, a non-dict entry, two conversations consumers for one
+    provider, a non-integer lag) covers nothing."""
+    discovery = body.get("discovery") if isinstance(body, dict) else None
+    if not isinstance(discovery, dict):
+        return frozenset()
+    coverage = discovery.get("coverage")
+    consumers = discovery.get("consumers")
+    if (not isinstance(coverage, dict) or coverage.get("state") != "live"
+            or not isinstance(consumers, list)
+            or not all(isinstance(row, dict) for row in consumers)):
+        return frozenset()
+    covered = set()
+    for rail in _IdleReadiness.RAILS:
+        rows = [row for row in consumers
+                if row.get("store") == "conversations"
+                and row.get("provider") == rail]
+        if len(rows) != 1:
+            continue
+        lag = rows[0].get("lagRecords")
+        if (rows[0].get("reason") == "covered"
+                and rows[0].get("lastPlan") == "caught_up"
+                and type(lag) is int and lag == 0):
+            covered.add(rail)
+    return frozenset(covered)
 
 
 def _wait_for_idle_conversation_ready(
@@ -6440,17 +9839,20 @@ def _wait_for_idle_conversation_ready(
     """Wait for a fresh process-local transcript frontier certificate.
 
     The idle interval must include the scheduled 120-second exhaustive
-    revalidation, but it must not inherit a certificate aged by the broad
-    soak's diagnosis and manual-refresh preamble.  A caught-up pass proves the
-    new dashboard completed its initial full pass and is now inside a fresh
-    certificate window.  A pending maintenance tail is settled only when its
-    durable reclaim record is the production policy's dormant state: positive,
-    progress-making, deadline-limited, and below the threshold that would keep
-    it running every cycle.  Observe one later exhaustive revalidation of each
-    rail, then require two maintenance-stable caught-up passes
-    (`_IdleReadiness`).  This keeps startup convergence and active production
-    reclaim outside the interval called idle, while the 180-second interval
-    still crosses the next unchanged 120-second frontier expiry.  The
+    revalidation of every rail that discovery does not cover, but it must
+    not inherit a certificate aged by the broad soak's diagnosis and
+    manual-refresh preamble.  A caught-up pass proves the new dashboard
+    completed its initial full pass and is now inside a fresh certificate
+    window.  A pending maintenance tail is settled only when its durable
+    reclaim record is the production policy's dormant state: positive,
+    progress-making, deadline-limited, and below the threshold that would
+    keep it running every cycle.  Observe one later exhaustive revalidation
+    of each uncovered rail (a rail that #789/#863 T3 discovery covers, per
+    the same body's ``discovery`` block, runs none and owes none, #888 S1),
+    then require two maintenance-stable caught-up passes (`_IdleReadiness`).
+    This keeps startup convergence and active production reclaim outside
+    the interval called idle, while the 180-second interval still crosses
+    the next unchanged 120-second frontier expiry of an uncovered rail.  The
     three-hour setup bound covers the measured production-clone deletion,
     reclaim-to-dormancy, and subsequent revalidation sequence; it changes no
     measured duration or ceiling.
@@ -6477,13 +9879,15 @@ def _wait_for_idle_conversation_ready(
                 tick.get("conversation_sync") or (),
                 maintenance_settled=maintenance_settled,
                 maintenance_seq=maintenance_seq,
+                covered=_covered_rails(last),
             ):
                 return last
         time.sleep(0.5)
     records = (last.get("tick") or {}).get("conversation_sync") or ()
     raise RuntimeError(
         "idle conversation frontier did not become caught up: "
-        f"latest={records[-1] if records else None!r}")
+        f"latest={records[-1] if records else None!r} "
+        f"covered={sorted(_covered_rails(last))!r}")
 
 
 def _measure_idle_regime(args) -> dict:
@@ -6508,9 +9912,19 @@ def _measure_idle_regime(args) -> dict:
         root, binary, env, args.sync_interval,
         diagnostic_path=diagnostic_path, diagnostic_phase="measure",
     ) as live:
-        _wait_for_idle_conversation_ready(
+        ready = _wait_for_idle_conversation_ready(
             live.port, data_dir=root / "data")
-        return _measure_quiet_window(live.port, live.proc, args.quiet_seconds)
+        metrics = _measure_quiet_window(
+            live.port, live.proc, args.quiet_seconds, record_coverage=True)
+    # #888 S1 (Codex Q3): the covered rails at this process's readiness and
+    # after the window. A difference is recorded, not refused: the window's
+    # CPU already charges any fallback work, and matching endpoints do not
+    # prove the coverage held throughout (nothing polls inside the window).
+    metrics["coveredRailsAtReadiness"] = sorted(_covered_rails(ready))
+    metrics["coveredRailsDiffer"] = (
+        metrics["coveredRailsAtReadiness"]
+        != metrics.get("coveredRailsAfterWindow"))
+    return metrics
 
 
 class RegimeRejected(ValueError):
@@ -6534,9 +9948,67 @@ def _diagnostic_value(value):
     return repr(value)
 
 
+def _regime_child_tier(args, root: pathlib.Path) -> str:
+    """#888 S1 §4.9: the fixture tier of the prepared clone an
+    `--execute-regime` child measures: `--regime-tier`, which must agree
+    with the template provenance staged beside the clone when there is one."""
+    flag = getattr(args, "regime_tier", None)
+    if flag not in ("full", "small"):
+        raise ValueError("a prepared regime clone needs --regime-tier "
+                         "full|small")
+    stamp_path = root.parent / "replay-provenance.json"
+    if stamp_path.exists() and _template_tier(stamp_path) != flag:
+        raise ValueError(f"--regime-tier {flag} contradicts the template "
+                         f"provenance {stamp_path}")
+    return {"full": "fullSize", "small": "smallFixture"}[flag]
+
+
+def _frontier_setup(root: pathlib.Path, binary: pathlib.Path, env: dict,
+                    args, *, tier: str, checkout: pathlib.Path) -> dict:
+    """#888 S1 §4.9: a prepared clone's frontier setup. The Claude rebuild
+    runs with retention deferred (a from-zero rebuild would otherwise force
+    a prune of the measured population), the configuration comes back byte
+    for byte, the freed pages are settled and the clone is admitted again
+    by its tier; a refusal raises before the frontier is measured."""
+    data_dir = root / "data"
+    with _retention_deferred_config(data_dir) as deferral:
+        _restore_frontier_complete_store(binary, env)
+    record = {**deferral, "fixtureTier": tier}
+    record["reclaimSettle"] = _settle_reclaim_backlog(
+        root, binary, env, args.sync_interval,
+        deadline=time.monotonic() + RECLAIM_COMPACTION_TIMEOUT_SECONDS
+        + RECLAIM_SETTLE_TIMEOUT_SECONDS)
+    problems = _cold_admission_problems(data_dir, 0, tier=tier,
+                                        checkout=checkout)
+    record["admissionProblems"] = problems
+    if problems:
+        raise RuntimeError("frontier setup re-admission refused: "
+                           + "; ".join(problems))
+    return record
+
+
 def _execute_regime(args, name: str) -> dict:
+    """Measure one evidence regime on ``args.root``. `idle` and `sustained`
+    measure directly; every other regime first runs a 20 s preliminary soak
+    (dashboard stopped when it returns), then settles the Codex prune debt
+    that soak's stress deletion leaves (`codexPruneSettle`), then runs its
+    regime-specific setup and measurement."""
     namespace = None
     root = pathlib.Path(args.root).expanduser().resolve()
+    # #888 S1 §4.9: a prepared clone (the producer's probes) is admitted by
+    # its tier before anything is measured and runs as `preparedRegime`,
+    # never re-initialized; a self-prepared run stays `synthetic`.
+    tier = None
+    frontier_setup = None
+    prune_settle = None
+    if getattr(args, "reuse_prepared_root", False):
+        tier = _regime_child_tier(args, root)
+        problems = _cold_admission_problems(
+            root / "data", 0, tier=tier, checkout=pathlib.Path(
+                args.checkout or REPO).expanduser().resolve())
+        if problems:
+            raise ValueError(f"{name} {tier} clone admission refused: "
+                             + "; ".join(problems))
     if name == "idle":
         metrics = _measure_idle_regime(args)
         metrics["runtimeObservationCount"] = int(metrics.get("sampleCount", 0))
@@ -6556,8 +10028,14 @@ def _execute_regime(args, name: str) -> dict:
         run_args.quiet_seconds = 0.01
         run_args.duration_seconds = min(args.duration_seconds, 20.0)
         run_args.skip_rebuild_stress = True
-        receipt = run_soak(run_args)
+        receipt = run_soak(run_args, role=(
+            "preparedRegime" if tier is not None else "synthetic"))
         env = _fixture_env(root, production_shaped=True)
+        # The preliminary soak (its dashboard stopped by now) deleted its
+        # Codex stress source; settle the prune debt that leaves before
+        # anything is measured (#888 S1 rehearsal).
+        prune_settle = _settle_codex_prune_debt(
+            binary, env, root / "data", name)
         if name in ("claudeActive", "codexActive", "bothActive"):
             namespace = _load_candidate_namespace(checkout, env)
             metrics = _measure_active_regime(
@@ -6572,7 +10050,11 @@ def _execute_regime(args, name: str) -> dict:
         else:
             namespace = _load_candidate_namespace(checkout, env)
             if name in ("missingHook", "ineffectiveHook"):
-                _restore_frontier_complete_store(binary, env)
+                if tier is None:
+                    _restore_frontier_complete_store(binary, env)
+                else:
+                    frontier_setup = _frontier_setup(
+                        root, binary, env, args, tier=tier, checkout=checkout)
                 metrics = _measure_frontier_regime(
                     name, receipt, root, binary, env, namespace,
                     args.sync_interval)
@@ -6586,6 +10068,12 @@ def _execute_regime(args, name: str) -> dict:
     metrics["measurementRunId"] = hashlib.sha256(
         f"{name}\0{root}\0{time.time_ns()}\0{secrets.token_hex(16)}".encode()
     ).hexdigest()
+    if tier is not None:
+        metrics["regimeTier"] = tier
+    if frontier_setup is not None:
+        metrics["frontierSetup"] = frontier_setup
+    if prune_settle is not None:
+        metrics["codexPruneSettle"] = prune_settle
     try:
         _validate_external_metrics("regime", name, metrics)
     except ValueError as exc:
@@ -6599,7 +10087,8 @@ def _execute_regime(args, name: str) -> dict:
         for field in (
             "cpuPercent", "cpuSeconds", "durationSeconds", "quiet",
             "tickCount", "conversationPassCount", "sampleCount", "profile",
-            "readings",
+            "readings", "coveredRailsAtReadiness", "coveredRailsAfterWindow",
+            "coveredRailsDiffer",
         ):
             diagnostic[field] = _diagnostic_value(metrics.get(field))
         raise ValueError(
@@ -6630,7 +10119,7 @@ def _ensure_prepared_regime_template(args, receipt: dict) -> None:
             receipt["fixtureSourceFingerprint"],
         )
         _require_no_reclaim_backlog(regime_root / "data")
-        shutil.copytree(regime_root, template)
+        shutil.copytree(regime_root, template, copy_function=_clone_or_copy2)
     except Exception as exc:
         raise RuntimeError(
             f"regime template setup failed; partial output retained at {temporary}: {exc}"
@@ -6666,12 +10155,47 @@ def _replay_template_digest(template: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+#: #888 S1 §4.9: a template's tier as its provenance stamp names it, and the
+#: `--regime-tier` value the parent passes the `--execute-regime` child.
+REGIME_TIER_FLAGS = {"fullSize": "full", "smallFixture": "small"}
+
+
+def _template_tier(stamp_path) -> str:
+    """The `--regime-tier` of a staged template: its stamp's `fixtureTier`;
+    a template with no stamp (the legacy self-prepared one) is full size,
+    and a stamp without a known tier is refused."""
+    if stamp_path is None:
+        return "full"
+    stamp = _strict_json(pathlib.Path(stamp_path).read_bytes())
+    tier = stamp.get("fixtureTier") if isinstance(stamp, dict) else None
+    if tier not in REGIME_TIER_FLAGS:
+        raise ValueError(f"replay template provenance {stamp_path} names no "
+                         "fixture tier")
+    return REGIME_TIER_FLAGS[tier]
+
+
 def _stage_regime_template_from_direct(
     args, receipt: dict, candidate_sha: str,
 ) -> None:
-    """Reuse the direct soak's normalized root for every isolated regime."""
-    regime_root = pathlib.Path(args.root).expanduser().resolve()
-    fingerprint = receipt["fixtureSourceFingerprint"]
+    """`_stage_regime_template` from `args.root` (the caller's receipt names
+    the fingerprint)."""
+    _stage_regime_template(
+        pathlib.Path(args.root).expanduser().resolve(), args,
+        fingerprint=receipt["fixtureSourceFingerprint"],
+        candidate_sha=candidate_sha)
+
+
+def _stage_regime_template(regime_root: pathlib.Path, args, *,
+                           fingerprint: str, candidate_sha: str) -> pathlib.Path:
+    """Stage the exact replay template every isolated regime clones, from
+    the stopped, normalized ``regime_root`` (#888 S1 §4.12 step 4: the
+    producer stages it from the R20 root before its direct soak): drain the
+    reclaim backlog, clone-copy the root and stamp its provenance, tier
+    included (`args.regime_tier` "small" is the small fixture). Returns the
+    template path; the probes read it from `args`."""
+    regime_root = pathlib.Path(regime_root).expanduser().resolve()
+    tier = ("smallFixture" if getattr(args, "regime_tier", None) == "small"
+            else "fullSize")
     if not _prepared_clone_matches(regime_root, fingerprint):
         raise RuntimeError("direct soak root is not a reusable normalized clone")
     temporary = pathlib.Path(tempfile.mkdtemp(
@@ -6680,9 +10204,9 @@ def _stage_regime_template_from_direct(
     ))
     template = temporary / "template"
     try:
-        # The direct soak's post-measurement `cache-sync --rebuild` replays
-        # every rail and force-prunes it again; drain that before the template
-        # is copied, so no regime inherits it.
+        # R20's deletion (and, on a root a soak already ran on, its
+        # post-measurement `cache-sync --rebuild`) leaves a reclaim backlog;
+        # drain it before the template is copied, so no regime inherits it.
         checkout = pathlib.Path(getattr(args, "checkout", None) or REPO)
         binary = checkout.expanduser().resolve() / "bin" / "cctally"
         settle = _settle_reclaim_backlog(
@@ -6695,7 +10219,7 @@ def _stage_regime_template_from_direct(
             json.dump(settle, handle, indent=2, sort_keys=True)
             handle.write("\n")
         _require_no_reclaim_backlog(regime_root / "data")
-        shutil.copytree(regime_root, template)
+        shutil.copytree(regime_root, template, copy_function=_clone_or_copy2)
         stamp = temporary / "replay-provenance.json"
         provenance = {
             "schemaVersion": 1,
@@ -6704,6 +10228,7 @@ def _stage_regime_template_from_direct(
             "sourceRoot": str(regime_root),
             "templatePath": str(template.resolve()),
             "contentSha256": _replay_template_digest(template),
+            "fixtureTier": tier,
         }
         with stamp.open("x", encoding="utf-8") as handle:
             json.dump(provenance, handle, indent=2, sort_keys=True)
@@ -6724,6 +10249,7 @@ def _stage_regime_template_from_direct(
     args._prepared_regime_template = template
     args._prepared_regime_stamp = stamp
     args._prepared_regime_candidate_sha = candidate_sha
+    return template
 
 
 def _prepare_small_fixture(args, label: str = "small", *,
@@ -6763,7 +10289,8 @@ def _prepare_small_fixture(args, label: str = "small", *,
                 return {"hooks.json", "config.toml"} & set(names)
             return set()
 
-        shutil.copytree(staging, source, ignore=ignore_generated_hooks)
+        shutil.copytree(staging, source, ignore=ignore_generated_hooks,
+                        copy_function=_clone_or_copy2)
     fingerprint = _fixture_source_fingerprint(source)
     _prepare_fixture(root, source, "small", args.seed)
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
@@ -7163,6 +10690,25 @@ def _write_preparation_source(root: pathlib.Path) -> dict:
             "sha256": hashlib.sha256(data).hexdigest(), "marker": marker}
 
 
+def _cold_admission_problems(data_dir: pathlib.Path, arm_seconds: float, *,
+                             tier: str, checkout: pathlib.Path) -> "list[str]":
+    """#888 S1 §4.9: a prepared regime clone's admission by its fixture tier.
+    A small clone (cold preparation deferred its retention; no due pass ran
+    on it) takes §4.3's deferred admission; a full clone keeps #862's
+    completed pass and refuses an armed forced-retention debt, as the
+    producer's direct soak does."""
+    debt_defined = _checkout_quiet_sources(checkout)["debtKeyDefined"]
+    if tier == "smallFixture":
+        return _deferred_quiet_admission_problems(
+            data_dir, arm_seconds, debt_key_defined=debt_defined)
+    if tier != "fullSize":
+        return [f"unknown fixture tier {tier!r}"]
+    problems = _quiet_arm_admission_problems(data_dir, arm_seconds)
+    if debt_defined and _quiet_state(data_dir).get("debt") not in (None, ""):
+        problems.append("the forced-retention debt is armed")
+    return problems
+
+
 def _prepare_regime_clone(
     args, name: str, root: pathlib.Path, template: pathlib.Path,
     checkout: pathlib.Path, fingerprint: str,
@@ -7235,7 +10781,11 @@ def _prepare_regime_clone(
             root, binary, env, args.sync_interval,
             deadline=time.monotonic() + RECLAIM_COMPACTION_TIMEOUT_SECONDS
             + RECLAIM_SETTLE_TIMEOUT_SECONDS)
-        settled = _quiet_arm_admission_problems(root / "data", 0)
+        tier = {"full": "fullSize", "small": "smallFixture"}[
+            _template_tier(stamp_path)]
+        record["fixtureTier"] = tier
+        settled = _cold_admission_problems(root / "data", 0, tier=tier,
+                                           checkout=checkout)
         record["settlementProblems"] = settled
         if settled:
             raise RuntimeError(
@@ -7323,7 +10873,7 @@ def _prepare_regime_clone_rails(record: dict, root: pathlib.Path,
     rebuild_started = time.monotonic()
     rebuild_command = [str(binary), "cache-sync", "--source", "claude",
                        "--rebuild"]
-    rebuild = subprocess.run(
+    rebuild = _launch_run(
         rebuild_command, cwd=checkout, env=env, capture_output=True,
         text=True, errors="replace",
     )
@@ -7405,6 +10955,22 @@ QUIET_ARM_SECONDS = {
 }
 
 
+def _read_probe_measurements(path: pathlib.Path) -> "tuple[dict, str]":
+    """#888 S1 §4.9: a probe child's measurement document and its sha256,
+    read from the file the child created. A missing, truncated or invalid
+    document is refused, naming the file."""
+    path = pathlib.Path(path)
+    try:
+        raw = path.read_bytes()
+        document = _strict_json(raw)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"probe measurement document {path} is unreadable: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"probe measurement document {path} is not an object")
+    return document, hashlib.sha256(raw).hexdigest()
+
+
 def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
     checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
     _ensure_prepared_regime_template(args, receipt)
@@ -7432,7 +10998,7 @@ def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
     probe_root = template.parent / f"probe-{name}-root"
     if probe_root.exists() or probe_root.is_symlink():
         raise ValueError(f"regime probe root already exists: {probe_root}")
-    shutil.copytree(template, probe_root)
+    shutil.copytree(template, probe_root, copy_function=_clone_or_copy2)
     preparation = _prepare_regime_clone(
         args, name, probe_root, template, checkout,
         receipt["fixtureSourceFingerprint"],
@@ -7455,10 +11021,15 @@ def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
         "--sync-interval", str(args.sync_interval),
         "--reuse-prepared-root",
     ]
+    tier = _template_tier(stamp_path)
+    if tier is not None:
+        command.extend(["--regime-tier", tier])
+    raw_dir = pathlib.Path(args.output).parent / "raw"
+    measurement_path = raw_dir / f"{name}-measurements.json"
+    command.extend(["--measurement-output", str(measurement_path)])
     diagnostic_path = None
     if name == "idle":
-        diagnostic_path = pathlib.Path(args.output).parent / "raw" / (
-            "idle-initial-sync-diagnostics.json")
+        diagnostic_path = raw_dir / "idle-initial-sync-diagnostics.json"
         command.extend(["--diagnostic-output", str(diagnostic_path)])
     result = _evidence_execution(command, cwd=checkout)
     if result["command"]["exitCode"] != 0:
@@ -7476,7 +11047,10 @@ def _run_evidence_probe(args, name: str, receipt: dict) -> dict:
             f"; failed-probe record: {failure_path}"
             + (f"; initial-sync diagnostics: {diagnostic_path}"
                if diagnostic_path and diagnostic_path.exists() else ""))
-    metrics = _strict_json(result["execution"]["stdout"].encode())
+    metrics, measurement_sha = _read_probe_measurements(measurement_path)
+    result["measurementDocument"] = {
+        "path": measurement_path.relative_to(raw_dir.parent).as_posix(),
+        "sha256": measurement_sha}
     metrics["coldPreparation"] = preparation
     if arm_before is not None:
         # A retention operation during the arm moves the durable stamp or the
@@ -7786,13 +11360,64 @@ def _prepare_retention_prepass_root(args, fingerprint: str) -> None:
     env = _fixture_env(root, production_shaped=True)
     _set_offline_config(env, binary)
     _prepare_isolated_frontier_hooks(binary, root)
-    _initialize_deferred_retention_clone(binary, env, root / "data", fingerprint)
+    # #888 S1 §4.6: `producerDirect` reuses this root, so the prepass's
+    # first stats rebuild is its `statsRebuild` (run_soak reads it here).
+    args.prepared_stats_rebuild = _initialize_deferred_retention_clone(
+        binary, env, root / "data", fingerprint)
     if not _prepared_clone_matches(root, fingerprint):
         raise RuntimeError("prepass clone normalization is incomplete")
 
 
+def _r20_sweep_end(job, start: dt.datetime) -> dt.datetime:
+    """The last hypothetical R20 visit the sweep considers (§4.12 step 1):
+    inside a job, its deadline less the teardown allowance and the stated
+    estimate of the producer's work after R20; without a job, the start."""
+    if not isinstance(job, _LongJob):
+        return start
+    end = job.deadline - dt.timedelta(
+        seconds=JOB_TEARDOWN_ALLOWANCE_SECONDS
+        + R20_REMAINING_PRODUCER_ESTIMATE_SECONDS)
+    return max(start, end)
+
+
+def _producer_output_problems(evidence_dir: pathlib.Path, p0_path: pathlib.Path,
+                              p0_sha: str, bundle: dict) -> "list[str]":
+    """§4.6 producer-output validation before the record: `p0.json` and
+    every raw document the manifest names re-read against their digests,
+    and every regime's measurement file present and digested."""
+    problems = []
+    if _sha256_path(p0_path) != p0_sha:
+        problems.append(f"{p0_path} changed after it was written")
+    references = [("retention-when-due", bundle["retentionWhenDue"]),
+                  *bundle["regimes"].items(),
+                  *bundle["priorSchemaUpgrades"].items()]
+    for name, reference in references:
+        path = evidence_dir / reference["path"]
+        if _sha256_path(path) != reference["sha256"]:
+            problems.append(f"{name} raw document {path} changed")
+    for name, reference in bundle["regimes"].items():
+        artifact = _strict_json((evidence_dir / reference["path"]).read_bytes())
+        document = artifact.get("measurementDocument")
+        if not isinstance(document, dict):
+            problems.append(f"{name} has no measurement document")
+        elif _sha256_path(evidence_dir / document["path"]) != document["sha256"]:
+            problems.append(f"{name} measurement document changed")
+    return problems
+
+
 def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
-    if not args.fixture_copy and not getattr(args, "small_pipeline", False):
+    """#888 S1 §4.6, §4.12: the evidence producer. In order: the sibling
+    layout check (before anything is created), the prepass, P0 written to
+    `p0.json`, the R20 census sweep and wait, the recheck and the due pass
+    at the visit, the template staged from the R20 root, the
+    `producerDirect` soak, the full and small regime tiers, the upgrade
+    probes, the manifest, the producer-output validation, the producer
+    record and the job record's bindings. `--rehearsal` (without
+    `--small-pipeline`) is the non-certifying `smallFixtureTrial` route on
+    the supplied fixture; a certifying run needs a job and an F44 receipt."""
+    small_pipeline = bool(getattr(args, "small_pipeline", False))
+    trial = small_pipeline or bool(getattr(args, "rehearsal", False))
+    if not args.fixture_copy and not small_pipeline:
         raise ValueError("--produce-evidence requires --fixture-copy")
     if not args.output:
         raise ValueError("--produce-evidence requires --output manifest path")
@@ -7800,27 +11425,67 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
         raise ValueError(
             f"--produce-evidence requires baseline {PRE_EPIC_BASELINE}")
     output = pathlib.Path(args.output).expanduser().resolve()
-    raw_dir = output.parent / "raw"
+    evidence_dir = output.parent
+    raw_dir = evidence_dir / "raw"
+    root = pathlib.Path(args.root).expanduser().resolve()
+    p0_path = evidence_dir / "p0.json"
+    record_path = output.with_name(output.stem + ".producer-record.json")
     if output.exists() or raw_dir.exists():
         raise ValueError("evidence output or raw directory already exists")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    # §4.12 step 5: the root and the evidence directory are siblings;
+    # neither may contain the other, refused before either is created.
+    _require_disjoint_paths(
+        inputs=[args.fixture_copy] if args.fixture_copy else [],
+        outputs=[output, raw_dir, p0_path, record_path],
+        output_dirs=[root, evidence_dir])
+    job = _active_job()
+    job = job if isinstance(job, _LongJob) else None
+    if not trial and job is None:
+        raise ValueError("a certifying producer runs inside a job: pass "
+                         "--job-deadline, --job-min-seconds and --work-root")
+    f44_receipt, f44_sha = None, None
+    if getattr(args, "fixture_receipt", None) is not None:
+        f44_receipt, f44_sha = _load_fixture_receipt(
+            args.fixture_receipt, args.fixture_copy, rehearsal=trial)
+    elif not small_pipeline:
+        raise ValueError("--produce-evidence requires --fixture-receipt "
+                         "(the F44 receipt)")
+    evidence_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir()
 
-    if getattr(args, "small_pipeline", False):
+    if small_pipeline:
         trial_source, _trial_root, _trial_fingerprint = _prepare_small_fixture(
             args, label="trial")
         args.fixture_copy = trial_source
 
     fingerprint = _fixture_source_fingerprint(args.fixture_copy)
-    if (not getattr(args, "small_pipeline", False) and
+    if (not trial and
             (pathlib.Path(args.fixture_copy).expanduser().resolve() / "data" /
              "conversations.db").stat().st_size < MIN_PRODUCTION_CONVERSATION_BYTES):
         raise ValueError("full-size evidence requires a multi-GB conversation copy")
+    host = socket.gethostname()
     _prepare_retention_prepass_root(args, fingerprint)
-    retention_probe = _run_retention_when_due(args, {
-        "measurementHost": socket.gethostname(),
-        "fixtureSourceFingerprint": fingerprint,
-    })
+    # §4.6: P0 is the candidate's population as the prepass left it, on disk
+    # before R20 changes the producer root.
+    p0 = _population_capture(root / "data", root)
+    empty = [provider for provider, _table in _POPULATION_TABLES
+             if not p0["totals"].get(provider)]
+    if empty:
+        raise ValueError("P0 is empty for " + ", ".join(empty))
+    p0_sha = _create_exclusive_json(p0_path, p0)
+    if job is not None:
+        job.record_output(p0_path, p0_sha)
+    # §4.12 steps 1-2: the census sweep chooses the visit; the pass waits
+    # for it and rechecks the census there before deleting anything.
+    checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+    sweep_start = dt.datetime.now(dt.timezone.utc)
+    schedule = _r20_census_schedule(
+        checkout, _fixture_env(root, production_shaped=True), root / "data",
+        start=sweep_start, end=_r20_sweep_end(job, sweep_start))
+    retention_receipt = {"measurementHost": host,
+                         "fixtureSourceFingerprint": fingerprint}
+    retention_probe = _run_retention_when_due(
+        args, retention_receipt, schedule=schedule)
     retention_metrics = retention_probe["measurements"]
     _validate_external_metrics("retention", "retention-when-due", retention_metrics)
 
@@ -7836,21 +11501,32 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
             "execution": probe["execution"],
             "measurements": probe["measurements"],
         }
+        if probe.get("measurementDocument") is not None:
+            artifact["measurementDocument"] = probe["measurementDocument"]
         _validate_external_metrics(kind, name, artifact["measurements"])
         return artifact
 
-    # Persist the retention evidence before the direct soak, so a later
-    # failure cannot discard the one recorded due retention.
+    # Persist the retention evidence before anything else can fail, so a
+    # later failure cannot discard the one recorded due retention.
     retention_ref = _write_raw_artifact(
         raw_dir / "retention-when-due.json",
         envelope("retention", "retention-when-due", retention_probe, "fullSize"))
+    # §4.12 step 4: the template is the R20 root's state, staged with its
+    # dashboard stopped and before the direct soak's recovery can change it.
+    _stage_regime_template(root, args, fingerprint=fingerprint,
+                           candidate_sha=candidate_sha)
     args.reuse_prepared_root = True
-    direct = run_soak(args)
+    direct = run_soak(args, role="producerDirect")
     if (direct.get("fixtureSourceFingerprint") != fingerprint or
             fingerprint != _fixture_source_fingerprint(args.fixture_copy)):
         raise RuntimeError("direct soak fixture fingerprint is missing or changed")
-    if direct.get("measurementHost") != socket.gethostname():
+    if direct.get("measurementHost") != host:
         raise RuntimeError("direct soak host provenance is inconsistent")
+    direct_problems = (_paired_quiet_problems(direct, None)
+                       + _stats_rebuild_problems(direct.get("statsRebuild")))
+    if direct_problems:
+        raise RuntimeError("the producer's direct soak is invalid: "
+                           + "; ".join(direct_problems))
     # The observed protocol-2 values, never the #857 prepass's literals.
     direct["retention"] = {
         "protocol": retention_metrics["protocol"],
@@ -7861,7 +11537,6 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
 
     regimes = {}
     regime_probes = {}
-    _stage_regime_template_from_direct(args, direct, candidate_sha)
 
     def produce_tier(tier_args, receipt, names, tier):
         try:
@@ -7889,11 +11564,14 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
     small_args = argparse.Namespace(**vars(args))
     small_args.root = str(small_root)
     small_args.fixture_copy = small_source
+    small_args.regime_tier = "small"
     small_receipt = {
         "measurementHost": direct["measurementHost"],
         "fixtureSourceFingerprint": small_fingerprint,
     }
-    _stage_regime_template_from_direct(small_args, small_receipt, candidate_sha)
+    _stage_regime_template(small_root, small_args,
+                           fingerprint=small_fingerprint,
+                           candidate_sha=candidate_sha)
     produce_tier(small_args, small_receipt, SMALL_FIXTURE_REGIMES, "smallFixture")
     _validate_regime_execution_matrix(regime_probes)
     upgrades = {}
@@ -7908,15 +11586,52 @@ def _produce_evidence(args, candidate_sha: str) -> pathlib.Path:
         "fixtureSourceFingerprint": fingerprint,
         "fixtureTiers": {"fullSize": fingerprint,
                          "smallFixture": small_fingerprint},
-        "pipelineMode": ("smallFixtureTrial" if getattr(args, "small_pipeline", False)
+        "pipelineMode": ("smallFixtureTrial" if trial
                          else "fullSizeCertification"),
         "retentionWhenDue": retention_ref,
         "regimes": regimes,
         "priorSchemaUpgrades": upgrades,
     }
-    _merge_gate_evidence(direct, bundle, candidate_sha, output.parent)
-    with output.open("x", encoding="utf-8") as handle:
-        handle.write(json.dumps(bundle, indent=2, sort_keys=True) + "\n")
+    _merge_gate_evidence(direct, bundle, candidate_sha, evidence_dir)
+    manifest_sha = _create_exclusive(output, (json.dumps(
+        bundle, indent=2, sort_keys=True) + "\n").encode())
+    if job is not None:
+        job.record_output(output, manifest_sha)
+    problems = _producer_output_problems(evidence_dir, p0_path, p0_sha, bundle)
+    if problems:
+        raise RuntimeError("producer output validation failed: "
+                           + "; ".join(problems))
+    if job is None or f44_sha is None:
+        # The consumer binds a producer record through the producer's job
+        # record and the F44 receipt (§4.6), so a run outside a job (a
+        # rehearsal or --small-pipeline) writes none.
+        return output
+    probes = {}
+    for name, probe in sorted(regime_probes.items()):
+        document = probe["measurementDocument"]
+        probes[name] = {"measurementFile": str(evidence_dir / document["path"]),
+                        "sha256": document["sha256"]}
+    record = {
+        "schemaVersion": 1, "kind": PRODUCER_RECORD_KIND,
+        "jobId": job.job_id,
+        "manifest": {"path": str(output), "sha256": manifest_sha},
+        "p0": {"path": str(p0_path), "sha256": p0_sha,
+               "digest": p0["digest"]},
+        "parserDelta": _parser_delta(f44_receipt.get("r0") or {}, p0),
+        "fixtureReceiptSha256": f44_sha,
+        "candidateSha": candidate_sha,
+        "certifying": not trial,
+        "r20Schedule": {**schedule,
+                        "recheck": retention_metrics.get("r20Recheck"),
+                        "statedBoundSeconds":
+                            retention_metrics["statedBoundSeconds"],
+                        "setupBoundSeconds":
+                            retention_metrics.get("setupBoundSeconds")},
+        "directSoak": {"regimeQuiet": direct.get("regimeQuiet"),
+                       "statsRebuild": direct.get("statsRebuild")},
+        "probes": probes,
+    }
+    job.record_output(record_path, _write_producer_record(record_path, record))
     return output
 
 
@@ -8188,6 +11903,14 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
                 any(char not in "0123456789abcdef" for char in run_id)):
             raise ValueError(f"{name} measurementRunId is malformed")
         number("runtimeObservationCount", 1, integer=True)
+        if "codexPruneSettle" in metrics:
+            if name not in PRUNE_SETTLE_REGIMES:
+                raise ValueError(f"{name} records codexPruneSettle but runs "
+                                 "no preliminary soak")
+            problems = _prune_settle_problems(metrics["codexPruneSettle"])
+            if problems:
+                raise ValueError(f"{name} codexPruneSettle: "
+                                 + "; ".join(problems))
 
     if kind == "retention":
         # #862 §9.1 R20 protocol 2: verified from durable-state observations
@@ -8328,6 +12051,54 @@ def _validate_external_metrics(kind: str, name: str, metrics: dict) -> None:
         raise ValueError(f"unknown evidence entry {kind}/{name}")
 
 
+def _verify_measurement_document(artifact: dict, base: pathlib.Path,
+                                 name: str) -> None:
+    """#888 S1 §4.9: a regime artifact's measurement document is a contained
+    file under the evidence directory whose sha256 is the one the artifact
+    names and whose every value is in the artifact's measurements."""
+    document = artifact["measurementDocument"]
+    if not isinstance(document, dict) or set(document) != {"path", "sha256"} \
+            or not isinstance(document["path"], str) \
+            or not isinstance(document["sha256"], str):
+        raise ValueError(f"{name} measurement document reference is malformed")
+    relative = pathlib.PurePosixPath(document["path"])
+    if (relative.is_absolute() or not relative.parts
+            or any(part in (".", "..") for part in relative.parts)):
+        raise ValueError(f"{name} measurement document path is not contained")
+    path = base.joinpath(*relative.parts)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{name} measurement document {path} is missing")
+    metrics, sha = _read_probe_measurements(path)
+    if sha != document["sha256"]:
+        raise ValueError(f"{name} measurement document {path} digest mismatch")
+    measured = artifact["measurements"]
+    if any(measured.get(key) != value for key, value in metrics.items()):
+        raise ValueError(f"{name} measurement document {path} disagrees with "
+                         "the artifact's measurements")
+    # #888 S1 rehearsal: only the S1 producer writes a measurement document,
+    # and its regime child settles the Codex prune debt before measuring a
+    # regime that ran the preliminary soak. Older retained evidence carries
+    # no document and never reaches this check.
+    if name in PRUNE_SETTLE_REGIMES:
+        settle = metrics.get("codexPruneSettle")
+        if settle is None:
+            raise ValueError(
+                f"{name} measurement document {path} records no "
+                "codexPruneSettle")
+        if settle == _PRUNE_SETTLE_SKIP:
+            # The candidate is REPO at C on every consumer path: the producer
+            # and the gate refuse any other checkout before they validate.
+            try:
+                predates = _candidate_predates_prune_debt(REPO)
+            except RuntimeError as exc:
+                raise ValueError(f"{name} codexPruneSettle skip: {exc}") from exc
+            if not predates:
+                raise ValueError(
+                    f"{name} measurement document {path} skips "
+                    "codexPruneSettle for an absent table, but the candidate "
+                    f"registers cache migration {PRUNE_DEBT_MIGRATION}")
+
+
 def _verified_artifact(reference: dict, directory: pathlib.Path, *, kind: str,
                        name: str, candidate_sha: str, fingerprint: str,
                        tier: str) -> tuple[dict, str]:
@@ -8354,9 +12125,9 @@ def _verified_artifact(reference: dict, directory: pathlib.Path, *, kind: str,
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"{name} artifact digest mismatch")
     artifact = _strict_json(raw)
-    if (set(artifact) != {"schemaVersion", "kind", "name", "fixtureTier", "candidateSha",
-                          "baselineSha", "provenance", "execution",
-                          "measurements"} or
+    if (set(artifact) - {"measurementDocument"} != {
+            "schemaVersion", "kind", "name", "fixtureTier", "candidateSha",
+            "baselineSha", "provenance", "execution", "measurements"} or
             type(artifact["schemaVersion"]) is not int or
             artifact["schemaVersion"] != 1 or artifact["kind"] != kind or
             artifact["name"] != name or artifact["fixtureTier"] != tier or
@@ -8402,6 +12173,8 @@ def _verified_artifact(reference: dict, directory: pathlib.Path, *, kind: str,
            for field in ("stdout", "stderr")):
         raise ValueError(f"{name} execution output is malformed")
     _validate_external_metrics(kind, name, artifact["measurements"])
+    if "measurementDocument" in artifact:
+        _verify_measurement_document(artifact, base, name)
     return {"passed": True, "evidence": dict(reference), "fixtureTier": tier,
             "measurements": artifact["measurements"],
             "provenance": provenance, "execution": execution}, host
@@ -8480,6 +12253,13 @@ def _merge_gate_evidence(receipt: dict, bundle: dict, candidate_sha: str,
     if hosts != {receipt.get("measurementHost")}:
         raise ValueError("supplemental evidence host does not match the direct soak")
     merged = dict(receipt)
+    # #888 S1 §4.9: the direct soak's own observations survive the merge
+    # that replaces them with the verified evidence's.
+    merged["directObservations"] = {
+        "retention": receipt.get("retention"),
+        "mutationToRenderMs": receipt.get("mutationToRenderMs"),
+        "frontierPolicy": receipt.get("frontierPolicy"),
+    }
     merged["regimes"] = {
         name: {key: value for key, value in verified.items()
                if key not in {"provenance", "execution"}}
@@ -8571,8 +12351,30 @@ def _summary(receipt: dict) -> dict:
             receipt.get("sqliteBefore") == receipt.get("sqliteAfter")),
         "shutdown": receipt.get("shutdown"),
         "comparison": receipt.get("comparison"),
+        # #888 S1 §4.7, §4.9, §4.14.
+        "role": receipt.get("role"),
+        "armCpu": receipt.get("armCpu"),
+        "pairedQuiet": _quiet_summary(receipt.get("pairedQuiet")),
+        "beforeReceipt": receipt.get("beforeReceipt"),
+        "parserDelta": receipt.get("parserDelta"),
+        "jobId": receipt.get("jobId"),
+        "fixtureReceiptSha256": receipt.get("fixtureReceiptSha256"),
+        "producerRecordSha256": receipt.get("producerRecordSha256"),
+        "verdict": receipt.get("verdict"),
+        "certifying": receipt.get("certifying"),
+        "failProblems": receipt.get("failProblems"),
+        "invalidProblems": receipt.get("invalidProblems"),
+        "nonCertifyingProblems": receipt.get("nonCertifyingProblems"),
         "problems": receipt.get("problems"),
     }
+
+
+def _quiet_summary(quiet) -> "dict | None":
+    """A quiet object's verdicts without its raw observations."""
+    if not isinstance(quiet, dict):
+        return None
+    return {"protocol": quiet.get("protocol"), "role": quiet.get("role"),
+            "checks": quiet.get("checks"), "problems": quiet.get("problems")}
 
 
 # ── #901 §6.4: the full-size write-budget leg ─────────────────────────────
@@ -9430,68 +13232,58 @@ def _write_budget_steady(window: dict, ops: dict) -> dict:
             int(round(float(sample["t"]) * 1e9)),
             int(sample["bytes"]) if ok else None,
             int(((debug or {}).get("tick") or {}).get("tick_seq") or 0)))
-    deletion_ops = []
-    for op in ops.values():
-        if op.get("phase") != "delete" or op.get("outcome") != "ok":
-            continue
-        begun = _iso_epoch(op.get("started_at"))
-        if begun is None:
-            continue
-        deletion_ops.append({
-            "began": begun,
-            "ended": begun + float(op.get("duration_ns") or 0) / 1e9,
-            "process_write_bytes": op.get("process_write_bytes"),
-            "rows": op.get("rows") or 0})
-    deletions = wa.kernel_deletions(samples, deletion_ops)
+    deletions = wa.kernel_deletions(samples, _replayed_deletions(ops.values()))
     return wa.steady_evaluate(samples, deletions, start=window["start"],
                               end=window["end"],
                               warm=window.get("warm", window["start"]))
 
 
+def _replayed_deletions(ops) -> list:
+    """The ring's committed deletion receipts as `kernel_deletions` input:
+    each one's start (`started_at`), end (+ `duration_ns`) and the fields
+    its exclusion replays from (#1136: `excluded_bytes` over T1 for a
+    version-3 receipt, never `process_write_bytes`)."""
+    out = []
+    for op in ops:
+        if op.get("phase") != "delete" or op.get("outcome") != "ok":
+            continue
+        begun = _iso_epoch(op.get("started_at"))
+        if begun is None:
+            continue
+        out.append({
+            "began": begun,
+            "ended": begun + float(op.get("duration_ns") or 0) / 1e9,
+            "process_write_bytes": op.get("process_write_bytes"),
+            "reservation_version": op.get("reservation_version"),
+            "excluded_bytes": op.get("excluded_bytes"),
+            "interval_write_bytes": op.get("interval_write_bytes"),
+            "t1_ns": op.get("t1_ns"),
+            "rows": op.get("rows") or 0})
+    return out
+
+
 def _maintenance_completeness(ops: list, start_snap, end_snap) -> "list[str]":
     """Amendment 19 HR-18: the backlog arm's operations come from a
-    16-record ring polled every 15 s, which can lose records. The #780
-    record's op_seq and charged ledger, read at the window's start and end,
-    must equal the committed operations the polls saw ending between them -
-    a lost record would under-count the paced charges."""
-    if not start_snap or not end_snap or start_snap.get("opSeq") is None \
-            or end_snap.get("opSeq") is None:
-        return ["no record snapshots bracket the window (op_seq)"]
-    committed = []
-    for op in ops:
-        begun = _iso_epoch(op.get("started_at"))
-        if op.get("outcome") != "ok" or begun is None:
-            continue
-        ended = begun + float(op.get("duration_ns") or 0) / 1e9
-        if start_snap["t"] <= ended <= end_snap["t"]:
-            committed.append(op)
-    problems = []
-    advance = int(end_snap["opSeq"]) - int(start_snap["opSeq"])
-    if advance != len(committed):
-        problems.append(f"op_seq advanced {advance}, {len(committed)} "
-                        "operations seen in the ring (records were lost)")
-    charged = sum(int(op.get("charged_bytes") or 0) for op in committed)
-    if int(end_snap.get("charged") or 0) - int(start_snap.get("charged") or 0) \
-            != charged:
-        problems.append("the ledger's charged delta differs from the charges "
-                        "the ring showed")
-    return problems
+    16-record ring polled every 15 s, which can lose records. #1136 §7.4,
+    §13.10: two quiescent record endpoints bracket the window; each op_seq
+    between them needs exactly one committed receipt with that `op_id`, and
+    the ledger must grow bucket by bucket by the receipts' durable charges
+    (`workload.bracket_problems`)."""
+    return _wa_workload().bracket_problems(
+        ops, start_snap, end_snap,
+        missing="no record snapshots bracket the window (op_seq)")
 
 
-def _record_seq_snapshot(data_dir: pathlib.Path) -> dict:
-    """The #780 record's op_seq and charged ledger, read-only."""
-    conn = sqlite3.connect(f"file:{data_dir / 'conversations.db'}?mode=ro",
-                           uri=True)
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key = "
-            "'conversation_retention_reclaim_pending'").fetchone()
-    finally:
-        conn.close()
-    record = json.loads(row[0]) if row and row[0] else {}
-    return {"t": time.time(), "opSeq": record.get("op_seq"),
-            "charged": sum(b.get("charged", 0)
-                           for b in record.get("ledger") or [])}
+def _record_seq_snapshot(data_dir: pathlib.Path, *, clock=time.monotonic,
+                         sleep=time.sleep) -> dict:
+    """The #780 record's op_seq and charged ledger by bucket, read-only, and
+    taken only once no deletion is settling (#1136 §13.10: retried every
+    0.5 s for up to 120 s; else the endpoint is not quiescent)."""
+    wa = _wa_workload()
+    record, quiescent, waits = wa.quiescent_record(
+        lambda: wa.read_retention_record(data_dir / "conversations.db"),
+        clock=clock, sleep=sleep)
+    return wa.endpoint(record, quiescent=quiescent, waits=waits)
 
 
 def _maintenance_conditions(ops: list, start: float, end: float,
@@ -9508,23 +13300,306 @@ def _maintenance_conditions(ops: list, start: float, end: float,
     if not deletions or len(reclaims) < WRITE_BUDGET_MIN_RECLAIMS:
         return {"invalid": (f"{len(deletions)} deletion and {len(reclaims)} "
                             "reclaim operations inside the interval")}
-    charged = [op["charged_bytes"] for op in inside if op["outcome"] == "ok"]
-    allowance = 4 * _MIB * ((end - start) / 60 + 1) + max(charged)
-    problems = []
+    committed = [op for op in inside if op["outcome"] == "ok"]
+    problems = [f"op {op['op_id']}: its durable charge is unknown "
+                f"(settlement {op.get('settlement')})"
+                for op in committed if op.get("charged_bytes") is None]
+    charged = [int(op["charged_bytes"]) for op in committed
+               if op.get("charged_bytes") is not None]
+    # #1136 §4.7: the exact-seconds allowance (integer microseconds).
+    allowance = _wa_workload().maintenance_allowance(
+        start, end, max(charged, default=0))
     if sum(charged) > allowance:
-        problems.append(f"charged {sum(charged)} > allowance {int(allowance)}")
-    for op in inside:
-        if op["outcome"] != "ok":
+        problems.append(f"charged {sum(charged)} > allowance {allowance}")
+    for op in committed:
+        if op.get("charged_bytes") is None:
             continue
-        # Q8/Q9: the charge is recomputed from the record's own inputs.
+        # Q8/Q9: the charge is recomputed from the record's own inputs; a
+        # version-3 deletion's is its settled charge (#1136 §13.7).
         expected = retention.recompute_charge(op)
         if expected is None or op["charged_bytes"] != expected:
-            problems.append(f"op {op['op_id']} charge != reservation")
+            problems.append(f"op {op['op_id']} charge != its recomputed charge")
         if (op.get("balance_before_bytes") or 0) < 0:
             problems.append(f"op {op['op_id']} started in debt")
     return {"deletions": len(deletions), "reclaims": len(reclaims),
-            "chargedBytes": sum(charged), "allowanceBytes": int(allowance),
+            "chargedBytes": sum(charged), "allowanceBytes": allowance,
             "problems": problems}
+
+
+# ── #1136 §13.13, §14.11: the warm-retention arm ─────────────────────────
+
+WARM_RETENTION_SCHEMA = "dashboard-soak-warm-retention/1"
+
+
+def _iso_utc(t: float) -> str:
+    return dt.datetime.fromtimestamp(float(t), dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _evictions_of(debug) -> "int | None":
+    """The dashboard's `writeIo.exclusionEvictions` counter (#1136), None
+    when the diagnostic does not carry it."""
+    value = ((debug or {}).get("writeIo") or {}).get("exclusionEvictions")
+    return value if isinstance(value, int) and not isinstance(value, bool) \
+        else None
+
+
+def _settled_bound(op) -> "int | None":
+    """L = f x (2P + 48) + 32 from a receipt's `frames_written` and
+    `page_size`; None without them."""
+    frames, page = op.get("frames_written"), op.get("page_size")
+    if not isinstance(frames, int) or not isinstance(page, int) or page <= 0:
+        return None
+    return frames * (2 * page + 48) + 32
+
+
+def warm_retention_report(window: dict, *, warm: float, start_snap=None,
+                          end_snap=None) -> dict:
+    """The arm's receipt over one measured window (pure over the samples and
+    diagnostics `_measure_write_window` collected): the candidate kernel's
+    trailing five-minute I2 windows of the warm interval with exclusions
+    replayed from the receipts' `excluded_bytes`, each with the write-io
+    ring's evictions between its base and end polls; every warm final
+    publication's own process bytes; every committed deletion receipt with
+    X (`interval_write_bytes`, a process-delta measure) beside L; and the
+    receipt bracket (`_maintenance_completeness`)."""
+    wa = _wa_workload()
+    budget = wa._candidate("_lib_write_budget")
+    ops = {}
+    for debug in window["diagnostics"]:
+        for row in (debug.get("tick") or {}).get("maintenance") or ():
+            if row.get("op_id"):
+                ops[_maintenance_row_key(row)] = row
+    samples, polls = [], []
+    for sample, debug in zip(window["samples"], window["diagnostics"]):
+        ok = sample.get("status") == "ok" and sample.get("bytes") is not None
+        t_ns = int(round(float(sample["t"]) * 1e9))
+        samples.append(budget.CounterSample(
+            t_ns, int(sample["bytes"]) if ok else None,
+            int(((debug or {}).get("tick") or {}).get("tick_seq") or 0)))
+        polls.append((t_ns, _evictions_of(debug)))
+    deletions = wa.kernel_deletions(samples, _replayed_deletions(ops.values()))
+    warm_ns = int(round(float(warm) * 1e9))
+    end = float(window["end"])
+    windows = []
+    for index, sample in enumerate(samples):
+        if sample.bytes is None or not (
+                warm_ns + budget.WINDOW_SECONDS * 1_000_000_000
+                <= sample.t_ns <= int(round(end * 1e9))):
+            continue
+        stat = budget.steady_statistic(samples, deletions, now_ns=sample.t_ns,
+                                       warm_admitted_ns=warm_ns)
+        span_s = (stat.window_seconds if stat.window_seconds is not None
+                  else float(budget.WINDOW_SECONDS))
+        base_ns = sample.t_ns - int(round(span_s * 1e9))
+        base = [ev for t_ns, ev in polls[:index + 1] if t_ns <= base_ns]
+        before = base[-1] if base else None
+        after = polls[index][1]
+        windows.append({
+            "startAt": _iso_utc(base_ns / 1e9), "endAt": _iso_utc(sample.t_ns / 1e9),
+            "bytes": stat.bytes_written, "qualified": stat.status == "qualified",
+            "status": stat.status, "reasons": list(stat.reasons),
+            "publications": stat.publications,
+            "meanBytesPerPublication": stat.mean_bytes_per_publication,
+            "excludedBytes": stat.excluded_bytes,
+            "exclusionEvictions": (None if before is None or after is None
+                                   else after - before)})
+    publications, seen = [], set()
+    for debug in window["diagnostics"]:
+        for rec in (debug.get("tick") or {}).get("records") or ():
+            seq = rec.get("seq")
+            if seq in seen or rec.get("publication") != "final" or rec.get("cold"):
+                continue
+            at = _iso_epoch(rec.get("published_at"))
+            if at is None or not warm <= at <= end:
+                continue
+            seen.add(seq)
+            nbytes = rec.get("process_write_bytes")
+            publications.append({
+                "at": rec.get("published_at"), "seq": seq, "bytes": nbytes,
+                "qualified": (rec.get("write_status") == "ok"
+                              and not rec.get("write_overlap")
+                              and isinstance(nbytes, int))})
+    publications.sort(key=lambda p: p["seq"])
+    receipts = {}
+    for op in ops.values():
+        if op.get("phase") == "delete" and op.get("outcome") == "ok":
+            receipts.setdefault(op.get("op_id"), op)
+    rows = []
+    for op_id in sorted(receipts):
+        op = receipts[op_id]
+        began = _iso_epoch(op.get("started_at"))
+        ended = None if began is None else (
+            began + float(op.get("duration_ns") or 0) / 1e9)
+        rows.append({
+            "opId": op_id, "startedAt": op.get("started_at"),
+            "rows": op.get("rows"), "reservationVersion":
+                op.get("reservation_version"),
+            "settlement": op.get("settlement"),
+            "settlementReason": op.get("settlement_reason"),
+            "chargeBasis": op.get("charge_basis"),
+            "processWriteBytes": op.get("interval_write_bytes"),
+            "L": _settled_bound(op),
+            "excludedBytes": op.get("excluded_bytes"),
+            "chargedBytes": op.get("charged_bytes"),
+            "reservedBytes": op.get("reserved_bytes"),
+            "inWarmInterval": (began is not None and warm <= began
+                               and ended <= end)})
+    in_warm = [ev for t_ns, ev in polls if t_ns >= warm_ns]
+    total = (None if not in_warm or None in in_warm
+             else in_warm[-1] - in_warm[0])
+    ratios = sorted(r["processWriteBytes"] / r["L"] for r in rows
+                    if isinstance(r["processWriteBytes"], int)
+                    and isinstance(r["L"], int) and r["L"] > 0)
+    bracket = _maintenance_completeness(list(ops.values()), start_snap, end_snap)
+    qualified = [w for w in windows if w["qualified"]]
+    return {
+        "schema": WARM_RETENTION_SCHEMA,
+        "warmAdmittedAt": _iso_utc(warm), "endedAt": _iso_utc(end),
+        "warmSeconds": end - float(warm),
+        "windows": windows, "publications": publications, "deletions": rows,
+        "exclusionEvictions": total,
+        "summary": {
+            "qualifiedWindows": len(qualified),
+            "qualifiedPublications": sum(1 for p in publications
+                                         if p["qualified"]),
+            "settledMeasured": sum(
+                1 for r in rows if r["inWarmInterval"]
+                and r["settlement"] == "settled"
+                and r["chargeBasis"] == "measured"),
+            "settlements": dict(collections.Counter(
+                r["settlement"] for r in rows)),
+            # #1136 review F12: deletions whose durable charge is unknown
+            # (the kit's soak verdict fails on any).
+            "unknownCharges": sum(1 for r in rows
+                                  if r["chargedBytes"] is None),
+            "worstWindowBytesPerMinute": max(
+                (w["bytes"] * 60 / max(1e-9, (_iso_epoch(w["endAt"])
+                                              - _iso_epoch(w["startAt"])))
+                 for w in qualified), default=None),
+            # X/L: the process's bytes inside each deletion's first
+            # transaction over its L, a process-delta ratio that makes no
+            # claim about which thread wrote them (§14.11).
+            "xOverL": {"n": len(ratios),
+                       "min": ratios[0] if ratios else None,
+                       "p50": percentile(ratios, 0.5) if ratios else None,
+                       "p95": percentile(ratios, 0.95) if ratios else None,
+                       "max": ratios[-1] if ratios else None}},
+        "receipts": {"complete": not bracket, "problems": bracket,
+                     "recordSnapshots": {"start": start_snap, "end": end_snap}},
+    }
+
+
+def _check_in_place_fixture(fixture: pathlib.Path,
+                            out_dir: pathlib.Path) -> None:
+    """`--in-place` runs the dashboard on `fixture` itself, so the fixture's
+    normalization marker must name exactly that root: its conversation
+    source rows and cursors are keyed by the marker root's absolute paths,
+    and a dashboard on a relocated store would re-ingest the whole corpus
+    or fail the prepared-cursor check. `--root` (the arm's evidence) must
+    not lie inside the disposable fixture."""
+    marker_path = fixture / _NORMALIZED_MARKER
+    try:
+        marker = _strict_json(marker_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"--in-place needs the fixture's {_NORMALIZED_MARKER}"
+                         f" marker: {exc}") from exc
+    named = marker.get("root") if isinstance(marker, dict) else None
+    if not isinstance(named, str) or not named:
+        raise ValueError(f"--in-place: the fixture's marker {marker_path} "
+                         "names no root")
+    if os.path.realpath(named) != os.path.realpath(fixture):
+        raise ValueError(f"--in-place: the fixture's marker root {named} is "
+                         f"not the fixture {fixture}; run the arm on the "
+                         "image attached at that root")
+    if out_dir == fixture or fixture in out_dir.parents:
+        raise ValueError(f"--in-place: --root {out_dir} lies inside the "
+                         f"fixture {fixture}")
+
+
+def run_warm_retention_arm(args) -> dict:
+    """#1136 §13.13: the candidate dashboard on an APFS clone of
+    `--fixture-copy` under `--root`, with retention due (one day shorter
+    than the clone's setting, the prune stamp rewound 25 h at warm
+    admission) and funded, measured for `--duration-seconds` after warm
+    admission. Reuses the write-budget leg's warm admission, its sampling
+    window and its kernel; the receipt is `warm_retention_report`, written
+    to `--warm-retention-out`. Raises when the arm cannot run.
+
+    With `--in-place` the fixture is a disposable store at its canonical
+    root (`_check_in_place_fixture`): no clone is made, the candidate's
+    foreground `db rebuild --db stats` runs first (the store was prepared
+    with another tree) and `--root` holds only the arm's evidence."""
+    fixture = pathlib.Path(args.fixture_copy).expanduser().resolve()
+    if not (fixture / "data" / "conversations.db").is_file():
+        raise ValueError(f"the fixture has no data/conversations.db: {fixture}")
+    out_dir = pathlib.Path(args.root).expanduser().resolve()
+    in_place = bool(getattr(args, "in_place", False))
+    if in_place:
+        _check_in_place_fixture(fixture, out_dir)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    if in_place:
+        root = fixture
+    else:
+        root = out_dir / "clone"
+        _clone_tree(fixture, root)
+    checkout = pathlib.Path(args.checkout or REPO).expanduser().resolve()
+    binary = checkout / "bin" / "cctally"
+    data_dir = root / "data"
+    env = _write_budget_env(root)
+    _checked(subprocess.run(_product(checkout, "config", "set",
+                                     "update.check.enabled", "false"),
+                            env=env, capture_output=True, text=True,
+                            timeout=600),
+             "config set update.check.enabled false")
+    stats_rebuild = None
+    if in_place:
+        began = time.monotonic()
+        done = _foreground_stats_rebuild(binary, env, "in-place fixture")
+        try:
+            parsed = json.loads(done.stdout) if done.stdout else None
+        except ValueError:
+            parsed = None
+        stats_rebuild = {"exit": done.returncode,
+                         "seconds": round(time.monotonic() - began, 3),
+                         "result": parsed}
+    days = max(1, _retention_days_of(data_dir) - 1)
+    _set_retention_days(data_dir, days)
+    _set_retention_stamp(data_dir, dt.datetime.now(dt.timezone.utc))
+    retention = _candidate_module(checkout, "_lib_conversation_retention")
+    wa = _wa_workload()
+    now = dt.datetime.now(dt.timezone.utc)
+    state = retention.PacingState.from_record(
+        wa.read_retention_record(data_dir / "conversations.db"), now)
+    setup = {"fixture": str(fixture),
+             "clone": None if in_place else str(root),
+             "inPlace": in_place, "statsRebuild": stats_rebuild,
+             "checkout": str(checkout), "retentionDays": days,
+             "availableBytesAtStart": state.available(now)}
+    wio = _harness_write_io()
+    admit_deadline = time.monotonic() + WRITE_BUDGET_ADMISSION_SECONDS
+    with _live_regime_dashboard(
+            root, binary, env, args.sync_interval, reap_family=True,
+            final_write_bytes=lambda pid: wio.ProcessWriteCounter(
+                pid=pid).read(),
+            log_path=out_dir / "regime-dashboard.log") as live:
+        _await_warm_publication(live.port, "warm-retention",
+                                deadline=admit_deadline)
+        warm = time.time()
+        # Retention due from warm admission on (§13.13).
+        _set_retention_stamp(data_dir, dt.datetime.now(dt.timezone.utc)
+                             - dt.timedelta(hours=25))
+        setup["batch"] = _expiry_batch(data_dir, days)
+        start_snap = _record_seq_snapshot(data_dir)
+        window = _measure_write_window(
+            live, args.duration_seconds,
+            wio.ProcessWriteCounter(pid=live.proc.pid))
+        end_snap = _record_seq_snapshot(data_dir)
+    report = warm_retention_report(window, warm=warm, start_snap=start_snap,
+                                   end_snap=end_snap)
+    report["setup"] = setup
+    report["dashboard"] = getattr(live, "teardown", None)
+    return report
 
 
 def _measure_write_window(live, seconds: float, counter, *,
@@ -13242,9 +17317,236 @@ def run_relocation_oracle(args) -> dict:
     return summary
 
 
+# -- #888 S1 §4.6, §4.9: the paired preflight, strict reuse and verdicts ------
+
+def _resolve_commit(ref) -> str:
+    """The full commit id `ref` names in this repository, or "" when it
+    names none."""
+    if not isinstance(ref, str) or not ref:
+        return ""
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            cwd=REPO, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return ""
+
+
+def _work_root_of(args, fixture_receipt: dict) -> pathlib.Path:
+    """The work root whose `jobs/` holds the evidence's job records:
+    `--work-root`, else the F44 receipt's own job binding."""
+    root = getattr(args, "work_root", None) or (
+        (fixture_receipt.get("job") or {}).get("workRoot")
+        if isinstance(fixture_receipt.get("job"), dict) else None)
+    if not root:
+        raise ValueError("no work root names the evidence's job records "
+                         "(--work-root), so eligibility cannot be shown")
+    return pathlib.Path(root).expanduser().resolve()
+
+
+def _paired_preflight(args, candidate_sha: str) -> dict:
+    """#888 S1 §4.9's preflight, before any arm runs: the F44 receipt
+    (recomputed fingerprint and content digest, eligibility), the producer
+    record (§4.6 steps 1-4), and the manifest with every raw artifact it
+    digests, all against the candidate SHA, `fullSizeCertification`
+    (unless --rehearsal), F44's fingerprint and this host. Returns the
+    binding the arms and the final evaluation use; any problem raises."""
+    rehearsal = bool(getattr(args, "rehearsal", False))
+    f44, f44_sha = _load_fixture_receipt(args.fixture_receipt,
+                                         args.fixture_copy, rehearsal=rehearsal)
+    work_root = _work_root_of(args, f44)
+    producer = _load_producer_record(
+        args.producer_record, manifest_path=args.evidence,
+        fixture_receipt_sha256=f44_sha, candidate_sha=candidate_sha,
+        work_root=work_root, rehearsal=rehearsal)
+    p0 = _strict_json(pathlib.Path(
+        producer["record"]["p0"]["path"]).read_bytes())
+    r0 = f44.get("r0")
+    for label, reference in (("the F44 receipt's R0", r0),
+                             ("the producer's P0", p0)):
+        if not isinstance(reference, dict) or not isinstance(
+                reference.get("providers"), dict):
+            raise ValueError(f"{label} is missing or malformed")
+    fingerprint = (f44.get("fixture") or {}).get("fingerprint")
+    manifest = _merge_gate_evidence(
+        {"fixtureSourceFingerprint": fingerprint,
+         "measurementHost": socket.gethostname()},
+        _strict_json(pathlib.Path(args.evidence).read_bytes()), candidate_sha,
+        pathlib.Path(args.evidence).expanduser().resolve().parent)
+    if manifest.get("pipelineMode") != "fullSizeCertification" and not rehearsal:
+        raise ValueError(f"the manifest is a {manifest.get('pipelineMode')} "
+                         "manifest; only a --rehearsal run accepts it")
+    return {
+        "fixtureReceipt": {"path": str(pathlib.Path(
+            args.fixture_receipt).expanduser().resolve()), "sha256": f44_sha},
+        "producerRecord": {"path": producer["path"],
+                           "sha256": producer["sha256"]},
+        "workRoot": str(work_root), "fingerprint": fingerprint,
+        "r0": r0, "p0": p0,
+    }
+
+
+def _final_binding_problems(args, binding: dict, candidate_sha: str) -> "list[str]":
+    """§4.6 step 5 and §4.9: the preflight's validation again at final
+    evaluation, against the digests the preflight bound. INVALID problems."""
+    problems = []
+    rehearsal = bool(getattr(args, "rehearsal", False))
+    try:
+        _f44, f44_sha = _load_fixture_receipt(
+            args.fixture_receipt, args.fixture_copy, rehearsal=rehearsal)
+        if f44_sha != binding["fixtureReceipt"]["sha256"]:
+            problems.append("the F44 receipt changed since the preflight")
+    except (OSError, ValueError) as exc:
+        problems.append(f"final evaluation: the F44 receipt: {exc}")
+    try:
+        _load_producer_record(
+            args.producer_record, manifest_path=args.evidence,
+            fixture_receipt_sha256=binding["fixtureReceipt"]["sha256"],
+            candidate_sha=candidate_sha, work_root=binding["workRoot"],
+            rehearsal=rehearsal,
+            expect_sha256=binding["producerRecord"]["sha256"])
+    except (OSError, ValueError) as exc:
+        problems.append(f"final evaluation: {exc}")
+    return problems
+
+
+#: The persisted settings a strict `--compare` matches (§4.9).
+_COMPARE_SETTINGS = (("durationSeconds", "duration_seconds"),
+                     ("syncInterval", "sync_interval"),
+                     ("quietSeconds", "quiet_seconds"),
+                     ("sampleSeconds", "sample_seconds"))
+
+
+def _load_compare_receipt(path: pathlib.Path, args) -> dict:
+    """#888 S1 §4.9's strict `--compare`: the before receipt at `path`,
+    loaded with `_strict_json`, must be the pre-epic baseline's paired before
+    arm with this run's persisted settings, complete raw samples, this
+    fixture and host, its `armCpu` and (on a production copy) its
+    `pairedQuiet` recomputed, never trusted. With `--fixture-receipt`
+    (`args.fixture_receipt_binding`) it must also bind the same F44 receipt,
+    match R0 and be eligible under its job record. Returns
+    `{"path", "sha256", "receipt"}`; any problem raises ValueError."""
+    path = pathlib.Path(path).expanduser().resolve()
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    try:
+        receipt = _strict_json(raw)
+    except ValueError as exc:
+        raise ValueError(f"--compare receipt {path} is not strict JSON: "
+                         f"{exc}") from None
+    problems = []
+    if _resolve_commit(receipt.get("checkoutRef")) != PRE_EPIC_BASELINE:
+        problems.append(f"its checkoutRef {receipt.get('checkoutRef')!r} is "
+                        f"not the pre-epic baseline {PRE_EPIC_BASELINE}")
+    if receipt.get("role") != "pairedBefore":
+        problems.append(f"it is a {receipt.get('role')!r} receipt, not a "
+                        "paired before arm")
+    # §4.1: like a non-certifying F44 receipt, only a --rehearsal run accepts
+    # a before receipt that is not `certifying: true` (an absent key included).
+    if receipt.get("certifying") is not True and not getattr(
+            args, "rehearsal", False):
+        problems.append("it is a non-certifying (rehearsal) before receipt; "
+                        "only a --rehearsal run accepts it")
+    for key, attr in _COMPARE_SETTINGS:
+        value, want = receipt.get(key), getattr(args, attr, None)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or want is None or float(value) != float(want)):
+            problems.append(f"its {key} {value!r} is not this run's {want!r}")
+    samples = receipt.get("samples")
+    if not isinstance(samples, list) or len(samples) < 4 or not all(
+            isinstance(row, dict) and all(
+                not isinstance(row.get(field), bool)
+                and _finite_nonnegative(row.get(field))
+                for field in ("elapsedSeconds", "rssBytes", "cpuPercent"))
+            for row in samples):
+        problems.append("its raw samples are incomplete")
+    problems.extend(_arm_cpu_problems(receipt, "--compare baseline arm"))
+    if receipt.get("measurementHost") != socket.gethostname():
+        problems.append(f"it was measured on {receipt.get('measurementHost')!r}, "
+                        "not this host")
+    copy = getattr(args, "fixture_copy", None)
+    if copy is not None and receipt.get("fixtureSourceFingerprint") != \
+            _fixture_source_fingerprint(copy):
+        problems.append("its fixture fingerprint is not --fixture-copy's")
+    binding = getattr(args, "fixture_receipt_binding", None)
+    if binding is not None or receipt.get("fixtureSourceFingerprint"):
+        problems.extend(_paired_quiet_problems(
+            receipt, None if binding is None else binding["r0"]))
+        problems.extend(_stats_rebuild_problems(receipt.get("statsRebuild")))
+    if binding is not None:
+        if receipt.get("fixtureReceiptSha256") != \
+                binding["fixtureReceipt"]["sha256"]:
+            problems.append("it binds a different F44 receipt")
+        job_id = receipt.get("jobId")
+        if not isinstance(job_id, str):
+            problems.append("it names no job record, so its eligibility "
+                            "cannot be shown")
+        else:
+            problems.extend(_eligibility_problems(
+                binding["workRoot"], job_id=job_id, artifact_sha256=sha))
+    if problems:
+        raise ValueError(f"--compare receipt {path} refused: "
+                         + "; ".join(problems))
+    return {"path": str(path), "sha256": sha, "receipt": receipt}
+
+
+def _run_certifies(args) -> bool:
+    """#888 S1 §4.1: a run given `--rehearsal` marks its outputs
+    non-certifying."""
+    return not getattr(args, "rehearsal", False)
+
+
+def _paired_output_paths(args) -> "tuple[pathlib.Path | None, pathlib.Path | None]":
+    """The final receipt and, on the `--baseline-ref` route, the before
+    receipt `<output stem>.before.json` (§4.9)."""
+    if args.output is None:
+        return None, None
+    output = pathlib.Path(args.output).expanduser().absolute()
+    before = (output.with_name(output.stem + ".before.json")
+              if args.baseline_ref else None)
+    return output, before
+
+
+def _write_receipt(args, job, path: "pathlib.Path | None", document: dict,
+                   rendered: str) -> "str | None":
+    """Create a receipt exclusively (§4.10) and bind it into the job."""
+    if path is None:
+        return None
+    sha = _create_exclusive(path, rendered.encode())
+    if job is not None:
+        job.record_output(path, sha)
+    return sha
+
+
+def _finish_receipt(args, job, receipt: dict, *, fail, invalid,
+                    output: "pathlib.Path | None",
+                    non_certifying=()) -> "tuple[int, str | None]":
+    """Record the verdict (§4.14), write the receipt exclusively and print
+    it; the verdict's exit code and the receipt's sha256. A `--rehearsal`
+    run's receipt is `certifying: false` (§4.1), and the problems that only
+    certification would make `invalid` are recorded, ungraded, as
+    `nonCertifyingProblems`."""
+    verdict, code = _receipt_verdict(fail=fail, invalid=invalid)
+    receipt["certifying"] = _run_certifies(args)
+    receipt["failProblems"] = list(fail)
+    receipt["invalidProblems"] = list(invalid)
+    receipt["nonCertifyingProblems"] = list(non_certifying)
+    receipt["verdict"] = verdict
+    rendered = json.dumps(
+        _summary(receipt) if args.summary_only and "samples" not in receipt
+        else receipt, indent=2, sort_keys=True) + "\n"
+    sha = _write_receipt(args, job, output, receipt, rendered)
+    if args.summary_only:
+        print(json.dumps(_summary(receipt), indent=2, sort_keys=True))
+    else:
+        print(rendered, end="")
+    return code, sha
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True,
+    parser.add_argument("--root",
                         help="new isolated measurement root (never a live store)")
     checkout = parser.add_mutually_exclusive_group()
     checkout.add_argument(
@@ -13258,7 +17560,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--candidate-sha",
         help="full commit ID of the materialized candidate tree")
-    parser.add_argument("--scale", choices=("small", "large"), default="large")
+    parser.add_argument("--scale", choices=("small", "large"))
     parser.add_argument(
         "--fixture-copy", type=pathlib.Path,
         help="operator-prepared isolated production-shaped root to clone per arm")
@@ -13281,6 +17583,12 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=pathlib.Path)
     parser.add_argument("--compare", type=pathlib.Path)
     parser.add_argument(
+        "--fixture-receipt", type=pathlib.Path,
+        help="#888 S1: the F44 receipt the paired and --compare arms bind")
+    parser.add_argument(
+        "--producer-record", type=pathlib.Path,
+        help="#888 S1 §4.6: the producer record binding --evidence and P0")
+    parser.add_argument(
         "--evidence", type=pathlib.Path,
         help="same-SHA adversarial regime, upgrade and frontier evidence JSON")
     parser.add_argument(
@@ -13296,6 +17604,12 @@ def main(argv=None) -> int:
         "--reuse-prepared-root", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--diagnostic-output", type=pathlib.Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--measurement-output", type=pathlib.Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--regime-tier", choices=("full", "small"),
+        help="#888 S1 §4.9: the tier of the prepared clone an "
+             "--execute-regime child measures (set by the producer)")
     parser.add_argument("--summary-only", action="store_true")
     parser.add_argument(
         "--protocol-proof", choices=PROTOCOL_PROOFS,
@@ -13369,7 +17683,119 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--relocation-oracle", action="store_true",
         help="#937 §6.2: the two-tree relocation oracle for --tree")
+    parser.add_argument(
+        "--warm-retention", action="store_true",
+        help="#1136 §13.13: run the candidate dashboard on a clone of "
+             "--fixture-copy with retention due and funded for "
+             "--duration-seconds after warm admission; writes "
+             "--warm-retention-out")
+    parser.add_argument(
+        "--warm-retention-out", type=pathlib.Path,
+        help="with --warm-retention: the receipt "
+             f"({WARM_RETENTION_SCHEMA}), a new file")
+    parser.add_argument(
+        "--in-place", action="store_true",
+        help="with --warm-retention: run on --fixture-copy itself, a "
+             "disposable store whose normalization marker names exactly its "
+             "own path (the image attached at the canonical root), after "
+             "the candidate's foreground stats rebuild; --root holds only "
+             "the arm's evidence and must not lie inside the fixture")
+    parser.add_argument(
+        "--prepare-pre-epic-fixture", action="store_true",
+        help="#888 S1 §4.1: build the pre-epic-headed fixture F44 at --output "
+             "from --fixture-copy and write its receipt at --receipt")
+    parser.add_argument(
+        "--source-checkpoint", type=pathlib.Path,
+        help="#888 S1: #937's P0 extracted checkpoint of --fixture-copy's "
+             "bundle")
+    parser.add_argument(
+        "--receipt", type=pathlib.Path,
+        help="#888 S1: the F44 provenance receipt, a new file")
+    parser.add_argument(
+        "--expect-projection", type=_parse_expect_projection,
+        help="#888 S1: the exact removed-value histogram, e.g. 0=134,1=1")
+    parser.add_argument(
+        "--rehearsal", action="store_true",
+        help="#888 S1: a non-certifying run (synthetic source allowed, no "
+             "production size minimum)")
+    parser.add_argument(
+        "--job-deadline", type=_parse_job_deadline,
+        help="#888 S1 §4.11: UTC ISO time by which the job's teardown ends")
+    parser.add_argument(
+        "--job-min-seconds", type=float,
+        help="#888 S1 §4.11: the step estimate plus the 600 s teardown "
+             "allowance; the job refuses a shorter window")
+    parser.add_argument(
+        "--work-root", type=pathlib.Path,
+        help="#888 S1: the work root W holding W/jobs/ and W/tmp/<step>/; "
+             "a job's outputs lie under it")
     args = parser.parse_args(argv)
+    if (args.job_deadline is None) != (args.work_root is None) and not (
+            args.prepare_pre_epic_fixture and args.job_deadline is None):
+        parser.error("--job-deadline and --work-root go together")
+    if args.job_min_seconds is not None and args.job_deadline is None:
+        parser.error("--job-min-seconds needs --job-deadline")
+    if args.prepare_pre_epic_fixture:
+        given = [flag for flag, value in (
+            ("--root", args.root), ("--baseline-ref", args.baseline_ref),
+            ("--scale", args.scale)) if value is not None]
+        if given:
+            parser.error("--prepare-pre-epic-fixture refuses "
+                         + ", ".join(given))
+        missing = [flag for flag, value in (
+            ("--fixture-copy", args.fixture_copy), ("--output", args.output),
+            ("--receipt", args.receipt), ("--work-root", args.work_root),
+            ("--expect-projection", args.expect_projection)) if value is None]
+        if missing:
+            parser.error("--prepare-pre-epic-fixture needs "
+                         + ", ".join(missing))
+        try:
+            receipt_path = _prepare_pre_epic_fixture(args)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as exc:
+            print(json.dumps({"kind": PRE_EPIC_FIXTURE_KIND,
+                              "status": "failed", "error": str(exc)},
+                             sort_keys=True))
+            return 2
+        print(json.dumps({"kind": PRE_EPIC_FIXTURE_KIND, "status": "ok",
+                          "output": str(args.output),
+                          "receipt": str(receipt_path)},
+                         indent=2, sort_keys=True))
+        return 0
+    for flag, value in (("--source-checkpoint", args.source_checkpoint),
+                        ("--receipt", args.receipt),
+                        ("--expect-projection", args.expect_projection)):
+        if value is not None:
+            parser.error(f"{flag} applies only to --prepare-pre-epic-fixture")
+    if args.root is None:
+        parser.error("the following arguments are required: --root")
+    if args.scale is None:
+        args.scale = "large"
+    if args.in_place and not args.warm_retention:
+        parser.error("--in-place applies only to --warm-retention")
+    if args.warm_retention or args.warm_retention_out:
+        if not (args.warm_retention and args.warm_retention_out
+                and args.fixture_copy):
+            parser.error("--warm-retention needs --warm-retention-out and "
+                         "--fixture-copy")
+        if args.duration_seconds < 20:
+            parser.error("duration must be >=20 seconds")
+        try:
+            report = run_warm_retention_arm(args)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as exc:
+            print(json.dumps({"schema": WARM_RETENTION_SCHEMA,
+                              "status": "failed", "error": str(exc)},
+                             sort_keys=True))
+            return 2
+        _write_new_json(args.warm_retention_out, report)
+        print(json.dumps({"schema": WARM_RETENTION_SCHEMA,
+                          "output": str(args.warm_retention_out),
+                          **report["summary"],
+                          "exclusionEvictions": report["exclusionEvictions"],
+                          "receiptsComplete": report["receipts"]["complete"]},
+                         indent=2, sort_keys=True, default=str))
+        return 0
     v2_modes = [flag for flag, on in (
         ("--prepare-fixture-image", args.prepare_fixture_image),
         ("--prepare-tree-image", args.prepare_tree_image),
@@ -13541,14 +17967,56 @@ def main(argv=None) -> int:
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
             return 2
-        print(json.dumps(metrics, sort_keys=True, allow_nan=False))
+        rendered = json.dumps(metrics, sort_keys=True, allow_nan=False)
+        if args.measurement_output is not None:
+            # #888 S1 §4.9: the parent reads this file, never the stdout
+            # tail its execution receipt truncates.
+            try:
+                _create_exclusive(args.measurement_output,
+                                  (rendered + "\n").encode())
+            except OSError as exc:
+                print(json.dumps({"error": str(exc)}, sort_keys=True),
+                      file=sys.stderr)
+                return 2
+        print(rendered)
         return 0
 
+    # #888 S1 §4.9: one route per run, and the binding inputs' modes.
+    if args.baseline_ref and args.compare:
+        parser.error("--baseline-ref and --compare are mutually exclusive")
+    # The producer names `--baseline-ref` too (its upgrade probes'
+    # baseline); it is not a paired invocation.
+    paired = (bool(args.baseline_ref or args.compare)
+              and not args.produce_evidence)
+    if args.producer_record is not None and not paired:
+        parser.error("--producer-record applies only to the paired and "
+                     "--compare paths")
+    if args.fixture_receipt is not None and not (
+            paired or args.produce_evidence):
+        parser.error("--fixture-receipt applies only to the paired, --compare "
+                     "and --produce-evidence paths")
+    if paired and args.fixture_copy is not None and args.fixture_receipt is None:
+        # §4.6: every receipt S1 writes binds the F44 receipt; without it the
+        # binding preflight would never run.
+        parser.error("--fixture-copy on a paired or --compare path needs "
+                     "--fixture-receipt (the F44 receipt it binds)")
+    if args.fixture_receipt is not None and paired:
+        missing = [flag for flag, value in (
+            ("--fixture-copy", args.fixture_copy),
+            ("--producer-record", args.producer_record),
+            ("--evidence", args.evidence), ("--output", args.output))
+            if value is None]
+        if missing:
+            parser.error("--fixture-receipt on a paired path needs "
+                         + ", ".join(missing))
     baseline_ref = args.baseline_ref
-    comparison_receipt = None
+    compare_problem = None
     if args.compare:
-        comparison_receipt = json.loads(args.compare.read_text())
-        baseline_ref = comparison_receipt.get("checkoutRef")
+        try:
+            baseline_ref = _strict_json(
+                args.compare.read_bytes()).get("checkoutRef")
+        except (OSError, ValueError) as exc:
+            compare_problem = f"--compare receipt is unreadable: {exc}"
     candidate_sha = args.candidate_sha or subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True,
         text=True, check=True,
@@ -13566,15 +18034,7 @@ def main(argv=None) -> int:
                 REPO, candidate_sha)
             if identity_problem:
                 problems.append(identity_problem)
-        try:
-            resolved_baseline = subprocess.run(
-                ["git", "rev-parse", "--verify",
-                 f"{args.baseline_ref}^{{commit}}"],
-                cwd=REPO, capture_output=True, text=True, check=True,
-            ).stdout.strip()
-        except (subprocess.CalledProcessError, TypeError):
-            resolved_baseline = ""
-        if resolved_baseline != PRE_EPIC_BASELINE:
+        if _resolve_commit(args.baseline_ref) != PRE_EPIC_BASELINE:
             problems.append(
                 f"baseline {args.baseline_ref} is not true pre-epic "
                 f"{PRE_EPIC_BASELINE}")
@@ -13585,7 +18045,14 @@ def main(argv=None) -> int:
             }, indent=2, sort_keys=True))
             return 2
         try:
-            manifest = _produce_evidence(args, candidate_sha)
+            # #888 S1 §4.11: a producer with --job-deadline runs inside its
+            # job; `_produce_evidence` binds its outputs into the job record.
+            with _job_context(args, step="producer",
+                              work_root=args.work_root,
+                              preflight=_job_preflight(
+                                  browser=True, candidate_sha=candidate_sha,
+                                  fixture=args.fixture_copy)):
+                manifest = _produce_evidence(args, candidate_sha)
         except (OSError, RuntimeError, ValueError) as exc:
             print(json.dumps({
                 "schemaVersion": 1, "status": "failed",
@@ -13597,6 +18064,19 @@ def main(argv=None) -> int:
             "candidateSha": candidate_sha, "manifest": str(manifest),
         }, indent=2, sort_keys=True))
         return 0
+    output, before_path = _paired_output_paths(args)
+    refusal = {"schemaVersion": 1, "candidateSha": candidate_sha,
+               "baselineRef": baseline_ref}
+    if compare_problem is not None:
+        return _finish_receipt(args, None, {**refusal, "problems": [
+            compare_problem]}, fail=[], invalid=[compare_problem],
+            output=None)[0]
+    for path in (output, before_path):
+        if path is not None and os.path.lexists(path):
+            problem = (f"output {path} exists; an output is never "
+                       "overwritten (§4.10)")
+            return _finish_receipt(args, None, {**refusal, "problems": [
+                problem]}, fail=[], invalid=[problem], output=None)[0]
     if args.gate:
         identity_problems = []
         if args.checkout_ref or (
@@ -13621,31 +18101,133 @@ def main(argv=None) -> int:
                     "--candidate-sha is required for exact-tree evidence")
         if not baseline_ref:
             identity_problems.append("exact pre-epic baseline is missing")
-        else:
-            try:
-                resolved_baseline = subprocess.run(
-                    ["git", "rev-parse", "--verify", f"{baseline_ref}^{{commit}}"],
-                    cwd=REPO, capture_output=True, text=True, check=True,
-                ).stdout.strip()
-            except subprocess.CalledProcessError:
-                resolved_baseline = ""
-            if resolved_baseline != PRE_EPIC_BASELINE:
-                identity_problems.append(
-                    f"baseline {baseline_ref} is not true pre-epic "
-                    f"{PRE_EPIC_BASELINE}")
+        elif _resolve_commit(baseline_ref) != PRE_EPIC_BASELINE:
+            identity_problems.append(
+                f"baseline {baseline_ref} is not true pre-epic "
+                f"{PRE_EPIC_BASELINE}")
         if identity_problems:
-            refused = {
-                "schemaVersion": 1, "candidateSha": candidate_sha,
-                "baselineRef": baseline_ref, "problems": identity_problems,
-            }
-            rendered = json.dumps(
-                _summary(refused) if args.summary_only else refused,
-                indent=2, sort_keys=True) + "\n"
-            if args.output:
-                args.output.write_text(rendered)
-            print(rendered, end="")
-            return 1
-    comparison_problems: list[str] = []
+            # §4.14: a refusal before measuring is `invalid`, exit 2.
+            return _finish_receipt(args, None, {
+                **refusal, "problems": identity_problems},
+                fail=[], invalid=identity_problems, output=output)[0]
+    step = "pair" if args.baseline_ref else "compare"
+    deadline_problem = None
+    with contextlib.ExitStack() as stack:
+        try:
+            # §4.11: a paired or --compare run is one job when
+            # --job-deadline is given.
+            job = stack.enter_context(
+                _job_context(args, step=step, work_root=args.work_root,
+                             preflight=_job_preflight(
+                                 browser=True, candidate_sha=candidate_sha,
+                                 fixture=args.fixture_copy))
+                if paired else contextlib.nullcontext(None))
+        except (OSError, ValueError) as exc:
+            problem = f"the job could not start: {exc}"
+            return _finish_receipt(args, None, {**refusal, "problems": [
+                problem]}, fail=[], invalid=[problem], output=None)[0]
+        try:
+            return _run_measurement(
+                args, job, candidate_sha=candidate_sha,
+                baseline_ref=baseline_ref, output=output,
+                before_path=before_path, paired=paired)
+        except JobDeadline as exc:
+            deadline_problem = str(exc)
+    # The job's teardown has ended; its record says how (§4.11).
+    print(json.dumps({"schemaVersion": 1, "status": "failed",
+                      "verdict": "invalid", "error": deadline_problem},
+                     sort_keys=True))
+    return 2
+
+
+#: What a malformed input raises while it is parsed and validated (a JSON
+#: shape the validator indexes into): `invalid`, exit 2, never a traceback.
+_EVIDENCE_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError)
+
+#: The arm failures a paired run records as an `invalid` receipt; a job's
+#: deadline stop is not one of them (its teardown decides).
+_ARM_FAILURES = (OSError, RuntimeError, ValueError, sqlite3.Error,
+                 subprocess.SubprocessError)
+
+
+def _run_measurement(args, job, *, candidate_sha: str, baseline_ref,
+                     output, before_path, paired: bool) -> int:
+    """The measured arms of `main`: the #888 S1 preflight (§4.9), the before
+    receipt created exclusively as soon as its arm ends, the after or
+    `--compare` arm, the paired comparison, the quiet, CPU and elision
+    checks, the final binding check and the graded verdict (§4.14)."""
+    refusal = {"schemaVersion": 1, "candidateSha": candidate_sha,
+               "baselineRef": baseline_ref,
+               "jobId": None if job is None else job.job_id}
+    binding = None
+    args.fixture_receipt_binding = None
+    if args.fixture_receipt is not None:
+        try:
+            root = pathlib.Path(args.root).expanduser().absolute()
+            inputs = [args.fixture_copy, args.fixture_receipt,
+                      args.producer_record, args.evidence]
+            if args.compare:
+                inputs.append(args.compare)
+            # §4.10, §4.12: the arms root and the evidence directory are
+            # siblings; neither may contain the other or an input.
+            _require_disjoint_paths(
+                inputs=inputs,
+                outputs=[path for path in (output, before_path) if path],
+                output_dirs=[root, output.parent])
+            binding = _paired_preflight(args, candidate_sha)
+            if job is None and not args.rehearsal:
+                raise ValueError("a certifying paired run runs inside a job "
+                                 "(--job-deadline, --work-root), so its "
+                                 "receipts bind a job record")
+        except (*_EVIDENCE_ERRORS, sqlite3.Error) as exc:
+            problem = f"preflight refused: {exc}"
+            return _finish_receipt(args, job, {**refusal, "problems": [problem]},
+                                   fail=[], invalid=[problem], output=output)[0]
+        args.fixture_receipt_binding = binding
+        refusal["fixtureReceiptSha256"] = binding["fixtureReceipt"]["sha256"]
+        refusal["producerRecordSha256"] = binding["producerRecord"]["sha256"]
+    compare = None
+    if args.compare:
+        try:
+            compare = _load_compare_receipt(args.compare, args)
+        except _EVIDENCE_ERRORS as exc:
+            problem = str(exc)
+            return _finish_receipt(args, job, {**refusal, "problems": [problem]},
+                                   fail=[], invalid=[problem], output=output)[0]
+
+    def bind(receipt: dict) -> dict:
+        receipt["jobId"] = refusal["jobId"]
+        receipt["fixtureReceiptSha256"] = refusal.get("fixtureReceiptSha256")
+        receipt["producerRecordSha256"] = refusal.get("producerRecordSha256")
+        return receipt
+
+    def arm_failed(what: str, exc: BaseException, before_ref) -> int:
+        problem = f"the {what} arm failed: {exc}"
+        document = {**refusal, "beforeReceipt": before_ref,
+                    "problems": [problem]}
+        code, sha = _finish_receipt(args, job, document, fail=[],
+                                    invalid=[problem], output=output)
+        if job is not None and sha is not None:
+            # §4.10: only the failed arm is ineligible; the before receipt
+            # whose own arm completed stays eligible.
+            _append_invalidation(job.work_root, reason="armFailure",
+                                 job_id=None, artifact_sha256=sha,
+                                 note=problem[:500])
+        return code
+
+    if job is not None:
+        outside = [str(path) for path in (output, before_path)
+                   if path is not None and job.work_root not in
+                   path.resolve().parents]
+        if outside:
+            problem = (f"outputs {', '.join(outside)} are not under the work "
+                       f"root {job.work_root}, so the job cannot bind them")
+            return _finish_receipt(args, None, {**refusal, "problems": [problem]},
+                                   fail=[], invalid=[problem], output=None)[0]
+    r0 = None if binding is None else binding["r0"]
+    p0 = None if binding is None else binding["p0"]
+    before = None
+    before_ref = None
     with contextlib.ExitStack() as stack:
         if args.checkout_ref:
             args.checkout_label = args.checkout_ref
@@ -13662,25 +18244,67 @@ def main(argv=None) -> int:
                 args.baseline_ref, baseline_scratch / "checkout"))
             baseline_args.checkout_label = args.baseline_ref
             baseline_args.root = str(pathlib.Path(args.root) / "before")
-            before = run_soak(baseline_args)
+            try:
+                before = bind(run_soak(baseline_args, role="pairedBefore",
+                                       population_reference=r0))
+            except JobDeadline:
+                raise
+            except _ARM_FAILURES as exc:
+                return arm_failed("before", exc, None)
+            before["certifying"] = _run_certifies(args)
+            if before_path is not None:
+                rendered = json.dumps(before, indent=2, sort_keys=True) + "\n"
+                before_ref = {
+                    "path": str(before_path),
+                    "sha256": _write_receipt(args, job, before_path, before,
+                                             rendered)}
             args.root = str(pathlib.Path(args.root) / "after")
-            receipt = run_soak(args)
-            receipt["comparison"] = _comparison(before, receipt)
-            comparison_problems.extend(
-                _comparison_problems(receipt["comparison"]))
-            if args.gate:
-                comparison_problems.extend(
-                    _fixture_identity_problems(before, receipt))
+            role = "pairedAfter"
         else:
-            receipt = run_soak(args)
-    if args.compare:
-        receipt["comparison"] = _comparison(
-            comparison_receipt, receipt)
-        comparison_problems.extend(
-            _comparison_problems(receipt["comparison"]))
+            role = "compareCandidate" if compare is not None else "synthetic"
+        try:
+            if role == "synthetic":
+                receipt = run_soak(args)
+            else:
+                receipt = run_soak(args, role=role, population_reference=p0)
+        except JobDeadline:
+            raise
+        except _ARM_FAILURES as exc:
+            if not paired:
+                raise
+            return arm_failed("candidate", exc, before_ref)
+    bind(receipt)
+    fail: list[str] = []
+    invalid: list[str] = []
+    if compare is not None:
+        before = compare["receipt"]
+        before_ref = {"path": compare["path"], "sha256": compare["sha256"]}
+    comparison_fail: list[str] = []
+    comparison_invalid: list[str] = []
+    if before is not None:
+        receipt["comparison"] = _comparison(before, receipt)
+        comparison_fail, comparison_invalid = _comparison_problem_classes(
+            receipt["comparison"])
         if args.gate:
-            comparison_problems.extend(
-                _fixture_identity_problems(comparison_receipt, receipt))
+            comparison_invalid.extend(_fixture_identity_problems(before, receipt))
+        # §4.7: both arms' CPU recomputed and recorded; only the candidate is
+        # gated (evaluate_receipt), and the baseline's samples must be complete.
+        comparison_invalid.extend(_arm_cpu_problems(before, "baseline arm"))
+        comparison_invalid.extend(_arm_cpu_problems(receipt, "candidate arm"))
+        for label, arm, reference in (("baseline arm", before, r0),
+                                      ("candidate arm", receipt, p0)):
+            if binding is not None or arm.get("fixtureSourceFingerprint"):
+                comparison_invalid.extend(
+                    f"{label}: {problem}"
+                    for problem in _paired_quiet_problems(arm, reference))
+                comparison_invalid.extend(
+                    f"{label}: {problem}" for problem in
+                    _stats_rebuild_problems(arm.get("statsRebuild")))
+        receipt["armCpu"] = {"before": _arm_cpu_statistics(before.get("samples")),
+                             "after": _arm_cpu_statistics(receipt.get("samples"))}
+        receipt["beforeReceipt"] = before_ref
+        if binding is not None:
+            receipt["parserDelta"] = _parser_delta(r0, p0)
     receipt["baselineRef"] = baseline_ref
     receipt["candidateSha"] = candidate_sha
     evidence_problems: list[str] = []
@@ -13689,22 +18313,26 @@ def main(argv=None) -> int:
             receipt = _merge_gate_evidence(
                 receipt, _strict_json(args.evidence.read_bytes()), candidate_sha,
                 args.evidence.parent)
-        except (OSError, ValueError) as exc:
-            evidence_problems.append(f"supplemental evidence invalid: {exc}")
+        except _EVIDENCE_ERRORS as exc:
+            evidence_problems.append(
+                f"supplemental evidence invalid: {type(exc).__name__}: {exc}")
+    if binding is not None:
+        evidence_problems.extend(
+            _final_binding_problems(args, binding, candidate_sha))
     # Re-evaluate after supplemental evidence; otherwise stale "missing regime"
     # problems from the direct soak remain even when the exact-SHA matrix is
     # present. Comparison and evidence errors are independent and retained.
-    receipt["problems"] = (
-        evaluate_receipt(receipt) + comparison_problems + evidence_problems)
-    rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        args.output.write_text(rendered)
-    if args.summary_only:
-        print(json.dumps(_summary(receipt), indent=2, sort_keys=True))
-    else:
-        print(rendered, end="")
-    return 1 if args.gate and receipt["problems"] else 0
-
+    receipt_fail, receipt_invalid, non_certifying = _receipt_problem_classes(
+        receipt, certifying=_run_certifies(args))
+    fail = receipt_fail + comparison_fail
+    invalid = receipt_invalid + comparison_invalid + evidence_problems
+    receipt["problems"] = (evaluate_receipt(receipt) + comparison_fail
+                           + comparison_invalid + evidence_problems)
+    code, _sha = _finish_receipt(args, job, receipt, fail=fail,
+                                 invalid=invalid, output=output,
+                                 non_certifying=non_certifying)
+    # §4.14: a paired or gated receipt exits with its verdict's code.
+    return code if (args.gate or paired) else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

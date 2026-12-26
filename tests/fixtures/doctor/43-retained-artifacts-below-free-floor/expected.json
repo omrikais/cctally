@@ -153,6 +153,19 @@
                     "severity": "ok",
                     "summary": "not applicable",
                     "title": "Codex hook liveness (7d)"
+                },
+                {
+                    "details": {
+                        "budget_refused": null,
+                        "inferred": null,
+                        "manifest_state": null,
+                        "roles": [],
+                        "status": "unavailable"
+                    },
+                    "id": "hooks.antigravity_statusline",
+                    "severity": "ok",
+                    "summary": "not applicable (no Antigravity)",
+                    "title": "Antigravity status line"
                 }
             ],
             "id": "hooks",
@@ -210,11 +223,11 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 58,
+                            "registry_size": 62,
                             "user_version": 0
                         },
                         "stats.db": {
-                            "epoch": 1024,
+                            "epoch": 1026,
                             "legacy_head": 13,
                             "mismatch": false,
                             "user_version": 0
@@ -335,7 +348,11 @@
                                     "055_claude_attribution_revisions",
                                     "056_codex_quota_recent_read_indexes",
                                     "057_codex_quota_anchor_capture_index",
-                                    "058_discovery_source_evidence"
+                                    "058_discovery_source_evidence",
+                                    "059_antigravity_accounting",
+                                    "060_codex_service_tier",
+                                    "061_claude_deferred_incarnation",
+                                    "062_codex_quota_occurrences"
                                 ],
                                 "skipped": []
                             },
@@ -363,7 +380,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "0/71 applied",
+                    "summary": "0/75 applied",
                     "title": "Migrations"
                 },
                 {
@@ -652,13 +669,29 @@
                             [
                                 "cache.db",
                                 "058_discovery_source_evidence"
+                            ],
+                            [
+                                "cache.db",
+                                "059_antigravity_accounting"
+                            ],
+                            [
+                                "cache.db",
+                                "060_codex_service_tier"
+                            ],
+                            [
+                                "cache.db",
+                                "061_claude_deferred_incarnation"
+                            ],
+                            [
+                                "cache.db",
+                                "062_codex_quota_occurrences"
                             ]
                         ]
                     },
                     "id": "db.migrations.pending",
                     "remediation": "Run any cctally command \u2014 opens the DB and applies pending migrations",
                     "severity": "warn",
-                    "summary": "71 pending",
+                    "summary": "75 pending",
                     "title": "Pending migrations"
                 },
                 {
@@ -1038,6 +1071,32 @@
                     "severity": "ok",
                     "summary": "no data",
                     "title": "Conversation rollup"
+                },
+                {
+                    "details": {
+                        "diagnostics": {},
+                        "identities": [],
+                        "identity_count": 0,
+                        "latest_capture_age_s": null,
+                        "rejected_last_24h": 0,
+                        "setup_status": "unavailable",
+                        "spool_backlog": 0,
+                        "stalled": null
+                    },
+                    "id": "data.antigravity_quota",
+                    "severity": "ok",
+                    "summary": "not applicable (status line not installed)",
+                    "title": "Antigravity quota"
+                },
+                {
+                    "details": {
+                        "not_examined_roots": 0,
+                        "sources": []
+                    },
+                    "id": "data.antigravity_store_revision",
+                    "severity": "ok",
+                    "summary": "not applicable (no Antigravity)",
+                    "title": "Antigravity store formats"
                 }
             ],
             "id": "data",
@@ -1309,7 +1368,7 @@
                     "details": {
                         "instances": [],
                         "maintenance": {
-                            "allowance_bytes": 6136266752,
+                            "allowance_bytes": 6138433809,
                             "charged_bytes": 0,
                             "largest_charge_bytes": 0,
                             "verdict": "ok",
@@ -1336,7 +1395,7 @@
     "overall": {
         "counts": {
             "fail": 1,
-            "ok": 65,
+            "ok": 68,
             "warn": 6
         },
         "severity": "fail"

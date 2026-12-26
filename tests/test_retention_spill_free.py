@@ -740,10 +740,11 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
         # (SQLite's default, -1, leaves the WAL at its peak size).
         assert bounds and all(0 < busy <= 60_000 and limit >= 0
                               for busy, limit in bounds), bounds
-        # Each group commits once, in order; the visit's completion stamp
-        # commits after them.
-        assert len(commits) >= len(deletes) == 2, (commits, ops)
-        by_mode = {op["mode"]: commit for op, commit in zip(deletes, commits)}
+        # Each group commits its deletion (T1) and then its settlement (T2,
+        # #1136), in order; the visit's completion stamp commits after them.
+        assert len(commits) >= 2 * len(deletes) == 4, (commits, ops)
+        by_mode = {op["mode"]: commit
+                   for op, commit in zip(deletes, commits[0::2])}
         # #1157 spec §3.6: temp_store=MEMORY under the 128 MiB whole-group
         # target, spill enabled, at the production values; the connection
         # enumerates at 8 MiB, before and between its groups.
@@ -754,7 +755,7 @@ def test_spill_free_connection_configuration(tmp_path, monkeypatch):
                     8_192, 131_072, 262_144)
         # `PRAGMA cache_spill` reads the spill threshold in pages: nonzero is
         # enabled.
-        assert all(spill > 0 for spill in spills[:len(deletes)]), spills
+        assert all(spill > 0 for spill in spills[0:2 * len(deletes):2]), spills
         assert enumerated and set(enumerated) == {
             -retention.DELETION_CACHE_SIZE_KIB}, enumerated
         # The bounded fallback: the target kept, the file temp store, its

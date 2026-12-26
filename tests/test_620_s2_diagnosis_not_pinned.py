@@ -37,7 +37,7 @@ import pytest
 from conftest import load_script, redirect_paths
 from test_620_s2_diagnosis_route import _boot, _run_bounded_in_process
 from test_620_s2_diagnosis_sources import (
-    WINDOW_END, WINDOW_START, _seed_claude, _seed_claude_blocks,
+    WINDOW_END, WINDOW_START, _seed_claude, _seed_claude_blocks, _seed_codex,
 )
 
 from tests._support_http import stop
@@ -112,7 +112,7 @@ def _instrument_store_reads(ns, monkeypatch, record: list):
     real_open_ro = sources.open_read_only
 
     def _execute(conn, sql, params=()):
-        record.append(_Observed("diagnosis", _pin_held(), str(sql)[:60]))
+        record.append(_Observed("diagnosis", _pin_held(), str(sql)))
         return real_execute(conn, sql, params)
 
     def _open_read_only(kind):
@@ -224,6 +224,7 @@ def test_the_route_reads_after_the_snapshot_transaction_has_ended(seeded,
     process; the request then follows, and every diagnosis read it makes must
     fall outside any held pin.
     """
+    _seed_codex(seeded, rows=[("gpt-5", 60, "root-a")])
     seen: list[_Observed] = []
     _instrument_store_reads(seeded, monkeypatch, seen)
     _run_bounded_in_process(
@@ -237,10 +238,14 @@ def test_the_route_reads_after_the_snapshot_transaction_has_ended(seeded,
     server, thread, client = _boot(seeded)
     try:
         response = client.get(f"/api/diagnosis?window={_WINDOW}")
+        # The combined route isolates Codex in a child process, outside
+        # this read probe. Exercise both direct routes in this process.
+        codex = client.get(f"/api/diagnosis?window={_WINDOW}&source=codex")
     finally:
         stop(server, thread)
 
     assert response.status == 200, response.body
+    assert codex.status == 200, codex.body
     diagnosis_reads = [q for q in seen if q.owner == "diagnosis"]
     assert diagnosis_reads, (
         "non-vacuity: the route made no instrumented store read, so the "
@@ -248,6 +253,8 @@ def test_the_route_reads_after_the_snapshot_transaction_has_ended(seeded,
     opened = {q.detail for q in diagnosis_reads if q.detail.startswith("open:")}
     assert {"open:stats", "open:cache"} <= opened, (
         "non-vacuity: the route's store opens were not observed", opened)
+    assert any("codex_session_entries" in q.detail and "service_tier" in q.detail
+               for q in diagnosis_reads), "missing Codex pricing read"
     assert not any(q.while_pinned for q in diagnosis_reads)
 
 

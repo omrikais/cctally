@@ -18,6 +18,7 @@ import decimal
 import json
 import sqlite3
 import contextlib
+import dataclasses
 import os
 import sys
 from dataclasses import dataclass
@@ -25,7 +26,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 import _lib_diagnosis as kernel
-from _cctally_core import _command_as_of
+from _cctally_core import _command_as_of, get_week_start_name
 from _lib_json_envelope import stamp_schema_version
 
 EXPLAIN_SCHEMA_VERSION = 1
@@ -336,7 +337,9 @@ def _spec_to_wire(spec: Any) -> dict[str, Any]:
 
 
 def diagnosis_to_wire(report: Any, *, scopes: Mapping[str, Any] | None = None,
-                      reveal_projects: bool = False) -> dict[str, Any]:
+                      reveal_projects: bool = False,
+                      result_extras: Mapping[str, Mapping[str, Any]] | None = None,
+                      window_basis: str | None = None) -> dict[str, Any]:
     """Serialize one report, stamped-first camelCase.
 
     `scopes` maps a provider name to the `DiagnosisScope` that produced it, so
@@ -366,11 +369,15 @@ def diagnosis_to_wire(report: Any, *, scopes: Mapping[str, Any] | None = None,
         "applicableClassCount": report.applicable_class_count,
         "withheldClassCount": report.withheld_class_count,
         "results": [
-            _result_to_wire(result, (scopes or {}).get(result.source),
-                            reveal_projects=reveal_projects)
+            {**_result_to_wire(result, (scopes or {}).get(result.source),
+                               reveal_projects=reveal_projects),
+             **dict((result_extras or {}).get(result.source, {}))}
             for result in report.results
         ],
     }
+    if window_basis is not None:
+        # #1144 S1 U8(g): the week tokens were resolved on calendar weeks.
+        payload["windowBasis"] = window_basis
     return stamp_schema_version(payload, version=EXPLAIN_SCHEMA_VERSION)
 
 
@@ -743,7 +750,9 @@ def _withheld_note(class_result: Any) -> str:
     return ", ".join(parts)
 
 
-def render_terminal(report: Any, *, reveal_projects: bool = False) -> str:
+def render_terminal(report: Any, *, reveal_projects: bool = False,
+                    provider_notes: Mapping[str, Sequence[str]] | None = None
+                    ) -> str:
     floor = kernel.DIAGNOSIS_CONTRIBUTOR_SHARE_FLOOR
     lines: list[str] = []
     lines.append(
@@ -770,6 +779,11 @@ def render_terminal(report: Any, *, reveal_projects: bool = False) -> str:
         account = result.account_key or "all accounts"
         lines.append("")
         lines.append(f"== {result.source} · {account} ==")
+        if result.code == ANTIGRAVITY_STORE_ABSENT:
+            # #1144 S1 §6.11.2 / U2: an absent Antigravity leg is the absent
+            # line alone, with no coverage line.
+            lines.extend((provider_notes or {}).get(result.source, ()))
+            continue
         lines.append(
             f"Denominator {result.denominator.identity}: "
             f"{_fmt_denominator(result.denominator.usd)}"
@@ -867,6 +881,7 @@ def render_terminal(report: Any, *, reveal_projects: bool = False) -> str:
             f"[{result.withheld_class_count} of "
             f"{result.applicable_class_count} applicable classes withheld]"
         )
+        lines.extend((provider_notes or {}).get(result.source, ()))
 
     lines.append("")
     overall = report.overall_verdict + (
@@ -880,6 +895,118 @@ def render_terminal(report: Any, *, reveal_projects: bool = False) -> str:
         f"{report.applicable_class_count} applicable classes withheld]"
     )
     return "\n".join(lines) + "\n"
+
+
+# --- #1144 S1 §6.11.2: the Antigravity leg -----------------------------
+
+ANTIGRAVITY_STORE_ABSENT = "antigravity_store_absent"
+
+
+def _calendar_window(args, now_utc: dt.datetime, tz_name: str, config):
+    """Resolve the window token over calendar weeks from the configured week
+    start (U8(g)), in the display zone. Never reads stats.db."""
+    from zoneinfo import ZoneInfo
+    c = _cctally()
+    dk = c._load_sibling("_lib_diff_kernel")
+    token = getattr(args, "window", None) or "this-week"
+    zone = ZoneInfo(tz_name)
+    start_idx = c.WEEKDAY_MAP[get_week_start_name(config)]
+    local = now_utc.astimezone(zone)
+    start_date = local.date() - dt.timedelta(days=(local.weekday() - start_idx) % 7)
+    start_local = dt.datetime.combine(start_date, dt.time(0), tzinfo=zone)
+    end_local = dt.datetime.combine(start_date + dt.timedelta(days=7), dt.time(0),
+                                    tzinfo=zone)
+    return dk._parse_diff_window(
+        token, now_utc=now_utc,
+        anchor_resets_at=end_local.astimezone(dt.timezone.utc),
+        anchor_week_start=start_local.astimezone(dt.timezone.utc),
+        tz_name=tz_name,
+    )
+
+
+def _is_week_token(args) -> bool:
+    c = _cctally()
+    dk = c._load_sibling("_lib_diff_kernel")
+    token = getattr(args, "window", None) or "this-week"
+    return token in ("this-week", "last-week") or bool(dk._DIFF_NW_AGO_RE.match(token))
+
+
+def _antigravity_explain_leg(sources, scope, tz_name: str):
+    """One Antigravity explain leg over a cache-only query session.
+
+    Never syncs and never opens stats.db or conversations. Absence needs no
+    receipt here: through the shared §6.10 rule (``antigravity_coverage``'s
+    live root check, ``roots_absent_now``), a selection whose roots are all
+    absent on disk right now with nothing retained is `absent`, so a machine
+    without Antigravity keeps its legacy explain bytes. Returns
+    ``(AntigravityDiagnosis, notes)``."""
+    import dataclasses
+    from zoneinfo import ZoneInfo
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_db
+    import _cctally_source_analytics as analytics
+    import _lib_antigravity_report as report
+
+    discovery = ingest.default_discovery()
+    # With no readable accounting there is nothing retained, so the live
+    # root check alone decides absence (the shared §6.10 rule).
+    on_disk = not ingest.roots_absent_now(discovery)
+
+    def absent():
+        coverage = report.CoverageResult(
+            state="absent", cost_complete=True, total_tokens_complete=True,
+            coverage_complete=True, warnings=(ANTIGRAVITY_STORE_ABSENT,))
+        return (sources.AntigravityDiagnosis(
+            sources.antigravity_absent_result(scope), coverage),
+            [report.ABSENT_LINE])
+
+    def unavailable(detail: str):
+        coverage = report.CoverageResult.unavailable(detail)
+        return (sources.AntigravityDiagnosis(
+            sources.antigravity_unavailable_result(scope, detail), coverage),
+            [])
+
+    phase = contextlib.ExitStack()
+    try:
+        try:
+            conn = phase.enter_context(sources.query_session("cache"))
+        except kernel.EstablishmentFailure as exc:
+            return absent() if not on_disk else unavailable(
+                f"explain: {exc.message}")
+        if not _cctally_db.accounting_admits_antigravity(conn):
+            if not on_disk:
+                return absent()
+            return unavailable(analytics.SourceCapabilityError(
+                "accounting_unadmitted", command="explain").args[0])
+        try:
+            selection = ingest.resolve_selection(conn, discovery)
+            end = scope.window_end - dt.timedelta(microseconds=1)
+            rows = ingest.read_attempts(conn, selection, scope.window_start, end)
+            coverage = report.antigravity_coverage(
+                conn, selection, (scope.window_start, end), offline=True,
+                attempts=rows, discovery=discovery, live_absence=True)
+            if coverage.state == "absent":
+                return absent()
+            attempts = analytics.antigravity_population(conn, rows)
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            return unavailable(f"explain: {exc}")
+        result = sources.build_antigravity_diagnosis(
+            conn, scope, scope.account_key, attempts=attempts, coverage=coverage)
+        totals = report.Aggregate(key="Total")
+        for attempt in attempts:
+            totals.add(attempt.row, attempt.measures, attempt.price)
+        notes = list(report.footer_lines(coverage, totals, tz=ZoneInfo(tz_name)))
+        return sources.AntigravityDiagnosis(result, coverage), notes
+    finally:
+        phase.close()
+
+
+def _antigravity_scope(sources, parsed, tz_name: str, account_key):
+    return sources.DiagnosisScope(
+        source="antigravity", account_key=account_key,
+        window_start=parsed.start_utc, window_end=parsed.end_utc,
+        effective_speed=None, display_tz=tz_name, label=parsed.label,
+    )
 
 
 # --- the command --------------------------------------------------------
@@ -1115,9 +1242,30 @@ def cmd_explain(args) -> int:
     tz_name = resolve_tz_name(args, config)
 
     dk = c._load_sibling("_lib_diff_kernel")
+    # #1144 S1 §6.11.2 / U8(g): a direct Antigravity week token resolves on
+    # calendar weeks and never reads stats.db; under All a genuinely missing
+    # anchor falls back to calendar weeks only when the Antigravity leg is
+    # not absent. `ag_leg` is then already built over that calendar window.
+    window_basis = None
+    ag_leg = None
     try:
-        parsed = _resolve_window(args, now_utc, tz_name)
-    except (ValueError, dk.NoAnchorError) as exc:
+        if (source == "antigravity" and not (start_raw or end_raw)
+                and _is_week_token(args)):
+            parsed = _calendar_window(args, now_utc, tz_name, config)
+            window_basis = "calendar"
+        else:
+            parsed = _resolve_window(args, now_utc, tz_name)
+    except dk.NoAnchorError as exc:
+        if source == "all":
+            calendar = _calendar_window(args, now_utc, tz_name, config)
+            ag_leg = _antigravity_explain_leg(
+                sources, _antigravity_scope(sources, calendar, tz_name, None),
+                tz_name)
+        if ag_leg is None or ag_leg[0].state == "absent":
+            print(f"explain: {exc}", file=sys.stderr)
+            return 2
+        parsed, window_basis = calendar, "calendar"
+    except ValueError as exc:
         # Exactly the two argument-shaped failures: a token the grammar cannot
         # parse, and one that needs a week anchor this machine cannot supply.
         # A bare `except Exception` here also swallowed store failures raised
@@ -1127,6 +1275,13 @@ def cmd_explain(args) -> int:
     except kernel.EstablishmentFailure as exc:
         print(f"explain: {exc.code}: {exc.message}", file=sys.stderr)
         return 3
+
+    if source == "antigravity":
+        # `--account unattributed` resolves locally, with no registry lookup;
+        # any other value was refused before dispatch (U7(d)).
+        return _explain_antigravity_direct(
+            args, sources, parsed, tz_name, now_utc, window_basis,
+            "unattributed" if account is not None else None)
 
     try:
         account_key, account_exit = _resolve_account_key(
@@ -1162,6 +1317,15 @@ def cmd_explain(args) -> int:
         with sources.command_query_phase():
             report = sources.build_diagnosis(scope, measured_at=now_utc,
                                              transcripts_visible=True)
+            # #1144 S1 §6.11.2: under `all` the Antigravity task runs after
+            # the unchanged Claude and Codex tasks. It reads in this query
+            # phase, whose startup already ran for every store, so its cache
+            # read is a query read and can do no owner work (#787 R30-2;
+            # #1188). `--source antigravity` still never enters the phase.
+            if source == "all" and ag_leg is None:
+                ag_leg = _antigravity_explain_leg(
+                    sources, _antigravity_scope(sources, parsed, tz_name, None),
+                    tz_name)
     except kernel.EstablishmentFailure as exc:
         # An `EstablishmentFailure` is always exit 3. Argument-shaped
         # validation — a malformed `--window` token, an unresolvable account
@@ -1171,8 +1335,6 @@ def cmd_explain(args) -> int:
         return 3
 
     reveal = bool(getattr(args, "reveal_projects", False))
-    scopes = {result.source: _scope_for(sources, scope, result.source)
-              for result in report.results}
     # A store that could not be read is an infrastructure failure rather than
     # an answer about data availability, so when no requested provider
     # answered, the report is still PRINTED — a person needs to see the typed
@@ -1180,14 +1342,65 @@ def cmd_explain(args) -> int:
     # report withheld for any other cause exits 0, because "the store does not
     # hold that window" is a correct answer.
     exit_code = 3 if kernel.unreadable_store_is_terminal(report) else 0
+    extras: dict = {}
+    notes: dict = {}
+    if source == "all":
+        # #1144 S1 §6.11.2: the CLI composer appends the Antigravity task,
+        # built in the query phase above, after the Claude and Codex results.
+        leg, leg_notes = ag_leg
+        if leg.state == "absent":
+            # Excluded: the legacy verdict, class counts and exit status are
+            # the Claude and Codex results' alone.
+            report = dataclasses.replace(
+                report, results=report.results + (leg.result,))
+        else:
+            report = kernel.build_report(report.measured_at, report.window,
+                                         report.results + (leg.result,))
+            exit_code = 3 if kernel.unreadable_store_is_terminal(report) else 0
+        extras = {"antigravity": {"antigravityCoverage": leg.coverage.as_json()}}
+        notes = {"antigravity": leg_notes}
+    scopes = {result.source: _scope_for(sources, scope, result.source)
+              for result in report.results}
+    return _emit_explain(args, report, scopes=scopes, reveal=reveal,
+                         extras=extras, notes=notes, window_basis=window_basis,
+                         exit_code=exit_code)
+
+
+def _emit_explain(args, report, *, scopes, reveal: bool, extras, notes,
+                  window_basis, exit_code: int) -> int:
     if getattr(args, "emit_json", False) or getattr(args, "json", False):
         payload = diagnosis_to_wire(report, scopes=scopes,
-                                    reveal_projects=reveal)
+                                    reveal_projects=reveal,
+                                    result_extras=extras,
+                                    window_basis=window_basis)
         print(json.dumps(payload, indent=2))
         return exit_code
 
-    sys.stdout.write(render_terminal(report, reveal_projects=reveal))
+    sys.stdout.write(render_terminal(report, reveal_projects=reveal,
+                                     provider_notes=notes))
     return exit_code
+
+
+def _explain_antigravity_direct(args, sources, parsed, tz_name: str,
+                                now_utc: dt.datetime, window_basis,
+                                account_key) -> int:
+    """`explain --source antigravity` (§6.11.2): one cache-only leg; an
+    absent or empty store exits 0, an unavailable one exits 3."""
+    try:
+        scope = _antigravity_scope(sources, parsed, tz_name, account_key)
+    except kernel.EstablishmentFailure as exc:
+        print(f"explain: {exc.code}: {exc.message}", file=sys.stderr)
+        return 3
+    leg, leg_notes = _antigravity_explain_leg(sources, scope, tz_name)
+    report = kernel.build_report(sources._iso_z(now_utc), scope.window(),
+                                 [leg.result])
+    exit_code = 3 if kernel.unreadable_store_is_terminal(report) else 0
+    return _emit_explain(
+        args, report, scopes={"antigravity": scope},
+        reveal=bool(getattr(args, "reveal_projects", False)),
+        extras={"antigravity": {"antigravityCoverage": leg.coverage.as_json()}},
+        notes={"antigravity": leg_notes}, window_basis=window_basis,
+        exit_code=exit_code)
 
 
 def _scope_for(sources, scope, source: str):

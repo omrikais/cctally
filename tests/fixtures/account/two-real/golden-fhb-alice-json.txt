@@ -17,6 +17,7 @@
       "status": "closed",
       "finalFiveHourPercent": 30.0,
       "totalCost": 1.0,
+      "costBasis": "lastObservation",
       "dollarsPerPercent": 0.033333333,
       "inputTokens": 100,
       "outputTokens": 200,

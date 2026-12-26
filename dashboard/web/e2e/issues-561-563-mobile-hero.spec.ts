@@ -143,7 +143,9 @@ async function serveStaleCodexFixture(page: Page) {
     delete fixture.sources?.codex?.data?.accounts;
     delete fixture.sources?.codex?.data?.account_scopes;
     const staleAt = new Date(Date.now() - (57 * 24 * 60 * 60 * 1000 + 23 * 60 * 60 * 1000)).toISOString();
-    for (const row of fixture.sources?.codex?.data?.hero?.quota?.active ?? []) {
+    // The hero reads the account's weekly window from the quota summary (#1222).
+    const codex = fixture.sources?.codex?.data;
+    for (const row of [...(codex?.hero?.quota?.active ?? []), ...(codex?.quota?.summary?.active ?? [])]) {
       row.captured_at = staleAt;
     }
     await fulfilJson(route, response, fixture);

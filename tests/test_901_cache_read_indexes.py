@@ -97,15 +97,14 @@ def test_every_read_index_has_its_declared_definition(store):
         conn.close()
 
 
-@pytest.mark.parametrize("mode", ["trailing-window", "all-history"])
-def test_pricing_scan_streams_through_the_covering_model_indexes(store, mode):
+def test_the_all_history_pricing_scan_streams_through_the_covering_indexes(
+        store):
+    """`pricing-check`'s all-history scan is unchanged by #1216 §5.4: one
+    `GROUP BY model` per table, streamed through its covering index."""
     import _cctally_pricing_check as pricing
 
     with guard.capture_sql_plans() as recorder:
-        if mode == "trailing-window":
-            pricing._pricing_observed_models(NOW)
-        else:
-            pricing._pricing_observed_models(NOW, since=None)
+        pricing._pricing_observed_models(NOW, since=None)
     scans = [statement for statement in recorder.statements
              if statement.sql.endswith("GROUP BY model")]
     assert len(scans) == 2, [statement.sql for statement in scans]
@@ -115,6 +114,226 @@ def test_pricing_scan_streams_through_the_covering_model_indexes(store, mode):
         assert any("USING COVERING INDEX idx_entries_model_time" in detail
                    or "USING COVERING INDEX idx_codex_entries_model_time" in detail
                    for detail in statement.plan), statement
+
+
+_COVERING = ("idx_entries_model_time", "idx_codex_entries_model_time")
+
+
+def test_the_windowed_pricing_scan_seeks_each_model_in_its_covering_index(
+        store):
+    """#1216 §5.4 (failure: doctor's 30-day `GROUP BY model` read every row
+    of the covering index, because the window sits on its second column,
+    0.62 CPU-s per dashboard window at full size). The windowed form makes
+    a constrained SEARCH on the covering index for the model advancement
+    and for both aggregates, scans neither history table nor its indexes,
+    and its plan was captured (an EXPLAIN failure fails)."""
+    import _cctally_pricing_check as pricing
+
+    with guard.capture_sql_plans() as recorder:
+        pricing._pricing_observed_models(NOW)
+    assert not [s for s in recorder.statements
+                if s.sql.endswith("GROUP BY model")], "the replaced scan ran"
+    windowed = [s for s in recorder.statements
+                if s.sql.startswith("WITH RECURSIVE m(model)")]
+    assert len(windowed) == 2, [s.sql for s in recorder.statements]
+    for statement in windowed:
+        assert not guard.explain_failed(statement), statement.plan
+        assert not guard.history_scans(statement), statement.plan
+        assert not any(marker in detail for detail in statement.plan
+                       for marker in guard.TEMP_MARKERS), statement.plan
+        seeks = [detail for detail in statement.plan
+                 if detail.startswith("SEARCH ")
+                 and any(f"USING COVERING INDEX {name} " in detail + " "
+                         for name in _COVERING)]
+        assert any(detail.endswith("(model>?)") for detail in seeks), (
+            statement.plan)
+        assert sum(detail.endswith("(model=? AND timestamp_utc>?)")
+                   for detail in seeks) == 2, statement.plan
+
+
+def _grouped_reference(conn, cutoff_iso):
+    """The replaced statement's rows, in its own order, per provider."""
+    import _cctally_pricing_check as pricing
+
+    out = []
+    for provider, table, tok, _index, _windowed in (
+            pricing._PRICING_SCAN_TABLES):
+        for model, count, total in conn.execute(
+                f"SELECT model, COUNT(*), SUM({tok}) FROM {table} "
+                "WHERE timestamp_utc >= ? AND model IS NOT NULL "
+                "GROUP BY model", (cutoff_iso,)):
+            out.append((provider, model, int(count or 0), int(total or 0)))
+    return out
+
+
+def _cache_conn():
+    import _cctally_core
+
+    return sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+
+
+def test_the_windowed_pricing_scan_equals_the_grouped_form(store):
+    """#1216 §5.4: detects a missed, invented or reordered unpriced model.
+    The windowed rows equal the replaced `GROUP BY` rows, in order, across
+    models with no row in the window, an undecodable model that exists only
+    before the window beside a recent unpriced model (the CTE decodes it,
+    so it falls back on the same snapshot), both tables, and a store
+    without the migration 047 indexes."""
+    import _cctally_pricing_check as pricing
+
+    cutoff = (NOW - dt.timedelta(days=30)).isoformat()
+    conn = _cache_conn()
+    try:
+        conn.executemany(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model, input_tokens) VALUES (?,?,?,?,1)",
+            [("/p/b.jsonl", 1, "2026-07-18T00:00:00Z", "zz-unpriced"),
+             ("/p/b.jsonl", 2, "2026-07-18T00:00:00Z", "Claude-Upper"),
+             ("/p/b.jsonl", 3, "2026-04-01T00:00:00Z", "only-old")])
+        conn.execute(
+            "INSERT INTO codex_session_entries (source_path, line_offset,"
+            " timestamp_utc, session_id, model, total_tokens,"
+            " source_root_key) VALUES ('/c/b.jsonl', 1,"
+            " '2026-07-18T00:00:00Z', 's', 'gpt-unpriced', 7, ?)",
+            ("r" * 32,))
+        conn.commit()
+        expected = _grouped_reference(conn, cutoff)
+    finally:
+        conn.close()
+    assert pricing._pricing_observed_models(NOW) == expected
+    assert [m for _p, m, _c, _t in expected] == [
+        "Claude-Upper", "claude-opus-4-7", "claude-sonnet-4-6",
+        "zz-unpriced", "gpt-5", "gpt-unpriced"], "non-vacuity"
+    conn = _cache_conn()
+    try:
+        conn.execute(
+            "INSERT INTO session_entries (source_path, line_offset,"
+            " timestamp_utc, model) VALUES ('/p/c.jsonl', 1,"
+            " '2026-03-01T00:00:00Z', CAST(x'c328ff' AS TEXT))")
+        conn.commit()
+    finally:
+        conn.close()
+    with guard.capture_sql_plans() as recorder:
+        got = pricing._pricing_observed_models(NOW)
+    assert got == expected
+    assert [s for s in recorder.statements
+            if s.sql.endswith("GROUP BY model")
+            and "session_entries" in s.sql and "codex" not in s.sql], (
+        "non-vacuity: the undecodable model never reached the fallback")
+    conn = _cache_conn()
+    try:
+        conn.execute("DROP INDEX idx_entries_model_time")
+        conn.execute("DROP INDEX idx_codex_entries_model_time")
+        conn.commit()
+    finally:
+        conn.close()
+    with guard.capture_sql_plans() as recorder:
+        got = pricing._pricing_observed_models(NOW)
+    assert got == expected
+    assert not [s for s in recorder.statements
+                if s.sql.startswith("WITH RECURSIVE")], (
+        "the windowed form ran without its covering index")
+
+
+class _UnitReader:
+    """A `StatementReader`'s unit surface over a plain connection: BEGIN and
+    ROLLBACK end and open its transaction, and ``unit_in_transaction`` is
+    SQLite's own flag. ``on_windowed`` runs before the windowed statement."""
+
+    def __init__(self, conn, on_windowed=None):
+        self.conn = conn
+        self.on_windowed = on_windowed
+        self.statements = []
+
+    def execute(self, sql, params=()):
+        self.statements.append(sql)
+        if sql in ("BEGIN", "ROLLBACK"):
+            if sql == "ROLLBACK" and not self.conn.in_transaction:
+                return self.conn.execute("SELECT 1")
+            return self.conn.execute(sql)
+        if sql.startswith("WITH RECURSIVE") and self.on_windowed:
+            return self.on_windowed(self.conn, sql, params)
+        return self.conn.execute(sql, params)
+
+    def unit_in_transaction(self):
+        return self.conn.in_transaction
+
+
+def _windowed(conn, reader, provider="claude"):
+    import _cctally_pricing_check as pricing
+
+    cutoff = (NOW - dt.timedelta(days=30)).isoformat()
+    _p, table, tok, index, windowed = next(
+        row for row in pricing._PRICING_SCAN_TABLES if row[0] == provider)
+    grouped = (f"SELECT model, COUNT(*), SUM({tok}) FROM {table} "
+               "WHERE timestamp_utc >= ? AND model IS NOT NULL GROUP BY model")
+    return pricing._windowed_observed_model_rows(
+        reader, index, windowed, grouped, cutoff), grouped, cutoff
+
+
+def test_a_windowed_pricing_failure_falls_back_only_in_a_live_transaction(
+        store):
+    """#1216 §5.4 (review F4, N5, R3): an interrupted windowed read leaves
+    the transaction live and falls back to the replaced statement on the
+    same snapshot; a failure after SQLite ended the transaction runs no
+    replacement statement and takes the existing failure path."""
+    conn = _cache_conn()
+    conn.isolation_level = None
+    try:
+        def interrupted(c, sql, params):
+            c.set_progress_handler(lambda: 1, 1)
+            try:
+                return c.execute(sql, params)
+            finally:
+                c.set_progress_handler(None, 0)
+
+        reader = _UnitReader(conn, interrupted)
+        rows, grouped, cutoff = _windowed(conn, reader)
+        assert [tuple(r) for r in rows] == [
+            tuple(r) for r in conn.execute(grouped, (cutoff,))]
+        assert grouped in reader.statements, "no fallback ran"
+
+        def ended(c, sql, params):
+            c.execute("ROLLBACK")
+            assert not c.in_transaction
+            raise sqlite3.OperationalError("disk I/O error")
+
+        reader = _UnitReader(conn, ended)
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+            _windowed(conn, reader)
+        assert grouped not in reader.statements, (
+            "a replacement ran after the transaction ended")
+    finally:
+        conn.close()
+
+
+def test_the_windowed_pricing_scan_skips_null_models(tmp_path):
+    """#1216 §5.4 (review N8): NULL models, which only a legacy-shaped table
+    can hold (both current `model` columns are `TEXT NOT NULL`), appear in
+    neither form."""
+    conn = sqlite3.connect(str(tmp_path / "legacy.db"), isolation_level=None)
+    try:
+        conn.execute(
+            "CREATE TABLE session_entries (model TEXT, timestamp_utc TEXT,"
+            " input_tokens INTEGER, output_tokens INTEGER,"
+            " cache_create_tokens INTEGER, cache_read_tokens INTEGER)")
+        conn.execute(
+            "CREATE INDEX idx_entries_model_time ON session_entries(model,"
+            " timestamp_utc, input_tokens, output_tokens,"
+            " cache_create_tokens, cache_read_tokens)")
+        conn.executemany(
+            "INSERT INTO session_entries VALUES (?, ?, 1, 2, 3, 4)",
+            [(None, "2026-07-19T00:00:00Z"), ("b", "2026-07-19T00:00:00Z"),
+             (None, "2026-07-18T00:00:00Z"), ("a", "2026-07-19T00:00:00Z"),
+             ("c", "2026-01-01T00:00:00Z")])
+        reader = _UnitReader(conn)
+        rows, grouped, cutoff = _windowed(conn, reader)
+        assert [tuple(r) for r in rows] == [
+            tuple(r) for r in conn.execute(grouped, (cutoff,))] == [
+            ("a", 1, 10), ("b", 1, 10)]
+        assert grouped not in reader.statements
+    finally:
+        conn.close()
 
 
 def test_pricing_scan_output_does_not_depend_on_the_indexes(store):

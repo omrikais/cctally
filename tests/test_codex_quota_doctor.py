@@ -478,3 +478,75 @@ def test_activation_worker_lines_read_back_through_doctor(
         assert "result=error" in line and f"projection={outcome}" in line, line
         assert counts["error_count_24h"] == 1, counts
         assert result.severity == "warn", result
+
+
+# ── #973 spec 5.9: unresolved quota disputes ───────────────────────────────
+
+@pytest.mark.parametrize("conflicts", [0, 1, 3])
+def test_quota_conflicts_add_one_clause_and_a_count_only_when_present(
+        conflicts):
+    """Detects (accuracy): a store without disputes rendering differently
+    (the count key or clause appearing at zero), or a dispute changing the
+    check's severity. Only the clause and `conflicting_reading_count` move."""
+    load_script()
+    import _lib_doctor
+    import datetime as dt
+
+    now = dt.datetime(2026, 5, 13, 15, 0, tzinfo=dt.timezone.utc)
+    window = {
+        "identity": {"source": "codex", "source_root_key": "root-a",
+                     "logical_limit_key": "primary", "observed_slot": "primary",
+                     "window_minutes": 300},
+        "latest_capture_at": now, "freshness_state": "fresh",
+        "age_seconds": 60, "stale_after_seconds": 3600,
+    }
+    base = _lib_doctor._check_data_codex_quota(SimpleNamespace(
+        codex_quota_windows=[window], codex_quota_conflict_count=0))
+    result = _lib_doctor._check_data_codex_quota(SimpleNamespace(
+        codex_quota_windows=[window], codex_quota_conflict_count=conflicts))
+    assert result.severity == base.severity == "ok"
+    if conflicts == 0:
+        assert result == base
+        assert "conflicting_reading_count" not in result.details
+        return
+    noun = "reading" if conflicts == 1 else "readings"
+    assert result.summary == (
+        f"{base.summary}; {conflicts} conflicting {noun} kept uncounted")
+    assert result.details == {**base.details,
+                              "conflicting_reading_count": conflicts}
+
+
+@pytest.mark.parametrize("unqualified", [0, 1, 2])
+def test_unqualified_rollouts_add_one_clause_and_a_count_only_when_present(
+        unqualified):
+    """Detects (accuracy): a rollout whose quota history cannot be
+    requalified (a permanently incomplete generation, #973 F2) going
+    unreported once its debt stops re-reading the file, or a store without
+    one rendering differently. Only the clause and `unqualified_rollout_count`
+    move; the severity does not."""
+    load_script()
+    import _lib_doctor
+    import datetime as dt
+
+    now = dt.datetime(2026, 5, 13, 15, 0, tzinfo=dt.timezone.utc)
+    window = {
+        "identity": {"source": "codex", "source_root_key": "root-a",
+                     "logical_limit_key": "primary", "observed_slot": "primary",
+                     "window_minutes": 300},
+        "latest_capture_at": now, "freshness_state": "fresh",
+        "age_seconds": 60, "stale_after_seconds": 3600,
+    }
+    base = _lib_doctor._check_data_codex_quota(SimpleNamespace(
+        codex_quota_windows=[window], codex_quota_conflict_count=0))
+    result = _lib_doctor._check_data_codex_quota(SimpleNamespace(
+        codex_quota_windows=[window], codex_quota_conflict_count=0,
+        codex_quota_unqualified_rollout_count=unqualified))
+    assert result.severity == base.severity == "ok"
+    if unqualified == 0:
+        assert result == base
+        return
+    noun = "rollout" if unqualified == 1 else "rollouts"
+    assert result.summary == (
+        f"{base.summary}; {unqualified} {noun} with unreadable quota lines")
+    assert result.details == {**base.details,
+                              "unqualified_rollout_count": unqualified}

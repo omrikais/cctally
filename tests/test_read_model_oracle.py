@@ -71,7 +71,8 @@ def world(tmp_path, monkeypatch):
     claude_model = sorted(
         _lib_pricing.current_pricing_snapshot().claude_pricing)[0]
     yield {"owner": owner, "apply": apply, "conn": conn, "mp": monkeypatch,
-           "model": claude_model, "path": str(_cctally_core.CACHE_DB_PATH)}
+           "model": claude_model, "path": str(_cctally_core.CACHE_DB_PATH),
+           "ns": ns}
     conn.close()
     owner.register_applier(None)
     owner._FENCES.clear()
@@ -142,13 +143,24 @@ def codex_file(w, root, path, native, *, ingested="t", offset=0):
 
 # ── projector driving and snapshots ─────────────────────────────────────────
 
+def _owner_deadline(owner, seconds=30):
+    """A tick deadline that is live on the owner's clock as well as the real
+    one. A test may put the owner's ``time`` on a virtual clock that starts
+    at 1000 s and jumps forward (the #1175 deadline case adds 3,700 s); a
+    deadline taken from the real ``time.monotonic()`` alone is then already
+    past whenever the host has been up for less than that, so every step
+    yields ``working`` and the oracle reports a projector that never caught
+    up (seen on both runners right after a power-outage reboot)."""
+    return max(time.monotonic(), owner.time.monotonic()) + seconds
+
+
 def drive(w, provider):
     owner = w["owner"]
     for _ in range(400):
         progress = owner.run_projector(
             w["conn"], provider, budget=owner.TxBudget(
                 max_rows=512, max_bytes=1 << 20, max_ms=60_000),
-            tick_deadline=time.monotonic() + 30)
+            tick_deadline=_owner_deadline(owner))
         if progress.state != "working":
             return
     raise AssertionError(f"{provider} projector never caught up")
@@ -230,7 +242,7 @@ def sync_ladders(w, ladders, *, generation=None):
                 w["conn"], budget=owner.TxBudget(max_rows=512,
                                                  max_bytes=1 << 20,
                                                  max_ms=60_000),
-                deadline=time.monotonic() + 30, current_at=now):
+                deadline=_owner_deadline(owner), current_at=now):
             return
     raise AssertionError("the crossing ladders never converged")
 
@@ -807,6 +819,10 @@ def _swap(w):
 
 
 CODEX_CASES = {
+    "tier_correction": lambda w: w["conn"].execute(
+        "UPDATE codex_session_entries SET service_tier = 'fast' "
+        "WHERE id = (SELECT MIN(id) FROM codex_session_entries "
+        "WHERE conversation_key = 'c-healthy')"),
     "insert": lambda w: codex_entry(w, "R2", "rel/b.jsonl", "c-other", 5, 1,
                                     account="acct-b"),
     "thread_arrives": lambda w: codex_thread(
@@ -923,6 +939,9 @@ def _entry_id(w, minute, line):
 
 
 CROSSING_CASES = {
+    "tier_correction": lambda w, l: w["conn"].execute(
+        "UPDATE codex_session_entries SET service_tier='fast' WHERE id=?",
+        (_entry_id(w, 20, 20_001),)),
     # Entry events inside and across intervals (one interval adjusted).
     "entry_inside": lambda w, l: codex_entry(
         w, "R1", "/r/a.jsonl", "c1", 60, 17, account="acct-a", line=60_001),
@@ -1443,12 +1462,24 @@ def test_owner_and_applier_write_only_cache_db_read_model_tables(world):
     and insert, the fence record's update and insert-if-absent, and the
     replay switch's generation update. Detects: an installer write landing
     outside cache.db's 054 tables, a TEMP object outside the reserved names,
-    or a page write that bypasses the generated trigger."""
+    or a page write that bypasses the generated trigger.
+
+    #1181: an enrolment is one INSERT into a reserved TEMP view
+    (``_cctally_rme_``), whose generated trigger writes it. A resume and a
+    replacement are each observed at their dispatch: the resume's only
+    ``main`` write is the consumer update, the replacement's are the
+    consumer, generation and fence updates and inserts, and its only TEMP
+    writes are the cut's delete and insert, every one with the reserved
+    trigger as its origin. Detects: an enrolment write outside cache.db's
+    054 tables, a TEMP write outside the reserved cut, or an enrolment
+    write that bypasses the generated trigger."""
     import _cctally_db as db
     owner, apply, conn = world["owner"], world["apply"], world["conn"]
     seen = []
     installing: list = []
     installs: list = []
+    enrolling: list = []
+    enrolments: list = []
 
     def authorizer(action, target, _column, schema, origin):
         if action in _WRITE_ACTIONS:
@@ -1456,6 +1487,8 @@ def test_owner_and_applier_write_only_cache_db_read_model_tables(world):
             if installing:
                 installing[-1]["writes"].append(
                     (action, target, schema, origin))
+            if enrolling:
+                enrolling[-1].append((action, target, schema, origin))
         return sqlite3.SQLITE_OK
 
     real_install = owner._install
@@ -1556,7 +1589,8 @@ def test_owner_and_applier_write_only_cache_db_read_model_tables(world):
     reserved = owner._RMI_PREFIX
     foreign_temp = sorted({(action, target) for action, target, schema, _o
                            in seen if schema == "temp"
-                           and not target.startswith(reserved)
+                           and not target.startswith(
+                               (reserved, owner._RME_PREFIX))
                            and target != "sqlite_temp_master"})
     assert not foreign_temp, ("a TEMP write outside the reserved names",
                               foreign_temp)
@@ -1593,6 +1627,63 @@ def test_owner_and_applier_write_only_cache_db_read_model_tables(world):
     }
     assert expected <= branches, ("a generated branch was never exercised",
                                   sorted(expected - branches))
+
+    # #1181: one replacement, then one resume, each observed at its
+    # dispatch (``observed`` sets the authorizer, which re-prepares).
+    real_enrol = owner.enrol
+
+    def enrol(*args, **kwargs):
+        enrolling.append([])
+        try:
+            return real_enrol(*args, **kwargs)
+        finally:
+            enrolments.append(enrolling.pop())
+
+    world["mp"].setattr(owner, "enrol", enrol)
+    owner._FENCES.clear()
+    conn.execute("UPDATE accounting_feed_consumers SET state ="
+                 " 'rebuild_required' WHERE provider = 'claude'")
+    digest = owner.pricing_digest("claude")
+    observed(owner.enrol, conn, "claude", digest)
+    observed(owner.enrol, conn, "claude", digest)
+    rme = owner._RME_PREFIX
+    views = {rme + "resume": "resume", rme + "replace": "replace"}
+    modes = []
+    for writes in enrolments:
+        dispatched = [views[t] for a, t, schema, origin in writes
+                      if schema == "temp" and t in views and origin is None
+                      and a == sqlite3.SQLITE_INSERT]
+        assert len(dispatched) == 1, ("an enrolment was not one dispatch",
+                                      writes)
+        mode = dispatched[0]
+        modes.append(mode)
+        main = {(a, t) for a, t, schema, origin in writes if schema == "main"}
+        assert all(origin is not None and origin.startswith(rme)
+                   for _a, _t, schema, origin in writes
+                   if schema == "main"), ("an enrolment main write outside "
+                                          "the reserved trigger", writes)
+        cut = {(a, t, origin is not None and origin.startswith(rme))
+               for a, t, schema, origin in writes
+               if schema == "temp" and t == rme + "cut"}
+        if mode == "resume":
+            assert main == {(sqlite3.SQLITE_UPDATE,
+                             "accounting_feed_consumers")}, main
+            assert cut == set(), cut
+        else:
+            assert main == {
+                (action, table)
+                for action in (sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_INSERT)
+                for table in ("accounting_feed_consumers",
+                              "read_model_generations",
+                              "read_model_fences")}, main
+            assert cut == {(sqlite3.SQLITE_DELETE, rme + "cut", True),
+                           (sqlite3.SQLITE_INSERT, rme + "cut", True)}, cut
+        other_temp = {(a, t) for a, t, schema, _o in writes
+                      if schema == "temp" and t not in views
+                      and t != rme + "cut" and t != "sqlite_temp_master"
+                      and not t.startswith(rme)}
+        assert not other_temp, other_temp
+    assert modes == ["replace", "resume"], modes
 
 
 # ── the query side (#862 T9): coherent cuts and reader parity ───────────────
@@ -2755,6 +2846,38 @@ def test_codex_periods_equal_the_cold_buckets(world, granularity, tz_name,
     assert any(e.source_path == "rel/x.jsonl" for e in cold_entries)
 
 
+def test_mixed_codex_slot_and_edge_retract_only_corrected_tier(world):
+    """A corrected tier must reach complete-slot and edge reads and the budget."""
+    q = _query()
+    conn = world["conn"]
+    ids = [codex_entry(world, "R1", "/r/a.jsonl", "c1", minute, 100000, cached=40000)
+           for minute in (16, 18, 20, 22)]
+    conn.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE id=?", (ids[1],))
+    arm_and_bootstrap(world)
+    for units in (4, 5):
+        if units == 5:
+            conn.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE id=?", (ids[2],))
+            drive(world, "codex")
+        cut = q.capture_cut(conn, ("codex",))
+        start = dt.datetime(2026, 3, 1, tzinfo=dt.timezone.utc)
+        for minute, count in ((22, units), (30, units + 1)):
+            end = start + dt.timedelta(minutes=minute)
+            totals = q.codex_window(cut, q.Window.half_open(start, end), conn=conn).totals
+            assert totals.cost("auto") == pytest.approx(0.08011 * count)
+            assert totals.cost("cache_saved_auto") == pytest.approx(0.045 * count)
+            assert q.codex_budget_spend(cut, start, end, speed="auto", conn=conn).value(
+                "ieee") == pytest.approx(0.08011 * count)
+    # Even a matching cut cannot certify legacy requests before enrichment.
+    import _cctally_cache
+    conn.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+    with pytest.raises(_cctally_cache.CodexHistoryUnavailable):
+        q.codex_budget_spend(cut, start, end, speed="auto", conn=conn)
+    with pytest.raises(_cctally_cache.CodexHistoryUnavailable):
+        q.codex_population(cut, q.Window.half_open(start, end), conn=conn)
+    assert q.codex_budget_spend(cut, start, end, speed="fast", conn=conn).value(
+        "ieee") == pytest.approx(0.08011 * 8)
+
+
 def test_codex_window_reads_rollups_not_rollout_paths(world):
     """§5.4: a Codex window's complete slots come from the rollup, whose key
     carries no rollout path, so doubling the rollout files inside one slot
@@ -3468,3 +3591,629 @@ def test_closed_project_intervals_follow_entries_and_attribution(
     after = _project_read(q, world)
     assert after == _project_read(q, world, cold=True)
     assert after != first, "non-vacuity: the change moved the projects"
+
+
+# ── #1144 S1 F11: migration 059 admission ───────────────────────────────────
+
+_059 = "059_antigravity_accounting"
+_LEGACY_CHECK = "CHECK (provider IN ('claude', 'codex'))"
+_ALL_CHECK = "CHECK (provider IN ('claude', 'codex', 'antigravity'))"
+
+
+def _db():
+    import _cctally_db
+    return _cctally_db
+
+
+def _regress_to_058(w):
+    """Turn the world's fresh store into a 058-head store: no 059 marker,
+    ``user_version`` 58, no Antigravity table, legacy read models and no
+    recorded shape. The cache_meta keys the world wrote are kept."""
+    db, conn = _db(), w["conn"]
+    conn.execute("DELETE FROM schema_migrations WHERE name = ?", (_059,))
+    for kind, name in reversed(db.ANTIGRAVITY_ACCOUNTING_OBJECTS):
+        if kind == "table":
+            conn.execute(f"DROP TABLE {name}")
+    db._apply_accounting_read_models(
+        conn, recreate=True, providers=db.ACCOUNTING_LEGACY_PROVIDERS)
+    conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                 (db.ACCOUNTING_SHAPE_KEY,))
+    conn.execute("PRAGMA user_version = 58")
+
+
+def _armed_058(w):
+    """An armed 058 store with serving Claude and Codex generations and
+    nonzero feed positions; returns a cut captured before any upgrade and
+    the served projections it covers."""
+    _regress_to_058(w)
+    claude_file(w, "/p/a.jsonl", "s1", "/proj")
+    claude_entry(w, "/p/a.jsonl", 10, 100)
+    codex_entry(w, "root", "/c/a.jsonl", "conv", 10, 50)
+    arm_and_bootstrap(w)
+    claude_entry(w, "/p/a.jsonl", 20, 70)
+    codex_entry(w, "root", "/c/a.jsonl", "conv", 20, 30)
+    for provider in ("claude", "codex"):
+        drive(w, provider)
+    heads = dict(w["conn"].execute(
+        "SELECT provider, head_seq FROM accounting_feed_state"))
+    assert heads["claude"] > 0 and heads["codex"] > 0
+    cut = _query().capture_cut(w["conn"], ("claude", "codex"))
+    assert cut is not None
+    return cut, {p: served(w, p) for p in ("claude", "codex")}
+
+
+def _reopen(w):
+    w["ns"]["open_cache_db"]().close()
+
+
+def _rm_sql(conn):
+    return "".join(sql for (sql,) in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name IN ({})".format(
+            ",".join("?" * len(_db()._054_OBJECT_NAMES))),
+        _db()._054_OBJECT_NAMES))
+
+
+def _rm_triggers(conn):
+    return {name for (name,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        " AND name LIKE 'trg_rm_%'")}
+
+
+def _assert_admitted(w):
+    db, conn = _db(), w["conn"]
+    assert conn.execute("SELECT 1 FROM schema_migrations WHERE name = ?",
+                        (_059,)).fetchone() is not None
+    assert conn.execute("PRAGMA user_version").fetchone()[0] >= 59
+    assert db.accounting_shape(conn) == db.ACCOUNTING_ALL_PROVIDERS
+    assert db.accounting_admits_antigravity(conn)
+    sql = _rm_sql(conn)
+    assert sql.count(_ALL_CHECK) == 6 and _LEGACY_CHECK not in sql
+    assert _rm_triggers(conn) == set(db.ACCOUNTING_READ_MODEL_TRIGGERS)
+
+
+def _assert_claude_codex_rearm(w, before):
+    """Claude and Codex re-arm and re-bootstrap to the same projections as
+    before the upgrade, and a new event of each applies (the incremental
+    projection still equals a fresh one)."""
+    arm_and_bootstrap(w)
+    for provider in ("claude", "codex"):
+        assert served(w, provider) == before[provider], provider
+    claude_entry(w, "/p/a.jsonl", 30, 40)
+    codex_entry(w, "root", "/c/a.jsonl", "conv", 30, 20)
+    for provider in ("claude", "codex"):
+        assert_oracle(w, provider)
+
+
+def test_armed_058_upgrade_through_production_opener(world):
+    """F11: an armed 058 store opened by a 059 binary. Detects: a provider
+    CHECK that refuses the upgrade or the first three-provider row; a read
+    model left two-provider or missing the Antigravity triggers; a cut
+    captured before the upgrade served after it (projections the reset no
+    longer backs); and Claude or Codex failing to re-arm and re-bootstrap to
+    the accounting they served before."""
+    q = _query()
+    cut, before = _armed_058(world)
+    _reopen(world)
+    _assert_admitted(world)
+    assert not _db().accounting_feed_armed(world["conn"])
+    with pytest.raises(q.CutMoved):
+        q.verify_cut(world["conn"], cut)
+    _assert_claude_codex_rearm(world, before)
+    with pytest.raises(q.CutMoved):
+        q.verify_cut(world["conn"], cut)
+    # Antigravity arms beside them (its provider state, epoch and count
+    # seed), and its drain bootstraps its first generation at its head.
+    owner, conn = world["owner"], world["conn"]
+    assert _db().accounting_provider_readiness(conn, "antigravity") is not None
+    assert owner._feed_state(conn, "antigravity") is not None
+    assert conn.execute("SELECT seeded FROM read_model_counts"
+                        " WHERE count_key = 'antigravity_attempts'"
+                        ).fetchone() == (1,)
+    assert owner.active_generation(conn, "antigravity") is None
+    _result, selection = _ag_sync(world)
+    assert owner.feed_head(conn, "antigravity") == 0
+    assert _step(world, selection).label == "empty"
+    active = owner.active_generation(conn, "antigravity")
+    assert active is not None and active.applied_seq == 0
+
+
+@pytest.mark.parametrize("case", ["fresh", "skipped", "interrupted"])
+def test_fresh_skipped_and_interrupted_059_admission(world, case):
+    """F11: the three non-upgrade shapes. Detects: a fresh install left
+    two-provider (or unadmitted) after its post-dispatch delivery; a store
+    with 059 skipped that gains three-provider CHECKs, Antigravity triggers,
+    arming rows or counts; and a delivery interrupted inside its savepoint
+    that leaves a half-recreated read model or a shape key that does not
+    describe the objects."""
+    db, conn = _db(), world["conn"]
+    if case == "fresh":
+        _assert_admitted(world)
+        arm_and_bootstrap(world)
+    elif case == "skipped":
+        _regress_to_058(world)
+        conn.execute(
+            "INSERT INTO schema_migrations_skipped (name, skipped_at_utc,"
+            " reason) VALUES (?, '2026-12-07T00:00:00Z', 'test')", (_059,))
+        _reopen(world)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 59
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE name = ?",
+                            (_059,)).fetchone() is None
+        assert db.accounting_shape(conn) == db.ACCOUNTING_LEGACY_PROVIDERS
+        assert not db.accounting_admits_antigravity(conn)
+        assert _LEGACY_CHECK in _rm_sql(conn)
+        assert "antigravity" not in _rm_sql(conn)
+        assert _rm_triggers(conn) == set(
+            db.accounting_read_model_object_names(
+                db.ACCOUNTING_LEGACY_PROVIDERS)) & set(
+            db.ACCOUNTING_READ_MODEL_TRIGGERS)
+        arm_and_bootstrap(world)
+        assert {p for (p,) in conn.execute(
+            "SELECT provider FROM accounting_provider_state")} == {
+            "claude", "codex"}
+        assert conn.execute(
+            "SELECT COUNT(*) FROM read_model_counts WHERE count_key = ?",
+            ("antigravity_attempts",)).fetchone()[0] == 0
+        # Arm-time redelivery keeps the legacy shape (no widening).
+        conn.execute("DROP TRIGGER trg_rm_claude_entries_ai")
+        world["owner"].arm_owner_phase(conn)
+        assert db.accounting_shape(conn) == db.ACCOUNTING_LEGACY_PROVIDERS
+        assert "trg_rm_claude_entries_ai" in _rm_triggers(conn)
+    else:
+        _regress_to_058(world)
+        conn.execute("INSERT INTO cache_meta (key, value) VALUES"
+                     " ('accounting_feed_armed', '1')")
+        conn.execute("INSERT INTO schema_migrations (name, applied_at_utc)"
+                     " VALUES (?, '2026-12-07T00:00:00Z')", (_059,))
+        conn.execute("PRAGMA user_version = 59")
+        legacy = _rm_sql(conn), _rm_triggers(conn)
+
+        def stop(*_a, **_k):
+            raise RuntimeError("interrupted inside the delivery")
+
+        real = db._write_accounting_shape
+        db._write_accounting_shape = stop
+        try:
+            with pytest.raises(RuntimeError, match="interrupted"):
+                db.deliver_accounting_shape(conn)
+        finally:
+            db._write_accounting_shape = real
+        assert not conn.in_transaction
+        assert (_rm_sql(conn), _rm_triggers(conn)) == legacy
+        assert db.ACCOUNTING_SHAPE_KEY not in dict(conn.execute(
+            "SELECT key, value FROM cache_meta"))
+        assert db.accounting_feed_armed(conn)
+        assert not db.accounting_admits_antigravity(conn)
+        db.deliver_accounting_shape(conn)
+        _assert_admitted(world)
+
+
+@pytest.mark.parametrize("stop", ["handler_commit", "stamp", "delivery"])
+def test_059_injected_stops_reopen_admitted(world, stop):
+    """F11: a 059 upgrade stopped after the handler commit, after the marker
+    stamp, or before the post-dispatch delivery. Detects: a stop that leaves
+    the store unadmitted after the next production open, two-provider, or
+    serving a cut captured before the upgrade."""
+    q = _query()
+    db, conn = _db(), world["conn"]
+    cut, before = _armed_058(world)
+    handler = next(m.handler for m in db._CACHE_MIGRATIONS if m.name == _059)
+    handler(conn)
+    assert not db.accounting_admits_antigravity(conn), "marker absent"
+    if stop in ("stamp", "delivery"):
+        conn.execute("INSERT INTO schema_migrations (name, applied_at_utc)"
+                     " VALUES (?, '2026-12-07T00:00:00Z')", (_059,))
+        assert not db.accounting_admits_antigravity(conn), "version behind"
+    if stop == "delivery":
+        conn.execute("PRAGMA user_version = 59")
+    _reopen(world)
+    _assert_admitted(world)
+    with pytest.raises(q.CutMoved):
+        q.verify_cut(conn, cut)
+    _assert_claude_codex_rearm(world, before)
+    with pytest.raises(q.CutMoved):
+        q.verify_cut(conn, cut)
+
+
+# ── Antigravity projection, drain and owner work sets (#1144 S1 §6.12) ─────
+
+_AG_MODEL = "gemini-4-hydrogen"
+_AG_COLUMNS = ("id", "lineage_root_key", "native_conversation_id",
+               "response_id", "conversation_key", "timestamp_utc",
+               "time_state", "model", "vector_state", "conflict",
+               "input_tokens", "output_tokens", "cache_write_tokens",
+               "cache_read_tokens", "thinking_tokens",
+               "visible_output_tokens", "lane_presence", "lane_conflict",
+               "account_key")
+
+
+def _ag_ts(minute: int) -> str:
+    return f"2026-11-20T{minute // 60:02d}:{minute % 60:02d}:00.000000Z"
+
+
+def ag_attempt(w, root, conversation, minute, *, response=None,
+               model=_AG_MODEL, tokens=(120, 30, 0, 40, 8, 22),
+               presence=0b111111, lane_conflict=0, vector="supported",
+               conflict=0, missing_time=False):
+    line = next(_LINES)
+    return w["conn"].execute(
+        "INSERT INTO antigravity_attempts (lineage_root_key,"
+        " native_conversation_id, response_id, conversation_key,"
+        " timestamp_utc, time_state, model, input_tokens, output_tokens,"
+        " cache_write_tokens, cache_read_tokens, thinking_tokens,"
+        " visible_output_tokens, lane_presence, lane_conflict, vector_state,"
+        " origin, conflict)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+        " 'generation', ?)",
+        (root, f"n-{conversation}", response or f"resp-{line}",
+         f"k-{conversation}", None if missing_time else _ag_ts(minute),
+         "missing" if missing_time else "resolved", model, *tokens,
+         presence, lane_conflict, vector, conflict)).lastrowid
+
+
+def _ag_complete_walk(w, incarnation=None):
+    """A complete Antigravity walk under the live incarnation (or
+    ``incarnation``): the provider's completion evidence."""
+    db, conn = _db(), w["conn"]
+    db._ensure_store_incarnation_id(conn, "cache.db")
+    live = conn.execute("SELECT value FROM cache_meta"
+                        " WHERE key = 'cache_incarnation_id'").fetchone()[0]
+    conn.execute(
+        "INSERT INTO antigravity_walks (selection_digest, cache_incarnation,"
+        " state, population_seq_at_finish, feed_head_at_finish)"
+        " VALUES ('oracle', ?, 'complete', 0, 0)",
+        (live if incarnation is None else incarnation,))
+
+
+def ag_arm(w):
+    """Arm a store whose Antigravity is ready and bootstrap all three
+    providers (Antigravity through its own projector)."""
+    _ag_complete_walk(w)
+    arm_and_bootstrap(w)
+    drive(w, "antigravity")
+    assert w["owner"].active_generation(w["conn"], "antigravity") is not None
+
+
+def _ag_rows(w, roots=None):
+    rows = [dict(zip(_AG_COLUMNS, r)) for r in w["conn"].execute(
+        f"SELECT {', '.join(_AG_COLUMNS)} FROM antigravity_attempts"
+        " WHERE timestamp_utc IS NOT NULL ORDER BY id")]
+    return [r for r in rows if roots is None or r["lineage_root_key"] in roots]
+
+
+def _ag_direct(w, roots, start_us, end_us):
+    """The direct accounting of the report kernel over the base rows whose
+    instant lies in ``[start_us, end_us)``."""
+    import _lib_antigravity_report as report
+    import _lib_read_models as rm
+    rows = [r for r in _ag_rows(w, roots)
+            if start_us <= rm.parse_ts_us(r["timestamp_utc"]) < end_us]
+    agg = report.Aggregate(key="Total")
+    for row, measured, price in report.measure_attempts(rows):
+        agg.add(row, measured, price)
+    return agg
+
+
+def _ag_projected(w, roots, start_us, end_us):
+    q = _query()
+    conn = w["conn"]
+    conn.execute("BEGIN")
+    try:
+        cut = q.capture_cut(conn, ("antigravity",))
+        assert cut is not None
+        return q.antigravity_window_totals(conn, cut, roots, start_us, end_us)
+    finally:
+        conn.execute("ROLLBACK")
+
+
+def _ag_equal(w, roots, start_us, end_us):
+    import _lib_read_models as rm
+    projected = _ag_projected(w, roots, start_us, end_us)
+    direct = _ag_direct(w, roots, start_us, end_us)
+    lanes = ("input", "output", "cache_create", "cache_read", "thinking")
+    assert projected.count == direct.calls
+    for index, lane in enumerate(lanes):
+        assert projected.tokens.get(lane, 0) == direct.lane_sums[index], lane
+    money = projected.money
+    value = lambda lane: rm.exact_int_value(money[lane]) if lane in money else 0  # noqa: E731
+    assert value("visible_output") == direct.lane_sums[5]
+    for index, lane in enumerate(rm.ANTIGRAVITY_PRESENCE_LANES):
+        assert value(lane) == direct.lane_counts[index], lane
+    assert value("verified_attempts") == direct.verified_calls
+    assert value("verified_total_tokens") == direct.total_tokens
+    assert value("unpriced_attempts") == direct.unpriced_calls
+    assert value("priced_nano") == direct.cost_nano
+    return projected
+
+
+_AG_FRESH = itertools.count(1)
+
+
+def ag_oracle(w):
+    """The incremental Antigravity projection equals a fresh one: a new
+    generation under a digest no earlier call used, so each comparison is
+    against a full bootstrap of the current base rows (never a generation
+    an earlier call bootstrapped and this one only caught up)."""
+    owner = w["owner"]
+    drive(w, "antigravity")
+    incremental = served(w, "antigravity")
+    real = owner.pricing_digest
+    digest = f"{real('antigravity')}-fresh-{next(_AG_FRESH)}"
+    w["mp"].setattr(owner, "pricing_digest",
+                    lambda p: digest if p == "antigravity" else real(p))
+    try:
+        drive(w, "antigravity")
+        generation = owner.active_generation(w["conn"], "antigravity", digest)
+        assert generation is not None
+        again = snapshot(w["conn"], generation.generation,
+                         generation.applied_seq)
+    finally:
+        w["mp"].setattr(owner, "pricing_digest", real)
+    assert incremental == again, _diff(incremental, again)
+    return incremental
+
+
+def _ag_window():
+    import _lib_read_models as rm
+    return (rm.parse_ts_us("2026-11-19T00:00:00Z"),
+            rm.parse_ts_us("2026-11-22T00:00:00Z"))
+
+
+def test_antigravity_projection_matches_direct_accounting(world):
+    """F11: Antigravity attempts projected incrementally (inserts, a token
+    correction, a key-moving model change, a delete, an unpriced cache-write
+    call, an unverified third-party call, a conflicting lane and a call with
+    no time) equal a fresh projection and the report's direct accounting
+    over a window with complete slots and partial edges. Detects: a raw lane
+    summed for an attempt that does not report it, thinking added to Total
+    Tokens, an unverified attempt counted in Total Tokens, cost drifting
+    from the dated pricer, a witness not re-sought after a delete, a
+    no-time attempt counted in a time window, and a selection leaking
+    another lineage's attempts."""
+    ag_arm(world)
+    ids = [ag_attempt(world, "root-a", "c1", 10 + i) for i in range(4)]
+    ag_attempt(world, "root-a", "c2", 95, tokens=(50, 20, 9, 0, 5, 15))
+    ag_attempt(world, "root-a", "c2", 130, model="claude-sonnet-4-6")
+    ag_attempt(world, "root-a", "c3", 200, lane_conflict=0b1)
+    ag_attempt(world, "root-a", "c3", 210, tokens=(70, None, 0, 10, None, 9),
+               presence=0b101101)
+    ag_attempt(world, "root-a", "c3", 0, missing_time=True)
+    ag_attempt(world, "root-b", "c9", 40, tokens=(999, 1, 0, 0, 0, 1))
+    ag_oracle(world)
+    world["conn"].execute("UPDATE antigravity_attempts SET input_tokens = 500"
+                          " WHERE id = ?", (ids[1],))
+    world["conn"].execute("UPDATE antigravity_attempts SET model = ?"
+                          " WHERE id = ?", ("gemini-4-neon", ids[2]))
+    ag_oracle(world)
+    # Each slot witness leaves alone, so it is re-sought, not re-added.
+    for gone in (ids[0], ids[3]):
+        world["conn"].execute("DELETE FROM antigravity_attempts WHERE id = ?",
+                              (gone,))
+        ag_oracle(world)
+    start, end = _ag_window()
+    import _lib_read_models as rm
+    _ag_equal(world, ["root-a"], start, end)
+    _ag_equal(world, ["root-b"], start, end)
+    _ag_equal(world, ["root-a", "root-b"],
+              rm.parse_ts_us(_ag_ts(11)) + 1, rm.parse_ts_us(_ag_ts(205)))
+
+
+def _feed_rows(w, provider):
+    return w["conn"].execute(
+        "SELECT seq, op, o1, n1 FROM accounting_change_feed WHERE provider = ?"
+        " ORDER BY seq", (provider,)).fetchall()
+
+
+def test_reconciliation_update_emits_one_event_with_both_images(world):
+    """F11: a reconciliation that rewrites one attempt in place feeds one
+    ``update`` event carrying the old and the new image, and the applier
+    retracts the old side and adds the new one in one batch. Detects: an
+    update fed as a delete and an insert (a reader at the intermediate
+    sequence sees the attempt missing), an image dropped from the event, or
+    the old contribution left counted beside the new one."""
+    ag_arm(world)
+    attempt = ag_attempt(world, "root-a", "c1", 30)
+    drive(world, "antigravity")
+    before = _feed_rows(world, "antigravity")
+    world["conn"].execute(
+        "UPDATE antigravity_attempts SET output_tokens = 44,"
+        " thinking_tokens = 20, visible_output_tokens = 24 WHERE id = ?",
+        (attempt,))
+    after = _feed_rows(world, "antigravity")
+    new = after[len(before):]
+    assert len(new) == 1 and new[0][1] == "update", new
+    owner = world["owner"]
+    row = world["conn"].execute(
+        f"SELECT {owner._FEED_COLUMNS} FROM accounting_change_feed"
+        " WHERE seq = ?", (new[0][0],)).fetchone()
+    event = owner.decode_event(row)
+    assert event.old["output_tokens"] == 30 and event.new["output_tokens"] == 44
+    assert event.old["timestamp_utc"] == event.new["timestamp_utc"]
+    batches = []
+    apply = world["apply"]
+    real = apply._apply_sides
+
+    def spy(ctx, sides):
+        batches.append(sorted(side.sign for side in sides))
+        return real(ctx, sides)
+    world["mp"].setattr(apply, "_apply_sides", spy)
+    drive(world, "antigravity")
+    world["mp"].setattr(apply, "_apply_sides", real)
+    assert batches == [[-1, 1]], batches
+    ag_oracle(world)
+    start, end = _ag_window()
+    assert _ag_equal(world, ["root-a"], start, end).tokens["output"] == 44
+
+
+def test_antigravity_evidence_and_digest_are_its_own(world):
+    """F11: Antigravity readiness comes only from a complete walk under the
+    live incarnation, and its generation is keyed by its own accounting
+    identity. Detects: Antigravity armed ready on Claude or Codex evidence
+    (or a walk from a lost incarnation), triggers feeding Antigravity while
+    it rebuilds, a pricing digest borrowed from another provider, and an
+    Antigravity pricing change that reprices Claude or Codex (or leaves the
+    old Antigravity generation served)."""
+    owner, conn = world["owner"], world["conn"]
+    _ag_complete_walk(world, incarnation="lost-incarnation")
+    arm_and_bootstrap(world)
+    assert _db().accounting_provider_readiness(conn, "antigravity")[0] \
+        == "rebuilding"
+    ag_attempt(world, "root-a", "c1", 10)
+    assert _feed_rows(world, "antigravity") == []
+    _ag_complete_walk(world)
+    assert owner._completion_evidence(conn, "antigravity")
+    digests = {p: owner.pricing_digest(p)
+               for p in ("claude", "codex", "antigravity")}
+    assert len(set(digests.values())) == 3
+    import _lib_pricing
+    assert digests["antigravity"] == \
+        _lib_pricing.antigravity_accounting_identity()
+    db = _db()
+    conn.execute("UPDATE accounting_provider_state SET state = 'ready'"
+                 " WHERE provider = 'antigravity'")
+    drive(world, "antigravity")
+    old = owner.active_generation(conn, "antigravity")
+    legacy = {p: owner.active_generation(conn, p).generation
+              for p in ("claude", "codex")}
+    world["mp"].setattr(_lib_pricing, "antigravity_accounting_identity",
+                        lambda: "ag-repriced")
+    assert owner.active_generation(conn, "antigravity") is None
+    drive(world, "antigravity")
+    repriced = owner.active_generation(conn, "antigravity")
+    assert repriced is not None and repriced.generation != old.generation
+    assert repriced.pricing_digest == "ag-repriced"
+    assert {p: owner.active_generation(conn, p).generation
+            for p in ("claude", "codex")} == legacy
+    assert db.accounting_provider_readiness(conn, "claude")[0] == "ready"
+
+
+def _ag_sync(w):
+    """A real Antigravity sync of the redirected (empty) home."""
+    import _cctally_antigravity_ingest as ingest
+    import test_antigravity_accounting as agt
+    w["mp"].setattr(ingest, "_CHILD_ARGV_OVERRIDE", agt.TEST_CHILD_ARGV)
+    conn = w["ns"]["open_cache_db"]()
+    try:
+        discovery = ingest.default_discovery()
+        result = ingest.sync_antigravity_cache(conn, discovery=discovery)
+        return result, ingest.resolve_selection(conn, discovery)
+    finally:
+        conn.close()
+
+
+def _drain(w, selection, *, seconds=30.0):
+    owner = w["owner"]
+    return owner.drain_antigravity(
+        w["conn"], deadline=time.monotonic() + seconds, selection=selection)
+
+
+def _step(w, selection, *, seconds=30.0):
+    owner = w["owner"]
+    return owner.antigravity_owner_step(
+        w["conn"], deadline=time.monotonic() + seconds, selection=selection)
+
+
+def test_antigravity_drain_states(world):
+    """F11 (§6.12 step 6): every drain state. Detects: a disarmed store that
+    is projected or reported drained; a fresh armed store at feed head 0 that
+    never bootstraps its generation; a drain that reports drained while its
+    lock set or the consumer lease is another holder's; a drain past its
+    deadline that keeps stepping or reports drained, and one that does not
+    resume next time; a cut certified although a newer walk changed the
+    selection's population; and a selection without attempts beside a
+    populated lineage reported drained instead of empty."""
+    import fcntl
+    owner, conn = world["owner"], world["conn"]
+    _result, selection = _ag_sync(world)
+    assert _step(world, selection).label == "incomplete:disarmed"
+    assert owner.active_generation(conn, "antigravity") is None
+    arm_and_bootstrap(world)
+    _result, selection = _ag_sync(world)
+    assert _db().accounting_provider_readiness(conn, "antigravity")[0] \
+        == "ready"
+    assert owner.feed_head(conn, "antigravity") == 0
+    assert _step(world, selection).label == "empty"
+    active = owner.active_generation(conn, "antigravity")
+    assert active is not None and active.applied_seq == 0
+    # Attempts in another lineage only: this selection is still empty.
+    ag_attempt(world, "root-elsewhere", "c1", 10)
+    _result, selection = _ag_sync(world)
+    assert _drain(world, selection).label == "empty"
+    assert owner.active_generation(conn, "antigravity").applied_seq \
+        == owner.feed_head(conn, "antigravity") > 0
+    # Contended: another open file description holds cache.db.lock.
+    ag_attempt(world, "root-elsewhere", "c1", 11)
+    import _cctally_core
+    import _cctally_antigravity_ingest as ingest
+    world["mp"].setattr(ingest, "LOCK_TIMEOUT_S", 0.2)
+    holder = open(_cctally_core.CACHE_LOCK_PATH, "a+")
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        assert _drain(world, selection).label == "incomplete:contended"
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+    # Leased: a fresh process finds the consumer leased to a live other
+    # holder.
+    owner._FENCES.clear()
+    conn.execute("UPDATE accounting_feed_consumers SET lease_owner = 'other:1',"
+                 " lease_until = '2999-01-01T00:00:00Z'"
+                 " WHERE provider = 'antigravity'")
+    world["mp"].setattr(owner, "holder_alive", lambda _holder: True)
+    assert _drain(world, selection).label == "incomplete:leased"
+    conn.execute("UPDATE accounting_feed_consumers SET lease_owner = NULL,"
+                 " lease_until = NULL WHERE provider = 'antigravity'")
+    # Deadline: no step starts past it; the next drain resumes.
+    assert owner.drain_antigravity(
+        conn, deadline=time.monotonic() - 1,
+        selection=selection).label == "incomplete:deadline"
+    _result, selection = _ag_sync(world)
+    assert _drain(world, selection).label == "empty"
+    # A newer walk changed the selection's population after the receipt.
+    conn.execute("UPDATE antigravity_walks SET population_seq_at_finish = -1"
+                 " WHERE walk_seq = (SELECT MAX(walk_seq)"
+                 " FROM antigravity_walks WHERE state = 'complete')")
+    assert _drain(world, selection).label == "incomplete:stale"
+    # Disarmed after arming: no projector work.
+    conn.execute("DELETE FROM schema_migrations WHERE name = ?",
+                 (_db().ACCOUNTING_READ_MODELS_MIGRATION,))
+    assert _drain(world, selection).label == "incomplete:disarmed"
+
+
+def test_dashboard_owner_never_services_antigravity(world):
+    """F11 / §6.12: the dashboard and TUI owner paths (owner phase,
+    projector rotation, prunes, leases, collection) never bootstrap, project
+    or collect Antigravity, while still arming and counting it. Detects: a
+    legacy path whose provider set grew with the admitted set, so a running
+    dashboard takes Antigravity's projection work or retires its
+    generations."""
+    owner, conn = world["owner"], world["conn"]
+    _ag_complete_walk(world)
+    report = owner.arm_owner_phase(conn)
+    assert "antigravity" in report.readiness
+    assert conn.execute(
+        "SELECT COUNT(*) FROM read_model_generations"
+        " WHERE provider = 'antigravity'").fetchone()[0] == 0
+    seeded = {k for (k,) in conn.execute(
+        "SELECT count_key FROM read_model_counts")}
+    assert "antigravity_attempts" in seeded
+    drive(world, "antigravity")
+    ag_attempt(world, "root-a", "c1", 10)
+    generation = owner.active_generation(conn, "antigravity")
+    head = owner.feed_head(conn, "antigravity")
+    assert generation.applied_seq < head
+    # A superseded Antigravity generation the legacy collector must leave.
+    conn.execute(
+        "UPDATE read_model_generations SET state = 'superseded'"
+        " WHERE provider = 'antigravity' AND generation != ?",
+        (generation.generation,))
+    stale = owner._insert_generation(conn, "antigravity", "old-digest",
+                                     state="superseded")
+    owner.owner_tick()
+    owner.maintain_generation_leases(conn)
+    owner.collect_step(conn, deadline=time.monotonic() + 5)
+    assert owner.active_generation(conn, "antigravity").applied_seq \
+        == generation.applied_seq
+    assert conn.execute(
+        "SELECT state FROM read_model_generations WHERE generation = ?",
+        (stale,)).fetchone()[0] == "superseded"
+    assert owner.TICK_PROVIDERS == ("claude", "codex")

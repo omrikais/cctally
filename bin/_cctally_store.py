@@ -642,24 +642,31 @@ def holds_ingest_lock() -> bool:
 
 @dataclass
 class _DiagnosticWaitAllowance:
-    """The one mutable record a ``bounded_diagnostic_waits`` scope shares."""
+    """The one mutable record a ``bounded_diagnostic_waits`` scope shares.
+    ``cache_gate_remaining_s`` is None when the scope gave the cache gate no
+    time of its own (#1219)."""
 
     remaining_s: float
+    cache_gate_remaining_s: "float | None" = None
 
 
 @contextlib.contextmanager
-def bounded_diagnostic_waits(allowance_s: float):
+def bounded_diagnostic_waits(allowance_s: float,
+                             cache_gate_s: "float | None" = None):
     """Bound every maintenance-lock wait in this context by one allowance (#1005).
 
     Doctor's gather opens stats.db through several independent guarded opens,
     and each one used to pay the opener's full 5 s wait while maintenance held
     the lock: 8 × 5 s ≈ 40 s for one report. Inside this scope every wait made
     through ``diagnostic_flock`` (the opener's shared, re-acquisition and
-    exclusive-upgrade waits, ``stats_open_time_guard``'s loop, and Doctor's own
-    cache-maintenance admission) draws from ONE cumulative allowance. Elapsed
-    acquisition time is charged on success, expiry and exception and never
-    replenished; once it is spent each acquisition still makes exactly one
+    exclusive-upgrade waits, and ``stats_open_time_guard``'s loop) draws from
+    ONE cumulative allowance. Elapsed acquisition time is charged on success,
+    expiry and exception and never replenished; once it is spent each acquisition still makes exactly one
     non-blocking attempt, so a released lock is still taken and nothing latches.
+
+    ``cache_gate_s`` gives Doctor's own cache-maintenance admission a second,
+    independent allowance under the same rules (#1219): neither wait can spend
+    the other's time. Without it that admission draws on the shared one.
 
     Nested scopes share the outer record rather than minting a fresh one, and
     exit restores the prior context, also on an exception. Outside any scope
@@ -669,7 +676,9 @@ def bounded_diagnostic_waits(allowance_s: float):
         yield
         return
     token = _DIAGNOSTIC_ALLOWANCE.set(
-        _DiagnosticWaitAllowance(max(0.0, float(allowance_s))))
+        _DiagnosticWaitAllowance(
+            max(0.0, float(allowance_s)),
+            None if cache_gate_s is None else max(0.0, float(cache_gate_s))))
     try:
         yield
     finally:
@@ -1099,14 +1108,16 @@ def _maintenance_busy_error(mode: str) -> "_cctally_db.StatsDbMaintenanceError":
     return exc
 
 
-def diagnostic_flock(fh, operation: int, timeout_s: float) -> bool:
+def diagnostic_flock(fh, operation: int, timeout_s: float, *,
+                     allowance: str = "shared") -> bool:
     """Poll for ``operation`` on ``fh`` (a file object or fd), bounded (#1005).
 
     ``True`` when the lock is held, ``False`` on expiry (nothing acquired, so
     the caller must not release). Outside a ``bounded_diagnostic_waits`` scope
     this is the opener's historical loop unchanged: poll every 0.02 s until
-    ``timeout_s``. Inside one it is the single place the shared allowance is
-    charged: the deadline is ``now + min(timeout_s, remaining)``, no sleep
+    ``timeout_s``. Inside one it is the single place an allowance is charged,
+    the scope's cache-gate one for ``allowance="cache_gate"`` when it has one
+    and the shared one otherwise: the deadline is ``now + min(timeout_s, remaining)``, no sleep
     passes that deadline or follows the last attempt, and the call's elapsed
     time is subtracted (floored at 0) however it ends. With nothing left it
     makes exactly one ``LOCK_NB`` attempt.
@@ -1115,10 +1126,10 @@ def diagnostic_flock(fh, operation: int, timeout_s: float) -> bool:
     still tells contention from an OS error; ``_GUARD_OS_ERROR`` keeps the
     last OS error it saw (AD18).
     """
-    allowance = _DIAGNOSTIC_ALLOWANCE.get()
+    record = _DIAGNOSTIC_ALLOWANCE.get()
     _GUARD_FAILURE.set(None)
     _GUARD_OS_ERROR.set(None)
-    if allowance is None:
+    if record is None:
         deadline = time.monotonic() + timeout_s
         while True:
             try:
@@ -1132,8 +1143,12 @@ def diagnostic_flock(fh, operation: int, timeout_s: float) -> bool:
                     _GUARD_OS_ERROR.set(exc)
                     return False
                 time.sleep(0.02)
+    budget = ("cache_gate_remaining_s"
+              if allowance == "cache_gate"
+              and record.cache_gate_remaining_s is not None
+              else "remaining_s")
     start = time.monotonic()
-    deadline = start + min(float(timeout_s), allowance.remaining_s)
+    deadline = start + min(float(timeout_s), getattr(record, budget))
     try:
         while True:
             try:
@@ -1150,7 +1165,7 @@ def diagnostic_flock(fh, operation: int, timeout_s: float) -> bool:
                 time.sleep(min(0.02, deadline - now))
     finally:
         elapsed = max(0.0, time.monotonic() - start)
-        allowance.remaining_s = max(0.0, allowance.remaining_s - elapsed)
+        setattr(record, budget, max(0.0, getattr(record, budget) - elapsed))
 
 
 def admission_flock(fh, operation: int,
@@ -1810,14 +1825,18 @@ def stats_open_guarded(
         db_path if db_path is not None else _cctally_core.DB_PATH
     )
     marker = _stats_repair_marker(db_path)
+    # The stats.db that marker belongs to, for a scratch target too.
+    stats_path = marker.with_suffix("")
     _connect = connect if connect is not None else sqlite3.connect
 
     live = db_path == pathlib.Path(_cctally_core.DB_PATH)
     if not live or _cctally_core.holds_stats_maintenance():
         # Scratch target, or this context already owns the exclusive side.
-        # Pre-#386 behaviour, unchanged.
-        if marker.exists():
-            raise _cctally_db.StatsDbMaintenanceError()
+        # Pre-#386 behaviour, except that `db unblock`'s own rebuild works
+        # behind the marker (#1220).
+        if marker.exists() and not _cctally_db.stats_marker_owned():
+            raise _cctally_db.stats_control_error(
+                path=stats_path, kinds=("repair_marker",))
         conn = _connect(db_path, **_STATS_CONNECT_KWARGS)
         arm_stats_authorizer(conn)
         return conn
@@ -1837,7 +1856,8 @@ def stats_open_guarded(
                 raise _maintenance_busy_error("shared")
             if marker.exists():
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
-                raise _cctally_db.StatsDbMaintenanceError()
+                raise _cctally_db.stats_control_error(
+                    path=stats_path, kinds=("repair_marker",))
             if pending.exists():
                 # Drop shared BEFORE taking exclusive so two resumers cannot
                 # deadlock while upgrading; recheck under exclusive because a
@@ -1858,9 +1878,20 @@ def stats_open_guarded(
                     raise _maintenance_busy_error("exclusive")
                 try:
                     if marker.exists():
-                        raise _cctally_db.StatsDbMaintenanceError()
+                        raise _cctally_db.stats_control_error(
+                            path=stats_path, kinds=("repair_marker",))
                     if pending.exists():
-                        _resume_pending_quarantine(db_path)
+                        # #1220: judge the whole record before the first
+                        # member moves; a later refusal would leave the
+                        # family split between two folders.
+                        state = _cctally_db.inspect_pending_quarantine(
+                            db_path).state
+                        if state not in ("resumable", "absent"):
+                            raise _cctally_db.stats_control_error(
+                                path=stats_path,
+                                kinds=("pending_quarantine",))
+                        if state == "resumable":
+                            _resume_pending_quarantine(db_path)
                 finally:
                     fcntl.flock(lock_fh, fcntl.LOCK_UN)
                 continue
@@ -1972,7 +2003,7 @@ def stats_open_guarded(
                 if marker.exists() or pending.exists():
                     conn.close()
                     conn = None
-                    raise _cctally_db.StatsDbMaintenanceError()
+                    raise _cctally_db.stats_control_error(path=stats_path)
                 # #386 enforcement: EVERY stats connection this module hands out
                 # carries the authorizer. Arming HERE and nowhere else is what
                 # keeps raw `sqlite3.connect` escape hatches (such as the storm
@@ -1991,7 +2022,7 @@ def stats_open_guarded(
                 raise
             finally:
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        raise _cctally_db.StatsDbMaintenanceError()
+        raise _cctally_db.stats_control_error(path=stats_path)
     finally:
         lock_fh.close()
 

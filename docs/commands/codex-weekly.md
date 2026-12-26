@@ -38,7 +38,7 @@ cctally codex-weekly
 | `--account REF` | With `--current-window`: choose this account's window and count only its usage. Takes a label, an email, a full account key or `unattributed`. |
 | `-b, --breakdown` | Show per-model cost breakdown sub-rows. |
 | `-o, --order {asc,desc}` | Sort direction by week (default `asc`). |
-| `--speed {auto,standard,fast}` | Codex pricing tier. `auto` (default) reads `service_tier` from `~/.codex/config.toml`; `fast`\|`priority` there selects fast-tier pricing. `fast`/`standard` force the tier. |
+| `--speed {auto,standard,fast}` | `auto` (default) uses each request’s recorded session tier. `standard` or `fast` applies one tier to the whole report. |
 | `--json` | Output JSON. |
 | `-z, --timezone TZ` | IANA timezone for date bucketing. |
 | `-l, --locale LOCALE` | No-op; accepted for drop-in compat. |
@@ -62,16 +62,20 @@ cctally codex weekly --current-window --json
 
 ## Pricing tier (`--speed`)
 
-`--speed` selects the Codex cost tier, matching `ccusage codex --speed`:
+With `--speed auto` (the default), cctally uses the tier recorded in the
+session when each request ran. If you turn Fast on for one request and then
+turn it off, only that request gets the Fast multiplier. Other sessions and
+earlier requests keep their own prices.
 
-- `auto` (default) — scans `~/.codex/config.toml`; if any `service_tier = "fast"` or `service_tier = "priority"` line is present, fast-tier pricing applies, otherwise standard.
-- `fast` — force fast-tier pricing.
-- `standard` — force base pricing.
+Codex records tier changes in `thread_settings_applied` events. cctally uses
+the most recent matching event **before** each usage record. Older rollouts
+can lack this evidence. Missing or unrecognized tiers use the Standard rate.
+Current settings never fill gaps in history. These are estimates based on
+recorded settings and the current price card.
 
-Fast-tier multiplies the per-model cost by a fixed factor: `gpt-5.5` ×2.5, all
-other Codex models ×2.0. Detection is a line-scan (a `service_tier` line in any
-table counts). `--json` gains no new field — only the `costUSD` figures reflect
-the tier.
+Use `--speed standard` or `--speed fast` to compare the same usage at one
+tier throughout. Fast multiplies each request’s cost by 2.5 for `gpt-5.5`
+and its aliases, or 2 for other models. Token counts stay the same.
 
 > `--speed` is a cctally extension on the flat `codex-*` form — the standalone
 > `ccusage-codex` binary has no `--speed`. The canonical `cctally codex <cmd>`
@@ -81,7 +85,7 @@ the tier.
 
 `--current-window` replaces the calendar weeks with one row: the Codex 7-day quota window you are in now, from its start until now. Codex records the window, its reset time and the percent used with each request, so the report needs no configuration.
 
-- **The latest reading picks the window.** Among the 7-day readings Codex recorded, the newest one at or before now decides which window is current, and that window is active while now is before its reset. An older reading whose reset is still ahead never brings an earlier window back.
+- **The latest start picks the window.** When two 7-day windows for the same account, root and limit overlap, the one that started later stays current. The report shows the latest reading for that window, even if another session has since reported the old one.
 - **The window starts 7 days before its reset.** Usage from that start until now counts, both ends included. When Codex reset the limit early and an older window still overlaps the new one, usage in the overlap counts once, for the current window.
 - **Scope is strict.** The row counts only the chosen window's Codex root and, when the window belongs to an account, only that account's usage; unattributed usage is not added. A window for a separate model pool (such as GPT-5.3-Codex-Spark) counts only that model's usage, and a standard window never counts it.
 - **More than one active window** (two Codex homes, two accounts, or two limits) is never summed. The command lists each candidate as a line of `--root-key`, `--limit-key` and, when the accounts differ, `--account` flags you can paste back to choose it.

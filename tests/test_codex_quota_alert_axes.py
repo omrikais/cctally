@@ -2094,9 +2094,9 @@ def _seed_codex_spend(ns, account):
         conn.commit()
     finally:
         conn.close()
-    speed = ns["_resolve_codex_speed"]("auto")
+    # Neither seeded entry has tier evidence.
     each = ns["_calculate_codex_entry_cost"](
-        "gpt-5", 1_000_000, 0, 100_000, 0, speed=speed)
+        "gpt-5", 1_000_000, 0, 100_000, 0, speed="standard")
     assert each > 0
     return 2 * each, each
 

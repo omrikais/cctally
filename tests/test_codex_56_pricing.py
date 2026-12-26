@@ -6,14 +6,14 @@ test covers: ``gpt-5.6`` is an alias of ``gpt-5.6-sol`` rather than a duplicated
 card (D3), ``gpt-5.6-cyber`` prices from its own card including above the
 272,000-token tier (D4), and the second rate card in
 ``bin/codex-session-metrics`` still agrees with the authoritative table (the
-silent-drift seam #441 recorded). D1/D2 are pinned too, because Sol's embedded
-rate is deliberately held at the pre-promotional value under dated
-suppressions.
+silent-drift seam #441 recorded). D1 is pinned too: Sol's embedded card is the
+pre-promotional value it was held at under dated suppressions (D2) until
+OpenAI's promotion ended on 2026-11-30, and that card is now the vendor's rate
+again, so no suppression remains.
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import importlib.util
 import pathlib
 import sys
@@ -54,9 +54,10 @@ requires_session_metrics = pytest.mark.skipif(
 # vector above that is not a turn the vendor would accept.
 CYBER_MAX_INPUT_TOKENS = 400_000
 
-# D1: the pre-promotional card Sol is deliberately held at while OpenAI's
-# promotion runs. Compared by whole-dict equality so an added or dropped field
-# fails here rather than silently changing what is priced.
+# D1: the pre-promotional card Sol was held at through OpenAI's promotion, which
+# ended on 2026-11-30; it is the vendor's listed rate again. Compared by
+# whole-dict equality so an added or dropped field fails here rather than
+# silently changing what is priced.
 SOL_EMBEDDED_CARD = {
     "input_cost_per_token": 5e-06,
     "cache_read_input_token_cost": 5e-07,
@@ -65,19 +66,6 @@ SOL_EMBEDDED_CARD = {
     "cache_read_input_token_cost_above_272k_tokens": 1e-06,
     "output_cost_per_token_above_272k_tokens": 4.5e-05,
 }
-
-# D2: OpenAI's pricing page (read 2026-11-17, #1118) says the promotional
-# pricing "is available until November 30, 2026"; before that it guaranteed
-# the rate only "at least through November 21, 2026".
-SOL_SUPPRESSION_EXPIRY = "2026-11-30"
-
-# `expired_allowlist_entries` compares strictly, so the suppressions stay valid
-# THROUGH the guaranteed date and become actionable the following day. Derived
-# rather than written out, so the two halves of the cutover assertion below
-# cannot disagree if the guaranteed date is ever corrected.
-SOL_SUPPRESSION_LAPSE = (
-    dt.date.fromisoformat(SOL_SUPPRESSION_EXPIRY) + dt.timedelta(days=1)
-).isoformat()
 
 
 def _load(module_name: str):
@@ -91,7 +79,6 @@ def _load(module_name: str):
 
 
 pricing = _load("_lib_pricing")
-pricing_check = _load("_lib_pricing_check")
 
 
 def _load_session_metrics():
@@ -317,7 +304,7 @@ def test_session_metrics_rate_card_matches_the_authoritative_table():
     # (#989 added three; a missing one estimates its turns at $0).
     assert metrics.PRICING["gpt-6.1-terra"] == (1.0, 5.0)
     assert metrics.CACHED_INPUT_FACTORS["gpt-6.1-terra"] == 0.05
-    assert metrics.PRICING["gpt-6-rosalind"] == (15.0, 75.0)
+    assert metrics.PRICING["gpt-6-rosalind"] == (10.0, 50.0)
     assert metrics.PRICING["gpt-6-astra-law"] == (10.0, 50.0)
     # #1118: the 6.2 cards read cached input at 5% of input; Cyber at the
     # default 10% (the parity loop below and the $21.00 aggregate cover it).
@@ -325,8 +312,15 @@ def test_session_metrics_rate_card_matches_the_authoritative_table():
     assert metrics.PRICING["gpt-6.2-sol"] == (2.0, 10.0)
     assert metrics.PRICING["gpt-6.2-astra-law"] == (8.0, 40.0)
     assert metrics.PRICING["gpt-6-cyber"] == (20.0, 100.0)
-    for model in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"):
+    # 2026-12-12: GPT-6.3 Astra, same Standard card and 5% cached ratio as 6.2.
+    assert metrics.PRICING["gpt-6.3-astra"] == (8.0, 40.0)
+    for model in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law",
+                  "gpt-6.3-astra"):
         assert metrics.CACHED_INPUT_FACTORS[model] == 0.05, model
+    # The aggregate used below lands on half-cents for these two. Pin the
+    # pairs here and let the parity loop check their unrounded cache rates.
+    assert metrics.PRICING["gpt-6.1-terra-healthcare"] == (1.0, 5.0)
+    assert metrics.PRICING["gpt-6-luna-healthcare"] == (0.1, 0.5)
     for model, (input_per_mtok, output_per_mtok) in metrics.PRICING.items():
         card = pricing.CODEX_MODEL_PRICING[pricing._canonical_codex_model(model)]
         assert input_per_mtok == pytest.approx(
@@ -360,9 +354,17 @@ def test_session_metrics_rate_card_matches_the_authoritative_table():
         ("gpt-6.2-sol", 2.05),
         ("gpt-6.2-astra-law", 8.20),
         ("gpt-6-cyber", 21.00),
+        ("gpt-6.3-astra", 8.20),
+        ("gpt-6.2-cyber", 41.00),
+        ("gpt-6.3-astra-law", 8.20),
+        ("gpt-6.3-astra-healthcare", 8.20),
+        ("gpt-6.2-astra-healthcare", 8.20),
+        ("gpt-6.2-sol-healthcare", 2.05),
+        ("gpt-6-astra-healthcare", 10.50),
+        ("gpt-6.1-sol-healthcare", 2.05),
     ],
 )
-def test_session_metrics_uses_each_sol_models_cached_input_rate(model, expected):
+def test_session_metrics_uses_each_models_cached_input_rate(model, expected):
     metrics = _load_session_metrics()
     totals = {
         "input_tokens": 1_000_000,
@@ -443,42 +445,21 @@ def test_session_metrics_normalizes_the_gpt_56_alias():
     assert aliased == metrics._est_cost({CANONICAL: 10}, totals)
 
 
-def test_sol_holds_the_prepromotional_card_under_dated_suppressions():
-    """D1/D2 — Sol's values are unchanged and every suppression is dated."""
-    assert pricing.CODEX_MODEL_PRICING[CANONICAL] == SOL_EMBEDDED_CARD
+def test_sol_carries_the_vendor_card_with_no_suppression_left():
+    """D1 — Sol's card is unchanged and its promotion's suppressions are gone.
 
-    sol_entries = [e for e in pricing.PRICING_DRIFT_ALLOWLIST
-                   if e["model"] == CANONICAL]
-    assert {e["field"] for e in sol_entries} == set(SOL_EMBEDDED_CARD)
-    assert all(e["expires"] == SOL_SUPPRESSION_EXPIRY for e in sol_entries)
+    Detects a Sol rate edited away from the $5/$30 card OpenAI lists again
+    since its promotion ended on 2026-11-30, and a promotional suppression
+    left behind, which would hide a later Sol repricing from pricing-check.
+    """
+    assert pricing.CODEX_MODEL_PRICING[CANONICAL] == SOL_EMBEDDED_CARD
+    assert [e for e in pricing.PRICING_DRIFT_ALLOWLIST
+            if e["model"] == CANONICAL] == []
 
     # The alias omission is durable and unrelated to the promotion, so its
-    # model-only entry carries no expiry.
+    # model-only entry stays and carries no expiry.
     alias_entries = [e for e in pricing.PRICING_DRIFT_ALLOWLIST
                      if e["model"] == ALIAS]
     assert len(alias_entries) == 1
     assert "field" not in alias_entries[0]
     assert "expires" not in alias_entries[0]
-
-
-def test_sol_suppressions_expire_the_day_after_the_guaranteed_date():
-    """D2 — the expiry cutover, asserted at a pinned clock over the REAL list.
-
-    Other tests run the shipped ``PRICING_DRIFT_ALLOWLIST`` through the date
-    leg — ``test_pricing_check.py`` runs the CLI over it at pinned clocks, and
-    ``test_no_suppression_expires_before_the_pricing_snapshot_date`` holds the
-    floor those pins stand on. This is the one place the CUTOVER itself is
-    asserted: valid through the last day OpenAI guarantees the promotional
-    rate, actionable the next.
-    """
-    guaranteed_day = pricing_check.expired_allowlist_entries(
-        pricing.PRICING_DRIFT_ALLOWLIST, SOL_SUPPRESSION_EXPIRY)
-    assert guaranteed_day == [], (
-        "the comparison is strict, so an entry is valid THROUGH its `expires` "
-        "and nothing may be expired on Sol's guaranteed date"
-    )
-
-    day_after = pricing_check.expired_allowlist_entries(
-        pricing.PRICING_DRIFT_ALLOWLIST, SOL_SUPPRESSION_LAPSE)
-    assert {e["model"] for e in day_after} == {CANONICAL}
-    assert len(day_after) == len(SOL_EMBEDDED_CARD)

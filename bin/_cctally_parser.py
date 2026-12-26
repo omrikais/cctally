@@ -74,12 +74,25 @@ class CLIHelpFormatter(
         return super()._get_help_string(action)
 
 
+#: The providers the root help names (its label and quick-start examples).
+#: No `--source` choice list derives from it: each command takes its own set
+#: below (#1144 S1 spec §6.1).
 _PHYSICAL_PROVIDER_SOURCES = ("claude", "codex")
+
+#: Per-command `--source` sets (#1144 S1 spec §6.1). A command admits a
+#: provider value only in the same change that lands its handler for it;
+#: `tests/test_source_aware_cli.py::test_antigravity_admitted_only_where_handled`
+#: pins each set against the handlers that serve it.
+ANALYTICS_SOURCES = ("claude", "codex", "antigravity", "all")
+REPORT_SOURCES = ("claude", "codex", "antigravity", "all")
+TRANSCRIPT_SOURCES = ("claude", "codex")
+HOOK_SOURCES = ("claude", "codex")
+CACHE_SYNC_SOURCES = ("claude", "codex", "antigravity", "all")
 
 
 def _analytics_source_choices() -> tuple[str, ...]:
-    """Return physical providers plus the provider-separated combined view."""
-    return (*_PHYSICAL_PROVIDER_SOURCES, "all")
+    """Return the analytics commands' provider values plus `all`."""
+    return ANALYTICS_SOURCES
 
 
 def _provider_display_names() -> str:
@@ -287,9 +300,9 @@ def _add_codex_shared_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--speed", choices=("auto", "standard", "fast"), default="auto",
-        help="Codex pricing tier. auto (default) reads service_tier from "
-             "~/.codex/config.toml (fast|priority -> fast pricing); fast "
-             "forces the fast-tier multiplier; standard forces base pricing.",
+        help="Codex pricing tier. auto (default) uses each request's recorded "
+             "thread setting, with base pricing for unknown tiers. fast or "
+             "standard applies one price tier to the entire report.",
     )
     parser.add_argument(
         "--tz", default=None, type=_argparse_tz, metavar="TZ",
@@ -316,21 +329,27 @@ def _add_codex_shared_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_source_args(
-    parser: argparse.ArgumentParser, *, fixed_source: str | None = None,
-    speed: bool = False,
+    parser: argparse.ArgumentParser, *, sources: tuple[str, ...],
+    fixed_source: str | None = None, speed: bool = False,
 ) -> None:
-    """Attach the source selector or pin a nested provider alias."""
+    """Attach the source selector or pin a nested provider alias.
+
+    ``sources`` is the command's own set (``ANALYTICS_SOURCES`` or
+    ``REPORT_SOURCES``); a fixed provider alias must name a provider in it.
+    """
     if fixed_source is None:
         parser.add_argument(
-            "--source", choices=_analytics_source_choices(),
+            "--source", choices=sources,
             default=_PHYSICAL_PROVIDER_SOURCES[0],
             help="Analytics provider.",
         )
     else:
-        if fixed_source not in _PHYSICAL_PROVIDER_SOURCES:
+        if fixed_source == "all" or fixed_source not in sources:
             raise ValueError(f"unsupported fixed source {fixed_source!r}")
         parser.set_defaults(source=fixed_source)
-    if speed:
+    # Antigravity has one price basis (§6.9): its fixed-source analytics
+    # leaves carry no Codex pricing tier.
+    if speed and fixed_source != "antigravity":
         parser.add_argument(
             "--speed", choices=("auto", "standard", "fast"), default="auto",
             help="Codex pricing tier for Codex and all-source requests.",
@@ -1442,7 +1461,8 @@ def _build_report_parser(subparsers, name, *, help_text, xref=None, fixed_source
         help="Display timezone: local, utc, or IANA name. "
              "Overrides config display.tz for this call.",
     )
-    _add_source_args(pr, fixed_source=fixed_source, speed=True)
+    _add_source_args(pr, sources=REPORT_SOURCES, fixed_source=fixed_source,
+                     speed=True)
     _add_share_args(pr)
     _add_account_arg(pr)
     pr.set_defaults(func=c.cmd_report)
@@ -1542,9 +1562,10 @@ def _build_budget_parser(subparsers, name, *, help_text, xref=None):
         help="Set/unset a per-project budget for this git repo "
              "(bare = current directory's git-root; or pass a path).")
     bg.add_argument(
-        "--vendor", choices=["claude", "codex"], default="claude",
-        help="Which vendor budget to set/unset (default claude). Codex "
-             "budgets are calendar-period only.")
+        "--vendor", choices=["claude", "codex", "antigravity"], default="claude",
+        help="Which vendor budget to show/set/unset (default claude). Codex "
+             "and Antigravity budgets are calendar-period only; an "
+             "Antigravity budget is vendor-wide.")
     bg.add_argument(
         "--period",
         # Accept both canonical and short spellings; the command handler
@@ -2006,6 +2027,7 @@ def _build_cache_report_parser(subparsers, name, *, help_text, xref=None, fixed_
         None: "Report Claude cache diagnostics or Codex cached-input/token reuse.",
         "claude": "Report Claude cache diagnostics.",
         "codex": "Report Codex cached-input/token reuse.",
+        "antigravity": "Report Antigravity cache-read share and savings.",
     }[fixed_source]
     pc = subparsers.add_parser(
         name,
@@ -2105,10 +2127,12 @@ def _build_cache_report_parser(subparsers, name, *, help_text, xref=None, fixed_
              "the default project-1, project-2, ... anonymization.",
     )
     _add_ccusage_alias_args(pc, ansi_emit=False)
-    _add_source_args(pc, fixed_source=fixed_source, speed=True)
+    _add_source_args(pc, sources=ANALYTICS_SOURCES,
+                     fixed_source=fixed_source, speed=True)
     _add_share_args(pc)
     _add_account_arg(pc)
     pc.set_defaults(func=c.cmd_cache_report)
+    return pc
 
 def _build_range_cost_parser(subparsers, name, *, help_text, xref=None, fixed_source=None):
     """Build the `range-cost` parser (registered via _REGISTRATION; #279 S6 W3).
@@ -2121,6 +2145,7 @@ def _build_range_cost_parser(subparsers, name, *, help_text, xref=None, fixed_so
         None: "Compute USD cost for an absolute time range from Claude, Codex, or both providers.",
         "claude": "Compute USD cost for a Claude absolute time range.",
         "codex": "Compute USD cost for a Codex absolute time range.",
+        "antigravity": "Compute USD cost for an Antigravity absolute time range.",
     }[fixed_source]
     rc = subparsers.add_parser(
         name,
@@ -2173,10 +2198,12 @@ def _build_range_cost_parser(subparsers, name, *, help_text, xref=None, fixed_so
              "the default project-1, project-2, ... anonymization.",
     )
     _add_ccusage_alias_args(rc, ansi_emit=False)
-    _add_source_args(rc, fixed_source=fixed_source, speed=True)
+    _add_source_args(rc, sources=ANALYTICS_SOURCES,
+                     fixed_source=fixed_source, speed=True)
     _add_share_args(rc)
     _add_account_arg(rc)
     rc.set_defaults(func=c.cmd_range_cost)
+    return rc
 
 def _build_five_hour_blocks_parser(subparsers, name, *, help_text, xref=None):
     """Build the `five-hour-blocks` parser (registered via _REGISTRATION; #279 S6 W3).
@@ -2254,7 +2281,7 @@ def _build_cache_sync_parser(subparsers, name, *, help_text, xref=None):
     )
     p_cache_sync.add_argument(
         "--source",
-        choices=("claude", "codex", "all"),
+        choices=CACHE_SYNC_SOURCES,
         default="all",
         help="Which ingest half to sync/rebuild (default: all).",
     )
@@ -2288,6 +2315,7 @@ def _build_project_parser(subparsers, name, *, help_text, xref=None, fixed_sourc
         ),
         "claude": "Aggregate Claude project usage for subscription weeks.",
         "codex": "Aggregate Codex project usage for calendar weeks.",
+        "antigravity": "Aggregate Antigravity project usage for calendar weeks.",
     }[fixed_source]
     p_project = subparsers.add_parser(
         name,
@@ -2302,6 +2330,13 @@ def _build_project_parser(subparsers, name, *, help_text, xref=None, fixed_sourc
                       cctally codex project --breakdown --sort cost --order desc
                       cctally codex project --group full-path --json
                 """ if fixed_source == "codex" else """\
+                    Examples:
+                      cctally antigravity project
+                      cctally antigravity project --weeks 4
+                      cctally antigravity project --project project:0123456789abcdef01234567
+                      cctally antigravity project --breakdown --sort cost --order desc
+                      cctally antigravity project --group full-path --json
+                """ if fixed_source == "antigravity" else """\
                     Examples:
                       cctally project
                       cctally project --weeks 4
@@ -2318,11 +2353,14 @@ def _build_project_parser(subparsers, name, *, help_text, xref=None, fixed_sourc
     p_project.add_argument("--weeks", type=int, default=None,
                            help=("Last N Codex calendar weeks ending now."
                                  if fixed_source == "codex" else
+                                 "Last N Antigravity calendar weeks ending now."
+                                 if fixed_source == "antigravity" else
                                  "Last N weeks ending now: Claude subscription, Codex calendar; "
                                  "all uses an absolute calendar range."))
     p_project.add_argument("--project", action="append", default=[], metavar="PATTERN",
                            help=("Filter by an exact opaque project key or collision-safe display "
-                                 "label (repeatable, OR)." if fixed_source == "codex" else
+                                 "label (repeatable, OR)."
+                                 if fixed_source in ("codex", "antigravity") else
                                  "Substring filter on project display key (repeatable, OR)."))
     p_project.add_argument("--model", action="append", default=[], metavar="PATTERN",
                            help="Substring filter on model name (repeatable, OR).")
@@ -2331,11 +2369,12 @@ def _build_project_parser(subparsers, name, *, help_text, xref=None, fixed_sourc
     p_project.add_argument("-o", "--order", choices=("asc", "desc"), default="desc",
                            help="Sort direction (default: desc).")
     p_project.add_argument("--sort", choices=(("cost", "name", "last-seen")
-                                                if fixed_source == "codex"
+                                                if fixed_source in ("codex", "antigravity")
                                                 else ("cost", "used", "name", "last-seen")),
                            default="cost",
                            help=("Sort key (default: cost; Claude-only used-percent ordering is "
-                                 "unavailable)." if fixed_source == "codex" else
+                                 "unavailable)."
+                                 if fixed_source in ("codex", "antigravity") else
                                  "Sort key (default: cost)."))
     p_project.add_argument("--group", choices=("git-root", "full-path"), default="git-root",
                            help="Bucket by resolved git-root (default) or raw project_path.")
@@ -2348,10 +2387,12 @@ def _build_project_parser(subparsers, name, *, help_text, xref=None, fixed_sourc
                            help="Display timezone: local, utc, or IANA name. "
                                 "Overrides config display.tz for this call.")
     _add_ccusage_alias_args(p_project, ansi_emit=True)
-    _add_source_args(p_project, fixed_source=fixed_source, speed=True)
+    _add_source_args(p_project, sources=ANALYTICS_SOURCES,
+                     fixed_source=fixed_source, speed=True)
     _add_share_args(p_project)
     _add_account_arg(p_project)
     p_project.set_defaults(func=c.cmd_project)
+    return p_project
 
 def _build_diff_parser(subparsers, name, *, help_text, xref=None, fixed_source=None):
     """Build the `diff` parser (registered via _REGISTRATION; #279 S6 W3).
@@ -2371,7 +2412,9 @@ def _build_diff_parser(subparsers, name, *, help_text, xref=None, fixed_source=N
         help="Permit mismatched window lengths (deltas normalized per-day)")
     diff_p.add_argument(
         "--only",
-        help=("Comma-separated section list: overall,models,projects; "
+        help=("Comma-separated section list: overall,models,projects,cache"
+              if fixed_source == "antigravity" else
+              "Comma-separated section list: overall,models,projects; "
               "cache (Claude only); token-reuse (Codex only)"),
     )
     diff_p.add_argument("--with", dest="with_extra",
@@ -2399,10 +2442,12 @@ def _build_diff_parser(subparsers, name, *, help_text, xref=None, fixed_source=N
              "the default project-1, project-2, ... anonymization.",
     )
     _add_ccusage_alias_args(diff_p, ansi_emit=True)
-    _add_source_args(diff_p, fixed_source=fixed_source, speed=True)
+    _add_source_args(diff_p, sources=ANALYTICS_SOURCES,
+                     fixed_source=fixed_source, speed=True)
     _add_share_args(diff_p, json_dest="emit_json")
     _add_account_arg(diff_p)
     diff_p.set_defaults(func=c.cmd_diff)
+    return diff_p
 
 def _build_explain_parser(subparsers, name, *, help_text, xref=None):
     """Build the `explain` parser (registered via _REGISTRATION; #620 S2).
@@ -2483,7 +2528,7 @@ def _build_explain_parser(subparsers, name, *, help_text, xref=None):
     explain_p.add_argument("--tz", default=None, type=_argparse_tz, metavar="TZ",
         help="Display timezone: local, utc, or IANA name. "
              "Overrides config display.tz for this call.")
-    _add_source_args(explain_p, speed=True)
+    _add_source_args(explain_p, sources=ANALYTICS_SOURCES, speed=True)
     _add_account_arg(explain_p)
     explain_p.set_defaults(func=c.cmd_explain)
 
@@ -2591,6 +2636,191 @@ def _build_codex_parser(subparsers, name, *, help_text, xref=None):
         help_text="Show per-percent cost milestones for one native 7-day cycle")
     _build_codex_quota_parser(codex_sub, "quota",
         help_text="Native root-qualified Codex quota reports")
+
+def _add_antigravity_shared_args(parser: argparse.ArgumentParser) -> None:
+    """The Codex leaves' shared flags for an Antigravity leaf (#1144 S1
+    §6.10), without `--speed` or the Codex pricing debug report. `--offline`
+    is honored here: it skips the inline Antigravity sync."""
+    parser.add_argument(
+        "-z", "--timezone", default=None, metavar="TZ",
+        help="IANA timezone for date bucketing and Date/Last Activity cells.",
+    )
+    parser.add_argument(
+        "-l", "--locale", default=None, metavar="LOCALE",
+        help="Accepted for drop-in compat; no-op (dates are not locale-formatted).",
+    )
+    parser.add_argument(
+        "--compact", action="store_true",
+        help="Force compact table layout regardless of terminal width.",
+    )
+    parser.add_argument(
+        "--color", action="store_true",
+        help="Accepted for drop-in compat; no-op today (no ANSI escapes are emitted).",
+    )
+    parser.add_argument(
+        "--noColor", action="store_true", dest="no_color",
+        help="Accepted for drop-in compat; no-op today (no ANSI escapes are emitted).",
+    )
+    parser.add_argument(
+        "-O", "--offline", action=argparse.BooleanOptionalAction, default=False,
+        help="Skip the inline Antigravity sync and report what cache.db already holds.",
+    )
+    parser.add_argument(
+        "--tz", default=None, type=_argparse_tz, metavar="TZ",
+        help="Display timezone: local, utc, or IANA name. Overrides "
+             "config display.tz for this call. Takes precedence over "
+             "upstream's --timezone for drop-in parity.",
+    )
+
+
+#: The four Antigravity report leaves: (name, cmd attribute, help, unit,
+#: has --breakdown). Mirrors the matching Codex leaf's flags.
+_ANTIGRAVITY_LEAVES = (
+    ("daily", "cmd_antigravity_daily", "Show Antigravity usage grouped by date",
+     "date", True),
+    ("monthly", "cmd_antigravity_monthly", "Show Antigravity usage grouped by month",
+     "month", True),
+    ("session", "cmd_antigravity_session", "Show Antigravity usage grouped by session",
+     "session", False),
+    ("weekly", "cmd_antigravity_weekly", "Show Antigravity usage grouped by week",
+     "week", True),
+)
+
+
+def _build_antigravity_parser(subparsers, name, *, help_text, xref=None):
+    """Build the `antigravity` subgroup (#1144 S1 §6.10, U6, U7(c)).
+
+    Its leaves set `antigravity_leaf=True`, which
+    `invocation_includes_antigravity` reads for the data-directory overlap
+    refusal (the leaves keep `dest="command"` like every subgroup). There
+    are no flat `antigravity-*` aliases."""
+    c = _cctally()
+    group = subparsers.add_parser(
+        name,
+        help=help_text,
+        formatter_class=CLIHelpFormatter,
+        description="Antigravity-source usage reports. Totals count only calls "
+                    "retained locally (a lower bound); Cost is a dated "
+                    "API-equivalent list price, not a subscription charge.",
+    )
+    sub = group.add_subparsers(dest="command", required=True, metavar="<command>")
+    for leaf, attr, leaf_help, unit, breakdown in _ANTIGRAVITY_LEAVES:
+        p = sub.add_parser(
+            leaf,
+            help=leaf_help,
+            formatter_class=CLIHelpFormatter,
+            description=f"{leaf_help}.\n\nDrop-in for `ccusage antigravity {leaf}`.",
+            epilog=textwrap.dedent(f"""\
+                Examples:
+                  cctally antigravity {leaf} --since 20261101
+                  cctally antigravity {leaf} --json
+                  cctally antigravity {leaf} --offline
+            """),
+        )
+        _add_since_until_args(
+            p, metavar_since="YYYY-MM-DD", metavar_until="YYYY-MM-DD",
+            help_since="Filter from date (inclusive; accepts YYYY-MM-DD or YYYYMMDD).",
+            help_until="Filter until date (inclusive; accepts YYYY-MM-DD or YYYYMMDD).")
+        if breakdown:
+            p.add_argument("-b", "--breakdown", action="store_true",
+                           help="Show per-model sub-rows.")
+        p.add_argument("-o", "--order", choices=("asc", "desc"), default="asc",
+                       help=f"Sort direction by {unit} (default: asc).")
+        _add_antigravity_shared_args(p)
+        p.add_argument("--config", default=None, metavar="PATH",
+                       help="Read configuration from PATH without writing it.")
+        _add_share_args(p)
+        p.set_defaults(func=getattr(c, attr), antigravity_leaf=True,
+                       antigravity_command=f"antigravity {leaf}")
+    # I6: the four analytics leaves are the flat analytics commands pinned to
+    # `--source antigravity`, with the Codex leaf help worded for Antigravity.
+    for leaf, builder, leaf_help in (
+            ("project", _build_project_parser,
+             "Roll Antigravity usage up by qualified project"),
+            ("diff", _build_diff_parser,
+             "Compare Antigravity usage between two windows"),
+            ("range-cost", _build_range_cost_parser,
+             "Compute Antigravity USD cost for a time range"),
+            ("cache-report", _build_cache_report_parser,
+             "Show Antigravity cache-read analytics")):
+        if "antigravity" not in ANALYTICS_SOURCES:
+            break  # the leaves exist exactly where the analytics set admits it
+        p = builder(sub, leaf, help_text=leaf_help, fixed_source="antigravity")
+        p.set_defaults(antigravity_leaf=True,
+                       antigravity_command=f"antigravity {leaf}")
+    _build_antigravity_quota_parser(
+        sub, "quota", help_text="Show Antigravity quota from the agy status line")
+    return group
+
+
+def _add_antigravity_quota_common_args(parser) -> None:
+    """The shared selectors and reporting flags of the Antigravity quota
+    leaves (#1145 S2 §6.9): the profile, bucket and account narrow the
+    selection and never sum."""
+    import _lib_antigravity_quota
+    parser.add_argument(
+        "--profile", default=None, metavar="KEY_PREFIX",
+        help="Select one agy profile by its profileKey prefix.")
+    parser.add_argument(
+        "--bucket", default=None, choices=_lib_antigravity_quota.BUCKET_IDS,
+        help="Select one quota bucket (pool and window).")
+    parser.add_argument(
+        "--no-sync", action="store_true",
+        help="Read stored readings without first draining pending status-line "
+             "receipts.")
+    parser.add_argument(
+        "--config", default=None, metavar="PATH",
+        help="Read display settings from PATH for this invocation only.")
+    parser.add_argument(
+        "--json", action="store_true", help="Emit stamped schemaVersion:1 JSON.")
+    parser.add_argument(
+        "--account", metavar="REF", default=None,
+        help="Scope output to one Antigravity account (account-key prefix or "
+             "'unattributed'). Ambiguous or unknown ref exits 2.")
+
+
+def _build_antigravity_quota_parser(subparsers, name, *, help_text):
+    """Build `cctally antigravity quota …` (#1145 S2 §6.9)."""
+    c = _cctally()
+    quota = subparsers.add_parser(
+        name, help=help_text, formatter_class=CLIHelpFormatter,
+        description=(
+            "Antigravity quota history, current status, forecast, reset blocks "
+            "and percent crossings, from readings the agy CLI status line "
+            "provides (`cctally setup --antigravity`). Each pool and window "
+            "stays separate; percentages are never combined."))
+    leaves = quota.add_subparsers(dest="quota_command", required=True,
+                                  metavar="<command>")
+    since_until = dict(
+        metavar_since="DATE_OR_ISO", metavar_until="DATE_OR_ISO",
+        help_since="Inclusive start; date-only is interpreted in display.tz.",
+        help_until="Exclusive end; date-only is interpreted in display.tz.")
+    for leaf, leaf_help, as_of, ranged in (
+            ("history", "Show stored quota readings per pool and window", False, True),
+            ("statusline", "Show one segment per pool and window", True, False),
+            ("forecast", "Forecast each pool and window's current cycle", True, False),
+            ("blocks", "Show one block per quota cycle", False, True),
+            ("breakdown", "Show one quota cycle's percent crossings", False, False)):
+        p = leaves.add_parser(leaf, help=leaf_help, formatter_class=CLIHelpFormatter)
+        if ranged:
+            _add_since_until_args(p, **since_until)
+        if as_of:
+            p.add_argument(
+                "--as-of", default=None, metavar="ISO-8601",
+                help="Read stored readings at this instant (naive means UTC).")
+        _add_antigravity_quota_common_args(p)
+        if leaf == "breakdown":
+            p.add_argument(
+                "--reset-at", required=True, metavar="ISO-8601",
+                help="A reset of the cycle; date-only is rejected and naive "
+                     "means UTC.")
+            for action in p._actions:
+                if action.dest == "bucket":
+                    action.required = True
+        p.set_defaults(func=c.cmd_antigravity_quota, antigravity_leaf=True,
+                       antigravity_command=f"antigravity quota {leaf}")
+    return quota
+
 
 def _build_config_parser(subparsers, name, *, help_text, xref=None):
     """Build the `config` parser (registered via _REGISTRATION; #279 S6 W3).
@@ -2880,19 +3110,22 @@ def _build_alerts_parser(subparsers, name, *, help_text, xref=None):
               cctally alerts test --axis projected --metric codex_budget_usd
               cctally alerts test --axis quota --threshold 90
               cctally alerts test --axis meter-rate-change
+              cctally alerts test --axis antigravity-quota --threshold 90
+              cctally alerts test --axis antigravity-budget --threshold 100
         """),
     )
     p_alerts_test.add_argument(
         "--axis",
         choices=[
             "weekly", "five-hour", "budget", "project-budget", "codex-budget",
-            "projected", "quota", "meter-rate-change",
+            "projected", "quota", "meter-rate-change", "antigravity-quota",
+            "antigravity-budget",
         ],
         default="weekly",
         help="Alert axis to simulate: weekly subscription window, 5h block, "
              "equiv-$ budget, per-project equiv-$ budget, Codex budget, "
-             "projected-pace, Codex quota, or a metering-rate change "
-             "(default: weekly).",
+             "projected-pace, Codex quota, a metering-rate change, "
+             "Antigravity quota or Antigravity budget (default: weekly).",
     )
     p_alerts_test.add_argument(
         "--threshold",
@@ -2934,9 +3167,16 @@ def _build_setup_parser(subparsers, name, *, help_text, xref=None):
                       cctally setup --status           # report current install state
                       cctally setup --uninstall        # remove hooks + symlinks (keep data)
                       cctally setup --uninstall --purge   # also wipe ~/.local/share/cctally/
+
+                    Antigravity (opt-in; cctally's only write under ~/.gemini):
+                      cctally setup --antigravity      # record agy quota from its status line
+                      cctally setup --antigravity --status | --dry-run | --uninstall
                     """
                 ),
     )
+    sp.add_argument("--antigravity", action="store_true",
+                    help="Install, inspect or remove agy's status-line registration "
+                         "instead of the Claude/Codex setup")
     mode = sp.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="Report current install state")
     mode.add_argument("--uninstall", action="store_true",
@@ -3034,7 +3274,7 @@ def _build_transcript_parser(subparsers, name, *, help_text, xref=None):
         formatter_class=CLIHelpFormatter)
     t_search.add_argument("query", metavar="QUERY", help="Search text")
     t_search.add_argument(
-        "--source", choices=_PHYSICAL_PROVIDER_SOURCES, default="claude",
+        "--source", choices=TRANSCRIPT_SOURCES, default="claude",
         help="Which provider's conversations to search (default: claude)")
     t_search.add_argument(
         "--account", metavar="REF", default=None,
@@ -3184,6 +3424,23 @@ def _build_db_parser(subparsers, name, *, help_text, xref=None):
         help="Emit JSON to stdout",
     )
     db_rebuild.set_defaults(func=c.cmd_db_rebuild)
+    db_unblock = db_sub.add_parser(
+        "unblock",
+        help="Clear what an interrupted stats.db repair or recovery left "
+             "behind; never changes a stats.db that has data",
+    )
+    db_unblock.add_argument(
+        "--db",
+        required=True,
+        choices=("stats",),
+        help="Database to unblock (stats only)",
+    )
+    db_unblock.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit schemaVersion 1 JSON to stdout",
+    )
+    db_unblock.set_defaults(func=c.cmd_db_unblock)
     db_rederive = db_sub.add_parser(
         "rederive",
         help="Preview or apply an append-only correction plan from retained truth",
@@ -3636,7 +3893,7 @@ def _build_hook_tick_parser(subparsers, name, *, help_text, xref=None):
                     help=argparse.SUPPRESS)  # JSON string fed to mock fetch (tests only)
     ht.add_argument("--foreground", action="store_true",
                     help=argparse.SUPPRESS)  # Codex native hook wrapper
-    ht.add_argument("--source", choices=_PHYSICAL_PROVIDER_SOURCES, default="claude",
+    ht.add_argument("--source", choices=HOOK_SOURCES, default="claude",
                     help=argparse.SUPPRESS)  # setup-managed native Codex hook
     ht.set_defaults(func=c.cmd_hook_tick)
 
@@ -3951,6 +4208,31 @@ def _build_quota_index_rebuild_parser(subparsers, name, *, help_text, xref=None)
     )
     qi.set_defaults(func=c.cmd_quota_index_rebuild_internal)
 
+def _build_antigravity_quota_worker_parser(subparsers, name, *, help_text, xref=None):
+    """Build the hidden `_antigravity-quota-worker` parser (#1145 S2 §6.4).
+    `main` dispatches the worker before any parsing; this entry keeps it in
+    the command table."""
+    wp = subparsers.add_parser(
+        name,
+        help=help_text,
+        formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+                    """\
+                    Internal subcommand: the detached Antigravity quota worker
+                    the agy status-line receiver wakes. It appends published
+                    receipts to the journal, folds them into stats.db and
+                    settles them, then exits.
+                    """
+                ),
+    )
+    wp.add_argument("--registration", required=True, help=argparse.SUPPRESS)
+
+    def _run(args):
+        import _cctally_antigravity_quota
+        return _cctally_antigravity_quota.worker_main(
+            ["--registration", args.registration])
+    wp.set_defaults(func=_run)
+
 def _build_codex_inventory_bootstrap_parser(subparsers, name, *, help_text, xref=None):
     """Build the `_codex-inventory-bootstrap` parser (#927 spec §4.2 B2)."""
     c = _cctally()
@@ -4036,6 +4318,7 @@ _REGISTRATION = (
     _Reg('transcript', _build_transcript_parser, "Export or search conversation transcripts (anonymized export by default)", None, None),
     _Reg('claude', _build_claude_parser, "Claude-source reports (drop-in for `ccusage claude …`)", None, None),
     _Reg('codex', _build_codex_parser, "Codex-source reports (drop-in for `ccusage codex …`)", None, None),
+    _Reg('antigravity', _build_antigravity_parser, "Antigravity-source reports (drop-in for `ccusage antigravity …`)", None, None),
     _Reg('config', _build_config_parser, "Get / set / unset persisted user preferences", None, None),
     _Reg('account', _build_account_parser, "Inspect per-provider account registry (list / show / label)", None, None),
     _Reg('telemetry', _build_telemetry_parser, "Show or change anonymous install-count telemetry", None, None),
@@ -4062,6 +4345,7 @@ _REGISTRATION = (
     _Reg('_codex-prune-drain', _build_codex_prune_drain_parser, argparse.SUPPRESS, None, None),
     _Reg('_quota-index-rebuild', _build_quota_index_rebuild_parser, argparse.SUPPRESS, None, None),
     _Reg('_codex-inventory-bootstrap', _build_codex_inventory_bootstrap_parser, argparse.SUPPRESS, None, None),
+    _Reg('_antigravity-quota-worker', _build_antigravity_quota_worker_parser, argparse.SUPPRESS, None, None),
     _Reg('repair-symlinks', _build_repair_symlinks_parser, argparse.SUPPRESS, None, None),
 )
 
@@ -4070,6 +4354,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = _cctally()
     providers = _provider_display_names()
     source_choices = ",".join(_analytics_source_choices())
+    report_choices = ",".join(REPORT_SOURCES)
     quick_start_reports = "\n".join(
         f"  cctally report --source {source}"
         for source in _PHYSICAL_PROVIDER_SOURCES
@@ -4084,8 +4369,9 @@ def build_parser() -> argparse.ArgumentParser:
             Data flow:
               1) Claude Code hooks and status lines retain Claude usage and sessions.
               2) Native Codex handlers retain Codex sessions and quota windows.
-              3) Provider-aware project, diff, range-cost, cache-report, and report
-                 commands accept --source {{{source_choices}}}.
+              3) Provider-aware project, diff, range-cost, and cache-report commands
+                 accept --source {{{source_choices}}}; report accepts
+                 --source {{{report_choices}}}.
               4) Provider-native reports keep {providers} quota percentages and
                  reset windows separate; `cctally codex quota` exposes Codex windows.
             """

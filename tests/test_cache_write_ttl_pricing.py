@@ -10,7 +10,7 @@ _SPEC.loader.exec_module(pricing)
 
 OPUS5 = "claude-opus-5"          # input 5e-06, cache_creation 6.25e-06, NO 200k tier
 FABLE5 = "claude-fable-5"        # input 1e-05, cache_creation 1.25e-05, NO 200k tier
-SONNET45 = "claude-sonnet-4-5"   # HAS the above-200k cache-creation tier
+SONNET45 = "claude-sonnet-4-5"   # whole request at premium over 200k
 
 
 def _cost(model, **usage):
@@ -70,27 +70,15 @@ def test_zero_flat_is_zero():
 
 
 def test_above_200k_tier_survives_every_split_ratio():
-    """The tier must apply to the FLAT total, not to each sub-bucket. A naive
-    per-bucket split of 300k into 150k/150k would leave both bands under the
-    200k threshold and silently drop the tier."""
-    p = pricing.CLAUDE_MODEL_PRICING[SONNET45]
-    assert "cache_creation_input_token_cost_above_200k_tokens" in p, \
-        "fixture model must actually carry the tier or this test is vacuous"
+    """The premium card follows the FLAT creation total, not each TTL
+    sub-bucket: a per-bucket split of 300k into 150k/150k would leave both
+    under 200,000 and silently bill the whole write at base (#930)."""
     flat = 300_000
     for h in (0, 75_000, 150_000, 225_000, 300_000):
         got = _cost(SONNET45, cache_creation_input_tokens=flat,
                     cache_creation_1h_input_tokens=h)
-        frac = h / flat
-        below, above = 200_000, 100_000
-        expected = (below * frac * p["input_cost_per_token"] * 2.0
-                    + above * frac * p["input_cost_per_token_above_200k_tokens"] * 2.0
-                    + below * (1 - frac) * p["cache_creation_input_token_cost"]
-                    + above * (1 - frac) * p["cache_creation_input_token_cost_above_200k_tokens"])
-        if h == 0:
-            # h==0 takes the verbatim early return
-            expected = (below * p["cache_creation_input_token_cost"]
-                        + above * p["cache_creation_input_token_cost_above_200k_tokens"])
-        assert got == expected, f"h={h}"
+        assert got == _pytest.approx(
+            (flat - h) * 7.5e-06 + h * 1.2e-05, abs=1e-12), f"h={h}"
 
 
 def test_multiplier_is_named_not_magic():

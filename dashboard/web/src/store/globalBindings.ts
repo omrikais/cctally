@@ -88,8 +88,12 @@ export function _globalKeyGuard(): boolean {
   const s = getState();
   // Modal-layering guard only — the view gate (#156) now lives in the keymap
   // dispatcher (these panel globals are scope:'global' → default 'dashboard').
-  return !s.openModal && !s.update.modalOpen && !s.doctorModalOpen
-    && s.inputMode === null && s.chromeOverlayOpen === 0;
+  // #1198: the Codex/All source-detail modal owns the screen like a panel
+  // modal but lives in its own slot, so it is checked here too — otherwise `a`
+  // re-focused the account beneath an open block detail and a digit opened a
+  // second modal behind it.
+  return !s.openModal && s.openSourceDetail == null && !s.update.modalOpen
+    && !s.doctorModalOpen && s.inputMode === null && s.chromeOverlayOpen === 0;
 }
 
 // Doctor key (`d`) uses a composite guard per spec §6.4 (Codex M5):
@@ -103,6 +107,7 @@ export function _globalKeyGuard(): boolean {
 export function _doctorOpenGuard(): boolean {
   const s = getState();
   if (s.openModal !== null) return false;
+  if (s.openSourceDetail != null) return false; // #1198
   if (s.update.modalOpen) return false;
   if (s.inputMode !== null) return false;
   if (s.chromeOverlayOpen !== 0) return false;
@@ -164,7 +169,9 @@ export function buildGlobalKeyBindings(): Binding[] {
       // chromeOverlayOpen === 0 keeps `c` inert under Settings/Help (#207 D2).
       // #264 S4 (A3): !_isDesktopBento() makes `c` inert >=900px, matching the
       // hidden collapse chevron — desktop `c` must not mutate sessionsCollapsed.
-      when: () => !getState().openModal && getState().chromeOverlayOpen === 0 && !_isDesktopBento(),
+      // #1198: inert under the source-detail modal too, like a panel modal.
+      when: () => !getState().openModal && getState().openSourceDetail == null
+        && getState().chromeOverlayOpen === 0 && !_isDesktopBento(),
       action: () => {
         const cur = getState().prefs.sessionsCollapsed;
         dispatch({ type: 'SAVE_PREFS', patch: { sessionsCollapsed: !cur } });

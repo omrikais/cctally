@@ -25,6 +25,7 @@ import _lib_journal
 from _lib_cost_provenance import (
     HISTORICAL_CLOSE_BASIS, RECORDED_CLOSE_CORRECTION_BASIS,
 )
+from _lib_five_hour_close import is_window_end_close
 
 
 FAMILY = "claude-usage"
@@ -159,6 +160,11 @@ _OP_CLASSIFICATIONS = {
         "retained", "operator Codex window attribution is outside claude-usage"),
     "codex_window_attribution_retract": KindClassification(
         "retained", "operator Codex window retraction is outside claude-usage"),
+    # #973 C7: raw Codex quota evidence and verified corrections. `retained`
+    # like the observations it accompanies: provider state outside the
+    # claude-usage family, replayed by the Codex cache leg.
+    "codex_quota_occurrence": KindClassification(
+        "retained", "Codex quota occurrence evidence is outside claude-usage"),
     # #944 spec 5.10: the durable Claude cost attribution decision. `retained`
     # like `codex_file_account`: it is replayed by the Claude cache leg into
     # `claude_cost_decisions`, and re-derivation reads the decided
@@ -226,7 +232,7 @@ def _is_owned_event(record: Mapping) -> bool:
         return (
             payload.get("vendor", "claude") == "claude"
             or (payload.get("vendor") == "codex"
-                and (payload.get("_pricing") or {}).get("version") == 1)
+                and (payload.get("_pricing") or {}).get("version") in (1, 2))
         )
     if kind == "projected":
         metric = str(payload.get("metric") or "")
@@ -280,6 +286,8 @@ _SESSION_ENTRY_COLUMNS = frozenset({
     "cost_usd_raw",
     "speed",
     "account_key",
+    "msg_id",
+    "req_id",
 })
 _SESSION_FILE_COLUMNS = frozenset({"path", "session_id", "project_path"})
 
@@ -318,6 +326,7 @@ _CODEX_SESSION_ENTRY_COLUMNS = frozenset({
     "output_tokens",
     "reasoning_output_tokens",
     "total_tokens",
+    "service_tier",
     "account_key",
 })
 
@@ -579,6 +588,43 @@ def close_population(payload: Mapping) -> tuple:
     )
 
 
+def _close_structure(payload: Mapping) -> dict:
+    """A close's non-monetary evidence, its start compared as an instant: a
+    live close used the display-zone offset, a scratch replay writes UTC."""
+    money = _close_money_keys(payload)
+    facts = {key: value for key, value in payload.items() if key not in money}
+    start = facts.get("block_start_at")
+    if isinstance(start, str):
+        try:
+            parsed = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        else:
+            if parsed.tzinfo is not None:
+                facts["block_start_at"] = parsed.astimezone(
+                    dt.timezone.utc).isoformat()
+    return facts
+
+
+def _window_end_close_target(current: Mapping, desired: Mapping) -> Mapping:
+    """#876 spec 4.9: a window-end close takes its readings, percentages and
+    weekly axis from the replay, and its money, membership and both clocks
+    from its own record. ``current`` itself when the readings agree."""
+    clock = "last_updated_at_utc"
+
+    def structure(record):
+        facts = _close_structure(record.get("payload") or {})
+        facts.pop(clock, None)
+        return facts
+
+    if structure(current) == structure(desired):
+        return current
+    target = close_money_overlay(desired, current)
+    target["at"] = current.get("at")
+    target["payload"][clock] = (current.get("payload") or {}).get(clock)
+    return target
+
+
 def _preserve_non_derivable_state(
     current_record: Mapping, desired_record: Mapping, *,
     historical_marker: "Mapping | None" = None,
@@ -654,6 +700,11 @@ def _preserve_non_derivable_state(
                 desired_payload):
             return current_record
     if (
+        is_window_end_close(current_payload)
+        and desired_payload.get("kind") == "five_hour_block_close"
+    ):
+        return _window_end_close_target(current_record, desired_record)
+    if (
         current_payload.get("kind") == "five_hour_block_close"
         and desired_payload.get("kind") == "five_hour_block_close"
         and current_record.get("at") == desired_record.get("at")
@@ -665,28 +716,8 @@ def _preserve_non_derivable_state(
         # cannot revise the already-journaled parent/child totals. Compare the
         # closure's non-monetary evidence first so a changed boundary or final
         # reading still reaches the normal correction path.
-        def structure(payload):
-            money = _close_money_keys(payload)
-            facts = {
-                key: value for key, value in payload.items()
-                if key not in money
-            }
-            # Live close used the display-zone offset; scratch replay writes
-            # UTC. Both name one frozen boundary and must compare as an instant.
-            start = facts.get("block_start_at")
-            if isinstance(start, str):
-                try:
-                    parsed = dt.datetime.fromisoformat(
-                        start.replace("Z", "+00:00"))
-                except ValueError:
-                    pass
-                else:
-                    if parsed.tzinfo is not None:
-                        facts["block_start_at"] = parsed.astimezone(
-                            dt.timezone.utc).isoformat()
-            return facts
-
-        if structure(current_payload) == structure(desired_payload):
+        if (_close_structure(current_payload)
+                == _close_structure(desired_payload)):
             current_pricing = current_payload.get("_pricing") or {}
             desired_pricing = desired_payload.get("_pricing") or {}
 
@@ -787,6 +818,20 @@ def _milestone_identity(payload: Mapping) -> dict:
         key: value for key, value in payload.items()
         if key not in _FIVE_HOUR_MILESTONE_MONETARY_KEYS
     }
+
+
+def _crossing_tokens(payload: Mapping) -> tuple:
+    """The four block token counts a five-hour milestone recorded."""
+    return tuple(payload.get(f"block_{key}") for key in _BLOCK_TOKEN_KEYS)
+
+
+def _crossing_identity(record: Mapping) -> dict:
+    """#876 spec 4.9: what says a recorded crossing and a replayed one are
+    the same crossing: its ``at`` and every field that is not usage."""
+    usage = {f"block_{key}" for key in _BLOCK_TOKEN_KEYS}
+    return {"at": record.get("at"), **{
+        key: value for key, value in _milestone_identity(
+            record.get("payload") or {}).items() if key not in usage}}
 
 
 def _five_hour_block(payload: Mapping) -> tuple:
@@ -1817,8 +1862,18 @@ def _resolve_closed_block_milestones(
     preserved: Mapping[str, Mapping], frozen_blocks, replaced_blocks, *,
     selection, lineage: "FiveHourLineage | None" = None,
     withheld: "dict | None" = None,
+    historical_blocks: "frozenset | None" = None,
+    repriced_blocks=frozenset(),
 ) -> dict[str, dict]:
     """#875: target records of the five-hour milestones of closed blocks.
+
+    #876 spec 4.9: with ``historical_blocks``, every block outside it, open
+    or closed at its window's end, keeps its recorded crossings instead: one
+    whose `_crossing_identity` agrees with replay keeps its tokens, cost and
+    marginal, because a request finalized later must not rewrite it. Only in
+    ``repriced_blocks``, whose own close receives a missing-card correction,
+    does a crossing with equal tokens take replay's cost. What follows
+    describes ``historical_blocks``, or every block when it is None.
 
     A block is classified by the close the plan's final state holds for it
     (spec §4.1), by its money rather than by whether the plan acts on it. A
@@ -1906,7 +1961,9 @@ def _resolve_closed_block_milestones(
                 final[event_id] = preserved_record
             continue
         block = _five_hour_block(kind_payload)
-        if block not in settled_blocks:
+        keeps_crossings = (historical_blocks is not None
+                           and block not in historical_blocks)
+        if block not in settled_blocks and not keeps_crossings:
             # An open block, or one whose close the plan tombstones: replay
             # decides these milestones, exactly as it did before #875.
             if desired_record is not None:
@@ -1917,10 +1974,19 @@ def _resolve_closed_block_milestones(
                 current_record, desired_record)
             current_payload = current_record.get("payload") or {}
             payload = dict(carried.get("payload") or {})
+            if keeps_crossings:
+                roles[event_id] = "corrected"
+                if (_crossing_identity(current_record)
+                        == _crossing_identity({**carried, "payload": payload})
+                        and not (block in repriced_blocks
+                                 and _crossing_tokens(current_payload)
+                                 == _crossing_tokens(payload))):
+                    roles[event_id] = "recorded"
+                    payload = dict(current_payload)
             # A moved ``at`` is a corrected crossing like a changed identity:
             # copying replay's marginal for it would leave the next plan to
             # re-resolve it against its final predecessor (spec §1.3).
-            if (
+            elif (
                 block in frozen_blocks
                 and current_record.get("at") == desired_record.get("at")
                 and _milestone_identity(current_payload)
@@ -1984,7 +2050,7 @@ def _resolve_closed_block_milestones(
         current_payload = (current.get(event_id) or {}).get("payload") or {}
         desired_payload = (desired.get(event_id) or {}).get("payload") or {}
         chosen = (
-            current_payload if roles[event_id] == "unchanged"
+            current_payload if roles[event_id] in ("unchanged", "recorded")
             else desired_payload
         )
         if chosen.get("marginal_cost_usd") is None:
@@ -2002,6 +2068,11 @@ def _resolve_closed_block_milestones(
             payload["marginal_cost_usd"] = chosen.get("marginal_cost_usd")
             continue
         value = float(payload["block_cost_usd"]) - float(prior)
+        if value < 0 and roles[event_id] == "recorded":
+            # An unpriced crossing right above a repriced one: their
+            # difference is no spend.
+            payload["marginal_cost_usd"] = chosen["marginal_cost_usd"]
+            continue
         reference = (
             current_payload if event_id in current else desired_payload
         ).get("marginal_cost_usd")
@@ -2106,6 +2177,9 @@ def classify_completion_close(
             return CompletionClose(COMPLETION_FROZEN, desired)
         return CompletionClose(COMPLETION_REPLACED, desired)
     preserved = _preserve_non_derivable_state(current, desired)
+    if is_window_end_close(current.get("payload") or {}):
+        # #876: its money is final, and only `db rederive` reprices it.
+        return CompletionClose(COMPLETION_FROZEN, preserved, preserved)
     frozen = (close_money_overlay(desired, current)
               if preserved is desired else current)
     if several_close_ids:
@@ -3814,6 +3888,19 @@ def _desired_by_id(events: Iterable[Mapping]) -> dict[str, Mapping]:
     return desired
 
 
+def _historical_close_blocks(current, desired, preserved) -> frozenset:
+    """The blocks with a close from before the window-end rule, or whose
+    window-end close the plan removes: #869, #875 and #884 decide their
+    milestones (#876 spec 4.9)."""
+    return frozenset(
+        _five_hour_block(record["payload"])
+        for records in (current, desired, preserved)
+        for event_id, record in records.items()
+        if (record.get("payload") or {}).get("kind") == "five_hour_block_close"
+        and not (is_window_end_close(record["payload"])
+                 and (event_id in desired or event_id in preserved)))
+
+
 def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
                             journal_high_water: "tuple[str, int] | None",
                             cache_fingerprint: str,
@@ -3828,6 +3915,9 @@ def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
                             historical_close_markers=None,
                             physical_revisions=None,
                             milestone_lineage=None,
+                            kept_close_ids=(),
+                            repriced_closes=None,
+                            keep_recorded_crossings=False,
                             enforce_guard=True) -> RederivePlan:
     """Diff current effective events against one scratch-derived desired set.
 
@@ -3868,7 +3958,15 @@ def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
     fails closed otherwise: each reported withheld block counts once in
     ``uncertain_cost_fact_count`` and is listed in
     ``withheld_milestone_repairs``. ``None`` reproduces #875's plan exactly;
-    a missing lineage is a compatibility default, never evidence."""
+    a missing lineage is a compatibility default, never evidence.
+
+    #876 spec 4.9: ``kept_close_ids`` are current closes the replay does not
+    derive but whose block it holds; they stay. ``repriced_closes`` maps a
+    window-end close to its money group at the present cards, proven from its
+    own membership. ``keep_recorded_crossings`` says the journal reached the
+    window-end rule, so the crossings of a block without a historical close
+    stay as recorded (:func:`_resolve_closed_block_milestones`)."""
+    repriced_closes = dict(repriced_closes or {})
     conflicted_event_ids = frozenset(conflicted_event_ids or ())
     historical_close_markers = dict(historical_close_markers or {})
     # #825/#832 fix round A (Codex fix-round-1 Q2): the highest revision of
@@ -3884,6 +3982,8 @@ def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
         and selected.record is not None
         and _is_owned_event(selected.record)
     }
+    for event_id in kept_close_ids:
+        desired.setdefault(event_id, current[event_id])
     # #1004 D4: any sequence; a coordinate-backed one is never listed.
     if not isinstance(raw_observations, Sequence):
         raw_observations = tuple(raw_observations)
@@ -3943,6 +4043,11 @@ def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
                 historical_marker=historical_close_markers.get(event_id),
                 drifted_ids=drifted_close_ids,
             )
+            money = repriced_closes.get(event_id)
+            if money is not None:
+                decision = close_decisions[event_id]
+                close_decisions[event_id] = {**decision, "payload": {
+                    **(decision.get("payload") or {}), **money}}
     # #875 (spec §4.1): classify every block by the closed close the plan's
     # FINAL state holds for it, whatever its pricing basis. The class depends
     # on that close's MONEY, the block total its milestones must agree with,
@@ -3995,6 +4100,12 @@ def build_claude_usage_plan(*, selection, desired_events: Iterable[Mapping],
         current, desired, preserved, frozen_close_blocks,
         replaced_close_blocks, selection=selection,
         lineage=milestone_lineage, withheld=withheld,
+        historical_blocks=(
+            _historical_close_blocks(current, desired, preserved)
+            if keep_recorded_crossings else None),
+        repriced_blocks=frozenset(
+            _five_hour_block(current[event_id].get("payload") or {})
+            for event_id in repriced_closes if event_id in close_decisions),
     )
 
     for event_id in sorted(set(current) | set(desired) | set(preserved)):

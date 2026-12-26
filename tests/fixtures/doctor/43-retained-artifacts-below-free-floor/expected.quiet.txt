@@ -9,7 +9,7 @@ Hooks
 Auth
 Database
   ⚠ cache.db                 absent (fresh install)
-  ⚠ Pending migrations       71 pending
+  ⚠ Pending migrations       75 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✗ Retained evidence        0 B retained; 0 B protected leaves the 10240 MiB free-disk floor unsatisfied
       → Run `cctally db prune` to see which groups are protected and why; evidence cctally cannot classify is never deleted
@@ -27,4 +27,4 @@ Safety
 Telemetry
 Performance
 
-Summary: 65 OK · 6 WARN · 1 FAIL
+Summary: 68 OK · 6 WARN · 1 FAIL

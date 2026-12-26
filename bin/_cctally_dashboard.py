@@ -265,6 +265,7 @@ import copy
 import contextlib
 import dataclasses
 import datetime as dt
+import functools
 import gzip
 import hashlib
 import hmac
@@ -770,7 +771,11 @@ from _lib_fmt import stable_sum
 from _lib_pricing import (_calculate_entry_cost, _chip_for_model,
                           _short_model_name, claude_usage_dict)
 from _lib_five_hour import _canonical_5h_window_key, _round_to_ten_minutes
-from _lib_subscription_weeks import _compute_subscription_weeks
+import _lib_five_hour_close
+from _lib_subscription_weeks import (
+    WeekEvidence, _compute_subscription_weeks, _subscription_anchor_rows,
+    _subweek_reset_event_rows,
+)
 from _lib_blocks import _group_entries_into_blocks
 # #279 S2 F3: stdlib-logging chokepoint — server errors reach stderr via
 # the real log_error override below (leaf import, no cycle).
@@ -1050,6 +1055,11 @@ from _cctally_dashboard_sources import (
 from _lib_dashboard_sources import dashboard_resource_key
 
 
+#: What a Codex block row says about the limits that share its window (#1074).
+#: Each is absent, never null, where it does not apply.
+_CODEX_BLOCK_POOL_FIELDS = ("model_scoped", "model_pool", "model_pools")
+
+
 def _source_safe_native_detail(row: Mapping, *, source: str,
                                resource: str, key: str) -> dict[str, Any]:
     """Return a provider-native detail envelope without raw source identity.
@@ -1078,6 +1088,7 @@ def _source_safe_native_detail(row: Mapping, *, source: str,
             "label", "start_at", "end_at", "resets_at", "current_percent",
             "orphaned", "is_active", "cost_usd", "model_breakdowns", "forecast",
             "window_minutes", "observed_slot", "milestones",
+            *_CODEX_BLOCK_POOL_FIELDS,
         ),
     }[resource]
     common.update({name: row[name] for name in allowed if name in row})
@@ -1411,6 +1422,7 @@ def _build_codex_block_detail(context, *, key: str,
         codex_unit_loading_closure,
         load_codex_quota_observations,
     )
+    from _lib_codex_pools import codex_five_hour_election_key
     from _lib_quota_ledger import loading_unit_from_identity
 
     published = row if isinstance(row, Mapping) else {}
@@ -1438,6 +1450,9 @@ def _build_codex_block_detail(context, *, key: str,
         if minutes is not None:
             predicate = " AND resets_at_utc=? AND window_minutes=?"
             params = (published_reset, minutes)
+    # #1074: from here on, whether the answer belongs to a row the reader
+    # clicked, and so has to agree with it.
+    opens_row = bool(predicate)
     # #1108: under a withholding read scope the candidates are resolved on
     # the CURRENT roots first, so a retired root's newer blocks cannot take the
     # 250-row cap; a key found on no current root then resolves over every
@@ -1461,17 +1476,35 @@ def _build_codex_block_detail(context, *, key: str,
     # decoration is active only above one REAL account, which is also the only
     # condition under which two blocks can collide. A single-account store
     # therefore takes no predicate and its payload stays byte-identical.
+    #
+    # #1074: a published row is one ELECTED member of its window, and two
+    # members can share its key without the row naming an account. So a clicked
+    # row's candidates are read to the end of the pass, by keyset pages, and
+    # the list's own election picks among those with its key, a live one before
+    # an orphaned one. The first match stays the answer without a row.
     owner = published.get("account_key")
     matched = None
     for pass_predicate, pass_params in passes:
-        rows = context.stats_conn.execute(
-            "SELECT source_root_key, logical_limit_key, observed_slot, window_minutes, "
-            "limit_name, resets_at_utc, current_percent, orphaned_at, account_key "
-            "FROM quota_window_blocks WHERE source='codex'" + pass_predicate + " "
-            "ORDER BY resets_at_utc DESC, source_root_key, logical_limit_key, observed_slot LIMIT 250",
-            pass_params,
-        ).fetchall()
-        for candidate_row in rows:
+        members: list[tuple] = []
+        after: tuple[object, ...] = ()
+        while True:
+            rows = context.stats_conn.execute(
+                "SELECT source_root_key, logical_limit_key, observed_slot, window_minutes, "
+                "limit_name, resets_at_utc, current_percent, orphaned_at, account_key, "
+                "last_observed_at_utc "
+                "FROM quota_window_blocks WHERE source='codex'" + pass_predicate + " "
+                + ("AND (source_root_key, logical_limit_key, observed_slot, "
+                   "account_key) > (?, ?, ?, ?) " if after else "")
+                + "ORDER BY resets_at_utc DESC, source_root_key, logical_limit_key, "
+                "observed_slot, account_key LIMIT 250",
+                (*pass_params, *after),
+            ).fetchall()
+            members.extend(rows)
+            if not opens_row or len(rows) < 250:
+                break
+            after = (*rows[-1][:3], rows[-1][8])
+        elected = None
+        for candidate_row in members:
             candidate = dashboard_resource_key(
                 "block", "codex", candidate_row[0], candidate_row[1],
                 candidate_row[2], candidate_row[3], candidate_row[5],
@@ -1487,8 +1520,19 @@ def _build_codex_block_detail(context, *, key: str,
                 candidate_row[8] or _lib_accounts.UNATTRIBUTED
             ) != str(owner):
                 continue
-            matched = candidate_row
-            break
+            if not opens_row:
+                matched = candidate_row
+                break
+            try:
+                observed_at = parse_iso_datetime(
+                    str(candidate_row[9]), "codex.block.last_observed_at")
+            except ValueError:
+                observed_at = None
+            rank = (candidate_row[7] is not None, codex_five_hour_election_key(
+                candidate_row[1], candidate_row[4], candidate_row[6],
+                observed_at))
+            if elected is None or rank < elected:
+                elected, matched = rank, candidate_row
         if matched is not None:
             break
     if matched is None:
@@ -1527,12 +1571,20 @@ def _build_codex_block_detail(context, *, key: str,
     # Spec §3.3 would also have permitted skipping the overlay under a
     # validated non-weekly scope; scoping it is the more conservative of the
     # two, and it is why the residual is narrowed and not closed.
+    withheld: list[str] = []
     observations = load_codex_quota_observations(
         source_root_keys=(str(matched[0]),),
-        cache_conn=context.cache_conn,
+        cache_conn=context.cache_conn, withhold_during_recovery=True,
         active_at=context.now_utc,
         physical_groups=groups,
+        withheld_reason_out=withheld,
     )
+    if opens_row:
+        # A reading stored after the page was built is not part of what the
+        # reader clicked; the headline below is the row's own for that reason.
+        observations = tuple(
+            observation for observation in observations
+            if observation.captured_at <= context.now_utc)
     matching_observations = tuple(
         observation for observation in observations
         if observation.identity.source_root_key == matched[0]
@@ -1581,19 +1633,39 @@ def _build_codex_block_detail(context, *, key: str,
         ),
         None,
     )
-    if block is None:
+    # A listed row whose readings are no longer retained still states what is
+    # stored about it. A read WITHHELD while the store recovers is not that.
+    if block is None and (withheld or not opens_row):
         raise SourceResourceNotFound()
-    forecast = forecast_quota(block.observations, context.now_utc)
-    freshness = quota_freshness(block.observations, context.now_utc)
-    return {
+    common = {
         "detail_kind": "codex_block",
         "key": key,
         "label": matched[4] or "Codex quota",
         "observed_slot": matched[2],
         "window_minutes": matched[3],
         "resets_at": reset_at.astimezone(dt.timezone.utc).isoformat(),
-        "current_percent": matched[6],
+        "current_percent": (
+            published.get("current_percent", matched[6])
+            if opens_row else matched[6]),
         "orphaned": matched[7] is not None,
+    }
+    if block is not None and opens_row:
+        # A reading captured before the page was built can be stored after it.
+        # The series ends at the last reading that has the row's percentage;
+        # without one it is not the row's series, and is not shown.
+        shown = next((
+            index for index in range(len(block.observations), 0, -1)
+            if block.observations[index - 1].used_percent
+            == common["current_percent"]), None)
+        block = None if shown is None else dataclasses.replace(
+            block, observations=block.observations[:shown])
+    if block is None:
+        return {**common, "freshness": "unavailable", "observations": [],
+                "milestones": [], "forecast": None}
+    forecast = forecast_quota(block.observations, context.now_utc)
+    freshness = quota_freshness(block.observations, context.now_utc)
+    return {
+        **common,
         "freshness": freshness.state,
         "observations": [
             {
@@ -1806,8 +1878,8 @@ def _source_safe_claude_block_detail(detail: Mapping, *, key: str) -> dict[str, 
         "start_at", "end_at", "actual_end_at", "anchor", "is_active",
         "entries_count", "cost_usd", "total_tokens", "input_tokens",
         "output_tokens", "cache_creation_tokens", "cache_read_tokens",
-        "cache_hit_pct", "facts_source", "models", "burn_rate", "projection",
-        "samples",
+        "cache_hit_pct", "facts_source", "cost_basis", "last_observed_at",
+        "models", "burn_rate", "projection", "samples",
     )
     return {
         "detail_kind": "claude_block",
@@ -1824,13 +1896,17 @@ def _owner_resolved_refusal(exc: BaseException) -> bool:
             and exc.reason in _cctally_core.OWNER_RESOLVED_REASONS)
 
 
-def _send_source_rebuilding(handler) -> None:
+def _send_source_rebuilding(handler, exc=None) -> None:
     """#862 §5.6: the answer of a route whose provider is being refilled —
     the detail-unavailable shape (503, ``Retry-After``) carrying the
     existing source-availability reason, so a client neither treats the
-    row as gone nor shows a partial detail."""
+    row as gone nor shows a partial detail. #1196 §6.8: ``exc`` (the
+    ``SourceRebuilding`` refusal) supplies its reason, the failed-walk one
+    for a provider a failed refresh holds."""
     import _cctally_read_model_serving as serving
-    body = encode_dashboard_json_bytes(serving.rebuilding_body())
+    body = encode_dashboard_json_bytes(
+        serving.rebuilding_body() if exc is None
+        else serving.rebuilding_body(exc.warning))
     handler.send_response(503)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
@@ -1850,6 +1926,24 @@ def _send_detail_unavailable(handler, what: str) -> None:
     handler.send_header("Retry-After", "1")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def _answer_detail_refusal(handler, exc: BaseException, route: str,
+                           what: str) -> bool:
+    """Answer a query-layer refusal of a store as `_send_detail_unavailable`
+    (#1199): the detail exists or not, this read could not tell. A store its
+    owner resolves is handed to it, as on `/api/project`. False, with nothing
+    sent, for corruption and for every other failure."""
+    refusal = _store_access().query_refusal(exc)
+    if refusal is None:
+        return False
+    if _owner_resolved_refusal(refusal):
+        _cctally_core.notify_owner(
+            refusal.store, _cctally_core.Readiness(
+                refusal.store, False, refusal.reason, frozenset()))
+    handler.log_message("%s store not ready: %s", route, refusal.reason)
+    _send_detail_unavailable(handler, what)
+    return True
 
 
 def _claude_session_row_for_source_key(snapshot, key: str):
@@ -2284,6 +2378,7 @@ def _build_claude_source_detail(
     recorded_windows, block_start_overrides, canonical_intervals = (
         _load_recorded_five_hour_windows(
             *_block_detail_anchor_range(snapshot, start_at, end_at),
+            raise_refusal=True,
         )
     )
     entry_membership: dict[int, list[UsageEntry]] = {}
@@ -2309,7 +2404,8 @@ def _build_claude_source_detail(
     return _source_safe_claude_block_detail(
         _build_block_detail(
             target, block_entries,
-            frozen_facts=_retained_block_facts_or_none(target),
+            frozen_facts=_retained_block_facts_or_none(
+                target, raise_refusal=True),
         ),
         key=key,
     )
@@ -2364,6 +2460,9 @@ def build_source_detail(*, snapshot, source: str, resource: str,
                 "model_breakdowns",
             ):
                 detail[field] = row.get(field)
+            detail.update({
+                name: row[name] for name in _CODEX_BLOCK_POOL_FIELDS
+                if name in row})
         return detail
     except sys.modules["_cctally_source_analytics"].QualifiedMetadataUnavailable as exc:
         return _codex_partial_source_detail(
@@ -2471,15 +2570,17 @@ def load_config(*args, **kwargs):
 
 def get_claude_session_entries(range_start, range_end, *, project=None,
                                skip_sync=False, account_key=None,
-                               consume=None):
+                               consume=None, guard=None):
     """The joined Claude entry read; a pure query read inside a query scope
     (spec 5.11), the owner facade in an owner phase (see `get_entries`,
-    including its internal ``consume``)."""
+    including its internal ``consume``). A ``guard`` needs the query read's
+    own transaction, so it always takes that one."""
     cache = _cctally()._load_sibling("_cctally_cache")
-    if _reads_through_query():
+    if guard is not None or _reads_through_query():
         return cache.query_entries(
             "claude_session_entries", range_start, range_end,
-            project=project, account_key=account_key, consume=consume)
+            project=project, account_key=account_key, consume=consume,
+            guard=guard)
     facade = sys.modules["cctally"].get_claude_session_entries
     if consume is None:
         return facade(range_start, range_end, project=project,
@@ -2597,9 +2698,14 @@ def _make_dashboard_run_iteration(
                 result = _refresh_usage_inproc()
                 if result.status != "ok":
                     warnings.append({"code": result.status})
-                run_sync_now_locked(skip_sync=skip_sync)
+                frame = run_sync_now_locked(skip_sync=skip_sync)
         else:
-            run_sync_now(skip_sync=skip_sync)
+            frame = run_sync_now(skip_sync=skip_sync)
+        # #1196 §6.9: the refresh returns the frame it published; one that
+        # records a sync error settles the queued request with
+        # ``sync_failed``. The status stays as it is: it drives the cooldown.
+        if getattr(frame, "last_sync_error", None):
+            warnings.append({"code": "sync_failed"})
         # Self-heal removed-worktree orphans on a ~60s cadence (far rarer than
         # the sync tick — a deleted worktree is not urgent). Non-blocking on
         # the flock, so a contended tick just retries next cadence; gated off
@@ -2682,6 +2788,7 @@ def _dashboard_sync_loop(
     take_sync_request=None,
     monotonic=time.monotonic,
     sleep=time.sleep,
+    wait_for_wake=None,
     pending_request=None,
     capture_batch=None,
     settle=None,
@@ -2874,14 +2981,14 @@ def _dashboard_sync_loop(
                     or due_latched)
 
         while not stop.is_set():
+            # Read once: the readiness check and the wait below must agree.
+            woken = attention is not None and attention.is_set()
             now = monotonic()
             if due_at is not None and not due_latched and now >= due_at:
                 due_latched = True       # held until an iteration starts
             ready = (pending_request is not None and capture_batch is not None
                      and now >= floor and pending_request())
-            if (not ready and now >= floor
-                    and ((attention is not None and attention.is_set())
-                         or due_latched)):
+            if not ready and now >= floor and (woken or due_latched):
                 ready = True
             if ready or now >= deadline:
                 break
@@ -2943,7 +3050,10 @@ def _dashboard_sync_loop(
                 due_target = max(floor, due_at)
                 if due_target > now:
                     target = min(target, due_target)
-            sleep(min(0.1, max(0.0, target - now)))
+            if wait_for_wake is not None:
+                wait_for_wake(woken, target - now)
+            else:
+                sleep(min(0.1, max(0.0, target - now)))
 
 
 #: #862 Task B: the most the CPU pacer may sleep inside one read-model
@@ -3055,10 +3165,11 @@ def _frozen_deferral_settle_loop(
     otherwise hold that data-less deferral frame for its whole life. This loop
     retries the dashboard's existing locked publisher with ``skip_sync=True``
     (the same no-ingest build a manual ``POST /api/sync`` runs: no ingest, no
-    OAuth refresh, no derivations) only while the held frame is an EXPLICIT
-    stats deferral (``is_deferred``, the `SyncFailureAttribution.deferred`
-    predicate), and exits for good on any other outcome — a populated or empty
-    success, a crash, an exhausted corruption retry.
+    OAuth refresh, no derivations) only while the held frame still awaits
+    stats.db (``is_deferred``, `_tui_snapshot_awaits_stats`: an explicit
+    deferral, or since #1199 a data-less frame a refused read left), and exits
+    for good on any other outcome — a populated or empty success, a crash, an
+    exhausted corruption retry.
 
     Cadence: one ``interval`` before the first attempt, then
     ``_next_deadline(t0, interval, work)``, the #313 cooldown that bounds duty
@@ -3127,7 +3238,7 @@ def _make_frozen_deferral_settle_thread(
             sync_lock=sync_lock,
             run_locked=run_sync_now_locked,
             mark_rebuilding=collaborators["mark_rebuilding"],
-            is_deferred=tui._tui_snapshot_is_stats_deferral,
+            is_deferred=tui._tui_snapshot_awaits_stats,
         )),
         daemon=True,
         name="dashboard-frozen-deferral-settle",
@@ -3319,6 +3430,24 @@ _OWNER_ATTENTION_EVENT = threading.Event()
 #: consumer never consumes the other's wake.
 _CONVERSATION_WAKE_EVENT = threading.Event()
 
+#: #1218: the longest an owner loop sleeps before it looks at its flags again.
+#: Every wake source sets the loop's wake event, so this only bounds a missed
+#: one. Both loops polled every 100 ms before, which was about 0.2 % of a core
+#: on an idle dashboard.
+_LOOP_WAIT_CAP_SECONDS = 1.0
+
+
+def _wait_for_wake(stop, wake, woken: bool, seconds: float) -> None:
+    """Sleep up to ``seconds``, ending early when ``wake`` is set (#1218).
+
+    ``woken`` is what the caller read of ``wake`` when it chose to wait. A
+    wake it saw stays set until the next iteration starts, so a loop held
+    back by its duty floor sleeps on ``stop`` instead of returning at once
+    and spinning. A wake set after that read ends the wait at once. Whoever
+    sets ``stop`` also sets ``wake``."""
+    (stop if woken else wake).wait(
+        min(_LOOP_WAIT_CAP_SECONDS, max(0.0, seconds)))
+
 
 #: #789 spec 5.11: every reason the `discovery` diagnostics block (and the
 #: dashboard's plan trace) may name. Closed: anything else is ``other``.
@@ -3355,23 +3484,42 @@ def _conversation_initial_population(status) -> bool:
 #: alone (the budgets' trailing day).
 _ROLLING_MEMBERSHIP_WINDOW = dt.timedelta(hours=24)
 
+#: #888 S2 (review F1): rolling exits wake the loop at whole multiples of
+#: this many seconds. There is one exit per retained cost event, so an exact
+#: wake per exit would tick once per event of yesterday's busy hour, admitted
+#: down to the duty floor; the regular interval already reprices the trailing
+#: day on every tick, so a wake here only bounds the latency of the rare
+#: interval that runs longer than a minute.
+_ROLLING_EXIT_WAKE_QUANTUM_SECONDS = 60
+
+
+def _coalesced_rolling_exit(instant: dt.datetime) -> dt.datetime:
+    """``instant`` rounded UP to the next whole quantum (an exact multiple is
+    kept), so every exit of one quantum shares one wake at or after it."""
+    q = _ROLLING_EXIT_WAKE_QUANTUM_SECONDS
+    return dt.datetime.fromtimestamp(math.ceil(instant.timestamp() / q) * q,
+                                     tz=dt.timezone.utc)
+
 
 def _snapshot_rolling_exits(source_bundle):
     """When a retained cost event leaves a rolling window: each
     ``*_cost_events`` carrier in a source state's server-private
     ``clock_data`` (per account too), plus the window length."""
     sources = getattr(source_bundle, "sources", None)
-    if not isinstance(sources, dict):
+    # #888 S2 (the W3 twin): a published bundle freezes `sources`, each
+    # state's `clock_data` and every per-account carrier into
+    # `MappingProxyType`s, which are no `dict`.
+    if not isinstance(sources, Mapping):
         return
     for state in sources.values():
         clock = getattr(state, "clock_data", None)
-        if not isinstance(clock, dict):
+        if not isinstance(clock, Mapping):
             continue
         for key, value in clock.items():
             if not str(key).endswith(("_cost_events",
                                       "_cost_events_by_account")):
                 continue
-            groups = (value.values() if isinstance(value, dict)
+            groups = (value.values() if isinstance(value, Mapping)
                       else (value,))
             for events in groups:
                 if not isinstance(events, (list, tuple)):
@@ -3389,8 +3537,8 @@ def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
     ``snapshot`` goes stale with no source change (#789 spec 5.9, D8), or
     None: the idle gate's period boundaries and evidence maturity (the same
     helpers `_snapshot_period_rolled_over` and `_tui_evidence_matured` read),
-    the Codex decision deadline, rolling-membership exits and the
-    reading-freshness label thresholds."""
+    the Codex decision deadline, rolling-membership exits (coalesced to
+    whole minutes) and the reading-freshness label thresholds."""
     if snapshot is None:
         return None
     tui = sys.modules.get("_cctally_tui") or _cctally()._cctally_tui
@@ -3405,14 +3553,24 @@ def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
     bundle = getattr(snapshot, "source_bundle", None)
     for state in (getattr(bundle, "sources", None) or {}).values():
         clock = getattr(state, "clock_data", None)
-        if isinstance(clock, dict):
+        # #888 S2 (W3): a published `SourceDashboardState` freezes its
+        # `clock_data` into a `MappingProxyType`, which is no `dict`.
+        if isinstance(clock, Mapping):
             decision = clock.get("codex_next_decision_at")
             if isinstance(decision, dt.datetime):
                 candidates.append(decision)
-    candidates.extend(_snapshot_rolling_exits(bundle))
-    reading = getattr(getattr(snapshot, "current_week", None),
-                      "latest_weekly_reading_at", None)
-    if isinstance(reading, dt.datetime):
+    # #888 S2 (review F1): coalesced, at most one wake per quantum.
+    candidates.extend(_coalesced_rolling_exit(instant)
+                      for instant in _snapshot_rolling_exits(bundle))
+    # The card's confirming reading, and each account child's (#960).
+    cards = [getattr(snapshot, "current_week", None)] + [
+        child.current_week
+        for child in tui._available_account_weeks(snapshot)]
+    readings = {
+        reading for reading in (
+            getattr(card, "latest_weekly_reading_at", None) for card in cards)
+        if isinstance(reading, dt.datetime)}
+    if readings:
         cfg = freshness
         if cfg is None:
             try:
@@ -3423,10 +3581,10 @@ def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
         if cfg:
             for key in ("fresh_threshold_seconds", "stale_after_seconds"):
                 try:
-                    candidates.append(
-                        reading + dt.timedelta(seconds=float(cfg[key])))
+                    threshold = dt.timedelta(seconds=float(cfg[key]))
                 except (KeyError, TypeError, ValueError):
                     continue
+                candidates.extend(reading + threshold for reading in readings)
     best = None
     for instant in candidates:
         if not isinstance(instant, dt.datetime) or instant.tzinfo is None:
@@ -3492,6 +3650,7 @@ def _discovery_reason_codes() -> frozenset:
          "insufficient_free_space", "pricing_write_refused",
          "pending_global_flags", "requalification", "targeted_clean"}
         | {f"discovery_rescan:{r}" for r in _fr.RESCAN_REASONS}
+        | {_fr.CERTIFICATE_SEPARATED_REASON}
         | set(_fr.CONVERSATION_REFUSAL_REASONS)
         | set(_dp.UNPROVEN_REASONS))
 
@@ -4821,6 +4980,15 @@ def _conversation_child_changes() -> "int | None":
     return getattr(_CONVERSATION_CHILD_CHANGES, "value", 0)
 
 
+def _locked_sync_pauses(provider, mode):
+    """The one pause bound a provider's locked transcript sync shares (#862
+    Task B). A Codex whole-tree walk opens its own, split between discovery
+    and what follows it (#1218, `_cctally_cache._paced_codex_walk`)."""
+    if provider == "codex" and mode != "targeted":
+        return contextlib.nullcontext()
+    return _lib_cpu_pacer.bounded(_lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS)
+
+
 def _conversation_provider_sync(conn, provider, sync_fn, *, mode,
                                 report=None, **sync_kwargs):
     """One provider's transcript sync (#1157 spec §3.2): a bulk pass runs in
@@ -4972,8 +5140,7 @@ def _conversation_sync_pass() -> str:
                 if _lib_cpu_pacer.outside_transaction(conn):
                     _lib_cpu_pacer.reserve(_CONVERSATION_SYNC_COSTS.get(
                         (provider, "full"), _lib_cpu_pacer.cold_cost("full")))
-                with _lib_cpu_pacer.bounded(
-                        _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+                with _locked_sync_pauses(provider, "full"):
                     results[provider] = _conversation_provider_sync(
                         conn, provider, sync_fn, mode="full")
             import _lib_ingest_frontier as frontier_lib
@@ -5079,8 +5246,7 @@ def _conversation_sync_pass() -> str:
                 # (`_lib_cpu_pacer.locked_checkpoint`); every pause under the
                 # provider's writer flock, discovery's included, shares this
                 # one bound.
-                with _lib_cpu_pacer.bounded(
-                        _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS), \
+                with _locked_sync_pauses(provider, plan.mode), \
                         _conversation_walk_report(
                             provider, plan, walk_reports) as walk_report:
                     results[provider] = _conversation_provider_sync(
@@ -5244,6 +5410,7 @@ def _conversation_sync_loop_body(
 ) -> None:
     if thread_time_ns is None:
         thread_time_ns = time.thread_time_ns
+    polled = wait is not None       # a virtual clock advances by its waits
     if wait is None:
         wait = stop.wait
     seq = 0
@@ -5350,10 +5517,14 @@ def _conversation_sync_loop_body(
         # before the duty floor; otherwise the cadence is unchanged.
         while not stop.is_set():
             now = monotonic()
-            if now >= deadline or (wake.is_set() and now >= floor):
+            woken = wake.is_set()
+            if now >= deadline or (woken and now >= floor):
                 break
-            target = min(deadline, floor) if wake.is_set() else deadline
-            wait(min(0.1, target - now))
+            target = min(deadline, floor) if woken else deadline
+            if polled:
+                wait(min(0.1, target - now))
+            else:
+                _wait_for_wake(stop, wake, woken, target - now)
 
 
 def _make_conversation_sync_thread(*, stop, sync_interval, no_sync):
@@ -5964,6 +6135,11 @@ class _SnapshotRef:
         # #787 / #861 spec 5.2: a build that recorded a violation publishes
         # nothing.
         _cctally_core.check_publishable()
+        # #1196 §6.2: every frame the reference holds carries a failed
+        # walk's provider at its retained generation (a pure guard that
+        # reads no store).
+        import _cctally_read_model_serving
+        snap = _cctally_read_model_serving.retain_failed(snap)
         with self._lock:
             self._snap = self._stamped_locked(snap)
             return self._snap
@@ -6011,6 +6187,8 @@ class _SnapshotRef:
         ``sync_lock``, and nothing would correct that until the next tick.
         """
         _cctally_core.check_publishable()   # #787 spec 5.2
+        import _cctally_read_model_serving
+        snap = _cctally_read_model_serving.retain_failed(snap)  # #1196 §6.2
         with self._lock:
             self._rebuilding_owners.discard(threading.get_ident())
             self._snap = self._stamped_locked(snap)
@@ -6198,13 +6376,33 @@ def _publication_template(snapshot, bound):
         return None
 
 
-def _usable_template(delivery, handler_cls):
+def _template_window(snapshot, pinned_now_utc):
+    """``(from, until)``: the clocks at which bytes projected at
+    ``pinned_now_utc`` still hold for every account's own week (#960), or
+    None without one. A template's slots move clocks, not which values are
+    withheld: from ``until`` on it would show an ended week or an expired
+    five-hour reading, and before ``from`` (a clock stepped back) it could
+    withhold a live one."""
+    tui = sys.modules.get("_cctally_tui") or _cctally()._cctally_tui
+    if not tui._available_account_weeks(snapshot):
+        return None
+    return pinned_now_utc, min(
+        tui._account_week_boundaries(snapshot, pinned_now_utc), default=None)
+
+
+def _usable_template(delivery, handler_cls, now_utc):
     """``delivery``'s template when it was encoded for this handler's
-    process constants (the display-tz override and the bind), else None."""
+    process constants (the display-tz override and the bind) and still holds
+    at the delivery's own clock ``now_utc``, else None."""
     template = getattr(delivery, "template", None)
     if template is None or template.constants != (
             handler_cls.display_tz_pref_override, handler_cls.cctally_host):
         return None
+    window = getattr(delivery, "template_window", None)
+    if window is not None:
+        start, until = window
+        if now_utc < start or (until is not None and now_utc >= until):
+            return None
     return template
 
 
@@ -6398,11 +6596,12 @@ class _SSEDelivery:
     """
 
     __slots__ = ("snapshot", "pinned_now_utc", "pinned_monotonic",
-                 "wire_bound", "template", "_frame_cache", "_cache_token")
+                 "wire_bound", "template", "template_window",
+                 "_frame_cache", "_cache_token")
 
     def __init__(
         self, snapshot, pinned_now_utc, pinned_monotonic, *, frame_cache=None,
-        wire_bound=None, template=None,
+        wire_bound=None, template=None, template_window=None,
     ) -> None:
         self.snapshot = snapshot
         self.pinned_now_utc = pinned_now_utc
@@ -6413,6 +6612,9 @@ class _SSEDelivery:
         # #862 §1 F3.2 (Q2b): the publication's fragments and slots, encoded
         # once at publication and filled by every delivery of it.
         self.template = template
+        # #960: outside it a delivery projects its own envelope instead
+        # (`_usable_template`).
+        self.template_window = template_window
         self._frame_cache = frame_cache or _SSEFrameCache()
         self._cache_token = object()
 
@@ -6609,6 +6811,7 @@ class SSEHub:
                     # #862 §1 F3.2: and its template, filled with the seed's
                     # fresh clocks.
                     template=self._last.template,
+                    template_window=self._last.template_window,
                 )
                 try:
                     q.put_nowait(seed)
@@ -6706,6 +6909,9 @@ class SSEHub:
             frame_cache=self._frame_cache,
             wire_bound=wire_bound,
             template=template,
+            template_window=(
+                None if template is None
+                else _template_window(snapshot, pinned_now_utc)),
         )
         with self._lock:
             if self._closed:
@@ -7448,7 +7654,8 @@ def _dashboard_build_weekly_periods(conn: "sqlite3.Connection",
                                     now_utc: "dt.datetime",
                                     *, n: int = 12,
                                     skip_sync: bool = False,
-                                    use_group_a_cache: bool = False) -> "list[WeeklyPeriodRow]":
+                                    use_group_a_cache: bool = False,
+                                    anchor_rows=None) -> "list[WeeklyPeriodRow]":
     """Latest n subscription weeks as WeeklyPeriodRow, newest-first.
 
     Thin builder-using prelude on top of ``view.rows``.
@@ -7478,8 +7685,11 @@ def _dashboard_build_weekly_periods(conn: "sqlite3.Connection",
     """
     range_end = now_utc
     range_start = now_utc - dt.timedelta(days=7 * (n + 1))
-    weeks = _compute_subscription_weeks(conn, range_start, range_end,
-                                        account_key=None)  # #341: merged read
+    # account_key=None is the merged read (#341).
+    weeks = _compute_subscription_weeks(
+        conn, range_start, range_end, account_key=None,
+        evidence=(None if anchor_rows is None
+                  else WeekEvidence(anchor_rows.rows(conn, None))))
     if not weeks:
         return []
     fetch_start = min(
@@ -7647,6 +7857,9 @@ def _retained_facts_from_rows(parent, children) -> "dict[str, Any] | None":
             {"modelName": c["model"], "cost": float(c["cost_usd"] or 0.0)}
             for c in children
         ],
+        "cost_basis": _lib_five_hour_close.cost_basis(
+            True, parent["pricing_provenance_json"]),
+        "last_observed_at": parent["last_observed_at_utc"],
     }
 
 
@@ -7663,8 +7876,9 @@ def _retained_block_facts_many(conn, blocks) -> "dict[int, dict[str, Any]]":
 
     A block is absent from the result whenever the retained facts are not
     unambiguously its own — no row, no stamp, still open, more than one
-    account's row on the same physical window, or facts that fail the
-    internal invariant above. Recomputing is the honest answer there; a
+    account's row on the same physical window (closed or not: a closed block
+    beside a pending one is not the interval's whole cost, #876), or facts
+    that fail the internal invariant above. Recomputing is the honest answer there; a
     guess between two accounts' rows is not.
 
     Two queries regardless of how many blocks are asked about, because
@@ -7693,24 +7907,25 @@ def _retained_block_facts_many(conn, blocks) -> "dict[int, dict[str, Any]]":
                    unixepoch(five_hour_resets_at) AS rs_epoch,
                    total_input_tokens, total_output_tokens,
                    total_cache_create_tokens, total_cache_read_tokens,
-                   total_cost_usd
+                   total_cost_usd, pricing_provenance_json,
+                   last_observed_at_utc, is_closed, journal_id
               FROM five_hour_blocks
-             WHERE is_closed = 1
-               AND journal_id IS NOT NULL
-               AND unixepoch(block_start_at) IN ({placeholders})
+             WHERE unixepoch(block_start_at) IN ({placeholders})
             """,
             start_epochs,
         ).fetchall()
-        parents: "dict[tuple[int, int], list[Any]]" = {}
+        claims: "dict[tuple[int, int], list[Any]]" = {}
         for row in parent_rows:
-            parents.setdefault(
+            claims.setdefault(
                 (int(row["bs_epoch"]), int(row["rs_epoch"])), [],
             ).append(row)
-        block_ids = [
-            int(rows[0]["id"])
-            for key, rows in parents.items()
+        parents = {
+            key: rows[0] for key, rows in claims.items()
             if key in wanted and len(rows) == 1
-        ]
+            and rows[0]["is_closed"] == 1
+            and rows[0]["journal_id"] is not None
+        }
+        block_ids = [int(row["id"]) for row in parents.values()]
         children_by_block: "dict[int, list[Any]]" = {}
         if block_ids:
             placeholders = ",".join("?" for _ in block_ids)
@@ -7729,10 +7944,9 @@ def _retained_block_facts_many(conn, blocks) -> "dict[int, dict[str, Any]]":
         return {}
     out: "dict[int, dict[str, Any]]" = {}
     for key, claimants in wanted.items():
-        rows = parents.get(key) or []
-        if len(rows) != 1:
+        parent = parents.get(key)
+        if parent is None:
             continue
-        parent = rows[0]
         facts = _retained_facts_from_rows(
             parent, children_by_block.get(int(parent["id"]), []),
         )
@@ -7752,18 +7966,24 @@ def _retained_block_facts(conn, block: "Block") -> "dict[str, Any] | None":
     return _retained_block_facts_many(conn, [block]).get(id(block))
 
 
-def _retained_block_facts_or_none(block: "Block") -> "dict[str, Any] | None":
+def _retained_block_facts_or_none(block: "Block", *,
+                                  raise_refusal: bool = False,
+                                  ) -> "dict[str, Any] | None":
     """One block detail's retained facts, read through a held stats query.
 
     A journal-stamped closed block is frozen, so a detail reads its facts
     rather than recomputing them from cache contents that may have grown
     since the close (#399, #751a). ``None`` (compute instead) when the block
     is not frozen or stats.db cannot be opened for the read. Shared by
-    `/api/block` and the qualified Claude block detail (#1153).
+    `/api/block` and the qualified Claude block detail (#1153), which pass
+    ``raise_refusal``: a refused stats.db is raised, since whether the block
+    is frozen is then unknown and a recomputed total can differ (#1199).
     """
     try:
         stats = _query_held("stats")
-    except Exception:
+    except Exception as exc:
+        if raise_refusal:
+            _store_access().raise_if_unread(exc)
         return None
     try:
         return _retained_block_facts(stats, block)
@@ -7923,6 +8143,10 @@ def _build_block_detail(block: "Block",
         # closed block reports its retained facts; everything else is
         # computed from the entries this block owns.
         "facts_source":  "computed" if frozen_facts is None else "retained",
+        # #876: what the retained cost covers, and the block's last usage
+        # reading. Null on a computed block.
+        "cost_basis":       (frozen_facts or {}).get("cost_basis"),
+        "last_observed_at": (frozen_facts or {}).get("last_observed_at"),
 
         "models":     models,
         "burn_rate":  burn_rate_out,
@@ -8177,6 +8401,8 @@ def _blocks_view_with_retained_facts(conn, view):
                     facts["model_breakdowns"], facts["cost_usd"],
                 ),
                 facts_source="retained",
+                cost_basis=facts["cost_basis"],
+                last_observed_at=facts["last_observed_at"],
             )
     return dataclasses.replace(
         view,
@@ -8729,6 +8955,7 @@ def _projects_week_grid(
     anchor_utc: "dt.datetime",
     weeks_back: int,
     account_key: "str | None" = None,
+    anchor_rows=None,
 ) -> "_ProjectsWeekGrid | None":
     """Build the panel's subscription-week grid, or None when no snapshot
     row carries an anchor.
@@ -8746,21 +8973,32 @@ def _projects_week_grid(
     """
     acct_pred = "" if account_key is None else " AND account_key = ?"
     acct_params: tuple = () if account_key is None else (account_key,)
-    # #862 F3: a presence probe, bounded by its answer rather than by the
-    # retained status-line history (it runs on every envelope memo miss).
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM weekly_usage_snapshots "
-            "WHERE week_start_at IS NOT NULL "
-            "  AND week_end_at IS NOT NULL "
-            "  AND week_start_date IS NOT NULL"
-            f"{acct_pred} LIMIT 1",
-            acct_params,
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if not row:
-        return None
+    read_anchors = (_subscription_anchor_rows if anchor_rows is None
+                    else anchor_rows.rows)
+    # #1218: one read unit for the rows, and none across the week arithmetic.
+    with _store_access().read_group(conn):
+        # #862 F3: a presence probe, bounded by its answer rather than by the
+        # retained status-line history (it runs on every envelope memo miss).
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM weekly_usage_snapshots "
+                "WHERE week_start_at IS NOT NULL "
+                "  AND week_end_at IS NOT NULL "
+                "  AND week_start_date IS NOT NULL"
+                f"{acct_pred} LIMIT 1",
+                acct_params,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if not row:
+            return None
+        try:
+            evidence = WeekEvidence(
+                read_anchors(conn, account_key),
+                _subweek_reset_event_rows(conn, account_key))
+        except Exception:
+            # The same fallback as a malformed anchor, below.
+            return None
 
     # A generous provisional range, defined once in `_lib_subscription_weeks`
     # because `cmd_project` needs the identical range: the extrapolation
@@ -8773,6 +9011,7 @@ def _projects_week_grid(
     try:
         subweeks = _cctally()._compute_subscription_weeks(
             conn, range_start, range_end, account_key=account_key,
+            evidence=evidence,
         )
     except Exception:
         # A malformed anchor must not take the panel down; the Monday
@@ -10387,19 +10626,21 @@ def _projects_week_usage_rows(
     compares in the same code-point order as SQLite's BINARY collation — so
     the result is exactly the former ``ORDER BY captured_at_utc ASC, id ASC``.
     """
-    rows = conn.execute(
-        " SELECT week_start_date, week_start_at, weekly_percent,"
-        " captured_at_utc, id"
-        " FROM weekly_usage_snapshots"
-        # Held rows excluded: these rows feed `latest_usage_by_segment`, which
-        # is a weekly read, and the pre-fetch must select the same population
-        # the reducer would select for itself (#769 S11, #824).
-        " WHERE week_start_date >= ? AND week_start_date < ?"
-        " AND date(week_start_date) IS NOT NULL"
-        " AND weekly_percent IS NOT NULL"
-        + _cctally_core.weekly_held_exclusion(conn),
-        (since_date, end_date),
-    ).fetchall()
+    # #1218: one read unit for the column probe and the read, not the sort.
+    with _store_access().read_group(conn):
+        rows = conn.execute(
+            " SELECT week_start_date, week_start_at, weekly_percent,"
+            " captured_at_utc, id"
+            " FROM weekly_usage_snapshots"
+            # Held rows excluded: these rows feed `latest_usage_by_segment`,
+            # which is a weekly read, and the pre-fetch must select the same
+            # population the reducer would select for itself (#769 S11, #824).
+            " WHERE week_start_date >= ? AND week_start_date < ?"
+            " AND date(week_start_date) IS NOT NULL"
+            " AND weekly_percent IS NOT NULL"
+            + _cctally_core.weekly_held_exclusion(conn),
+            (since_date, end_date),
+        ).fetchall()
     rows.sort(key=lambda row: (row[3], row[4]))
     return rows
 
@@ -10434,12 +10675,14 @@ def _build_projects_envelope(
     project_resolver_cache: "dict | None" = None,
     use_envelope_memo: bool = True,
     stats_legs: "tuple | None" = None,
+    anchor_rows=None,
 ) -> dict:
     """Build the ``projects.{current_week, trend}`` envelope block.
 
     ``stats_legs`` (#862): the dispatch signature's stats legs the build
     read (``_tui_week_index_legs``), which let the per-cycle capture bounds
-    be reused while they hold; ``None`` recomputes them.
+    be reused while they hold; ``None`` recomputes them. ``anchor_rows``
+    (#1218): the build attempt's shared ``BuildAnchorRows``.
 
     Reuses ``cmd_project``'s identity model — per-(``ProjectKey``, week)
     rollup over ``session_entries`` with display-key disambiguation via
@@ -10491,45 +10734,56 @@ def _build_projects_envelope(
     # `MAX(weekly_usage_snapshots.id)` so the memo invalidates on that
     # surface too (mirrors the operational-error guard the attribution
     # SELECT uses below).
-    cur = conn.execute("SELECT COALESCE(MAX(id), 0) FROM session_entries")
-    max_id = cur.fetchone()[0]
-    stats_readable = True
-    try:
-        cur = conn.execute(
-            "SELECT COALESCE(MAX(id), 0) FROM weekly_usage_snapshots"
-        )
-        max_wus_id = cur.fetchone()[0]
-    except sqlite3.OperationalError:
-        max_wus_id = 0
-        stats_readable = False
-    # #1050 spec 4.5 item 7: the attributed percentages are functions of the
-    # stored `weekly_percent`, which a correction rewrites in place. The leg is
-    # the dispatch's; a caller without one reads it here, before the lookup.
-    # A connection with no stats tables publishes no stats-derived value, so
-    # it keys on no leg; an untrusted or unreadable identity is a fresh nonce.
-    if content_revision_leg is None:
-        content_revision_leg = (
-            _projects_content_revision_leg(conn) if stats_readable else "")
-    # #270 (§7d, Codex-2b): this OUTER whole-envelope memo returns BEFORE the
-    # inner per-(project, week) reconcile cache, so an id-stable in-place
-    # finalization — which leaves MAX(id)/MAX(wus id) flat — would serve the
-    # stale envelope regardless of the inner seq fix. Fold the mutation signal
-    # into the memo key so it busts on any changed row. `MAX(mutation_seq)` is
-    # read off the SAME `session_entries` surface as `max_id` (an id-stable
-    # UPSERT advances it), index-backed by `idx_entries_mutation_seq`, and
-    # degrades to 0 where the column is absent (old fixtures) — byte-identical.
-    # Deliberately `MAX(mutation_seq)`, NOT the `cache_meta` counter the reconciles
-    # read via `_entry_mutation_seq` (this conn is a project-detail view without a
-    # `cache_meta` surface). The two are consistent — the counter is always
-    # >= MAX(mutation_seq), and no row exists strictly between them at read time —
-    # so do not "unify" them here (the divergence is intentional; see #270 §M3-1).
-    try:
-        cur = conn.execute(
-            "SELECT COALESCE(MAX(mutation_seq), 0) FROM session_entries"
-        )
-        entry_mutation_seq = cur.fetchone()[0]
-    except sqlite3.OperationalError:
-        entry_mutation_seq = 0
+    with _store_access().read_group(conn):      # #1218: one read unit
+        cur = conn.execute("SELECT COALESCE(MAX(id), 0) FROM session_entries")
+        max_id = cur.fetchone()[0]
+        stats_readable = True
+        try:
+            cur = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM weekly_usage_snapshots"
+            )
+            max_wus_id = cur.fetchone()[0]
+        except sqlite3.OperationalError:
+            max_wus_id = 0
+            stats_readable = False
+        # The store the segment bounds' memo is keyed by, read here so that a
+        # reuse of them needs no read unit of its own.
+        stats_file = None
+        if stats_legs is not None:
+            try:
+                stats_file = next(
+                    (str(row[2]) for row in conn.execute(
+                        "PRAGMA database_list") if row[1] == "main"), None)
+            except sqlite3.Error:
+                pass        # the bounds read it themselves
+        # #1050 spec 4.5 item 7: the attributed percentages are functions of the
+        # stored `weekly_percent`, which a correction rewrites in place. The leg is
+        # the dispatch's; a caller without one reads it here, before the lookup.
+        # A connection with no stats tables publishes no stats-derived value, so
+        # it keys on no leg; an untrusted or unreadable identity is a fresh nonce.
+        if content_revision_leg is None:
+            content_revision_leg = (
+                _projects_content_revision_leg(conn) if stats_readable else "")
+        # #270 (§7d, Codex-2b): this OUTER whole-envelope memo returns BEFORE the
+        # inner per-(project, week) reconcile cache, so an id-stable in-place
+        # finalization — which leaves MAX(id)/MAX(wus id) flat — would serve the
+        # stale envelope regardless of the inner seq fix. Fold the mutation signal
+        # into the memo key so it busts on any changed row. `MAX(mutation_seq)` is
+        # read off the SAME `session_entries` surface as `max_id` (an id-stable
+        # UPSERT advances it), index-backed by `idx_entries_mutation_seq`, and
+        # degrades to 0 where the column is absent (old fixtures) — byte-identical.
+        # Deliberately `MAX(mutation_seq)`, NOT the `cache_meta` counter the reconciles
+        # read via `_entry_mutation_seq` (this conn is a project-detail view without a
+        # `cache_meta` surface). The two are consistent — the counter is always
+        # >= MAX(mutation_seq), and no row exists strictly between them at read time —
+        # so do not "unify" them here (the divergence is intentional; see #270 §M3-1).
+        try:
+            cur = conn.execute(
+                "SELECT COALESCE(MAX(mutation_seq), 0) FROM session_entries"
+            )
+            entry_mutation_seq = cur.fetchone()[0]
+        except sqlite3.OperationalError:
+            entry_mutation_seq = 0
     cw_key: "dt.datetime | None" = None
     if current_week is not None:
         cw_key = getattr(current_week, "week_start_at", None)
@@ -10574,6 +10828,7 @@ def _build_projects_envelope(
     anchor_instant = cw_key if cw_key is not None else now_utc
     grid = _projects_week_grid(
         conn, anchor_utc=anchor_instant, weeks_back=weeks_back,
+        anchor_rows=anchor_rows,
     )
     cw_start = grid.week_for(anchor_instant) if grid is not None else None
     if cw_start is None:
@@ -10849,9 +11104,14 @@ def _build_projects_envelope(
     # grid; the reducer is handed them rather than opening a second read
     # against a connection that already holds a transaction.
     if reducer_rows and grid is not None and grid.segments:
+        # #1218: bounds the memo still holds read nothing, so open no unit.
+        with _store_access().read_group(conn):
+            bounds = _cctally_core.segment_capture_bounds(
+                conn, grid.segments, account_key=None, memo_legs=stats_legs,
+                store=stats_file)
         for segment_key, pct in c.latest_usage_by_segment(
             conn, grid.segments, account_key=None, rows=reducer_rows,
-            memo_legs=stats_legs,
+            bounds=bounds,
         ).items():
             wstart = start_by_segment_key.get(segment_key)
             if wstart is not None and pct is not None:
@@ -13202,8 +13462,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         import _cctally_read_model_serving as serving
         try:
             serving.refuse_rebuilding(providers)
-        except serving.SourceRebuilding:
-            _send_source_rebuilding(self)
+        except serving.SourceRebuilding as exc:
+            _send_source_rebuilding(self, exc)
             return True
         return False
 
@@ -13219,16 +13479,23 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         ``except Exception`` swallowed it) is logged and answered with the
         existing privacy-safe 500 when no response has started; after the
         headers, the only valid recovery is closing the connection.
-        `send_response` refuses publication while the latch is set (5.2)."""
+        `send_response` refuses publication while the latch is set (5.2).
+
+        A read route's stats.db reads run beside a live writer, waiting for a
+        commit only inside their own budget (#1199, `stats_beside_writer`)."""
         kind = _ROUTE_CEILINGS.get(name, "query")
         policy = {"query": "interactive", "request_writer": "interactive",
                   "diagnostic": "diagnostic"}.get(kind)
         self._cctally_response_started = False
         self._cctally_refusing = False
+        beside_writer = (_store_access().stats_beside_writer()
+                         if kind in ("query", "request_writer")
+                         else contextlib.nullcontext())
         try:
             with _cctally_core.operation_boundary(f"http:{name}"):
                 with _cctally_core.establish_authority(kind, policy=policy):
-                    yield
+                    with beside_writer:
+                        yield
         except _cctally_core.QueryAuthorityViolation as exc:
             self.log_error("%s refused: store authority violation: %s",
                            name, exc)
@@ -13438,7 +13705,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
              --no-sync skip refresh; otherwise call ``_refresh_usage_inproc()``;
              always call run_sync_now_locked.
           4. Return 204 on clean success, 200 + JSON warnings on
-             non-ok refresh status, 500 on unexpected exception.
+             non-ok refresh status or a rebuild whose published frame
+             records a sync error (``sync_failed``, #1196 §6.9), 500 on
+             unexpected exception.
 
         Lock scope spans both refresh + rebuild so the periodic background
         thread cannot fire a redundant rebuild between the two steps.
@@ -13529,6 +13798,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             request_id = cls.snapshot_ref.request_sync(
                 refresh=do_refresh and not cls.no_sync
             )
+            _OWNER_ATTENTION_EVENT.set()    # end the loop's wait (#1218)
             cls.publish_activity()          # acknowledge before responding
             self._respond_json(202, {
                 "status": "queued",
@@ -13539,6 +13809,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         try:
             with _rebuilding_claim(cls.mark_rebuilding):
                 warnings: list = []
+                frame = None
                 if do_refresh:
                     if cls.no_sync:
                         warnings.append({"code": "refresh_skipped_no_sync"})
@@ -13548,7 +13819,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                             warnings.append({"code": result.status})
                 try:
                     with _http_refresh_scope(cls) as handed:
-                        cls.run_sync_now_locked()
+                        # #1196 §6.9: the outcome is the frame this refresh
+                        # published, read inside the lock hold, never the
+                        # reference afterwards (another publisher may have
+                        # replaced it).
+                        frame = cls.run_sync_now_locked()
                 except Exception as exc:
                     self.log_error("/api/sync rebuild failed: %r", exc)
                     self.send_error(500, "sync failed")
@@ -13571,6 +13846,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 queued["warnings"] = warnings
             self._respond_json(202, queued)
             return
+        if getattr(frame, "last_sync_error", None):
+            warnings.append({"code": "sync_failed"})
         if warnings:
             self._respond_json(200, {"status": "ok", "warnings": warnings})
         else:
@@ -15089,10 +15366,6 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # built with its source trees in place and streamed.
             streamed = _delivery_streams(delivery)
             gzip_on = _accepts_gzip(self.headers.get("Accept-Encoding"))
-            # #862 §1 F3.2 (Q2b): an admitted publication's body is its
-            # template's fragments with this request's slots filled.
-            template = (None if streamed
-                        else _usable_template(delivery, type(self)))
             spool = None
             chunks = None
             # `_now_utc()` honors CCTALLY_AS_OF for harness determinism;
@@ -15101,6 +15374,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # flows from wall clock and severity flips on borderline-age
             # checks between parallel test runs, churning goldens.
             now_utc, monotonic_now = _now_utc(), _monotonic()
+            # #862 §1 F3.2 (Q2b): an admitted publication's body is its
+            # template's fragments with this request's slots filled, while
+            # the template holds at this request's clock (#960).
+            template = (None if streamed
+                        else _usable_template(delivery, type(self), now_utc))
             # #862 §1 F3.2 (Q2a): the delivery's CPU is one gated unit with
             # handoff checks inside it; the socket writes below are not.
             with DELIVERY_GATE.unit():
@@ -15878,6 +16156,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     *_block_detail_anchor_range(
                         _held_snapshot_or_none(self), start_at, end_at,
                     ),
+                    raise_refusal=True,
                 )
             )
             # Entries: only the window we care about. Mirrors the panel's
@@ -15935,11 +16214,15 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 # may have grown since the close (#399, #751a).
                 detail = _build_block_detail(
                     target, block_entries, display_tz=_detail_tz,
-                    frozen_facts=_retained_block_facts_or_none(target),
+                    frozen_facts=_retained_block_facts_or_none(
+                        target, raise_refusal=True),
                 )
                 status = 200
                 body = encode_dashboard_json_bytes(detail, ensure_ascii=False)
         except Exception as exc:
+            if _answer_detail_refusal(self, exc, "/api/block",
+                                      "block detail"):
+                return
             self.log_error("/api/block failed before commit: %r", exc)
             self.send_error(500, "block detail failed")
             return
@@ -16153,6 +16436,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 "action": "cctally cache-sync",
             })
         except Exception as exc:  # noqa: BLE001
+            if _answer_detail_refusal(self, exc, "/api/milestones",
+                                      "milestones detail"):
+                return
             self.log_error("/api/milestones failed: %r", exc)
             self.send_error(500, "milestones detail failed")
 
@@ -16296,7 +16582,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     # its template filled from this delivery's pinned clocks
                     # and the connection's settings.
                     template = (None if streamed
-                                else _usable_template(_d, type(self)))
+                                else _usable_template(
+                                    _d, type(self), _d.pinned_now_utc))
                     if template is not None:
                         return _SegmentedFrame(template.chunks(
                             DeliveryContext(
@@ -16674,53 +16961,70 @@ def _dashboard_wait_for_signal(
 
 
 def _dashboard_initial_snapshot(args, *, pinned_now, display_tz_pref_override):
-    """Build the first paint with one post-query stats heal/reopen at most."""
+    """Build the first paint with one post-query stats heal/reopen at most.
+
+    #1199 §4.3: a first build stats.db refused, before or after the heal,
+    binds a loading frame that says so; the sync thread's first tick, or a
+    frozen dashboard's settle loop, replaces it."""
 
     c = _cctally()
     tui = c._cctally_tui
     try:
-        return _dashboard_initial_snapshot_once(
-            args,
-            pinned_now=pinned_now,
-            display_tz_pref_override=display_tz_pref_override,
-            stats_heal_attempted=False,
-        )
-    except c.StatsRebuildDeferred as exc:
-        return _dashboard_stats_deferred_snapshot(
-            args,
-            pinned_now=pinned_now,
-            exc=exc,
-        )
-    except tui._StatsSnapshotCorruption as fault:
-        # The once-builder's finally has closed the cheap-seed stats handle.
-        #
-        # #496 S3 §6: this call is made from INSIDE an `except` handler, so a
-        # `BaseException` raised by the heal would escape past the sibling
-        # `except` above and fail dashboard startup instead of hydrating it.
-        # The shared deferral base is therefore caught AT the heal-call
-        # boundary, and the correctly typed degraded frame is built directly.
         try:
-            tui._tui_heal_post_query_stats(fault.cause)
-        except c.StatsRebuildDeferred as deferred:
+            return _dashboard_initial_snapshot_once(
+                args,
+                pinned_now=pinned_now,
+                display_tz_pref_override=display_tz_pref_override,
+                stats_heal_attempted=False,
+            )
+        except c.StatsRebuildDeferred as exc:
             return _dashboard_stats_deferred_snapshot(
                 args,
                 pinned_now=pinned_now,
-                exc=deferred,
+                exc=exc,
             )
-        return _dashboard_initial_snapshot_once(
+        except tui._StatsSnapshotCorruption as fault:
+            # The once-builder's finally has closed the cheap-seed stats handle.
+            #
+            # #496 S3 §6: this call is made from INSIDE an `except` handler, so
+            # a `BaseException` raised by the heal would escape past the
+            # sibling `except` above and fail dashboard startup instead of
+            # hydrating it. The shared deferral base is therefore caught AT
+            # the heal-call boundary, and the correctly typed degraded frame
+            # is built directly.
+            try:
+                tui._tui_heal_post_query_stats(fault.cause)
+            except c.StatsRebuildDeferred as deferred:
+                return _dashboard_stats_deferred_snapshot(
+                    args,
+                    pinned_now=pinned_now,
+                    exc=deferred,
+                )
+            return _dashboard_initial_snapshot_once(
+                args,
+                pinned_now=pinned_now,
+                display_tz_pref_override=display_tz_pref_override,
+                stats_heal_attempted=True,
+            )
+    except tui._TuiStoreRefusalPending as pending:
+        return _dashboard_stats_deferred_snapshot(
             args,
             pinned_now=pinned_now,
-            display_tz_pref_override=display_tz_pref_override,
-            stats_heal_attempted=True,
+            exc=pending,
+            attribution=next(failure for failure in pending.failures
+                             if failure.leg == "stats-read"),
         )
 
 
-def _dashboard_stats_deferred_snapshot(args, *, pinned_now, exc):
+def _dashboard_stats_deferred_snapshot(args, *, pinned_now, exc,
+                                       attribution=None):
     """Bind promptly with a typed degraded frame while a rebuild runs detached.
 
     Serves both deferral classes and keeps them distinct: a wrong EPOCH is a
     readable index, while a deferred corruption heal is an index that could not
-    be read, and the attribution must say which (#496 S3 §6).
+    be read, and the attribution must say which (#496 S3 §6). ``attribution``
+    is the one of a first build that ended on a refused stats.db read (#1199),
+    which is no deferral; ``exc`` then carries that refusal's text.
     """
 
     import time as _time
@@ -16728,7 +17032,11 @@ def _dashboard_stats_deferred_snapshot(args, *, pinned_now, exc):
     c = _cctally()
     tui = c._cctally_tui
     now_utc = pinned_now or dt.datetime.now(dt.timezone.utc)
-    errors = [f"stats-open: {exc}"]
+    if attribution is None:
+        attribution = tui._tui_deferral_attribution(exc)
+    errors = [f"{attribution.leg}: {exc}"]
+    unread = (tui.PANEL_READ_IDS
+              if attribution.deferral_outcome == "failed" else ())
     envelope_precompute = None
     try:
         envelope_precompute = tui._tui_precompute_envelope_config(load_config())
@@ -16750,7 +17058,7 @@ def _dashboard_stats_deferred_snapshot(args, *, pinned_now, exc):
         # a fresh success. There is no earlier success to preserve either.
         "last_sync_at": None,
         "last_sync_error": "; ".join(errors),
-        "sync_failures": (tui._tui_deferral_attribution(exc),),
+        "sync_failures": (attribution,),
         "doctor_payload": doctor_payload,
         "envelope_precompute": envelope_precompute,
         # #932 §4.2: hydrating in BOTH modes. A frozen dashboard's settle loop
@@ -16758,7 +17066,9 @@ def _dashboard_stats_deferred_snapshot(args, *, pinned_now, exc):
         # permits a build, so it must read as loading, never as "restart the
         # dashboard".
         "hydrating": True,
-        "source_bundle": tui._tui_hydrating_source_bundle(),
+        # #1179: with no worker admitted, nothing is about to load.
+        "panel_read_failures": unread,
+        "source_bundle": tui._tui_hydrating_source_bundle(unread),
     }
     return dataclasses.replace(tui._tui_empty_snapshot(now_utc), **replacements)
 
@@ -16813,12 +17123,13 @@ def _dashboard_initial_snapshot_once(
         # cache-only cold initialization instead of keeping an unavailable
         # provider for a tick that never comes.
         with tui._tui_single_build():
-            snapshot = c._tui_build_snapshot(
-                now_utc=pinned_now, skip_sync=True,
-                display_tz_pref_override=display_tz_pref_override,
-                precompute_envelope=True,
-                runtime_bind=getattr(args, "host", None),
-            )
+            snapshot = tui._tui_build_without_next_tick(
+                lambda: c._tui_build_snapshot(
+                    now_utc=pinned_now, skip_sync=True,
+                    display_tz_pref_override=display_tz_pref_override,
+                    precompute_envelope=True,
+                    runtime_bind=getattr(args, "host", None),
+                ))
         # Frozen mode has no background publisher, so this initial full build
         # is also its only retained snapshot. Submit it explicitly to the same
         # asynchronous owner verifier used by ordinary publisher ticks.
@@ -16839,6 +17150,8 @@ def _dashboard_initial_snapshot_once(
     conn = None
     try:
         conn = open_db()
+    except c._cctally_db.StatsDbBusyError as exc:
+        raise tui._tui_stats_read_pending(exc) from exc
     except Exception as exc:  # noqa: BLE001 — retry-open must not block bind
         if (
             not stats_heal_attempted
@@ -16854,6 +17167,17 @@ def _dashboard_initial_snapshot_once(
             )
         )
     if conn is not None:
+        def capture_failure(leg, exc):
+            # #1199 §4.3: a writer that took its lock after the open ends the
+            # seed as one met by the open does.
+            pending = tui._tui_stats_lock_pending(conn, exc)
+            if pending is not None:
+                raise pending from exc
+            tui._tui_capture_sync_failure(
+                conn, errors, sync_failures, leg=leg,
+                database="stats_or_cache", exc=exc,
+                stats_heal_attempted=stats_heal_attempted)
+
         try:
             reading_errors: list[Exception] = []
             try:
@@ -16861,42 +17185,18 @@ def _dashboard_initial_snapshot_once(
                     conn, now_utc, skip_sync=True,
                     reading_errors=reading_errors)
             except Exception as exc:  # noqa: BLE001 — never block the bind
-                tui._tui_capture_sync_failure(
-                    conn,
-                    errors,
-                    sync_failures,
-                    leg="current-week",
-                    database="stats_or_cache",
-                    exc=exc,
-                    stats_heal_attempted=stats_heal_attempted,
-                )
+                capture_failure("current-week", exc)
             # #1018 twin review F1: a failed confirming-reading lookup keeps
             # the card and is recorded like its other reads.
             for exc in reading_errors:
-                tui._tui_capture_sync_failure(
-                    conn,
-                    errors,
-                    sync_failures,
-                    leg="current-week-reading",
-                    database="stats_or_cache",
-                    exc=exc,
-                    stats_heal_attempted=stats_heal_attempted,
-                )
+                capture_failure("current-week-reading", exc)
             try:
                 fc_view = tui._tui_build_forecast_view(
                     conn, now_utc, skip_sync=True
                 )
                 fc = fc_view.output if fc_view is not None else None
             except Exception as exc:  # noqa: BLE001
-                tui._tui_capture_sync_failure(
-                    conn,
-                    errors,
-                    sync_failures,
-                    leg="forecast",
-                    database="stats_or_cache",
-                    exc=exc,
-                    stats_heal_attempted=stats_heal_attempted,
-                )
+                capture_failure("forecast", exc)
         finally:
             conn.close()
     # §1.3: run BOTH precomputes for real so the envelope serializes cleanly
@@ -17290,6 +17590,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     _run_sync_now = _make_run_sync_now(
         sync_lock=sync_lock, ref=ref, hub=hub, pinned_now=pinned_now,
         display_tz_pref_override=display_tz_pref_override,
+        runtime_bind=args.host,
         discovery_role=_discovery_current_role,
     )
     # #862 §1 F3.10 (Q12): the first ingesting tick, the sync thread's or a
@@ -17324,7 +17625,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         _config_known_value(config, "dashboard.expose_transcripts")
     )
     DashboardHTTPHandler.run_sync_now = staticmethod(
-        lambda: _run_sync_now(skip_sync=args.no_sync)
+        lambda: _run_sync_now(skip_sync=args.no_sync, separate_walks=False)
     )
     DashboardHTTPHandler.run_sync_now_locked = staticmethod(
         lambda: _run_sync_now_locked(skip_sync=args.no_sync)
@@ -17351,6 +17652,9 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     _c_for_subclass = _cctally()
 
     class _DashboardSyncThread(_c_for_subclass._TuiSyncThread):
+        def _end_wait(self) -> None:
+            _OWNER_ATTENTION_EVENT.set()        # called once `stop` is set
+
         def _run(self) -> None:
             # #787 / #861 spec 5.1: an owner thread establishes `process`.
             try:
@@ -17385,7 +17689,8 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
                 interval=self._interval,
                 run_iteration=run_iteration,
                 monotonic=_time.monotonic,
-                sleep=_time.sleep,
+                wait_for_wake=functools.partial(
+                    _wait_for_wake, self._stop, _OWNER_ATTENTION_EVENT),
                 attention=_OWNER_ATTENTION_EVENT,
                 between_ticks=_make_read_model_catch_up_step(
                     sync_lock=sync_lock),
@@ -17582,13 +17887,13 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
             )
 
     # #932: a frozen dashboard whose first build DEFERRED (an older-epoch
-    # index or a detached heal) has no sync thread to replace that frame, so a
-    # one-shot settle loop retries the no-ingest build until recovery permits
-    # it. Started after the server objects exist and immediately before the
-    # shutdown-managed region below.
+    # index or a detached heal), or was refused by stats.db (#1199), has no
+    # sync thread to replace that frame, so a one-shot settle loop retries the
+    # no-ingest build until one can read it. Started after the server objects
+    # exist and immediately before the shutdown-managed region below.
     frozen_settle_stop = threading.Event()
     frozen_settle_thread = None
-    if args.no_sync and _cctally()._cctally_tui._tui_snapshot_is_stats_deferral(
+    if args.no_sync and _cctally()._cctally_tui._tui_snapshot_awaits_stats(
             initial):
         frozen_settle_thread = _make_frozen_deferral_settle_thread(
             stop=frozen_settle_stop,
@@ -17638,6 +17943,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
                 stop=frozen_settle_stop, sync_lock=sync_lock,
                 thread=frozen_settle_thread)
         conversation_sync_stop.set()
+        _CONVERSATION_WAKE_EVENT.set()          # end its wait now (#1218)
         if conversation_sync_thread is not None:
             conversation_sync_thread.join(timeout=2)
         discovery_stop.set()

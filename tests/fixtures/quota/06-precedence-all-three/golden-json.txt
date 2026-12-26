@@ -195,7 +195,7 @@
   },
   "method": {
     "algorithmRevision": 5,
-    "constantsFingerprint": "b5dc8dfece0f2b25a9734629bb11b22dee6f6a4d87ab3bf75951b567da134086",
+    "constantsFingerprint": "6710d0c1b6215efc0ee719d17a4d696b44ffd38c2766622db45ec87bd0799d76",
     "verifiedAt": "2026-10-30",
     "supportedCompositionFrom": "2026-07-25",
     "coefficientSupport": {

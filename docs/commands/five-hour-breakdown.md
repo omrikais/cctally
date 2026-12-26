@@ -55,9 +55,19 @@ correctly.
 Block: 2026-04-30 19:30 UTC (active, 4h 06m elapsed) · 5h%: 66.7% · 7d% 62.5→66.7 (Δ +4.2pp)
 ```
 
-- Closed blocks: `(closed, 5h 00m, ended HH:MM)`.
+- Closed blocks: `(closed, ended HH:MM)`.
+- Blocks whose final cost is not settled yet: `(pending, ended HH:MM)`, or `(pending, ends HH:MM)` when a new window replaced the block before its reset.
 - Crossed-reset blocks: append ` ⚡ crossed weekly reset` and Δ renders as `—`.
 - The header's `7d%` range renders `—`, with `(—)` for the delta, when an in-place weekly credit retired the value either end of the range was observed at. That applies to closed blocks as well as to the active one, and `--json` follows: the block object's `sevenDayPctAtBlockStart`, `sevenDayPctAtBlockEnd` and `sevenDayPctDeltaPp` are `null` in the same case. A block observed only before the credit is unchanged, because its stored figures are historical truth rather than a retired value. `cctally five-hour-blocks` applies the same rule to its `7d % range` and `Δ7d` columns; see [`five-hour-blocks.md`](five-hour-blocks.md) for the full statement, including the one condition that applies on a multi-account install.
+
+When the block's cost does not cover its whole window, one line follows the header and names the last usage reading. It appears with or without milestones:
+
+```
+Final cost not settled yet; last usage reading 23:36.
+Cost counted only up to the last usage reading, 23:36.
+```
+
+The first is a pending block: it is no longer the current one and has not closed yet, so its cost can still rise. The second is a closed block whose cost stops before its window's reset, usually because an earlier cctally version closed it. [What a block's cost covers](five-hour-blocks.md#what-a-blocks-cost-covers) explains both. A closed block's cost can be higher than the cumulative cost of its last crossing, because usage after that crossing counts too.
 
 ## Default columns
 
@@ -102,6 +112,7 @@ cctally five-hour-breakdown --json
     "status":                   "active",
     "finalFiveHourPercent":     66.7,
     "totalCost":                81.45,
+    "costBasis":                "openLastObservation",
     "dollarsPerPercent":        1.22,
     "inputTokens":              12345,
     "outputTokens":             67890,
@@ -124,6 +135,8 @@ cctally five-hour-breakdown --json
   ]
 }
 ```
+
+`costBasis` says what `totalCost` counts: `openLastObservation` marks the cost as provisional, `windowEnd` as final and complete through the reset, and `lastObservation` as final but only up to the last reading. `status` reads `closed` for a block that is still waiting for its final cost, so check `costBasis` first. The values are the same as in [`five-hour-blocks`](five-hour-blocks.md#json-shape).
 
 `sevenDayPctAtCrossing` is the raw stored reading and keeps its type and meaning.
 `effectiveSevenDayPctAtCrossing` is the weekly percentage a reader actually saw,

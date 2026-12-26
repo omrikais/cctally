@@ -229,13 +229,14 @@ def test_schema_codex_fused_tables_and_nullable_linkage_are_exact():
             ("call_id", "TEXT", 0),
             ("payload_json", "TEXT", 1),
         ]
-        assert _columns(conn, "codex_session_entries")[-3:] == [
+        assert _columns(conn, "codex_session_entries")[-4:] == [
             ("source_root_key", "TEXT", 0),
             ("conversation_key", "TEXT", 0),
-            # account_key (#341): trailing observe-and-stamp column.
+            # account_key (#341): observe-and-stamp column.
             ("account_key", "TEXT", 0),
+            ("service_tier", "TEXT", 0),
         ]
-        assert _columns(conn, "codex_session_files")[-24:] == [
+        assert _columns(conn, "codex_session_files")[-26:] == [
             ("source_root_key", "TEXT", 0),
             ("last_native_thread_id", "TEXT", 0),
             ("last_root_thread_id", "TEXT", 0),
@@ -274,6 +275,9 @@ def test_schema_codex_fused_tables_and_nullable_linkage_are_exact():
             ("source_ctime_ns", "INTEGER", 0),
             ("head_sha256", "TEXT", 0),
             ("tail_sha256", "TEXT", 0),
+            # #1201: distinguish a derived unknown tier from an unread prefix.
+            ("last_service_tier", "TEXT", 0),
+            ("service_tier_state", "INTEGER", 1),
         ]
 
         quota_sql = _schema_sql(conn, "quota_window_snapshots")
@@ -740,9 +744,12 @@ def test_sync_codex_cache_requalifies_when_overlapping_root_order_changes(
         assert conn.execute(
             "SELECT DISTINCT source_root_key FROM codex_session_entries"
         ).fetchall() == [(new_key,)]
-        assert conn.execute(
+        # #973 C15: the requalification reset keeps the old identity's quota
+        # history (matching never crosses roots, Q27); the new root's walk
+        # places its own.
+        assert sorted(conn.execute(
             "SELECT DISTINCT source_root_key FROM quota_window_snapshots WHERE source='codex'"
-        ).fetchall() == [(new_key,)]
+        ).fetchall()) == sorted([(new_key,), (old_key,)])
         assert conversations.execute(
             "SELECT DISTINCT source_root_key FROM codex_conversation_events"
         ).fetchall() == [(new_key,)]
@@ -756,9 +763,11 @@ def test_sync_codex_cache_requalifies_when_overlapping_root_order_changes(
             "SELECT value FROM cache_meta WHERE key='codex_prune_root_cleanup_pending'"
         ).fetchone() == ("1",)
         ns["_cctally_cache"].run_codex_prune_drain(wait_for_requests=False)
-        assert conn.execute(
+        # #973 C15/C16: the old root keeps its retained quota history, so
+        # the root-only cleanup keeps its root row.
+        assert sorted(conn.execute(
             "SELECT source_root_key FROM codex_source_roots"
-        ).fetchall() == [(new_key,)]
+        ).fetchall()) == sorted([(new_key,), (old_key,)])
     finally:
         if conversations is not None:
             conversations.close()
@@ -1074,9 +1083,10 @@ def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
     old_root = tmp_path
     old_root_key = identity.source_root_key(str(old_root))
     current_root_key = identity.source_root_key(str(current_root))
+    # #973 C15: the absence drain keeps an identity's quota history, so the
+    # old root's quota row stays; every other child family is pruned.
     tables = (
         ("codex_session_entries", "source_path"),
-        ("quota_window_snapshots", "source_path"),
         ("codex_conversation_threads", "source_path"),
         ("codex_session_files", "path"),
     )
@@ -1113,18 +1123,22 @@ def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
             "SELECT source_root_key FROM codex_session_files WHERE path = ?",
             ("fixtures/codex/synthetic.jsonl",),
         ).fetchall() == [("fixture-root",)]
+        # #973 C15/C16: the old root still holds the identity's retained
+        # quota history, so its root row stays for the projection.
         assert conn.execute(
             "SELECT source_root_key FROM codex_source_roots ORDER BY source_root_key"
-        ).fetchall() == sorted([(current_root_key,), ("fixture-root",)])
+        ).fetchall() == sorted([(current_root_key,), ("fixture-root",),
+                                (old_root_key,)])
         assert conn.execute(
             "SELECT COUNT(*) FROM codex_session_entries WHERE source_path = ?",
             (str(rollout),),
         ).fetchone()[0] == 1
         assert conn.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots "
-            "WHERE source = 'codex' AND source_path = ?",
+            "SELECT source_root_key, COUNT(*) FROM quota_window_snapshots "
+            "WHERE source = 'codex' AND source_path = ? "
+            "GROUP BY source_root_key ORDER BY source_root_key",
             (str(rollout),),
-        ).fetchone()[0] == 2
+        ).fetchall() == sorted([(current_root_key, 2), (old_root_key, 1)])
         assert conn.execute(
             "SELECT COUNT(*) FROM codex_conversation_threads WHERE source_path = ?",
             (str(rollout),),

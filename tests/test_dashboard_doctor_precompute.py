@@ -11,11 +11,14 @@ stays live.
 from __future__ import annotations
 
 import datetime as dt
+import os
+import sqlite3
 import sys
 
 import pytest
 
 from conftest import load_script, redirect_paths  # type: ignore
+from tests._support_http import inert_startup_heap_freeze
 
 
 NOW_UTC = dt.datetime(2026, 7, 4, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -122,6 +125,252 @@ def test_precompute_doctor_once_across_warm_rebuilds(monkeypatch, tmp_path,
     assert calls["n"] == 1, (
         "doctor must be gathered ONCE across two warm rebuilds within the TTL"
     )
+
+
+class _ClosuresBuilt(Exception):
+    """`cmd_dashboard` has built its sync closures; nothing after them runs."""
+
+
+def _dashboard_sync_closures(ns, monkeypatch, *, host="127.0.0.1"):
+    """The refresh closures `cmd_dashboard` itself builds for ``--host``: the
+    periodic publisher's, the one a requested refresh runs and the one a
+    settings change runs. The command stops there, before it starts a sync
+    thread or binds."""
+    dash = sys.modules["_cctally_dashboard"]
+    import _cctally_update as update
+    monkeypatch.setattr(update, "_spawn_detached", lambda _command: True)
+    monkeypatch.setattr(dash, "_start_install_watch", lambda *_a: None)
+    inert_startup_heap_freeze(monkeypatch, dash)
+    heaps, built = [], {}
+    heap_freeze = dash._StartupHeapFreeze
+
+    class _RecordedHeap(heap_freeze):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            heaps.append(self)
+
+    monkeypatch.setattr(dash, "_StartupHeapFreeze", _RecordedHeap)
+    make_requested, make_periodic = (
+        dash._make_run_sync_now_locked, dash._make_run_sync_now)
+
+    def requested(**kwargs):
+        built.update(requested=make_requested(**kwargs), ref=kwargs["ref"])
+        return built["requested"]
+
+    def periodic(**kwargs):
+        built.update(periodic=make_periodic(**kwargs),
+                     lock=kwargs["sync_lock"])
+        return built["periodic"]
+
+    def stop():
+        built["settings"] = dash.DashboardHTTPHandler.run_sync_now
+        raise _ClosuresBuilt
+
+    args = ns["build_parser"]().parse_args(
+        ["dashboard", "--port", "0", "--no-browser", "--host", host])
+    try:
+        with monkeypatch.context() as wiring, sys.modules[
+                "_cctally_core"].establish_authority("process"):
+            wiring.setattr(dash, "_make_run_sync_now_locked", requested)
+            wiring.setattr(dash, "_make_run_sync_now", periodic)
+            # The command writes its handles onto the class it finds.
+            wiring.setattr(dash, "DashboardHTTPHandler", type(
+                "_Handler", (dash.DashboardHTTPHandler,), {}))
+            wiring.setattr(dash._lib_write_io, "new_instance_id", stop)
+            with pytest.raises(_ClosuresBuilt):
+                dash.cmd_dashboard(args)
+    finally:
+        for heap in heaps:
+            heap.stop()
+        sys.modules["_cctally_cache"].release_codex_maintenance_spawns()
+    return built
+
+
+def test_the_periodic_doctor_block_names_the_bind_the_server_uses(
+        monkeypatch, tmp_path):
+    """#1218. Detects a periodic publisher that computes the Doctor block from
+    the configured bind alone while the server listens on ``--host``: a
+    dashboard exposed on the LAN then publishes no warning about it until a
+    requested refresh, and each alternation of the two producers misses the
+    memo and gathers again."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    import _lib_snapshot_cache as sc
+    core = sys.modules["_cctally_core"]
+    host = "0.0.0.0"                      # the configuration says loopback
+    built = _dashboard_sync_closures(ns, monkeypatch, host=host)
+    gathers, binds = [], []
+    real_gather = sys.modules["cctally"].doctor_gather_state
+    lib_doctor = sys.modules["cctally"]._load_sibling("_lib_doctor")
+    real_check = lib_doctor._check_safety_dashboard_bind
+
+    def gather(*a, **k):
+        gathers.append(k.get("runtime_bind"))
+        return real_gather(*a, **k)
+
+    def bind_check(state):
+        result = real_check(state)
+        binds.append((result.severity, result.details["runtime_bind"]))
+        return result
+
+    monkeypatch.setitem(sys.modules["cctally"].__dict__,
+                        "doctor_gather_state", gather)
+    monkeypatch.setattr(lib_doctor, "_check_safety_dashboard_bind",
+                        bind_check)
+
+    def publish(kind):
+        if kind == "periodic":
+            built["periodic"](skip_sync=False)
+        else:
+            with built["lock"]:
+                built["requested"](skip_sync=False)
+        block = built["ref"].get().doctor_payload
+        _assert_real_block(block)
+        return {k: block[k] for k in ("severity", "counts", "fingerprint")}
+
+    try:
+        with core.establish_authority("process"):
+            sc.reset_doctor_memo()
+            periodic = publish("periodic")
+            assert gathers == [host]
+            assert binds == [("warn", host)]
+            requested = publish("requested")
+            assert publish("periodic") == requested == periodic
+            assert gathers == [host], "the two producers did not share a gather"
+            # The memo's own two rules still hold for the shared key.
+            cache = ns["open_cache_db"]()
+            try:
+                cache.execute(
+                    "INSERT OR REPLACE INTO cache_meta(key, value) VALUES"
+                    " ('codex_quota_conflict_revision', '7')")
+                cache.commit()
+            finally:
+                cache.close()
+            publish("periodic")
+            assert gathers == [host] * 2, "a changed dependency was not seen"
+            monkeypatch.setattr(sc, "DOCTOR_MEMO_TTL_S", 0.0)
+            publish("periodic")
+            assert gathers == [host] * 3, "an expired block was served"
+    finally:
+        sc.reset_owner_thread()
+
+
+class _DoctorKeyReads:
+    """A dashboard whose Doctor block is memoized, counting the sessions a
+    build opens for the memo's key and the gathers it runs (#1218)."""
+
+    def __init__(self, ns, monkeypatch):
+        import _lib_ingest_frontier as frontier
+        import _lib_snapshot_cache as sc
+        self.core = sys.modules["_cctally_core"]
+        self.now = [0.0]
+        monkeypatch.setattr(frontier, "_now", lambda: self.now[0])
+        self.built = _dashboard_sync_closures(ns, monkeypatch)
+        doctor = sys.modules["_cctally_doctor"]
+        self.sessions = []
+        real_session = doctor._doctor_cache_session
+
+        def session(*args, **kwargs):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "codex_quota_conflict_dependency":
+                self.sessions.append(caller)
+            return real_session(*args, **kwargs)
+
+        monkeypatch.setattr(doctor, "_doctor_cache_session", session)
+        self.gathers = _spy_doctor_gather(monkeypatch)
+        sc.reset_doctor_memo()
+        for _ in range(3):
+            self.tick()
+        self.sessions.clear()
+        self.gathers["n"] = 0
+
+    def tick(self, *, skip_sync=False):
+        with self.core.establish_authority("process"):
+            with self.built["lock"]:
+                self.built["requested"](skip_sync=skip_sync)
+        frame = self.built["ref"].get()
+        _assert_real_block(frame.doctor_payload)
+        return frame
+
+    def expire_the_certificates(self):
+        """The next refresh walks both trees."""
+        self.now[0] += 1000.0
+
+    def store_revision(self, value):
+        conn = sqlite3.connect(str(self.core.CACHE_DB_PATH), timeout=10)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES"
+                " ('codex_quota_conflict_revision', ?)", (value,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def test_a_build_takes_the_doctor_key_from_its_refresh(monkeypatch, tmp_path):
+    """#1218. Detects a build that opens a session of its own, and parses the
+    whole cache.db schema, for one number its refresh could read; and a key
+    that hides a conflict another process commits between that read and the
+    build, which would then publish the old Doctor block."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    reads = _DoctorKeyReads(ns, monkeypatch)
+    reads.tick()
+    assert reads.sessions == [] and reads.gathers["n"] == 0
+    owner = sys.modules["_cctally_read_model_owner"]
+    real_owner_tick = owner.owner_tick
+
+    def commit_after_the_ingest(*args, **kwargs):
+        reads.store_revision("7")
+        return real_owner_tick(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(owner, "owner_tick", commit_after_the_ingest)
+        reads.tick()
+    assert reads.gathers["n"] == 1, "the build served a stale Doctor block"
+    reads.sessions.clear()
+    reads.tick()
+    assert reads.sessions == [] and reads.gathers["n"] == 1
+
+
+@pytest.mark.parametrize("case", [
+    "ingest_failed", "revision_unreadable", "no_wal", "no_refresh"])
+def test_a_build_without_a_trusted_key_reads_it_itself(
+        monkeypatch, tmp_path, case):
+    """#1218. Detects a key handed over by a refresh that failed, that could
+    not read the revision or could not stamp the store, and one kept from an
+    earlier refresh: the build could then serve a Doctor block that hides a
+    conflict. Every build read the key itself before, so this passed then
+    too."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    reads = _DoctorKeyReads(ns, monkeypatch)
+    tui = sys.modules["_cctally_tui"]
+    ran = []
+    if case == "ingest_failed":
+        real_sync = tui.sync_codex_cache
+
+        def sync(*args, **kwargs):
+            ran.append(case)
+            stats = real_sync(*args, **kwargs)
+            stats.walk_aborted = True
+            return stats
+        monkeypatch.setattr(tui, "sync_codex_cache", sync)
+        reads.expire_the_certificates()
+    elif case == "revision_unreadable":
+        reads.store_revision("unreadable")
+    elif case == "no_wal":
+        wal, real_stat = f"{reads.core.CACHE_DB_PATH}-wal", os.stat
+
+        def stat(path, *args, **kwargs):
+            if str(path) == wal:
+                raise FileNotFoundError(path)
+            return real_stat(path, *args, **kwargs)
+        monkeypatch.setattr(os, "stat", stat)
+    frame = reads.tick(skip_sync=case == "no_refresh")
+    if case == "ingest_failed":
+        assert ran and frame.last_sync_error
+    assert len(reads.sessions) == 1
 
 
 def test_tui_path_never_precomputes_doctor(monkeypatch, tmp_path):

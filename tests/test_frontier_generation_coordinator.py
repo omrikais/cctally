@@ -24,6 +24,7 @@ looking caught up.
 """
 from __future__ import annotations
 
+import datetime as dt
 import pathlib
 import sqlite3
 import sys
@@ -489,6 +490,424 @@ def test_the_conversation_frontier_checks_root_membership_too(pair, tmp_path):
     plan = transcripts.plan_provider(
         "codex", conversations, roots=(*roots, extra))
     assert (plan.mode, plan.reason) == ("full", "root_membership_changed")
+
+
+# ── the two Codex walks are kept apart (#1218) ──────────────────────────────
+
+class _Loops:
+    """Both consumers' loop passes over one fake clock and real stores.
+
+    A pass asks the real planner, does what its owner loop does with the plan
+    (a full walk takes ``walk_s``), then seeds or commits. ``separate`` is the
+    refresh tick's permission to add the early walk. ``outcome`` is what an
+    accounting walk finds; a store with a prune-debt row always answers debt.
+    """
+
+    T0 = 1_000.0
+
+    def __init__(self, base, monkeypatch, *, separate=True, walk_s=0.0):
+        self.app_dir = base / "app"
+        self.app_dir.mkdir(parents=True)
+        self.sessions = base / "sessions"
+        self.sessions.mkdir()
+        self.rollout = self.sessions / "rollout.jsonl"
+        self.rollout.write_text('{"a":1}\n', encoding="utf-8")
+        self.guard = base / "hooks.json"
+        self.guard.write_text("{}", encoding="utf-8")
+        self.cache = _cache_store(base / "cache.db")
+        self.cache.execute("CREATE TABLE codex_prune_debt (path TEXT)")
+        self.conversations = _conversation_store(base / "conversations.db")
+        self.accounting_state = frontier.DashboardIngestFrontier(self.app_dir)
+        self.transcripts = frontier.ConversationSyncFrontier(self.app_dir)
+        self.separate, self.walk_s = separate, walk_s
+        self.outcome = "clean"
+        self.now = self.T0
+        self.log = []          # (consumer, planned at, mode, reason)
+        self.generations = set()
+        self.debt_tokens = 0
+        monkeypatch.setattr(frontier, "_now", lambda: self.now)
+
+    @property
+    def seconds(self):
+        return self.now - self.T0
+
+    def at(self, seconds):
+        self.now = self.T0 + seconds
+        return self
+
+    def close(self):
+        self.cache.close()
+        self.conversations.close()
+
+    def grow(self, *, ticket=True):
+        with self.rollout.open("a", encoding="utf-8") as fh:
+            fh.write('{"a":1}\n')
+        if ticket:
+            assert frontier.record_activity(
+                self.app_dir, "codex", str(self.rollout))
+
+    def owe_prune(self, owed=True):
+        self.cache.execute("DELETE FROM codex_prune_debt")
+        if owed:
+            self.cache.execute("INSERT INTO codex_prune_debt VALUES ('gone')")
+        self.cache.commit()
+
+    def _args(self, trusted=None):
+        args = {"roots": (self.sessions,), "guard_paths": (self.guard,)}
+        return args if trusted is None else {**args, "trusted": trusted}
+
+    def _read_rollout(self, conn, table):
+        st = self.rollout.stat()
+        conn.execute(
+            f"INSERT OR REPLACE INTO {table} (path, size_bytes, mtime_ns,"
+            " last_byte_offset, last_ingested_at, device_id, inode)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (str(self.rollout), st.st_size, st.st_mtime_ns, st.st_size,
+             _utc_now_iso(), st.st_dev, st.st_ino))
+        conn.commit()
+
+    def _marker(self, complete, token=None):
+        self.cache.execute(
+            "DELETE FROM cache_meta WHERE key IN (?, ?)",
+            (frontier.CODEX_FULL_WALK_COMPLETE_KEY,
+             frontier.CODEX_FULL_WALK_DEBT_ONLY_KEY))
+        if complete:
+            self.cache.execute("INSERT INTO cache_meta VALUES (?, '1')",
+                               (frontier.CODEX_FULL_WALK_COMPLETE_KEY,))
+        if token is not None:
+            self.cache.execute("INSERT INTO cache_meta VALUES (?, ?)", (
+                frontier.CODEX_FULL_WALK_DEBT_ONLY_KEY, token))
+        self.cache.commit()
+
+    def _accounting_walk(self):
+        """One exhaustive accounting walk, reseeding only a certifiable one."""
+        cutoff = self.accounting_state.capture_cutoff()
+        self.now += self.walk_s
+        if self.outcome == "refused":        # contention: nothing was read
+            return
+        self._read_rollout(self.cache, "codex_session_files")
+        if self.cache.execute(
+                "SELECT 1 FROM codex_prune_debt LIMIT 1").fetchone():
+            self.debt_tokens += 1
+            self._marker(False, token=str(self.debt_tokens))
+            return
+        if self.outcome == "withdrawn":
+            self._marker(False)
+            return
+        self._marker(True)
+        self.accounting_state.seed_provider(
+            "codex", self.cache, cutoff=cutoff,
+            **self._args(trusted=self.outcome != "unseedable"))
+
+    def _note(self, consumer, state, plan):
+        self.log.append((consumer, self.seconds, plan.mode, plan.reason))
+        generation = state.evidence_generation("codex")
+        if generation is not None:
+            self.generations.add(generation)
+
+    def accounting(self):
+        """The refresh tick: its own pass, then the early walk if one is due.
+        Returns ``(plan, early plan)``."""
+        state = self.accounting_state
+        plan = state.plan_provider("codex", self.cache, **self._args())
+        self._note("accounting", state, plan)
+        early = None
+        if plan.mode == "full":
+            self._accounting_walk()
+        else:
+            if plan.mode == "targeted":
+                self._read_rollout(self.cache, "codex_session_files")
+            state.commit_provider(plan, self.cache, **self._args())
+        if plan.mode == "targeted" and self.separate:
+            early = state.separated_walk_plan(plan, self.cache)
+            if early is not None:
+                self._note("accounting", state, early)
+                self._accounting_walk()
+        return plan, early
+
+    def conversation(self):
+        state = self.transcripts
+        plan = state.plan_provider("codex", self.conversations, **self._args())
+        self._note("conversation", state, plan)
+        cutoff = state.capture_cutoff()
+        if plan.mode == "full":
+            self.now += self.walk_s
+        if plan.mode != "caught_up":
+            self._read_rollout(self.conversations,
+                               "codex_conversation_source_files")
+        state.commit_provider(plan, self.conversations, cutoff=cutoff,
+                              **self._args())
+        return plan
+
+    def walks(self, consumer):
+        return [at for who, at, mode, _reason in self.log
+                if who == consumer and mode == "full"]
+
+    def reasons(self, consumer="accounting"):
+        return [(at, mode, reason) for who, at, mode, reason in self.log
+                if who == consumer]
+
+
+def _utc_now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+@pytest.fixture
+def loops(tmp_path, monkeypatch):
+    built = []
+
+    def build(name="run", **kwargs):
+        built.append(_Loops(tmp_path / name, monkeypatch, **kwargs))
+        return built[-1]
+
+    yield build
+    for item in built:
+        item.close()
+
+
+SEPARATED = ("full", "certificate_separated")
+
+
+@pytest.mark.parametrize("accounting_at, conversation_at, tick_at, due", [
+    (0, 0, 89.5, False), (0, 0, 90, True),
+    (0, 0, 104.5, True), (0, 0, 105, False),
+    (0, 14.5, 104.5, True), (14.5, 0, 90, True),
+    (0, 15, 105, False), (15, 0, 90, False),
+])
+def test_an_active_tick_walks_early_only_inside_the_lead_window(
+        loops, accounting_at, conversation_at, tick_at, due):
+    """#1218. Detects an early walk outside its window: before it, the
+    dashboard walks more often than it must; after it, or while the two
+    certificates already stand apart, the walk lands on the conversation
+    walk it was meant to avoid. The seed order must not matter. The cases
+    that are not due guard an equality with the replaced code, which never
+    walked early."""
+    run = loops()
+    for at, consumer in sorted([(accounting_at, "accounting"),
+                                (conversation_at, "conversation")]):
+        getattr(run.at(at), consumer)()
+    run.at(tick_at).grow()
+    plan, early = run.accounting()
+    assert (plan.mode, plan.reason) == ("targeted", "activity")
+    if not due:
+        assert early is None
+        return
+    assert (early.mode, early.reason) == SEPARATED
+    # The renewed certificate stands its own full interval, and the next tick
+    # does not walk again.
+    run.at(tick_at + 5).grow()
+    assert run.accounting()[1] is None
+    run.at(tick_at + 119.5)
+    assert run.accounting()[0].mode != "full"
+    run.at(tick_at + 120)
+    assert run.accounting()[0].reason == "certificate_expired"
+
+
+@pytest.mark.parametrize("peer", ["missing", "dropped", "failed_reseed"])
+def test_no_early_walk_without_a_standing_conversation_certificate(
+        loops, peer):
+    """#1218. Detects a seed time that outlives its certificate: a standalone
+    TUI, or a dashboard whose conversation store lost its certificate, would
+    then walk the whole tree early with nothing to stay clear of. Guards an
+    equality with the replaced code, which never walked early."""
+    run = loops()
+    run.accounting()
+    if peer != "missing":
+        run.conversation()
+    if peer == "dropped":
+        run.transcripts.drop_provider("codex")
+    elif peer == "failed_reseed":
+        assert not run.transcripts.seed_provider(
+            "codex", run.conversations, roots=(run.sessions,), trusted=False)
+    run.at(90).grow()
+    plan, early = run.accounting()
+    assert plan.reason == "activity" and early is None
+
+
+def test_claude_never_walks_early(loops):
+    """#1218. Detects the rule reaching Claude, whose walks were not measured
+    to coincide and whose tree this change does not touch. Guards an equality
+    with the replaced code, which never walked early."""
+    run = loops()
+    run.cache.execute(
+        "INSERT INTO cache_meta VALUES ('claude_ingest_walk_complete', '1')")
+    run.cache.commit()
+    for state, conn in ((run.accounting_state, run.cache),
+                        (run.transcripts, run.conversations)):
+        assert state.seed_provider("claude", conn, roots=(run.sessions,)), (
+            state.last_seed_failure)
+    run.accounting()
+    run.conversation()
+    run.at(90).grow()
+    plan = run.accounting_state.plan_provider(
+        "codex", run.cache, **run._args())
+    claude = frontier.replace(plan, provider="claude")
+    assert run.accounting_state.separated_walk_plan(claude, run.cache) is None
+    # The same plan is due for Codex: only the provider refused it.
+    assert run.accounting_state.separated_walk_plan(plan, run.cache)
+
+
+@pytest.mark.parametrize("state, expected", [
+    ("quiet", ("caught_up", "unchanged")),
+    ("growth_only", ("targeted", "recent_activity")),
+    ("expired", ("full", "certificate_expired")),
+    ("guard_changed", ("full", "hook_config_changed")),
+    ("maintenance", ("full", "maintenance_changed")),
+    ("cursor_gap", ("full", "cursor_gap")),
+    ("debt_hold", ("caught_up", "debt_hold")),
+])
+def test_only_a_tick_that_hook_activity_gave_work_to_walks_early(
+        loops, state, expected):
+    """#1218. Detects an early walk after a tick whose own plan was something
+    else: an idle dashboard would walk more than before, and a stronger reason
+    would walk the tree twice. Guards an equality with the replaced code,
+    which never walked early."""
+    run = loops()
+    if state == "debt_hold":
+        run.owe_prune()
+    run.accounting()
+    run.conversation()
+    run.at(120 if state == "expired" else 90)
+    if state == "growth_only":
+        run.grow(ticket=False)
+    elif state != "quiet":
+        run.grow()
+    if state == "guard_changed":
+        run.guard.write_text('{"changed": true}', encoding="utf-8")
+    elif state == "maintenance":
+        run.cache.execute("INSERT INTO cache_meta VALUES "
+                          "('codex_replay_from_zero_pending', '1')")
+        run.cache.commit()
+    elif state == "cursor_gap":
+        run.rollout.write_text("{}\n", encoding="utf-8")
+    plan = run.accounting_state.plan_provider(
+        "codex", run.cache, **run._args())
+    assert (plan.mode, plan.reason) == expected
+    assert run.accounting_state.separated_walk_plan(plan, run.cache) is None
+
+
+@pytest.mark.parametrize("outcome, next_plan", [
+    ("refused", ("targeted", "activity")),
+    ("withdrawn", ("full", "incomplete_store")),
+    ("unseedable", ("full", "unseeded")),
+])
+def test_an_early_walk_that_does_not_certify_fails_like_an_expiry_walk(
+        loops, outcome, next_plan):
+    """#1218. Detects an early walk that is retried on every tick, or one
+    whose failure hides a store the walk found incomplete. A refusal leaves
+    the standing certificate and its own expiry alone."""
+    run = loops()
+    run.accounting()
+    run.conversation()
+    run.at(90).grow()
+    run.outcome = outcome
+    assert run.accounting()[1] is not None
+    run.outcome = "clean"
+    run.at(95).grow()
+    plan, early = run.accounting()
+    assert (plan.mode, plan.reason) == next_plan and early is None
+    if outcome == "refused":
+        run.at(119.5)
+        assert run.accounting()[0].mode == "caught_up"
+        run.at(120)
+        assert run.accounting()[0].reason == "certificate_expired"
+
+
+def test_an_early_walk_that_finds_prune_debt_changes_no_other_plan(loops):
+    """#1218. Detects an early walk that starts the debt hold: a ticket, or a
+    file that grew without one, would then wait up to two minutes behind a
+    hold the tick without the early walk does not start until the
+    certificate's own expiry."""
+    logs = {}
+    for separate in (False, True):
+        run = loops(f"separate-{separate}", separate=separate)
+        run.accounting()
+        run.conversation()
+        for at, ticket in ((90, True), (94, True), (100, False), (110, None),
+                           (119.5, True), (120, True), (125, True),
+                           (239.5, True), (240, True)):
+            run.at(at)
+            if at == 90:
+                run.owe_prune()              # and the drain stays pending
+            if ticket is not None:
+                run.grow(ticket=ticket)
+            run.accounting()
+        logs[separate] = run.reasons()
+    assert (90.0, *SEPARATED) in logs[True], "non-vacuity: no early walk ran"
+    assert [entry for entry in logs[True]
+            if entry[1:] != SEPARATED] == logs[False]
+    assert logs[False][1:] == [
+        (90.0, "targeted", "activity"), (94.0, "targeted", "activity"),
+        (100.0, "targeted", "recent_activity"),
+        (110.0, "caught_up", "unchanged"), (119.5, "targeted", "activity"),
+        (120.0, "full", "certificate_expired"),
+        (125.0, "caught_up", "debt_hold"), (239.5, "caught_up", "debt_hold"),
+        (240.0, "full", "unseeded")]
+
+
+def test_a_debt_that_clears_after_an_early_walk_is_followed_by_one_walk(
+        loops):
+    """#1218. Detects a store left without its completion marker once the
+    drain has finished: the certificate that stood in for it must not outlive
+    the debt, and one walk certifies the store again."""
+    run = loops()
+    run.accounting()
+    run.conversation()
+    run.at(90).owe_prune()
+    run.grow()
+    assert run.accounting()[1] is not None
+    run.at(100).owe_prune(False)
+    run.grow()
+    plan, _early = run.accounting()
+    assert (plan.mode, plan.reason) == ("full", "incomplete_store")
+    for at in range(105, 200, 5):
+        run.at(at)
+        assert run.accounting()[0].mode != "full", at
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_ten_minutes_of_ticks_keep_the_two_walks_apart(loops, active):
+    """#1218. Detects two exhaustive Codex walks that share one CPU burst
+    every two minutes on an active dashboard; and, on the other side, a
+    certificate that outlives its bound, a rule that walks more often than it
+    saves, an idle dashboard that walks more, and an evidence generation held
+    open by a consumer that renews early."""
+    runs = {}
+    for separate in (False, True):
+        run = runs[separate] = loops(
+            f"{active}-{separate}", separate=separate, walk_s=2.0)
+        for step in range(0, 600, 5):
+            run.at(max(step, run.seconds))
+            if active:
+                run.grow()
+            run.accounting()
+            run.conversation()
+
+    def gaps(run):
+        """Each accounting walk's distance to the nearest conversation walk,
+        after the pair both loops start with."""
+        others = run.walks("conversation")
+        return [min(abs(at - other) for other in others)
+                for at in run.walks("accounting")[1:]]
+
+    plain, separated = runs[False], runs[True]
+    assert max(gaps(plain)) <= 5, "non-vacuity: the walks do not coincide"
+    if not active:
+        assert separated.log == plain.log
+        return
+    # One walk of 2 s planned at the last due moment leaves 13 s.
+    assert min(gaps(separated)) >= 13
+    assert (len(separated.walks("accounting"))
+            <= len(plain.walks("accounting")) + 1)
+    assert separated.walks("conversation")
+    for consumer in ("accounting", "conversation"):
+        walks = separated.walks(consumer)
+        # Seeded when its walk ended, renewed by the first tick past the bound.
+        assert max(b - a for a, b in zip(walks, walks[1:])) <= (
+            frontier.FRONTIER_CERTIFICATE_MAX_AGE_SECONDS + 2.0 + 5.0)
+    # A walk mints a new generation only once both consumers retired the one
+    # before it: a generation held open would leave one for the whole run.
+    assert len(separated.generations) >= len(plain.generations) > 1
 
 
 # ── the registry substitution survives a test body's own monkeypatch.undo ──

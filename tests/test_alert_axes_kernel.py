@@ -45,11 +45,18 @@ def test_dashboard_registry_has_six_mapped_axes_and_quota_is_backend_only():
         "weekly", "five_hour", "budget", "projected", "project_budget",
         "codex_budget",
     ]
-    assert [d.id for d in m.BACKEND_ONLY_AXIS_REGISTRY] == ["quota"]
+    assert [d.id for d in m.BACKEND_ONLY_AXIS_REGISTRY] == [
+        "quota", "antigravity_budget"]
     assert "quota" not in m.AXIS_BY_ID
+    assert "antigravity_budget" not in m.AXIS_BY_ID
     quota = m.BACKEND_ONLY_AXIS_BY_ID["quota"]
     assert quota.chip_label == "QUOTA"
     assert quota.milestone_table == "quota_threshold_events"
+    # #1145 S2 §6.12: the vendor-wide Antigravity ladder shares the unified
+    # budget table and stays out of the dashboard registry.
+    budget = m.BACKEND_ONLY_AXIS_BY_ID["antigravity_budget"]
+    assert budget.milestone_table == "budget_milestones"
+    assert budget.vendor == "antigravity"
 
 
 def test_severity_for_three_tier_bands():

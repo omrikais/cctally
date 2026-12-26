@@ -1,7 +1,7 @@
 """_acquire_cache_flock: timeout=None is a single non-blocking attempt;
 timeout>0 retries until the deadline; returns True iff the lock is held."""
 from __future__ import annotations
-import fcntl, json, time
+import fcntl, json, sqlite3, time
 import pytest
 from conftest import load_script, redirect_paths
 
@@ -105,6 +105,16 @@ def _paths(ns):
     core = ns["_cctally_core"]
     return (core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH,
             core.APP_DIR / _adm().GATE_FILE_NAME)
+
+
+def _held_by(ns, holder):
+    """The locks a ``cache.db.lock`` holder keeps: an admitted Codex drain
+    unit (the provider lock and the drain gate) or an Antigravity write
+    transaction (its provider lock, #1144 S1 §6.7)."""
+    claude, provider, gate = _paths(ns)
+    if holder == "antigravity":
+        return [claude, ns["_cctally_core"].CACHE_LOCK_ANTIGRAVITY_PATH]
+    return [claude, provider, gate]
 
 
 class _Attempts:
@@ -256,7 +266,8 @@ def _hook_sync(ns):
 
 @pytest.mark.parametrize("case", ["no-contention", "claude-vs-claude",
                                   "gate-only", "provider-only",
-                                  "existing-waiter"])
+                                  "existing-waiter",
+                                  "antigravity-existing-waiter"])
 def test_the_hook_waits_only_behind_an_observed_drain_unit(
         ns_paths, monkeypatch, case):
     """Detects: a hook that waits where today it must not, turning a hook
@@ -265,12 +276,14 @@ def test_the_hook_waits_only_behind_an_observed_drain_unit(
     ns = ns_paths
     ns["open_cache_db"]().close()
     claude, provider, gate = _paths(ns)
+    antigravity = ns["_cctally_core"].CACHE_LOCK_ANTIGRAVITY_PATH
     held = {"no-contention": (), "claude-vs-claude": (claude,),
             "gate-only": (claude, gate), "provider-only": (claude, provider),
-            "existing-waiter": (claude, provider, gate)}[case]
+            "existing-waiter": (claude, provider, gate),
+            "antigravity-existing-waiter": (claude, antigravity)}[case]
     fds = [_hold(path) for path in held]
     other = None
-    if case == "existing-waiter":
+    if case.endswith("existing-waiter"):
         other = _adm().ClaudeWaiter.register(
             ns["APP_DIR"], deadline_ns=_adm()._monotonic_ns() + 5_000_000_000)
     trace = _Trace(ns, monkeypatch)
@@ -284,30 +297,36 @@ def test_the_hook_waits_only_behind_an_observed_drain_unit(
         for fd in fds:
             _free(fd)
     assert stats.lock_contended is (case != "no-contention")
+    ag = antigravity.name
     expected_probes = {
-        "no-contention": [], "claude-vs-claude": [provider.name],
-        "gate-only": [provider.name],
-        "provider-only": [provider.name, gate.name],
-        "existing-waiter": [provider.name, gate.name]}[case]
+        "no-contention": [], "claude-vs-claude": [ag, provider.name],
+        "gate-only": [ag, provider.name],
+        "provider-only": [ag, provider.name, gate.name],
+        "existing-waiter": [ag, provider.name, gate.name],
+        "antigravity-existing-waiter": [ag]}[case]
     assert trace.probes == expected_probes
-    assert trace.registered == ([False] if case == "existing-waiter" else [])
+    assert trace.registered == (
+        [False] if case.endswith("existing-waiter") else [])
     assert trace.meta[0]["drain_wait"] == {
         "no-contention": "none", "claude-vs-claude": "not_drain",
         "gate-only": "not_drain", "provider-only": "not_drain",
-        "existing-waiter": "busy_waiter"}[case]
+        "existing-waiter": "busy_waiter",
+        "antigravity-existing-waiter": "busy_waiter"}[case]
     assert elapsed < 2.0, "the hook waited"
 
 
+@pytest.mark.parametrize("holder", ["drain-unit", "antigravity"])
 def test_the_hook_times_out_and_releases_its_waiter(
-        ns_paths, monkeypatch, capsys):
+        ns_paths, monkeypatch, capsys, holder):
     """Detects: a waiting hook that overruns its bound, returns anything but
     today's contended result, or leaves its waiter registered (or its record
-    readable) after giving up."""
+    readable) after giving up, behind a Codex drain unit or an Antigravity
+    write transaction."""
     ns = ns_paths
     adm = _adm()
     ns["open_cache_db"]().close()
     monkeypatch.setattr(adm, "CLAUDE_HOOK_DRAIN_WAIT_SECONDS", 0.3)
-    fds = [_hold(path) for path in _paths(ns)]
+    fds = [_hold(path) for path in _held_by(ns, holder)]
     trace = _Trace(ns, monkeypatch)
     try:
         capsys.readouterr()
@@ -332,16 +351,20 @@ def test_the_hook_times_out_and_releases_its_waiter(
     again.release()
 
 
+@pytest.mark.parametrize("holder", ["drain-unit", "antigravity"])
 def test_the_hook_acquires_behind_a_drain_unit_and_marks_its_hold(
-        ns_paths, monkeypatch):
+        ns_paths, monkeypatch, holder):
     """Detects: a registered hook that never acquires the writer lock once the
     unit releases it, a hook that never marks its hold, and a waiter released
-    before the writer unlock. (The hold record's expiry is pinned in
+    before the writer unlock. Behind an Antigravity write transaction it also
+    detects the §11.3 F15 failure, a hook that returns ``lock_contended``
+    (skipping its own Claude ingest) instead of waiting out the transaction.
+    (The hold record's expiry is pinned in
     tests/test_codex_drain_admission.py.)"""
     ns = ns_paths
     adm = _adm()
     ns["open_cache_db"]().close()
-    fds = [_hold(path) for path in _paths(ns)]
+    fds = [_hold(path) for path in _held_by(ns, holder)]
     trace = _Trace(ns, monkeypatch)
     records: list = []
     real_mark = adm.ClaudeWaiter.mark_holding
@@ -364,33 +387,76 @@ def test_the_hook_acquires_behind_a_drain_unit_and_marks_its_hold(
     assert adm.fresh_requests(ns["APP_DIR"]) == []
 
 
+def _busy_error():
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode, exc.sqlite_errorname = (
+        sqlite3.SQLITE_BUSY, "SQLITE_BUSY")
+    return exc
+
+
+#: (walk failure, marker cleanup, expected exception, stderr fragment). Rows
+#: 2-4 are #1195's exception precedence (spec 6.3).
+_CLEANUP_PRECEDENCE = [
+    ("oserror", "raises", "cleanup failed", None),
+    ("busy", "raises", "database is locked",
+     "cleanup failed after a busy store"),
+    ("busy", "ledger", "database is locked",
+     "could not record an interrupted Claude walk"),
+    ("oserror", "busy", "walk failed", None),
+]
+
+
+@pytest.mark.parametrize("failure,cleanup,expected,fragment",
+                         _CLEANUP_PRECEDENCE)
 def test_a_raising_cleanup_releases_the_writer_then_the_waiter(
-        ns_paths, monkeypatch):
+        ns_paths, monkeypatch, capsys, failure, cleanup, expected, fragment):
     """Detects: an exception in the marker cleanup that leaks cache.db.lock or
     the waiter (idling every drain), releases them in the wrong order, or is
-    swallowed into a successful ingestion."""
+    swallowed into a successful ingestion. #1195: a busy exit whose
+    withdrawal or ledger append fails that raises the cleanup's failure
+    instead of the typed busy (the report prints the wrong outcome), and a
+    non-busy failure in flight replaced by a cleanup busy (the cleanup there
+    keeps today's swallowing withdrawal)."""
     ns = ns_paths
     cc = _cc()
     ns["open_cache_db"]().close()
     fds = [_hold(path) for path in _paths(ns)]
     trace = _Trace(ns, monkeypatch)
     trace.on_register = lambda: _free(fds.pop(0))
+    withdrawals: list = []
 
     def walk():
+        if failure == "busy":
+            raise _busy_error()
         raise OSError("walk failed")
         yield  # pragma: no cover
 
-    def withdraw(conn, key):
-        raise RuntimeError("cleanup failed")
+    def withdraw(conn, key, **kwargs):
+        withdrawals.append(kwargs.get("claude_outcome", False))
+        if cleanup == "raises":
+            raise RuntimeError("cleanup failed")
+        if cleanup == "ledger":
+            return "busy"
+        return None     # today's swallowing withdrawal met a busy
+
+    def ledger(app_dir, **kwargs):
+        raise OSError("the ledger is unwritable")
 
     monkeypatch.setattr(cc, "_iter_claude_jsonl_files", walk)
     monkeypatch.setattr(cc, "_withdraw_cache_meta_marker", withdraw)
+    if cleanup == "ledger":
+        monkeypatch.setattr(cc._ingest_frontier, "write_registry", ledger)
+    capsys.readouterr()
     try:
-        with pytest.raises(RuntimeError, match="cleanup failed"):
+        with pytest.raises(Exception, match=expected) as info:
             _hook_sync(ns)
     finally:
         for fd in fds:
             _free(fd)
+    assert (type(info.value) is cc.ClaudeCacheBusy) == (failure == "busy")
+    assert withdrawals and all(w == (failure == "busy") for w in withdrawals)
+    if fragment is not None:
+        assert fragment in capsys.readouterr().err
     assert trace.released_with_writer_free == [True]
     claude = _paths(ns)[0]
     assert _exclusive_free(claude)

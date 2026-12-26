@@ -143,7 +143,10 @@ run_record_usage () {
                  --five-hour-resets-at "$FIVE_HOUR_RESETS_AT")
     fi
 
+    # The reading is captured at AS_OF too: one captured after its 5h window
+    # records no 5h crossing (#876).
     HOME="$home" TZ=Etc/UTC NO_COLOR=1 CCTALLY_AS_OF="$AS_OF" \
+        CCTALLY_TEST_PIN_CAPTURE=1 \
         env "${extra_env_args[@]}" \
         "$BIN" record-usage \
             --percent "$PERCENT" --resets-at "$RESETS_AT" \

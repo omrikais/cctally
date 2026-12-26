@@ -29,9 +29,14 @@ import datetime as dt
 import sqlite3
 from pathlib import Path
 
-import _fixture_builders
-import _lib_jsonl
-import _lib_quota
+import importlib
+
+
+def _bin(name: str):
+    """A ``bin/`` module, imported on first use. The canonical dump and its
+    table constants import no product module, so the #973 recovery oracle
+    (``quota_recovery_oracle``) can extend them while staying independent."""
+    return importlib.import_module(name)
 
 
 UTC = dt.timezone.utc
@@ -62,7 +67,7 @@ def logical_limit_key(root_key: str = ROOT_KEY) -> str:
     keeps agreeing with ``snap_window_minutes`` / the model-pool classifier
     instead of quietly becoming an opaque string they both fail open on.
     """
-    return _lib_jsonl._codex_logical_limit_key(
+    return _bin("_lib_jsonl")._codex_logical_limit_key(
         root_key, "codex", OBSERVED_SLOT, WINDOW_MINUTES)
 
 
@@ -109,7 +114,7 @@ def build_codex_quota_store(
     source_path = source_path_for(root_key)
     conn = ns["open_cache_db"]()
     try:
-        _fixture_builders.seed_codex_source_root(
+        _bin("_fixture_builders").seed_codex_source_root(
             conn,
             source_root_key=root_key,
             canonical_root_path=f"/codex/{root_key}",
@@ -128,7 +133,7 @@ def build_codex_quota_store(
                     0.0 if observations_per_window == 1
                     else k / (observations_per_window - 1)
                 )
-                _fixture_builders.seed_codex_quota_snapshot(
+                _bin("_fixture_builders").seed_codex_quota_snapshot(
                     conn,
                     source_root_key=root_key,
                     source_path=source_path,
@@ -142,7 +147,7 @@ def build_codex_quota_store(
                     plan_type="pro",
                 )
                 line_offset += 1
-        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        _bin("_fixture_builders").bump_codex_physical_mutation_seq(conn)
         conn.commit()
     finally:
         conn.close()
@@ -182,7 +187,7 @@ def append_one_observation_to_live_window(ns) -> tuple[object, ...]:
         ).fetchone()[0]) + 1
         captured_at = dt.datetime.fromtimestamp(
             int(row["last_capture"]), UTC) + dt.timedelta(minutes=1)
-        _fixture_builders.seed_codex_quota_snapshot(
+        _bin("_fixture_builders").seed_codex_quota_snapshot(
             conn,
             source_root_key=str(row["source_root_key"]),
             source_path=SOURCE_PATH,
@@ -196,7 +201,7 @@ def append_one_observation_to_live_window(ns) -> tuple[object, ...]:
             canonical_resets_at_utc=str(row["anchor"]),
             plan_type="pro",
         )
-        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        _bin("_fixture_builders").bump_codex_physical_mutation_seq(conn)
         conn.commit()
         return (
             "codex",
@@ -402,7 +407,7 @@ def count_expanded_groups(quota):
         counter.observations += len(result)
         for observation in result:
             counter.group_keys.add(
-                _lib_quota._physical_window_key(observation))
+                _bin("_lib_quota")._physical_window_key(observation))
         return result
 
     quota.load_codex_quota_observations = instrumented
@@ -506,12 +511,12 @@ def interleave_capture(minute: float) -> dt.datetime:
 
 def interleave_key(*, slot: str = IL_SLOT, minutes: int = IL_WEEK,
                    model: "str | None" = None) -> str:
-    return _lib_jsonl._codex_logical_limit_key(
+    return _bin("_lib_jsonl")._codex_logical_limit_key(
         IL_ROOT, "codex", slot, minutes, model)
 
 
 def seed_interleave_root(conn) -> None:
-    _fixture_builders.seed_codex_source_root(
+    _bin("_fixture_builders").seed_codex_source_root(
         conn, source_root_key=IL_ROOT,
         canonical_root_path=f"/codex/{IL_ROOT}",
         first_seen_utc=_iso(IL_BASE - dt.timedelta(days=1)),
@@ -527,7 +532,7 @@ def seed_interleave_row(
     """One physical row of window ``window`` captured ``minute`` minutes after
     ``IL_BASE`` (``captured_text`` overrides its stored spelling)."""
     reset = interleave_reset(window).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _fixture_builders.seed_codex_quota_snapshot(
+    _bin("_fixture_builders").seed_codex_quota_snapshot(
         conn, source_root_key=IL_ROOT, source_path=path, line_offset=offset,
         captured_at_utc=(
             captured_text if captured_text is not None

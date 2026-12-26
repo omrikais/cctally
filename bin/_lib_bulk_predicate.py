@@ -69,6 +69,7 @@ stats each file once and never opens or decodes one.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import pathlib
@@ -77,6 +78,7 @@ import sys
 import threading
 import time
 
+import _lib_cpu_pacer
 import _lib_ingest_frontier as _ingest_frontier
 
 #: The work-estimate threshold (spec §3.2 test 2).
@@ -162,8 +164,10 @@ def _column_names(conn, table: str) -> "set[str]":
         return set()
 
 
-def _read_cursors(conn, table: str) -> dict:
-    """``{path: row}`` for the pass's cursor table, in one query. Columns a
+def _read_cursors(conn, table: str, only=None) -> dict:
+    """``{path: row}`` for the pass's cursor table: every row in one query,
+    or with ``only`` just those paths' rows by primary key (#1218: a targeted
+    estimate reads its own scope, never every retained source). Columns a
     store at an older schema lacks read as NULL."""
     present = _column_names(conn, table)
     if not present:
@@ -173,7 +177,17 @@ def _read_cursors(conn, table: str) -> dict:
               "decoded_size_bytes", "source_root_key", "container_state",
               "pending_container_fingerprint", "source_ctime_ns")
     select = ", ".join(c if c in present else f"NULL AS {c}" for c in wanted)
-    rows = conn.execute(f"SELECT path, {select} FROM main.{table}").fetchall()
+    query = f"SELECT path, {select} FROM main.{table}"
+    if only is None:
+        rows = conn.execute(query).fetchall()
+    else:
+        paths = sorted({str(path) for path in only})
+        rows = []
+        for start in range(0, len(paths), 400):
+            chunk = paths[start:start + 400]
+            rows.extend(conn.execute(
+                query + " WHERE path IN (" + ",".join("?" for _ in chunk)
+                + ")", chunk))
     return {str(row[0]): dict(zip(wanted, row[1:])) for row in rows}
 
 
@@ -206,13 +220,39 @@ def _zstd_unread(fp, row) -> "int | None":
                - int(row["last_byte_offset"] or 0))
 
 
+#: #1218: files a full Codex estimate compares between two checkpoints.
+_ESTIMATE_PACE_FILES = 64
+
+
+@contextlib.contextmanager
+def _paced_full_estimate(conn):
+    """#1218: a full Codex estimate lists the whole tree right before the
+    walk lists it again, and it holds no flock, so its checkpoints may pause.
+    They do under a bound of their own, which also keeps the CPU reservation
+    booked for that walk open. Inside a bound the caller holds they would
+    spend the locked walk's allowance, and inside a transaction they would
+    hold it open, so there the estimate never pauses."""
+    if (_lib_cpu_pacer.PACER.in_bounded()
+            or not _lib_cpu_pacer.outside_transaction(conn)):
+        with _lib_cpu_pacer.held():
+            yield
+        return
+    with _cache()._paced_discovery(conn), _lib_cpu_pacer.bounded(
+            _lib_cpu_pacer.MAX_PAUSE_PER_CALL_SECONDS):
+        yield
+
+
 def _codex_estimate(conn, table: str, scope) -> "tuple[int, int, int]":
     cache = _cache()
     import _lib_codex_rollout_container as rc
-    cursors = _read_cursors(conn, table)
     targeted = scope is not None
-    files = (cache._qualify_codex_targets({str(p) for p in scope})
-             if targeted else cache._discover_codex_files_with_roots())
+    if targeted:
+        files = cache._qualify_codex_targets({str(p) for p in scope})
+        cursors = _read_cursors(
+            conn, table, only=[d.source_path for d in files])
+    else:
+        cursors = _read_cursors(conn, table)
+        files = cache._discover_codex_files_with_roots()
     unread = unknown = 0
     # Without a decoder the walks skip every compressed container
     # (`decoder-unavailable`) and record no cursor for it: no work to predict.
@@ -246,7 +286,9 @@ def _codex_estimate(conn, table: str, scope) -> "tuple[int, int, int]":
         return refusal(path, root_key) is not None
 
     seen: set[str] = set()
-    for discovered in files:
+    for index, discovered in enumerate(files):
+        if not targeted and index % _ESTIMATE_PACE_FILES == 0:
+            _lib_cpu_pacer.auto_pace()
         key = str(discovered.source_path)
         seen.add(key)
         fp = discovered.container_fingerprint
@@ -286,9 +328,12 @@ def _codex_estimate(conn, table: str, scope) -> "tuple[int, int, int]":
 
 def _claude_estimate(conn, table: str, scope) -> int:
     cache = _cache()
-    cursors = _read_cursors(conn, table)
-    paths = ([pathlib.Path(p) for p in scope] if scope is not None
-             else cache._iter_claude_jsonl_files())
+    if scope is not None:
+        paths = [pathlib.Path(p) for p in scope]
+        cursors = _read_cursors(conn, table, only=paths)
+    else:
+        cursors = _read_cursors(conn, table)
+        paths = cache._iter_claude_jsonl_files()
     unread = 0
     for path in paths:
         try:
@@ -324,7 +369,9 @@ def estimate_pass_work(conn, operation: str, scope) -> WorkEstimate:
     if operation == "claude-conversations":
         unread, retired, unknown = _claude_estimate(conn, table, scope), 0, 0
     else:
-        unread, retired, unknown = _codex_estimate(conn, table, scope)
+        with (_paced_full_estimate(conn) if scope is None
+              else contextlib.nullcontext()):
+            unread, retired, unknown = _codex_estimate(conn, table, scope)
     return WorkEstimate(unread=unread, retired=retired,
                         unknown_compressed=unknown, total=unread + retired,
                         cost_s=time.perf_counter() - started)

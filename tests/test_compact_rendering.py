@@ -374,6 +374,7 @@ def _fhb_block(ns, *, start_iso: str, pct: float, cost: float, active: bool):
         "final_five_hour_percent": pct,
         "total_cost_usd": cost,
         "__is_active": active,
+        "__partial_cost": None,
         "crossed_seven_day_reset": False,
         "seven_day_pct_at_block_start": 10.0,
         "seven_day_pct_at_block_end": 12.0,

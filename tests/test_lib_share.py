@@ -2931,6 +2931,10 @@ _S2R_PERIOD_SITE_KINDS = {
         {"": (_S2R_GROUNDED, _S2R_GROUNDED)},
     ("bin/_cctally_forecast.py", "_build_budget_no_budget_snapshot", 0):
         {"": (_S2R_INSTANT, _S2R_INSTANT)},
+    # #1145 S2: the Antigravity budget's calendar period is resolved in the
+    # display zone, so both boundaries are civil dates.
+    ("bin/_cctally_forecast.py", "_antigravity_budget_snapshot", 0):
+        {"": (_S2R_GROUNDED, _S2R_GROUNDED)},
     # MIXED BY INPUT, three times over: `_share_codex_period_bounds`
     # grounds the oldest bucket label the rows carry and leaves the end
     # as `now`, but falls back to the end itself when no row names a
@@ -3039,6 +3043,8 @@ _SHARE_SNAPSHOT_BYPASS_WAIVERS = {
         "budget no-data snapshots carry no project cell",
     ("bin/_cctally_forecast.py", "_build_budget_no_budget_snapshot", 0):
         "budget no-budget snapshots carry no project cell",
+    ("bin/_cctally_forecast.py", "_antigravity_budget_snapshot", 0):
+        "Antigravity budget snapshots carry no project cell",
     ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 0):
         "Codex source projects carry identity and kernel preparation covers them",
     ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 1):
@@ -3046,11 +3052,15 @@ _SHARE_SNAPSHOT_BYPASS_WAIVERS = {
     ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 2):
         "Codex source projects carry identity and kernel preparation covers them",
     ("bin/_cctally_source_analytics.py", "build_source_share_snapshot", 0):
-        "source analytics snapshots carry no project cell",
+        "Claude/Codex source analytics snapshots carry no project cell; "
+        "Antigravity project cells (#1144 S1) carry identity and kernel "
+        "preparation covers them",
     ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
         "Codex command snapshots carry no project cell",
     ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
         "Codex current-window snapshots carry no project cell",
+    ("bin/_cctally_antigravity.py", "build_antigravity_leaf_share_snapshot", 0):
+        "Antigravity leaf snapshots carry no project cell; sessions are Session N",
 }
 
 
@@ -3378,6 +3388,27 @@ def _s2r_drive_budget(_tmp_path):
     return {"": facts}
 
 
+def _s2r_drive_antigravity_budget(_tmp_path):
+    """The Antigravity budget site, over the real calendar-window resolver
+    in each zone at one pinned instant (mid-month in all three zones)."""
+    module = _cctally._load_sibling("_cctally_forecast")
+    milestones = _cctally._load_sibling("_cctally_milestones")
+    now = _dt2.datetime(2026, 5, 9, 12, 0, tzinfo=_dt2.timezone.utc)
+    facts = {}
+    for zone in _S2R_BOUNDARY_ZONES:
+        start, end = milestones._resolve_codex_budget_period_window(
+            "calendar-month", now, {}, _ZoneInfo(zone))
+        status = milestones.AntigravityBudgetStatus(
+            amount=50.0, period="calendar-month", period_start=start,
+            period_end=end, priced_lower_bound=10.0, coverage="complete",
+            coverage_reason=None, verdict="ok", alert_thresholds=(90, 100),
+            alerts_enabled=True, fingerprint="f")
+        snap = module._antigravity_budget_snapshot(
+            _s2r_budget_args(zone), status, _ZoneInfo(zone))
+        facts[zone] = _s2r_facts_from_period(snap.period)
+    return {"": facts}
+
+
 def _s2r_codex_source_state(bucketed: bool):
     """A Codex source state whose rows do — or do not — name a bucket."""
     import types as _types
@@ -3486,6 +3517,8 @@ _S2R_PERIOD_DRIVERS = {
         _s2r_drive_budget_no_data,
     ("bin/_cctally_forecast.py", "_build_budget_no_budget_snapshot", 0):
         _s2r_drive_budget_no_budget,
+    ("bin/_cctally_forecast.py", "_antigravity_budget_snapshot", 0):
+        _s2r_drive_antigravity_budget,
     ("bin/_cctally_dashboard_share.py",
      "_build_codex_source_share_snapshot", 0): _s2r_drive_codex_source(0),
     ("bin/_cctally_dashboard_share.py",
@@ -5820,3 +5853,65 @@ def test_displayed_dates_reads_every_series_a_bar_chart_draws():
     widened = _lib_share.effective_period(snap, shows_chart=True,
                                           shows_table=False)
     assert _lib_share.period_civil_dates(widened)[1] == "2026-05-11"
+
+
+def test_antigravity_snapshot_label_notes_and_privacy():
+    """Detects an Antigravity artifact labelled as another provider, losing
+    its lower-bound or price-basis notes, or carrying an unrecognized model
+    string, a native conversation ID or a conversation key (#1144 S1 §6.13):
+    a privacy leak or a misleading shared report."""
+    from conftest import load_script
+    ns = load_script()
+    import _cctally_antigravity as glue
+    import _lib_antigravity_report as report
+    native = "00000000-0000-4000-8000-00000000beef"
+
+    def row(rid, model, key):
+        return {"model": model, "timestamp_utc": "2026-11-20T00:00:00.000000Z",
+                "input_tokens": 1000, "output_tokens": 200, "cache_write_tokens": None,
+                "cache_read_tokens": 100, "thinking_tokens": 50,
+                "visible_output_tokens": 150, "lane_presence": 0b111011,
+                "lane_conflict": 0, "vector_state": "supported", "conflict": 0,
+                "conversation_key": key, "native_conversation_id": native,
+                "response_id": rid}
+
+    measured = report.measure_attempts([
+        row("r1", "gemini-4-neon", "v1.secret-key-a"),
+        row("r2", "gemini-secret-internal-x", "v1.secret-key-a"),
+        row("r3", None, "v1.secret-key-b")])
+    rows, totals = report.aggregate_sessions(measured, {})
+    coverage = report.CoverageResult(
+        state="partial", cost_complete=False, total_tokens_complete=False,
+        coverage_complete=True, stores={"discovered": 1, "read": 1, "skippedUnchanged": 0,
+                                        "unreadable": {}, "unsupported": {},
+                                        "notReached": 0, "unstable": 0,
+                                        "changedDuringSync": 0})
+    start = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    end = datetime(2026, 11, 21, tzinfo=timezone.utc)
+    snap = glue.build_antigravity_leaf_share_snapshot(
+        "session", (rows, totals), coverage,
+        period=(start, end, "Etc/UTC", "2026-11-20 → 2026-11-21 (Etc/UTC)"))
+    assert snap.source == "antigravity" and _lib_share._provider_label(snap) == "Antigravity"
+    assert _lib_share.PROVIDER_LABELS == {
+        "claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+    with pytest.raises(ValueError):
+        dataclasses_replace(snap, source="gemini")
+    assert _lib_share.artifact_model_labels(
+        ["gemini-4-neon", "x-one", None, "x-two", "x-one"]) == {
+        "gemini-4-neon": "gemini-4-neon", "x-one": "Model 1", None: "(unresolved)",
+        "x-two": "Model 2"}
+    for fmt in ("md", "html", "svg"):
+        out = _lib_share.render(snap, format=fmt, theme="light", branding=False,
+                                reveal_projects=False)
+        assert "Antigravity" in out, fmt
+        for needle in ("Model 1", "(unresolved)", "Session 1",
+                       "(a lower bound)", "not a subscription charge",
+                       "could not be priced (unknown model, unresolved model)"):
+            assert needle in out, (fmt, needle)
+        for secret in ("gemini-secret-internal-x", native, "secret-key", "beef"):
+            assert secret not in out, (fmt, secret)
+
+
+def dataclasses_replace(obj, **changes):
+    import dataclasses
+    return dataclasses.replace(obj, **changes)

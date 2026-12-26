@@ -12,6 +12,8 @@ import { SessionsControls } from '../components/SessionsControls';
 import { SortableHeader } from '../components/SortableHeader';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailures } from '../components/PanelReadFailure';
+import { failedSources, panelReadState } from '../lib/dashboardPresentation';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { fmt } from '../lib/fmt';
@@ -84,6 +86,12 @@ export function SourceSessionsGrid() {
   const gate = gateSessions(view);
   const rows = getRenderedSourceRows();
   const allRows = collectSourceSessionRows(view);
+  const reads = panelReadState(env, activeSource, 'sessions', scope.accountKey);
+  const failed = failedSources(reads);
+  // A failed provider without rows: nothing on screen may count its sessions.
+  // Judged on the unfiltered rows, because a filter can hide every one.
+  const unread = rows.length === 0
+    && failed.some((source) => !allRows.some((row) => row.source === source));
   const models = new Set(allRows.flatMap((row) => row.models));
   const oneModel = models.size <= 1;
   const singleModel = models.size === 1 ? [...models][0] : null;
@@ -173,8 +181,9 @@ export function SourceSessionsGrid() {
     setActiveRowKey(targetTr.dataset.rowKey ?? null);
   }, [activeSource]);
 
-  const showSkeleton = gate.mode === 'skeleton'
-    || (activeSource === 'claude' && !!env?.hydrating && rows.length === 0);
+  const showSkeleton = failed.length === 0 && (gate.mode === 'skeleton'
+    || (activeSource === 'claude' && !!env?.hydrating && rows.length === 0)
+    || (allRows.length === 0 && reads.some((read) => read.status === 'loading')));
 
   return (
     <section
@@ -196,7 +205,7 @@ export function SourceSessionsGrid() {
               <use href="/static/icons.svg#clock" />
             </svg>
             <h2>
-              <span className="panel-title-text">Recent Sessions</span> <span className="sub">{showSkeleton ? '(loading)' : activeSource === 'claude' ? `(${total} total)` : `(${rows.length} shown)`}</span>
+              <span className="panel-title-text">Recent Sessions</span> <span className="sub">{showSkeleton ? '(loading)' : unread ? '(unavailable)' : activeSource === 'claude' ? `(${total} total)` : `(${rows.length} shown)`}</span>
             </h2>
           </span>
           {singleModel && (
@@ -250,7 +259,7 @@ export function SourceSessionsGrid() {
           )}
         </div>
         <div className="panel-header-actions">
-          {!isMobile && <SessionsControls />}
+          {!isMobile && <SessionsControls unavailable={unread} />}
           <ShareIcon
             panel="sessions"
             placement="panel"
@@ -260,6 +269,7 @@ export function SourceSessionsGrid() {
           <ExpandButton
             label="Sessions"
             disabled={rows.length === 0}
+            unavailable={unread}
             onOpen={() => {
               const row = rows[0];
               if (row) openSession(row);
@@ -297,11 +307,12 @@ export function SourceSessionsGrid() {
       {isAll && (
         <div className="panel-range-note">both providers, interleaved</div>
       )}
-      {isMobile && <SessionsControls />}
+      {isMobile && <SessionsControls unavailable={unread} />}
       <div className="panel-body panel-body--scroll" id="panel-sessions-body">
+        <PanelReadFailures reads={reads} noun="sessions" rows={allRows} />
         {showSkeleton ? (
           <PanelSkeleton lines={4} />
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 ? failed.length > 0 ? null : (
           <div className="panel-empty" data-testid="source-sessions-empty">{emptyLabel}</div>
         ) : (
           <table className="sess-table source-sess-table" role="grid" data-testid={tableTestId}>

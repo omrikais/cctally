@@ -19,6 +19,12 @@ PhysicalSource = Literal["claude", "codex"]
 DashboardSelection = Literal["claude", "codex", "all"]
 Availability = Literal["ok", "empty", "partial", "unavailable"]
 Freshness = Literal["fresh", "stale"]
+
+#: #1179 spec §5.2: the panel reads made from the Claude current week. They
+#: are empty when that read fails, without a failed leg of their own.
+CURRENT_WEEK_DEPENDENT_READS = (
+    "blocks", "five-hour-milestones", "milestones", "week-index",
+)
 FreshnessDomain = Literal["hero", "quota", "sessions"]
 CapabilityStatus = Literal[
     "supported", "derived", "unavailable", "deferred", "not_applicable",
@@ -132,7 +138,16 @@ CapabilityStatus = Literal[
 # displayed weekly value, and the member is null when no reading confirms it.
 # `last_snapshot_age_sec` keeps the stored row's age. Same shape, new value,
 # which `docs/cli-contract.md` counts as a changed meaning.
-SOURCE_SCHEMA_VERSION = 13
+# 13 -> 14 (#1074): the MEANING of a Codex 5-hour block's money changed. Each
+# row of `sources.codex.data.quota.blocks` counted every entry inside its
+# interval, so two limits holding one window, or overlapping ones, each counted
+# the same spend. `cost_usd` and `model_breakdowns` now hold only the entries
+# that row's window owns, and the rows add up to the real spend; a decorated
+# "All accounts" row no longer includes another account's. Same shape, new
+# value. One row now speaks for each window, and the optional `model_scoped`,
+# `model_pool` and `model_pools` name the model limits involved; those alone
+# would not have moved the number. No client branches on it.
+SOURCE_SCHEMA_VERSION = 14
 DEFAULT_SOURCE = "claude"
 SOURCE_ORDER = ("claude", "codex", "all")
 SOURCE_FRESHNESS_DOMAINS = ("hero", "quota", "sessions")
@@ -390,6 +405,13 @@ class SourceDashboardState:
     # test_829_every_state_constructor_decides_the_carrier`, which walks the
     # `bin/` AST rather than trusting this comment.
     metadata_health: Mapping[str, object] | None = None
+    # #1179: the panel reads whose failure left ``data`` without their rows:
+    # ``(own IDs, ((account key, IDs), ...))``, each sorted. A read made for
+    # one account child is recorded under that account only, any other under
+    # the provider. It describes ``data`` and travels with it, so every
+    # constructor that republishes prior ``data`` must copy it. Published
+    # through the envelope's ``panel_read_failures``, never inside ``data``.
+    panel_read_failures: tuple = ((), ())
 
     def __post_init__(self) -> None:
         validate_dashboard_selection(self.source)
@@ -610,7 +632,28 @@ def degrade_source_state(
         # metadata. Dropping it here would turn a transient ingest failure into
         # an unknown metadata health on an install whose probe read fine.
         metadata_health=prior.metadata_health,
+        # #1179: so also which of those rows are missing.
+        panel_read_failures=prior.panel_read_failures,
     )
+
+
+def source_read_failures(
+    state: SourceDashboardState, account_key: str | None = None,
+) -> frozenset[str]:
+    """The failed panel reads behind what ``state`` shows (#1179 spec §5.4).
+
+    With ``account_key`` (an account that has a published child) that child's
+    own, plus the provider's ``alerts``, the one read the children share;
+    otherwise the provider's, plus ``blocks`` when any child's failed, because
+    the merged Blocks list is the union of the children's."""
+    own, accounts = state.panel_read_failures
+    by_account = dict(accounts)
+    if account_key is not None:
+        return frozenset(by_account.get(account_key, ())) | (
+            frozenset(own) & {"alerts"})
+    return frozenset(own) | {
+        read for reads in by_account.values() for read in reads
+        if read == "blocks"}
 
 
 def unavailable_source_state(
@@ -1274,6 +1317,12 @@ def _combined_leg(
     tokens = hero.get("total_tokens") if hero is not None else None
     period = _leg_period(provider, hero)
     if period is None and state.availability == "empty":
+        if provider == "claude" and not source_read_failures(
+                state).isdisjoint(("current-week", "daily")):
+            # #1179: `empty` here says only that a read failed; nothing
+            # established that the provider has no spend.
+            return None, (
+                _CombinedCause(6, provider, "claude_cycle_unresolved"),)
         # Numeric zeros and no period, so nothing presents `$0` as observed
         # spend inside a named cycle.
         return {
@@ -2030,7 +2079,7 @@ _CLAUDE_STATS_DIGEST_RELATIONS: tuple[tuple[str, str], ...] = (
         "budget_milestones",
         "SELECT vendor, period_start_at, period, threshold, budget_usd, spent_usd, "
         "consumption_pct, crossed_at_utc, account_key, alerted_at "
-        "FROM budget_milestones WHERE vendor <> 'codex' AND alerted_at IS NOT NULL "
+        "FROM budget_milestones WHERE vendor = 'claude' AND alerted_at IS NOT NULL "
         "ORDER BY vendor, period_start_at, period, threshold, account_key, "
         "budget_usd, spent_usd, consumption_pct, crossed_at_utc, alerted_at",
     ),
@@ -2062,6 +2111,10 @@ _STATS_RELATIONS_DIGEST_MEMO: "dict[tuple, str]" = {}
 # tick can leave identical timestamps, so no digest is memoized until the
 # file's newest timestamp is at least this old. Any later commit then carries a
 # strictly newer timestamp, whatever the granularity up to this bound.
+# #888 S2 §5.7: a whole-second key never reaches the file memo at all
+# (`_stats_stamps_are_whole_second`), because a wall clock that steps back can
+# land a same-size commit inside the memoized second whatever the settle
+# window; this whole-window bound is kept for any key it would still see.
 _STATS_DIGEST_MEMO_SETTLE_SECONDS = 2.0
 # #862: a stamp with sub-second digits comes from a filesystem that stores
 # them, whose resolution is a kernel tick at the coarsest (Linux HZ=100 gives
@@ -2081,6 +2134,19 @@ def _stats_memo_now() -> float:
 def _stats_file_stat(path: str):
     """``os.stat`` of the stats file (a test seam for coarse timestamps)."""
     return os.stat(path)
+
+
+def _stats_stamps_are_whole_second(mtime_ns: int, ctime_ns: int) -> bool:
+    """Whether both stamps carry no sub-second digits (#888 S2 §5.7).
+
+    Such a file sits on a filesystem that cannot tell two commits inside one
+    second apart (HFS+, FAT, ext3), or showed whole seconds by negligible
+    chance on a fine one (APFS, ext4: nanoseconds). Either way the file key
+    is refused, before lookup and before storage, in every namespace: after
+    a wall-clock step back a same-size commit can reproduce both stamps, and
+    no settle window rules that out. The Codex page-content key is unaffected.
+    """
+    return mtime_ns % 1_000_000_000 == 0 and ctime_ns % 1_000_000_000 == 0
 
 
 def _stats_digest_settle_seconds(signal: tuple) -> float:
@@ -2561,6 +2627,10 @@ def _stats_relations_digest(
         observed_at = _stats_memo_now()
         signal = _stats_relations_digest_signal(stats_conn)
     key = (memo_namespace, signal) if signal is not None else None
+    if key is not None and _stats_stamps_are_whole_second(
+            signal[4], signal[5]):
+        # #888 S2 §5.7: a whole-second key is refused for lookup and storage.
+        key = None
     if key is not None:
         cached = _STATS_RELATIONS_DIGEST_MEMO.get(key)
         if cached is not None:

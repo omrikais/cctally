@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fixture from '../../__tests__/fixtures/envelope.json';
 import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
-import type { CacheReportEnvelope, DashboardSelection, Envelope } from '../types/envelope';
+import type {
+  CacheReportEnvelope, DashboardSelection, Envelope, PanelReadFailures, WeekIndexEntry,
+} from '../types/envelope';
 import { TrendModal } from './TrendModal';
 import { ProjectsModal } from './ProjectsModal';
 import { CacheReportModal } from './CacheReportModal';
@@ -10,7 +12,14 @@ import { ForecastModal } from './ForecastModal';
 import { CurrentWeekModal } from './CurrentWeekModal';
 import { WeeklyModal } from './WeeklyModal';
 import { MonthlyModal } from './MonthlyModal';
-import { makeAllCombined } from '../test-utils/sourceEnvelope';
+import {
+  ACCOUNT_A,
+  FALSE_EMPTY,
+  makeAllCombined,
+  makeDecoratedCodexSourceData,
+  readerText,
+} from '../test-utils/sourceEnvelope';
+import { clearMilestoneHistoryCacheForTests } from './milestoneHistory';
 import { ShareModalRoot } from '../share/ShareModalRoot';
 
 const envelope = fixture as unknown as Envelope;
@@ -106,9 +115,6 @@ describe.each(['claude', 'codex', 'all'] as const)(
       expect(container.querySelector('.modal-forecast .mfc-rangewrap')).not.toBeNull();
       expect(container.querySelector('.modal-forecast .sec-rates')).not.toBeNull();
       expect(container.querySelector('.modal-forecast .sec-bud')).not.toBeNull();
-      if (source === 'codex') {
-        expect(container.querySelector('.modal-forecast .m-unavailable')).not.toBeNull();
-      }
     });
 
     // #556 S5 §4.5 — the two are DIFFERENT quantities and must be pinned
@@ -590,6 +596,7 @@ it('keeps the canonical Codex Forecast composition when native forecast data is 
   });
   const { container } = render(<ForecastModal />);
   expect(container.textContent).toContain('Forecast unavailable');
+  expect(container.querySelector('#mfc-dpp')!.className).toContain('m-unavailable');
   expect(container.querySelector('.modal-forecast .m-hero')).not.toBeNull();
   expect(container.querySelector('.modal-forecast .mfc-rangewrap')).not.toBeNull();
   expect(container.querySelector('.modal-forecast .sec-rates')).not.toBeNull();
@@ -882,5 +889,226 @@ describe('All provider sections are named by their own heading (#556 S4)', () =>
       // embedded modal body renders is one level deeper.
       expect(s.querySelectorAll('h3').length).toBe(1);
     });
+  });
+});
+
+// #1179 — the modals state a failed read where they would otherwise state a
+// zero, and keep what they had already loaded.
+describe('a modal whose read failed (#1179)', () => {
+  function show(
+    source: DashboardSelection,
+    failures: PanelReadFailures | undefined,
+    mut: (env: Envelope) => void,
+  ) {
+    const env = structuredClone(envelope);
+    env.panel_read_failures = failures;
+    mut(env);
+    act(() => {
+      updateSnapshot(env);
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    });
+  }
+  const failure = (root: Element, noun: string) => Array.from(
+    root.querySelectorAll('[data-read-failure]'),
+  ).find((line) => line.textContent?.includes(noun));
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  // Detects "0 crossed" and "No milestones yet" for a ledger nobody could read.
+  it('current cycle, Claude: states failed milestones instead of zero crossings', () => {
+    show('claude', { claude: { retrying: true, legacy: ['milestones', 'five-hour-milestones'] } },
+      (env) => {
+        env.current_week!.milestones = [];
+        env.current_week!.five_hour_milestones = [];
+      });
+    const { container } = render(<CurrentWeekModal />);
+    expect(container.querySelector('#mcw-ms-count')).toHaveTextContent('unavailable');
+    expect(container.querySelector('#mcw-5h-count')).toHaveTextContent('unavailable');
+    expect(failure(container, 'milestones'))
+      .toHaveTextContent("Couldn't read Claude milestones. Retrying automatically.");
+    expect(container.querySelector('#mcw-spent')).toHaveTextContent('$20.95');
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects the All embedding losing a provider's failure, or blaming both.
+  it('current cycle, All: states a failed Codex ledger in the Codex section only', () => {
+    show('all', { codex: { retrying: true, source: ['milestones', 'week-index'] } }, (env) => {
+      env.sources!.codex.data!.quota.milestones = [];
+    });
+    const { container } = render(<CurrentWeekModal />);
+    const codex = container.querySelector('[data-provider-section="codex"]')!;
+    expect(failure(codex, 'milestones')).toBeDefined();
+    expect(failure(codex, 'cycle history')).toBeDefined();
+    expect(codex).not.toHaveTextContent('0 crossed');
+    expect(codex).not.toHaveTextContent('No 5h data retained for this cycle.');
+    expect(container.querySelector('[data-provider-section="claude"] [data-read-failure]')).toBeNull();
+  });
+
+  // Detects a whole-provider failure read as an empty current cycle.
+  it('current cycle, All: states a failed Claude cycle once', () => {
+    show('all', { claude: { retrying: false, legacy: ['current-week'] } }, (env) => {
+      env.current_week = null;
+    });
+    const { container } = render(<CurrentWeekModal />);
+    const claude = container.querySelector('[data-provider-section="claude"]')!;
+    expect(claude.querySelectorAll('[data-read-failure]')).toHaveLength(1);
+    expect(failure(claude, 'current cycle')).toHaveTextContent('Press Sync now (r) to try again.');
+    expect(readerText(claude)).not.toMatch(FALSE_EMPTY);
+    expect(claude).not.toHaveTextContent('Claude current-week usage is unavailable.');
+  });
+
+  // Detects an open historic cycle replaced by "This cycle is no longer
+  // available." because the history could not be read once.
+  const entry = (key: string, isCurrent: boolean): WeekIndexEntry => ({
+    key, label: key, is_current: isCurrent, detail_stamp: 's1',
+    start_at_utc: '2026-04-14T00:00:00Z', end_at_utc: '2026-04-21T00:00:00Z',
+    milestone_count: 1, block_count: 0, segment_count: 1,
+  });
+  function servePastCycle() {
+    clearMilestoneHistoryCacheForTests();
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        source: 'claude', ...entry('past', false), dividers: [], blocks: [],
+        segments: [{
+          key: 's', milestones: [{
+            percent: 7, crossed_at_utc: '2026-04-15T10:00:00Z',
+            cumulative_usd: 7.77, marginal_usd: 7.77, five_hour_pct_at_cross: null,
+          }],
+        }],
+      }),
+    })));
+  }
+  it('current cycle: keeps an open past cycle while the cycle history is unreadable', async () => {
+    servePastCycle();
+    show('claude', undefined, (env) => {
+      env.current_week!.week_index = [entry('now', true), entry('past', false)];
+    });
+    render(<CurrentWeekModal />);
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    expect((await screen.findAllByText('$7.77')).length).toBeGreaterThan(0);
+
+    show('claude', { claude: { retrying: true, legacy: ['week-index'] } }, (env) => {
+      env.current_week!.week_index = [];
+    });
+    expect(screen.queryByText('This cycle is no longer available.')).toBeNull();
+    expect(screen.getAllByText('$7.77').length).toBeGreaterThan(0);
+    expect(failure(document.body, 'cycle history')).toBeDefined();
+    fireEvent.click(screen.getByLabelText('Newer cycle'));
+    expect(screen.getByText('$20.95')).toBeInTheDocument();
+
+    // A cycle that a readable history no longer lists is still gone.
+    show('claude', undefined, (env) => {
+      env.current_week!.week_index = [entry('now', true), entry('past', false)];
+    });
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    show('claude', undefined, (env) => { env.current_week!.week_index = [entry('now', true)]; });
+    expect(screen.getByText('This cycle is no longer available.')).toBeInTheDocument();
+  });
+
+  // Detects the open cycle closed twice, by the failure and by its recovery: a
+  // store with several accounts names the account on the card that is gone.
+  it('current cycle: keeps an open past cycle while an account\'s week is unreadable', async () => {
+    servePastCycle();
+    const healthy = (env: Envelope) => {
+      env.current_week!.account_key = ACCOUNT_A;
+      env.current_week!.account_label = 'red';
+      env.current_week!.week_index = [entry('now', true), entry('past', false)];
+    };
+    show('claude', undefined, healthy);
+    render(<CurrentWeekModal />);
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    expect((await screen.findAllByText('$7.77')).length).toBeGreaterThan(0);
+
+    show('claude', { claude: { retrying: true, legacy: ['current-week', 'week-index'] } },
+      (env) => { env.current_week = null; });
+    expect(screen.getAllByText('$7.77').length).toBeGreaterThan(0);
+    show('claude', undefined, healthy);
+    expect(screen.getAllByText('$7.77').length).toBeGreaterThan(0);
+  });
+
+  // Detects a modal that says "nothing yet" over a panel that says "loading".
+  it.each([
+    ['current cycle', CurrentWeekModal], ['Weekly', WeeklyModal],
+    ['Monthly', MonthlyModal], ['Trend', TrendModal],
+  ] as const)('%s: makes no empty claim while the provider is loading', (_name, Subject) => {
+    for (const source of ['codex', 'claude'] as const) {
+      show(source, undefined, (env) => {
+        Object.assign(env.sources!.codex, {
+          data: null, last_success_at: null, availability: 'unavailable',
+          warnings: [{ code: 'source_ingest_contended', message: 'busy' }],
+        });
+        if (source === 'claude') {
+          env.hydrating = true;
+          env.current_week = null;
+          env.weekly!.rows = [];
+          env.monthly!.rows = [];
+          env.trend!.history = [];
+        }
+      });
+      const { container, unmount } = render(<Subject />);
+      expect(readerText(container), source).not.toMatch(FALSE_EMPTY);
+      expect(container.querySelector('.panel-skeleton'), source).not.toBeNull();
+      unmount();
+    }
+  });
+
+  // Detects "0 cycles" in the title, the section head or the chart's name.
+  it('Trend, All: states a failed Claude history in the title, the head and the body', () => {
+    show('all', { claude: { retrying: true, legacy: ['trend-history'] } }, (env) => {
+      env.trend!.history = [];
+    });
+    render(<TrendModal />);
+    expect(screen.getByRole('dialog', { name: /Claude unavailable · Codex/ })).toBeInTheDocument();
+    const claude = document.querySelector('[data-provider-section="claude"]')!;
+    expect(failure(claude, '$/1% trend')).toBeDefined();
+    expect(claude).not.toHaveTextContent('No history data is available for this source yet.');
+    expect(readerText(claude)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects the embedded body reading the Codex tab's focus, so the head counts
+  // one account's cycles over a table of another scope's.
+  it('Trend, All: the body shows the account the head counts', () => {
+    show('all', undefined, (env) => {
+      const codex = makeDecoratedCodexSourceData();
+      const weekly = codex.account_scopes![ACCOUNT_A]!.periods.weekly;
+      const row = weekly.rows[0] ?? codex.periods.weekly.rows[0];
+      weekly.rows = [
+        { ...row, label: '04-23 00:00', cost_usd: 111 },
+        { ...row, label: '04-16 00:00', cost_usd: 222 },
+        { ...row, label: '04-09 00:00', cost_usd: 333 },
+      ];
+      env.sources!.codex.data = codex;
+    });
+    act(() => {
+      dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'all', account: ACCOUNT_A });
+    });
+    render(<TrendModal />);
+    const codex = document.querySelector('[data-provider-section="codex"]')!;
+    expect(codex.querySelector('.provider-summary-label')).toHaveTextContent('3 cycles');
+    expect(codex.querySelectorAll('tbody tr')).toHaveLength(3);
+  });
+
+  // Detects "No usage history yet." one keystroke after the panel said otherwise.
+  it('Weekly: states a failed read instead of an empty history', () => {
+    show('claude', { claude: { retrying: true, legacy: ['weekly'] } }, (env) => {
+      env.weekly!.rows = [];
+    });
+    render(<WeeklyModal />);
+    expect(failure(document.body, 'weekly usage')).toBeDefined();
+    expect(readerText(document.body)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects the absent-forecast copy standing for a failed one.
+  it('Forecast, All: states a failed Claude forecast in its section', () => {
+    show('all', { claude: { retrying: true, legacy: ['forecast'] } }, (env) => {
+      env.forecast = null;
+      env.sources!.claude.availability = 'empty';
+    });
+    render(<ForecastModal />);
+    const claude = document.querySelector('.modal-forecast[data-provider-section="claude"]')!;
+    expect(failure(claude, 'forecast')).toBeDefined();
+    expect(claude).not.toHaveTextContent('Claude forecast is unavailable.');
+    expect(claude.querySelector('.provider-section-status')).toHaveTextContent('unavailable');
   });
 });

@@ -31,6 +31,8 @@ interface Props {
   source?: DashboardSelection;
   // #346 — frozen account qualifier for the lifetime of this share flow.
   account?: string | null;
+  // #960 — the frozen Claude account of a Current Week share.
+  claudeAccount?: string | null;
   templateId: string | null;
   options: ShareOptions;
   // #503 S1 B1 — reports the render's `has_project_names` upward so the
@@ -77,7 +79,7 @@ const initialPreviewState: PreviewState = {
   errorField: null,
 };
 
-export function PreviewPane({ panel, source = 'claude', account = null, templateId, options,
+export function PreviewPane({ panel, source = 'claude', account = null, claudeAccount = null, templateId, options,
                               onProjectNamesResolved, onPreviewFailed,
                               artifactLabel = null }: Props) {
   const [preview, setPreview] = useState<PreviewState>(initialPreviewState);
@@ -115,7 +117,7 @@ export function PreviewPane({ panel, source = 'claude', account = null, template
   // line would flash a statement about project names on a panel that has none.
   useEffect(() => {
     reportRef.current?.(null);
-  }, [panel, source, account, templateId]);
+  }, [panel, source, account, claudeAccount, templateId]);
 
   useEffect(() => {
     if (!templateId) {
@@ -140,7 +142,10 @@ export function PreviewPane({ panel, source = 'claude', account = null, template
       const previewOptions: ShareOptions = { ...options, reveal_projects: true };
 
       renderShare(
-        { panel, template_id: templateId, options: previewOptions, source, account },
+        {
+          panel, template_id: templateId, options: previewOptions, source, account,
+          claude_account: claudeAccount,
+        },
         { signal: ctl.signal },
       )
         .then((resp) => {
@@ -199,7 +204,7 @@ export function PreviewPane({ panel, source = 'claude', account = null, template
       // effect's `setTimeout` aborts old in-flight requests at start.
       // On unmount we abort below in a separate effect.
     };
-  }, [panel, source, account, templateId, options]);
+  }, [panel, source, account, claudeAccount, templateId, options]);
 
   // Unmount cleanup: abort any pending request so React doesn't warn
   // about a setState on an unmounted component if a slow fetch resolves

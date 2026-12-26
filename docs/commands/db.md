@@ -1,7 +1,7 @@
 # `cctally db`
 
-Migration / DB-management subcommand. Thirteen actions: `status`, `skip`,
-`unskip`, `rebuild`, `rederive`, `journal-repair`, `recover`, `repair`,
+Migration / DB-management subcommand. Fourteen actions: `status`, `skip`,
+`unskip`, `unblock`, `rebuild`, `rederive`, `journal-repair`, `recover`, `repair`,
 `backup`, `checkpoint`, `prune`, `vacuum`, and `reindex-search`.
 
 ## Synopsis
@@ -10,6 +10,7 @@ Migration / DB-management subcommand. Thirteen actions: `status`, `skip`,
 cctally db status [--json]
 cctally db skip <migration-name> [--reason "<text>"]
 cctally db unskip <migration-name>
+cctally db unblock --db stats [--json]
 cctally db rebuild --db stats [--json]
 cctally db rederive --family claude-usage [--reviewed-weekly-decisions PATH] [--yes] [--json]
 cctally db journal-repair [--violation <fingerprint> ...] [--yes] [--json]
@@ -104,7 +105,9 @@ machine.
 ### Exit codes
 
 `0` success; `1` already applied / already skipped / unknown name; `2`
-ambiguous bare name (must qualify).
+ambiguous bare name (must qualify); `3` the database is busy, or, for a
+`stats.db` migration, a leftover recovery file keeps commands out of
+`stats.db` (the message names [`cctally db unblock`](#cctally-db-unblock---db-stats)).
 
 ## `cctally db unskip <name>`
 
@@ -121,7 +124,40 @@ walk.
 ### Exit codes
 
 `0` success (including no-op when the migration wasn't skipped); `1`
-unknown name; `2` ambiguous bare name.
+unknown name; `2` ambiguous bare name; `3` as for `db skip`.
+
+## `cctally db unblock --db stats`
+
+Clears a leftover recovery file that keeps every command out of `stats.db`. While `db repair` works, a file named `stats.db.repairing` keeps other commands out; while a damaged `stats.db` is being set aside, `stats.db.quarantine-pending.json` lists the files that move. Both normally disappear at the end. When the process is killed at the wrong moment one of them can stay behind with nothing left to finish it, and every command then exits 3 with `stats.db is blocked by an interrupted repair.` or `stats.db is blocked by an interrupted recovery.` `cctally doctor` reports the same block and names this command.
+
+The command deletes nothing you could need. It moves the leftover into a new folder under `~/.local/share/cctally/stats-recovery-evidence/`, and then:
+
+- A `stats.db` that holds anything is not opened, changed or replaced. Whatever state it is in, the next command treats it as it treats any other `stats.db`.
+- A `stats.db` that is missing or empty is rebuilt from the journal before any other command can open it. If a preserved copy of the old one exists, the command names it; the rebuilt file comes from the journal, not from that copy. With a long history the rebuild can take many minutes, and the command says so when it starts.
+- With no journal data and no preserved copy there is nothing to rebuild, and the command says that the next one starts with no history.
+
+If the rebuild fails, `stats.db` stays blocked, so that no command starts over with an empty one. Run the command again to retry. Running it when nothing is blocked changes nothing.
+
+**When it refuses.** The command changes nothing and exits 3 when clearing the block could hide history. The message lists the files with their sizes and times and gives the exact step to take; then run the command again:
+
+- `stats.db` is missing, but a `stats.db-wal` or `stats.db-journal` file with data is still there. The next command would delete that file, and it may hold the last changes of the missing `stats.db`.
+- `stats.db` is missing, the journal holds no usage reading, and a preserved copy exists. A rebuild would show no history although a copy has it.
+- `stats.db` is present, but the interrupted recovery moved a `-wal` or `-journal` file away that may hold its last changes. Nothing proves that the two files belong together, so the choice is yours.
+
+It also exits 3 when a repair is still running, when another maintenance command holds `stats.db` for more than 15 seconds, and when a recovery file cannot be read; the last one names the file whose permissions to check.
+
+| Flag | Description |
+| --- | --- |
+| `--db stats` | **Required.** Only `stats.db` has recovery files that need this command; `cache.db` and `conversations.db` recover through `cctally cache-sync --rebuild`. |
+| `--json` | Emit a `schemaVersion: 1` object with the fields below instead of text. A refusal or failure prints its message on stderr and no JSON. |
+
+### `--json` fields
+
+`db` (`stats`), `status` (`clear` when nothing was blocked, `unblocked` otherwise), `evidenceDir` (the folder the files moved to, or `null`), `moved` (a list of `{kind, path}` with the new path of each file, where `kind` is `repair_marker`, `pending_quarantine` or `family_member`), `rebuilt` (`true` when a missing `stats.db` was rebuilt), `preservedCopy` (the newest preserved `stats.db` when the live one was missing, or `null`) and `missingMembers` (files the interrupted recovery had listed that no longer exist anywhere).
+
+### Exit codes
+
+`0` the block was cleared, or there was none; `2` the #146 prod guard refused a dev-checkout run on the real prod stats.db; `3` a refusal above, or a failed move or rebuild.
 
 ## `cctally db rebuild --db stats`
 
@@ -164,6 +200,8 @@ class. An empty list means the refill caught no exception.
   refuses to rebuild the real prod `stats.db` (`~/.local/share/cctally`)
   unless overridden with `CCTALLY_ALLOW_PROD_MIGRATION=1`. Run the
   installed binary instead.
+- **A `stats.db` from before the journal.** The journal then need not hold its rows, so the rebuild refuses with exit 3 and changes nothing. Run `cctally report` to import that history first; if that reports a damaged database, run `cctally db repair --db stats --yes`.
+- **A leftover recovery file.** The rebuild refuses with exit 3 beside one, and so do `db rederive --yes` and `db journal-repair --yes` before they write anything. The message names [`cctally db unblock --db stats`](#cctally-db-unblock---db-stats), or says that a repair or another maintenance command is still running.
 - Auto-heal already runs this path automatically on positively-classified
   corruption (forensics → quarantine → rebuild → retry, no human step);
   `db rebuild` is the manual, on-demand form.
@@ -209,7 +247,8 @@ and the rebuild.
 
 `0` rebuilt — including when event groups were quarantined or structural
 batches were tainted and omitted; `2` the #146 prod guard refused a
-dev-checkout rebuild of the real prod stats.db; `3` the rebuild itself failed.
+dev-checkout rebuild of the real prod stats.db; `3` the rebuild itself failed
+or was refused as above.
 
 ## `cctally db journal-repair [--violation <fingerprint> ...] [--yes]`
 
@@ -558,7 +597,7 @@ ahead.
 | `--yes` | Accepted but not required for `--db cache` (re-derivable). |
 
 - **`--db cache`** heals **without** `--yes` — cache.db is fully
-  re-derivable (`cctally cache-sync --rebuild` rebuilds it). In normal
+  re-derivable (except Antigravity calls whose source Antigravity has deleted) (`cctally cache-sync --rebuild` rebuilds it). In normal
   operation a version-ahead cache.db **auto-heals** on the next
   cache-opening command (the dispatcher opts cache.db into in-place
   recovery through `recover_version_ahead`, which is the opt-in that
@@ -623,15 +662,17 @@ analysis. Replacement failure leaves the coherent old main file in place; any
 journal members remain preserved under separate post-drain evidence names. A
 healthy database is refused before a backup or replacement is created.
 `cache.db` is fully
-re-derivable and is not a repair target; use `cctally cache-sync --rebuild`
+re-derivable (except Antigravity calls whose source Antigravity has deleted) and is not a repair target; use `cctally cache-sync --rebuild`
 instead.
 
 ### Exit codes
 
-`0` repaired (or stats.db absent); `2` missing `--yes`, healthy-database
+`0` repaired (or stats.db absent, with no recovery file beside it); `2` missing `--yes`, healthy-database
 refusal, or dev-to-production guard refusal; `3` database still active,
 `sqlite3` unavailable or missing `.recover` support, recovery/import failure,
-or verification failure.
+verification failure, or a missing or empty `stats.db` with a recovery file
+beside it. That last case has nothing to repair, and the message names
+[`cctally db unblock --db stats`](#cctally-db-unblock---db-stats).
 
 ## `cctally db backup --db {cache,stats} [--output <path>]`
 
@@ -791,7 +832,7 @@ This is **never automatic** and always explicit. VACUUM needs exclusive access: 
 
 `0` reclaimed (or the DB is absent — nothing to do); `3` (staged) the target is
 in use (stop the dashboard / other cctally processes and retry), a maintenance
-operation is already running, or free disk is below the required margin, or stats.db's header could not be read (retry).
+operation is already running, free disk is below the required margin, stats.db's header could not be read (retry), or a leftover recovery file is beside `stats.db` (the message names [`cctally db unblock --db stats`](#cctally-db-unblock---db-stats)).
 
 ## `cctally db reindex-search [--check] [--json]`
 

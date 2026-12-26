@@ -281,4 +281,17 @@ describe('Doctor chip reconcile (DOC-2)', () => {
     expect(getState().doctor?.fingerprint).toBe('sha1:x');
     expect(getState().doctor?.severity).toBe('fail');
   });
+  it('replaces a held placeholder even when the report is stamped before it (#1221)', () => {
+    dispatch({
+      type: 'SET_DOCTOR_AGGREGATE',
+      doctor: { severity: 'warn', counts: { ok: 0, warn: 1, fail: 0 }, generated_at: '2026-07-02T10:05:00Z', fingerprint: `sha1:${'0'.repeat(40)}` },
+    });
+    dispatch({ type: 'OPEN_DOCTOR_MODAL' });
+    mockDoctorReport = {
+      schema_version: 1, generated_at: '2026-07-02T10:04:59.500000Z', cctally_version: 'x',
+      overall: { severity: 'fail', counts: { ok: 20, warn: 5, fail: 1 } }, categories: [],
+    };
+    render(<DoctorModal />);
+    expect(getState().doctor?.severity).toBe('fail');
+  });
 });

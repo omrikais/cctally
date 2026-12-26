@@ -97,9 +97,11 @@ def cache(ns):
             "INSERT INTO session_entries (source_path, line_offset, "
             "timestamp_utc, model, input_tokens, output_tokens, "
             "cache_create_tokens, cache_read_tokens, cache_create_1h_tokens, "
-            "account_key, cost_usd_raw, speed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "account_key, cost_usd_raw, speed, msg_id, req_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (_FILES[key][0], offset * 10, text, model, inp, out, cc, cr, c1h,
-             "acct-a", raw, speed))
+             "acct-b" if key == "b" else "acct-a", raw, speed,
+             f"m{offset}", "r"))
     conn.commit()
     yield conn
     conn.close()
@@ -141,11 +143,12 @@ def _entry_value(entry):
 
 
 def _call(rec, spec):
-    start, end, owner, windows, evidence, owned = spec
+    start, end, owner, windows, evidence, owned, population = spec
     pricing_evidence = {} if evidence else None
     owned_entries = [] if owned else None
     result = rec._compute_block_totals(
         start, end, owner_key=owner, windows=windows, skip_sync=True,
+        **population,
         pricing_evidence=pricing_evidence, owned_entries=owned_entries)
     return (
         _canon(result),
@@ -180,8 +183,30 @@ def _run(cache, calls, capsys, monkeypatch, *, engine):
     return out, installed
 
 
-def _ext(owner=1, windows=(W1,), *, evidence=True, owned=True):
-    return lambda end: (S, end, owner, _ws(*windows), evidence, owned)
+_EVERYONE = {"population": "historical"}
+
+
+def _ext(owner=1, windows=(W1,), *, evidence=True, owned=True,
+         account=None, held=()):
+    if account is None:
+        population = _EVERYONE
+    else:
+        population = {"population": "account", "account_key": account,
+                      "held": _held(held)}
+    return lambda end: (S, end, owner, _ws(*windows), evidence, owned,
+                        population)
+
+
+def _held(offsets):
+    """What `held_requests` answers when another block holds these rows."""
+    import _cctally_five_hour_close
+    import _lib_five_hour_close
+    digests = tuple(sorted(
+        _lib_five_hour_close.member_digest(f"m{offset}", "r")
+        for offset in offsets))
+    index = _cctally_five_hour_close.MembershipIndex()
+    return _cctally_five_hour_close.HeldRequests(
+        digests, index, frozenset({index.slot(8, digests, lambda: digests)}))
 
 
 _SEQUENCES = {
@@ -212,6 +237,15 @@ _SEQUENCES = {
         _ext(1, (W1, W0))(_h(1)), _ext(0, (W1, W0))(_h(1)),
         _ext(1, (W1, W0))(_h(3)), _ext(0, (W1, W0))(_h(3)),
         _ext(1, (W1, W0))(_h(4.9)), _ext(0, (W1, W0))(_h(1.9)),
+    ],
+    # #876: one load range answered for everyone, for one account, and
+    # without the requests another block holds.
+    "population_and_held_change": [
+        _ext()(_h(2.5)), _ext(account="acct-a")(_h(2.5)),
+        _ext(account="acct-b")(_h(4)), _ext(account="acct-a")(_h(4)),
+        _ext(account="acct-a", held=(7, 9))(_h(4)),
+        _ext(account="acct-a", held=(7, 9))(_h(4.99)),
+        _ext(account="acct-a")(_h(4.99)), _ext()(_h(4.99)),
     ],
     "evidence_and_owned_toggle": [
         _ext(evidence=False, owned=False)(_h(1)),
@@ -277,15 +311,17 @@ def test_bounds_evict_and_fall_back_without_changing_answers(
             window = (1, start, start + dt.timedelta(hours=5))
             for span in (0.5, 1.25, 2):
                 calls.append((start, start + dt.timedelta(hours=span), 1,
-                              _ws(window), True, round_ == 1))
+                              _ws(window), True, round_ == 1, _EVERYONE))
     # Three window sets over one run: more fold states than MAX_STATES.
     for round_ in range(2):
         for reset in (5, 4, 3):
             calls.append((S, _h(1.75 + round_), 1, _ws((1, S, _h(reset))),
-                          True, False))
+                          True, False, _EVERYONE))
     # Oversized: the run at 0h through 6.75h holds 14 entries > 6.
-    calls.append((S, _h(6.75), 1, _ws((1, _h(0), _h(7))), True, True))
-    calls.append((S, _h(6.75), 1, _ws((1, _h(0), _h(7))), True, True))
+    calls.append((S, _h(6.75), 1, _ws((1, _h(0), _h(7))), True, True,
+                  _EVERYONE))
+    calls.append((S, _h(6.75), 1, _ws((1, _h(0), _h(7))), True, True,
+                  _EVERYONE))
     expected, _ = _run(cache, calls, capsys, monkeypatch, engine=False)
     got, engine = _run(cache, calls, capsys, monkeypatch, engine=True)
     assert got == expected
@@ -312,12 +348,14 @@ def test_many_empty_ranges_keep_at_most_64_runs(cache, capsys, monkeypatch):
         prev = rec.swap_block_totals_engine(None)
         empty = rec._compute_block_totals(
             far, far + dt.timedelta(minutes=1), owner_key=1,
+            population="historical",
             windows=_ws((1, far, far + dt.timedelta(hours=5))))
         rec.swap_block_totals_engine(prev)
         for index in range(10_000):
             start = far + dt.timedelta(minutes=index)
             got = rec._compute_block_totals(
                 start, start + dt.timedelta(minutes=1), owner_key=1,
+                population="historical",
                 windows=_ws((1, start, start + dt.timedelta(hours=5))))
             assert got == empty
         assert len(engine._runs) <= 64

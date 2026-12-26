@@ -17,9 +17,11 @@ week_reset_events maps join cleanly against WeekRef boundaries.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import sqlite3
 import sys
+import time
 
 import pytest
 
@@ -1137,8 +1139,25 @@ def test_codex_cycle_index_selects_one_live_cycle_across_nearby_identities(ns):
             identity=identity,
             now_utc=_dt("2026-03-10T00:00:00+00:00"),
         )
+        identity.quota_identity.source_root_key = "root-a"
+        identity.quota_identity.logical_limit_key = "limit-a"
+        other_winner = mh.build_codex_cycle_index(
+            conn,
+            identity=identity,
+            now_utc=_dt("2026-03-10T00:00:00+00:00"),
+        )
     finally:
         conn.close()
+
+    # #1222: the winner moves which cycle is current and where the other one
+    # ends, over unchanged rows. A stamp that ignores it lets a browser keep
+    # showing the cached detail of the previous winner.
+    after = {entry["key"]: entry for entry in other_winner}
+    for entry in index:
+        moved = after[entry["key"]]
+        assert (moved["is_current"], moved["end_at_utc"]) != (
+            entry["is_current"], entry["end_at_utc"])
+        assert moved["detail_stamp"] != entry["detail_stamp"]
 
     assert len(index) == 2
     assert sum(entry["is_current"] for entry in index) == 1
@@ -1542,9 +1561,10 @@ def test_projects_segment_bounds_memo_follows_its_stats_inputs(
         floors["n"] += 1
         return real_floor(*a, **kw)
 
-    def checked_bounds(conn, subweeks, *, account_key, memo_legs=None):
+    def checked_bounds(conn, subweeks, *, account_key, memo_legs=None,
+                       store=None):
         got = real_bounds(conn, subweeks, account_key=account_key,
-                          memo_legs=memo_legs)
+                          memo_legs=memo_legs, store=store)
         before = floors["n"]
         cold = real_bounds(conn, subweeks, account_key=account_key)
         floors["n"] = before
@@ -1575,6 +1595,199 @@ def test_projects_segment_bounds_memo_follows_its_stats_inputs(
     assert floors["n"] > first, "a stats change was served the old bounds"
     assert all(same for _m, _g, same in seen), "memoized != cold"
     assert seen[-1][1] != before, "non-vacuity: the change moved the bounds"
+
+
+def _anchor_mutations():
+    def appended(conn):
+        _seed_usage(
+            conn, captured_at_utc="2026-04-25T11:00:00Z",
+            week_start_date="2026-04-24",
+            week_start_at="2026-04-24T00:00:00+00:00",
+            week_end_at="2026-05-01T00:00:00+00:00", weekly_percent=31.0)
+
+    def updated(conn):
+        conn.execute(
+            "UPDATE weekly_usage_snapshots SET week_end_at ="
+            " '2026-05-07T20:00:00+00:00' WHERE week_start_date = '2026-05-01'")
+
+    def deleted(conn):
+        conn.execute("DELETE FROM weekly_usage_snapshots"
+                     " WHERE week_start_date = '2026-05-08'")
+
+    def replaced(conn):
+        # The newest row under its own id: no revision trigger fires for the
+        # implicit delete (`recursive_triggers` is off) and no id moves.
+        columns = [row[1] for row in conn.execute(
+            "PRAGMA table_info(weekly_usage_snapshots)")]
+        values = ", ".join(
+            "'2026-05-21T20:00:00+00:00'" if name == "week_end_at" else name
+            for name in columns)
+        conn.execute(
+            f"INSERT OR REPLACE INTO weekly_usage_snapshots"
+            f" ({', '.join(columns)}) SELECT {values}"
+            " FROM weekly_usage_snapshots ORDER BY id DESC LIMIT 1")
+
+    return {"appended": appended, "updated": updated, "deleted": deleted,
+            "replaced": replaced}
+
+
+@contextlib.contextmanager
+def _build_stats_reader(monkeypatch):
+    """A build's stats reader, over a store whose last write is settled."""
+    import _cctally_core as core
+    import _cctally_store_access as access
+    import _lib_dashboard_sources as files
+    monkeypatch.setattr(files, "_stats_memo_now", lambda: time.time() + 10)
+    with core.establish_authority("process"):
+        reader = access.statement_reader(
+            "stats", startup=False, reuse_connection=True)
+        try:
+            yield reader
+        finally:
+            reader.close()
+
+
+def test_build_shares_its_anchor_rows_and_its_stats_units(ns, monkeypatch):
+    """#1218: one build reads the subscription-week anchors once for its
+    weekly periods and its Projects grid, the next build reads them again,
+    and the Projects step reads stats.db in three units (its memo probe, its
+    week evidence, its usage rows) while its segment bounds are held.
+    Detects: each tick reading the whole snapshot table twice (~70 ms on a
+    full-size store), anchors kept from one build to the next, or a session
+    per Projects statement again (~4 ms of CPU each)."""
+    import _cctally_core as core
+    import _cctally_store_access as access
+    import _lib_dashboard_sources as files
+    import _lib_subscription_weeks as sw
+    core.reset_segment_bounds_memo()
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(files, "_stats_memo_now", lambda: time.time() + 10)
+    reads, served, units = [], [], []
+    real_read = sw._subscription_anchor_rows
+    real_rows = sw.BuildAnchorRows.rows
+    real_session = access.StatementReader._session
+    real_execute = access.StatementReader.execute
+
+    def counting_read(conn, account_key):
+        reads.append(account_key)
+        return real_read(conn, account_key)
+
+    def checked(self, conn, account_key):
+        got = real_rows(self, conn, account_key)
+        served.append(got)
+        return got
+
+    def session(self, *args, **kwargs):
+        if self._attach == ("cache",):
+            units.append([])
+        return real_session(self, *args, **kwargs)
+
+    def execute(self, sql, parameters=()):
+        got = real_execute(self, sql, parameters)
+        if self._attach == ("cache",):
+            units[-1].append(sql)
+        return got
+
+    def stats_units():
+        names = ("weekly_usage_snapshots", "week_reset_events",
+                 "weekly_credit_floors", "database_list")
+        found = [unit for unit in units
+                 if any(name in sql for sql in unit for name in names)]
+        units.clear()
+        return len(found)
+
+    monkeypatch.setattr(sw, "_subscription_anchor_rows", counting_read)
+    monkeypatch.setattr(sw.BuildAnchorRows, "rows", checked)
+    monkeypatch.setattr(access.StatementReader, "_session", session)
+    monkeypatch.setattr(access.StatementReader, "execute", execute)
+    kw = dict(now_utc=dt.datetime(2026, 5, 18, 12, 0, tzinfo=_UTC),
+              skip_sync=True, precompute_envelope=True,
+              runtime_bind="127.0.0.1")
+    with core.establish_authority("process"):
+        ns["_tui_build_snapshot"](**kw)
+        assert len(served) == 2, "weekly periods and Projects both share"
+        assert served[0] and served[0] is served[1]
+        assert len(reads) == 1, "one build read the anchors twice"
+        assert stats_units() == 4, "the bounds are not held yet"
+        _cache_only_change(ns, 1)
+        ns["_tui_build_snapshot"](**kw)
+        assert len(served) == 4 and served[2] is served[3]
+        assert len(reads) == 2, "the second build reused the first's rows"
+        assert stats_units() == 3
+
+
+@pytest.mark.parametrize("mutation", sorted(_anchor_mutations()))
+def test_shared_anchor_rows_are_read_again_after_a_snapshot_change(
+        ns, monkeypatch, mutation):
+    """#1218: a snapshot appended, rewritten, deleted or replaced between the
+    two readers of one build is read again. Detects: a weekly panel and a
+    Projects grid built over week boundaries the store no longer holds."""
+    import _lib_subscription_weeks as sw
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+        with _build_stats_reader(monkeypatch) as reader:
+            shared = sw.BuildAnchorRows()
+            before = shared.rows(reader, None)
+            assert before and shared.rows(reader, None) is before
+            _anchor_mutations()[mutation](conn)
+            conn.commit()
+            after = [tuple(row) for row in shared.rows(reader, None)]
+        assert after == [
+            tuple(row) for row in sw._subscription_anchor_rows(conn, None)]
+        assert after != [tuple(row) for row in before], (
+            "non-vacuity: the change moved the anchors")
+    finally:
+        conn.close()
+
+
+def test_shared_anchor_rows_need_a_certified_unit_and_one_account(
+        ns, monkeypatch):
+    """#1218: rows are held only under a read unit's own trusted identity of
+    a settled store, and one account's never answer for another. Detects:
+    rows served from a store whose changes nothing certifies, or one
+    account's weeks shown for all accounts."""
+    import _cctally_core as core
+    import _lib_dashboard_sources as files
+    import _lib_stats_content_revision as revisions
+    import _lib_subscription_weeks as sw
+    conn = ns["open_db"]()
+    try:
+        _seed_full(conn)
+        conn.commit()
+        shared = sw.BuildAnchorRows()
+        assert shared.rows(conn, None) is not shared.rows(conn, None), (
+            "a plain connection states no identity of its own snapshot")
+    finally:
+        conn.close()
+    real = revisions.read_claude_content_revision
+
+    def unreadable(conn):
+        raise revisions.StatsContentRevisionUnreadable("test")
+
+    def untrusted(conn):
+        return real(conn)._replace(state="untrusted")
+
+    with _build_stats_reader(monkeypatch) as reader:
+        merged = shared.rows(reader, None)
+        assert merged and not shared.rows(reader, "acct-none")
+        assert shared.rows(reader, None) is merged
+        written = core.DB_PATH.stat().st_mtime
+        for target, name, value in (
+                (revisions, "read_claude_content_revision", unreadable),
+                (revisions, "read_claude_content_revision", untrusted),
+                (files, "_stats_memo_now", lambda: written)):
+            with monkeypatch.context() as patch:
+                patch.setattr(target, name, value)
+                again = shared.rows(reader, None)
+                assert again == merged and again is not merged
+                assert shared.rows(reader, None) is not again
 
 
 def test_scoped_week_index_memo_holds_only_within_its_eligibility(ns):
@@ -1618,6 +1831,112 @@ def test_scoped_week_index_memo_holds_only_within_its_eligibility(ns):
         later = read("2026-05-05T00:00:00Z")
         assert calls["n"] == 2, "a reset became effective: rebuilt"
         assert later != first, "non-vacuity: the reset cut the index"
+    finally:
+        conn.close()
+
+
+def _960_counting(calls):
+    import _cctally_milestone_history as mh
+
+    def build(conn, *, account_key=None, **kw):
+        calls.append(account_key)
+        return mh.build_claude_week_index(conn, account_key=account_key, **kw)
+    return build
+
+
+def test_960_the_week_index_memo_holds_every_account_of_a_build(ns):
+    """#960 spec 4.5. Detects: two accounts per build evicting each other, so
+    every full build rebuilds every history; an evicted account omitted or
+    served another's value; and a memo that grows without a bound."""
+    import _cctally_milestone_history as mh
+    mh.reset_week_index_memo()
+    conn = ns["open_db"]()
+    calls = []
+    build = _960_counting(calls)
+
+    def read(account):
+        scope = (None if account.startswith("other-")
+                 else _836_scope(ns, conn, account))
+        got = mh.memoized_claude_week_index(
+            build, conn, legs=("fixed",), store="s", account_key=account,
+            cycle_scope=scope, now_utc=_836_NOW)
+        assert got == mh.build_claude_week_index(
+            conn, account_key=account, cycle_scope=scope, now_utc=_836_NOW)
+        return got
+
+    try:
+        _seed_836_two_accounts(ns, conn)
+        first = {a: read(a) for a in (ACCT_836_A, ACCT_836_B)}
+        assert first[ACCT_836_A] != first[ACCT_836_B], "non-vacuity: two histories"
+        assert {a: read(a) for a in (ACCT_836_B, ACCT_836_A)} == first
+        assert calls == [ACCT_836_A, ACCT_836_B]
+        for n in range(14):
+            read(f"other-{n}")
+        assert read(ACCT_836_B) == first[ACCT_836_B]
+        assert calls.count(ACCT_836_B) == 1, "16 accounts fit"
+        read("other-14")
+        assert read(ACCT_836_B) == first[ACCT_836_B]
+        assert calls.count(ACCT_836_B) == 1, "the most recently read is kept"
+        assert read(ACCT_836_A) == first[ACCT_836_A]
+        assert calls.count(ACCT_836_A) == 2, "the oldest is rebuilt, not omitted"
+    finally:
+        conn.close()
+
+
+def test_960_a_past_cycles_index_expires_with_the_cycle_it_left_out(
+        ns, monkeypatch):
+    """#960 spec 4.2/4.5. Detects: a running cycle offered as history, an
+    entry of a past-cycles index marked current, a finished cycle withheld by
+    a memo that outlived its end, and a date-only cycle listed before its end
+    date has passed."""
+    import time
+    import _cctally_milestone_history as mh
+    monkeypatch.setenv("TZ", "Etc/UTC")
+    time.tzset()
+    mh.reset_week_index_memo()
+    conn = ns["open_db"]()
+    calls = []
+    build = _960_counting(calls)
+
+    def read(now):
+        kw = dict(account_key="unattributed", now_utc=now, past_only=True)
+        got = mh.memoized_claude_week_index(
+            build, conn, legs=("fixed",), store="s", **kw)
+        assert got == mh.build_claude_week_index(conn, **kw)
+        assert not any(e["is_current"] for e in got)
+        return [e["end_at_utc"] or e["label"] for e in got]
+
+    def at(day, hour, minute=0):
+        return dt.datetime(2026, 5, day, hour, minute, tzinfo=_UTC)
+
+    try:
+        _seed_usage(conn, captured_at_utc="2026-05-02T09:00:00Z",
+                    week_start_date="2026-05-01",
+                    week_start_at="2026-05-01T06:00:00+00:00",
+                    week_end_at="2026-05-08T06:00:00+00:00",
+                    weekly_percent=9.0)
+        _seed_usage(conn, captured_at_utc="2026-05-09T09:00:00Z",
+                    week_start_date="2026-05-08",
+                    week_start_at="2026-05-08T06:00:00+00:00",
+                    week_end_at="2026-05-15T06:00:00+00:00",
+                    weekly_percent=5.0)
+        conn.execute(
+            "INSERT INTO weekly_usage_snapshots (week_start_date,"
+            " week_end_date, captured_at_utc, weekly_percent, account_key,"
+            " payload_json) VALUES ('2026-05-15', '2026-05-21',"
+            " '2026-05-16T09:00:00Z', 2.0, 'unattributed', '{}')")
+        conn.commit()
+        one = ["2026-05-08T06:00:00Z"]
+        assert read(at(10, 0)) == one
+        assert read(at(15, 5, 59)) == one
+        assert len(calls) == 1, "nothing ended: reused"
+        two = ["2026-05-15T06:00:00Z", *one]
+        assert read(at(15, 6)) == two, "the cycle ended: rebuilt"
+        assert read(at(21, 23)) == two, "a date-only cycle's last day"
+        assert len(calls) == 2
+        assert sorted(read(at(22, 0))) == sorted([*two, "May 15"])
+        assert len(calls) == 3
+        assert read(at(10, 0)) == one, "a clock that moved back"
     finally:
         conn.close()
 

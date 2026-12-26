@@ -97,6 +97,18 @@ def _journal_bytes():
 #: never the replayed content.
 _VOLATILE_TABLES = frozenset({"schema_migrations", "stats_publication_stamp"})
 
+#: #973 C16: the rebuild projects every root that holds counted quota rows,
+#: configured or not, so these fixtures' roots now publish a quota
+#: projection. A projection names its publication (`generation`) and stamps
+#: its pass from the wall clock; both describe the build, not the replayed
+#: content, like the selector's generation identity below.
+_PUBLICATION_COLUMNS = {
+    "quota_window_blocks": ("generation",),
+    "quota_percent_milestones": ("generation",),
+    "quota_projection_state": ("generation", "completed_at_utc"),
+    "quota_projection_ledger_state": ("last_full_pass_at",),
+}
+
 
 def _index_dump():
     _jr, _J, core = _mods()
@@ -110,6 +122,13 @@ def _index_dump():
                 continue
             rows = [tuple(row) for row in conn.execute(
                 f"SELECT * FROM {table}")]
+            masked = _PUBLICATION_COLUMNS.get(table)
+            if masked:
+                names = [col[1] for col in conn.execute(
+                    f"PRAGMA table_info({table})")]
+                drop = {names.index(name) for name in masked if name in names}
+                rows = [tuple(None if i in drop else value
+                              for i, value in enumerate(row)) for row in rows]
             if table == "journal_selector_state":
                 # Its generation identity (columns 1 and 2) names the
                 # publication that installed the index, which every rebuild,

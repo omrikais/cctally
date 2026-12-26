@@ -39,9 +39,9 @@ class FakeOps(T.RealOps):
         self.seen = {}
         self.calls = []
 
-    def lstat(self, path):
+    def lstat(self, path, *, dir_fd=None):
         path = str(path)
-        st = os.lstat(path)
+        st = super().lstat(path, dir_fd=dir_fd)
         count = self.seen.get(path, 0)
         self.seen[path] = count + 1
         # A swapped entry shows a new inode from its second lstat on: the
@@ -52,9 +52,9 @@ class FakeOps(T.RealOps):
             st_nlink=self.nlink.get(path, st.st_nlink), st_uid=st.st_uid,
             st_flags=self.flags.get(path, 0))
 
-    def listdir(self, path):
+    def listdir(self, path, *, dir_fd):
         self.calls.append(("listdir", str(path)))
-        return os.listdir(path)
+        return super().listdir(path, dir_fd=dir_fd)
 
     def chmod_dir(self, path, mode):
         self.calls.append(("chmod_dir", str(path), mode))
@@ -89,12 +89,12 @@ class VanishingOps(FakeOps):
         super().__init__()
         self.victim = str(victim)
 
-    def listdir(self, path):
+    def listdir(self, path, *, dir_fd):
         if str(path) == self.victim and os.path.isdir(self.victim):
             for name in os.listdir(self.victim):
                 os.unlink(os.path.join(self.victim, name))
             os.rmdir(self.victim)
-        return super().listdir(path)
+        return super().listdir(path, dir_fd=dir_fd)
 
 @pytest.fixture
 def root(tmp_path):
@@ -290,6 +290,146 @@ def native_scratch(tmp_path):
     yield tmp_path
     res = T.release(tmp_path)
     assert not res.refusals, res.refusals
+
+
+def _acl_lines(path):
+    return subprocess.check_output(["/bin/ls", "-lde", str(path)], text=True).splitlines()[1:]
+
+
+def _disarm_acl(path):
+    # The runner outside this test may not yet know how to remove a deny.
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    assert st.st_uid == os.geteuid()
+    assert stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+    subprocess.run(["/bin/chmod", "-N", path], check=True)
+
+
+@DARWIN
+def test_a_swapped_directory_cannot_supply_outside_children(root, tmp_path):
+    """A directory switched after its lstat must not redirect ACL repair or unlink."""
+    sub = root / "sub"
+    sub.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    kept = outside / "kept"
+    kept.write_text("kept")
+
+    class SwapAfterStat(T.RealOps):
+        def lstat(self, path, **kwargs):
+            st = super().lstat(path, **kwargs)
+            if path == str(sub) and stat.S_ISDIR(st.st_mode):
+                sub.rename(tmp_path / "original")
+                sub.symlink_to(outside)
+            return st
+
+    try:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", kept], check=True)
+        before = _acl_lines(kept)
+        res = T.remove(root, ops=SwapAfterStat())
+        assert res.refusals and not res.removed
+        assert kept.exists() and kept.read_text() == "kept" and _acl_lines(kept) == before
+    finally:
+        if sub.is_symlink():
+            sub.unlink()
+        _disarm_acl(kept)
+
+
+@DARWIN
+def test_an_empty_directorys_delete_child_deny_is_harmless(root):
+    """An empty directory's deny blocks neither its own removal nor any child."""
+    try:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete_child", root], check=True)
+        before = _acl_lines(root)
+        inspected, released = T.inspect(root), T.release(root)
+        assert not inspected.findings and not released.findings, (inspected, released)
+        assert before and _acl_lines(root) == before
+    finally:
+        _disarm_acl(root)
+
+
+@DARWIN
+def test_release_repairs_only_deletion_acl_rights(root):
+    """#1233: a mixed deny must retain its other permissions and neighboring ACEs."""
+    sub = root / "sub"
+    sub.mkdir()
+    f = sub / "f"
+    f.write_text("x")
+    try:
+        for entry in ("everyone deny delete,delete_child,chown", "everyone allow list"):
+            subprocess.run(["/bin/chmod", "+a", entry, sub], check=True)
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", f], check=True)
+        before = _acl_lines(sub)
+        inspected = T.inspect(root)
+        assert _acl_lines(sub) == before and {x.path for x in inspected.findings} == {str(sub), str(f)}
+        os.chmod(sub, 0)
+        os.chflags(sub, stat.UF_IMMUTABLE)
+        res = T.release(root)
+        assert res.ok, res.findings
+        after = _acl_lines(sub)
+        assert any("deny chown" in line for line in after) and any("allow list" in line for line in after), after
+        assert not any("delete" in line for line in after + _acl_lines(f))
+        f.unlink()
+        sub.rmdir()
+    finally:
+        if sub.exists() and stat.S_ISDIR(sub.lstat().st_mode):
+            os.chflags(sub, 0)
+            os.chmod(sub, 0o700)
+            _disarm_acl(sub)
+            _disarm_acl(f)
+
+
+@DARWIN
+@pytest.mark.parametrize("refusal", ["owner", "nlink", "identity"])
+def test_a_deletion_acl_is_not_repaired_on_an_unsafe_inode(root, refusal):
+    """Fake the unsafe fact so a failed test cannot leave a shared deny on disk."""
+    f = root / "f"
+    f.write_text("x")
+    ops = FakeOps(swap=[f] if refusal == "identity" else (), nlink={f: 2} if refusal == "nlink" else {})
+    if refusal == "owner":
+        ops.uid = lambda: os.geteuid() + 1
+    try:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", f], check=True)
+        before = _acl_lines(f)
+        res = T.release(root, ops=ops)
+        assert [(x.path, x.kind) for x in res.refusals] == [(str(f), refusal)], res.findings
+        assert _acl_lines(f) == before
+    finally:
+        _disarm_acl(f)
+
+
+@DARWIN
+def test_release_does_not_change_another_users_deletion_deny(root):
+    """An ACE for someone else is not a deletion obstacle for the owner."""
+    try:
+        subprocess.run(["/bin/chmod", "+a", "user:root deny delete", root], check=True)
+        before = _acl_lines(root)
+        assert before and T.release(root).findings == []
+        assert _acl_lines(root) == before
+    finally:
+        _disarm_acl(root)
+
+
+@DARWIN
+def test_delete_child_repair_stays_inside_the_supplied_root(root, tmp_path):
+    """#1233: never repair an outside parent or change an inode through a link."""
+    target = tmp_path / "target"
+    target.write_text("kept")
+    subprocess.run(["/bin/chmod", "+a", "everyone deny chown", target], check=True)
+    before = _acl_lines(target)
+    alias = root / "alias"
+    os.link(target, alias)
+    (root / "link").symlink_to(target)
+    try:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete_child", root], check=True)
+        refused = T.remove(alias)
+        assert refused.refusals and alias.exists() and any("delete_child" in line for line in _acl_lines(root))
+        assert T.remove(root).removed
+        assert target.read_text() == "kept" and _acl_lines(target) == before
+    finally:
+        _disarm_acl(root)
 
 
 @DARWIN

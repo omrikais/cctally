@@ -52,6 +52,8 @@ interface Props {
   source?: DashboardSelection;
   // #346 — frozen with source by OPEN_SHARE; null means account-agnostic.
   account?: string | null;
+  // #960 — the focused Claude account of a Current Week share; null otherwise.
+  claudeAccount?: string | null;
   onClose: () => void;
   // Opaque per-panel params forwarded from the store's `shareModal.params`
   // slot (set by the opener via `dispatch(openShareModal(..., params))`).
@@ -196,7 +198,7 @@ function SharePrivacyStatus({
   );
 }
 
-export function ShareModal({ panel, source = 'claude', account = null, onClose, initialParams }: Props) {
+export function ShareModal({ panel, source = 'claude', account = null, claudeAccount = null, onClose, initialParams }: Props) {
   const cardRef = useRef<HTMLDivElement>(null);
   // #503 S1 B1 — whether the rendered export carries any project name.
   // Reported by <PreviewPane>, which owns the only /api/share/render call in
@@ -440,6 +442,7 @@ export function ShareModal({ panel, source = 'claude', account = null, onClose, 
             panel={panel}
             source={source}
             account={account}
+            claudeAccount={claudeAccount}
             templateId={selectedTemplateId}
             options={options}
             artifactLabel={artifactLabel}
@@ -454,6 +457,7 @@ export function ShareModal({ panel, source = 'claude', account = null, onClose, 
           panel={panel}
           source={source}
           account={account}
+          claudeAccount={claudeAccount}
           previewFailed={previewFailed}
           templateId={selectedTemplateId}
           options={options}

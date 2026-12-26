@@ -12,6 +12,8 @@ Group 3: TEMP, ATTACH and identity under the composed authorizer and the
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import dataclasses
 import datetime as dt
 import errno
 import fcntl
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import traceback
 
 import pytest
@@ -354,33 +357,114 @@ def test_stats_header_probe_failure_refuses_unavailable(env, monkeypatch):
 _DEADLINE_SLACK_S = 0.03
 
 
+class _RecordingTime:
+    """A stand-in for `access.time` (#1130 §5.2): `monotonic()` returns the
+    real clock and appends ``["read", value]`` to `events`, `sleep()`
+    appends ``["sleep", seconds]`` and sleeps, and every other attribute is
+    the real module's. Bound only to `access`, so the admission deadline in
+    `_cctally_core` and the test's own clock stay real."""
+
+    def __init__(self, events):
+        self._events = events
+
+    def monotonic(self):
+        value = time.monotonic()
+        self._events.append(["read", value])
+        return value
+
+    def sleep(self, seconds):
+        self._events.append(["sleep", seconds])
+        time.sleep(seconds)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _RecordingStdout:
+    """Delegates to the child's stdout pipe and appends ``["close", None]``
+    once the delegated `close()` has completed. Hashes by identity and
+    delegates `fileno()` and `closed`, so `communicate()`'s selector path
+    can register it and key its output on it (#1130 §5.2, §9)."""
+
+    def __init__(self, real, events):
+        self._real = real
+        self._events = events
+
+    def close(self):
+        self._real.close()
+        self._events.append(["close", None])
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 def _real_child_spy(access, launched, *, argv=("/bin/sleep", "30"),
                     launch_delay=0.0, kill_delay=0.0, kill_noop=False,
-                    on_unbounded_wait=None):
+                    on_unbounded_wait=None, events=None):
     """A `Popen` spy that launches `argv` (a real child that stalls) in place
     of the probe, optionally delaying the launch or the kill, or stubbing
-    the kill out so the child survives it."""
+    the kill out so the child survives it. With `events` (a list) it also
+    records, in program order, ``launch_enter``/``launch_exit`` around the
+    real `Popen`, ``communicate_enter`` (timeout) and ``communicate_exit``
+    (``timeout`` or ``exit``), ``kill`` (whether it was sent),
+    ``wait_enter`` (timeout) and ``wait_exit`` (``timeout`` or ``exit``),
+    and ``close`` from a stdout wrapper. A wait `communicate()` makes
+    internally is not a probe-requested wait and is not recorded."""
     real_popen = access.subprocess.Popen
 
     def spy(probe_argv, **kwargs):
         if launch_delay:
             time.sleep(launch_delay)
+        if events is not None:
+            events.append(["launch_enter", None])
         proc = real_popen(list(argv), **kwargs)
+        if events is not None:
+            events.append(["launch_exit", None])
         real_kill, real_wait = proc.kill, proc.wait
+        real_communicate = proc.communicate
+        communicating = []
 
         def kill():
             if kill_delay:
                 time.sleep(kill_delay)
+            if events is not None:
+                events.append(["kill", not kill_noop])
             if not kill_noop:
                 real_kill()
 
         def wait(timeout=None):
             if timeout is None and on_unbounded_wait is not None:
                 on_unbounded_wait()
-            return real_wait(timeout=timeout)
+            if events is None or communicating:
+                return real_wait(timeout=timeout)
+            events.append(["wait_enter", timeout])
+            try:
+                rc = real_wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                events.append(["wait_exit", "timeout"])
+                raise
+            events.append(["wait_exit", "exit"])
+            return rc
+
+        def communicate(input=None, timeout=None):
+            events.append(["communicate_enter", timeout])
+            communicating.append(True)
+            try:
+                res = real_communicate(input=input, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                events.append(["communicate_exit", "timeout"])
+                raise
+            finally:
+                communicating.clear()
+            events.append(["communicate_exit", "exit"])
+            return res
 
         proc.kill = kill
         proc.wait = wait
+        if events is not None:
+            proc.communicate = communicate
+            if proc.stdout is not None:
+                proc.stdout = _RecordingStdout(proc.stdout, events)
         launched.append(proc)
         return proc
 
@@ -393,53 +477,314 @@ def _leave_remaining(core, seconds):
     return core.admission_deadline()
 
 
+#: The AD19 cleanup reserve as a literal, so a changed production constant
+#: cannot redefine the oracle (#1130 §5.2).
+_AD19_RESERVE_S = 0.05
+#: Setup attempts in all before setup exhaustion fails the test (§5.2).
+_SETUP_ATTEMPTS = 3
+
+
+def _assert_exact_probe_record(record) -> None:
+    """The exact clock-read checks C1-C5 over one launched probe attempt's
+    record (#1130 §5.2). Every allowance is compared with float equality
+    against the same expression the probe evaluates, so none depends on how
+    loaded the machine is. Each message starts with its check's tag and
+    carries ``ended - D`` and the record."""
+    events, deadline = record["events"], record["deadline"]
+    why = "ended-D=%r record=%r" % (record["ended"] - deadline, record)
+    ops = [[name, arg] for name, arg in events if name != "read"]
+    names = [name for name, _arg in ops]
+    head = ["launch_enter", "launch_exit", "communicate_enter",
+            "communicate_exit", "kill", "wait_enter", "wait_exit"]
+    tail = ["close"] if record["close_observed"] else []
+    one_wait = head + tail
+    two_waits = head + ["wait_enter", "wait_exit"] + tail
+    assert names in (one_wait, two_waits), "C1: sequence %r; %s" % (names, why)
+    second = names == two_waits
+    assert (ops[3][1] == "timeout" and ops[4][1] is True
+            and isinstance(ops[5][1], float)
+            and ops[6][1] == ("timeout" if second else "exit")
+            and (not second or (ops[7][1] is None and ops[8][1] == "exit"))), (
+        "C1: outcomes %r; %s" % (ops, why))
+    at = {}
+    for index, (name, _arg) in enumerate(events):
+        at.setdefault(name, index)
+    reads = [(i, arg) for i, (name, arg) in enumerate(events)
+             if name == "read"]
+
+    def last_read_before(index):
+        prior = [(i, value) for i, value in reads if i < index]
+        return prior[-1] if prior else (None, None)
+
+    i, read = last_read_before(at["communicate_enter"])
+    assert i is not None and i > at["launch_exit"], (
+        "C2: no read after launch_exit before communicate; %s" % why)
+    timeout = events[at["communicate_enter"]][1]
+    assert timeout == max(0.0, deadline - _AD19_RESERVE_S - read), (
+        "C2: communicate timeout %r, expected %r; %s" % (
+            timeout, max(0.0, deadline - _AD19_RESERVE_S - read), why))
+    i, read = last_read_before(at["wait_enter"])
+    assert i is not None and i > at["kill"], (
+        "C3: no read after kill before the bounded wait; %s" % why)
+    t1 = events[at["wait_enter"]][1]
+    assert t1 == max(0.0, deadline - read), (
+        "C3: bounded wait %r, expected %r; %s" % (
+            t1, max(0.0, deadline - read), why))
+    assert (record["returned"] is None and names.count("launch_enter") == 1
+            and record["returncode"] is not None), "C4: not reaped; %s" % why
+    boundary = (at["close"] if record["close_observed"]
+                else max(i for i, (name, _a) in enumerate(events)
+                         if name == "wait_exit"))
+    after = [value for i, value in reads if i > boundary]
+    assert len(after) == 1, (
+        "C5: %d reads after the cleanup, not one exit read; %s" % (
+            len(after), why))
+    exit_read = after[0]
+    expected = ([["stats_header_probe", exit_read - deadline]]
+                if exit_read > deadline else [])
+    assert record["sink"] == expected, (
+        "C5: sink %r, expected %r; %s" % (record["sink"], expected, why))
+
+
+def _probe_one_deadline(env, monkeypatch, request, admission, *,
+                        launch_delay, kill_delay) -> dict:
+    """Run the probe once against a real stalled child with 0.15 s of an
+    `interactive` admission left, record every clock read and child
+    operation in program order, attach the launched attempt's record to the
+    item as ``header_probe_record`` and assert C1-C5 on it (#1130 §5.2).
+    A setup that left less than the reserve, decided from the probe's
+    second pre-launch read, is retried with a fresh admission, at most
+    `_SETUP_ATTEMPTS` attempts in all; a refusal with the reserve still
+    left is a product violation. Any child still unreaped is killed and
+    waited for at the end."""
+    access, core = env["access"], env["core"]
+    events: list = []
+    sink: list = []
+    launched: list = []
+    monkeypatch.setattr(access, "time", _RecordingTime(events))
+    monkeypatch.setattr(access.subprocess, "Popen", _real_child_spy(
+        access, launched, launch_delay=launch_delay, kill_delay=kill_delay,
+        events=events))
+    path = _path(env, "stats")
+    try:
+        for attempt in range(1, _SETUP_ATTEMPTS + 1):
+            outer = (core.operation_deadline("command") if admission ==
+                     "nested_tighter" else contextlib.nullcontext())
+            with outer:
+                with core.operation_deadline("interactive"):
+                    if admission == "nested_tighter":
+                        assert core.remaining_deadline() <= 0.5
+                    deadline = _leave_remaining(core, 0.15)
+                    del events[:], sink[:]
+                    token = access._ADMISSION_OVERRUNS.set(sink)
+                    try:
+                        returned = access._run_header_probe(path)
+                    finally:
+                        access._ADMISSION_OVERRUNS.reset(token)
+                    ended = time.monotonic()
+            if launched:
+                break
+            reads = [arg for name, arg in events if name == "read"]
+            assert (returned is None and sink == [] and len(reads) == 2
+                    and len(events) == 2
+                    and deadline - reads[1] < _AD19_RESERVE_S), (
+                ("launch failed (Popen raised): "
+                 if any(name == "launch_enter" for name, _a in events) else
+                 "refused with the reserve still left (product violation): ")
+                + "ended-D=%r deadline=%r events=%r sink=%r returned=%r" % (
+                    ended - deadline, deadline, events, sink, returned))
+        else:
+            pytest.fail("setup exhaustion: %d attempts left less than the "
+                        "%.2f s reserve (last ended-D=%r)" % (
+                            _SETUP_ATTEMPTS, _AD19_RESERVE_S,
+                            ended - deadline))
+        record = {
+            "events": [list(e) for e in events],
+            "deadline": deadline,
+            "attempts": attempt,
+            "close_observed": True,
+            "sink": [[what, seconds] for what, seconds in sink],
+            "returned": None if returned is None else repr(returned),
+            "returncode": launched[0].returncode,
+            "ended": ended,
+        }
+        request.node.user_properties.append(("header_probe_record", record))
+        _assert_exact_probe_record(record)
+        return record
+    finally:
+        for proc in launched:       # e.g. a probe that returned unreaped
+            if proc.returncode is None:
+                with contextlib.suppress(OSError):
+                    os.kill(proc.pid, 9)
+                type(proc).wait(proc)   # the real wait, not the spy's
+
+
 @pytest.mark.parametrize("admission", ["nearly_exhausted", "nested_tighter"])
 @pytest.mark.parametrize("delay", ["stalled_child", "delayed_launch",
                                    "delayed_cleanup"])
-def test_header_probe_one_deadline_through_cleanup(env, monkeypatch,
+def test_header_probe_one_deadline_through_cleanup(env, monkeypatch, request,
                                                    admission, delay):
     """AD19 (revision 13): launch, communication and cleanup share ONE
-    absolute deadline, min(now + 2 s, the operation's), with the 50 ms
-    cleanup reserve inside it. Detects a probe that waits its own 2 s for a
-    stalled child, restarts the allowance after a slow launch, or kills and
-    reaps after the deadline: total elapsed time, with nothing subtracted
-    for reaping, stays within the deadline, and the child is reaped."""
-    access, core = env["access"], env["core"]
-    launched = []
-    monkeypatch.setattr(access.subprocess, "Popen", _real_child_spy(
-        access, launched,
+    absolute deadline D, min(now + 2 s, the operation's), with the 50 ms
+    cleanup reserve inside it, and the child is reaped. A real stalled
+    child is probed with 0.15 s left; every clock read the probe makes and
+    every child operation are recorded, and the allowances are checked
+    exactly (#1130 §5.2), not as elapsed time within a wall-clock slack, so
+    the checks do not depend on runner load. Detects a probe that waits its
+    own 2 s, computes the communication allowance before the launch or
+    restarts it after, kills at D instead of D - reserve (C2), gives the
+    bounded wait a fresh allowance (C3), sleeps before killing (C1),
+    returns before reaping (C1, C4), or records a late exit wrongly, twice
+    or before the stdout close (C5): a stats.db child outliving the
+    admission #386's drain relies on, or an overrun Task C cannot see."""
+    _probe_one_deadline(
+        env, monkeypatch, request, admission,
         launch_delay=0.08 if delay == "delayed_launch" else 0.0,
-        kill_delay=0.03 if delay == "delayed_cleanup" else 0.0))
-    outer = (core.operation_deadline("command") if admission ==
-             "nested_tighter" else contextlib.nullcontext())
-    with outer:
-        with core.operation_deadline("interactive"):
-            if admission == "nested_tighter":
-                assert core.remaining_deadline() <= 0.5
-            access._HEADER_CACHE.clear()
-            deadline = _leave_remaining(core, 0.15)
-            kind = access._stats_header_kind(_path(env, "stats"))
-            ended = time.monotonic()
-    assert kind is None
-    assert ended <= deadline + _DEADLINE_SLACK_S, ended - deadline
-    assert len(launched) == 1
-    assert launched[0].returncode is not None     # reaped, not abandoned
+        kill_delay=0.03 if delay == "delayed_cleanup" else 0.0)
 
 
-def test_header_probe_exhausted_deadline_spawns_nothing(env, monkeypatch):
+@pytest.mark.parametrize("left", ["half_reserve", "past_deadline"])
+def test_header_probe_exhausted_deadline_spawns_nothing(env, monkeypatch,
+                                                        left):
     """AD19: with less than the cleanup reserve left, the probe refuses
     without spawning, so it can never start a child it has no time to
-    reap."""
+    reap, and records nothing (a refusal is not an overrun). On the
+    controlled clock exactly half the reserve (the AD19 literal 0.05 s) is
+    left, and a positive remainder is asserted first: detects a probe that
+    refuses only once the deadline is fully spent, which the old real sleep
+    could not tell apart (#1130 §5.4). `past_deadline` calls the probe with
+    the admission already 10 ms spent: detects exit accounting that starts
+    before the refusal check and so blames the probe for the admission's
+    own lateness with a spurious overrun (#1130 review F1)."""
     access, core = env["access"], env["core"]
+    clock = _controlled_clock(monkeypatch)
+    reserve = 0.05                          # the AD19 literal, not the constant
     launched = []
     monkeypatch.setattr(access.subprocess, "Popen",
                         lambda *a, **k: launched.append(a))
-    with core.operation_deadline("interactive"):
+    sink: list = []
+    token = access._ADMISSION_OVERRUNS.set(sink)
+    try:
+        with core.operation_deadline("interactive"):
+            access._HEADER_CACHE.clear()
+            if left == "half_reserve":
+                clock.advance(core.remaining_deadline() - reserve / 2)
+                remaining = core.remaining_deadline()
+                assert 0 < remaining < reserve, remaining
+                assert access._stats_header_kind(_path(env, "stats")) is None
+            else:
+                clock.advance(core.remaining_deadline() + 0.010)
+                assert core.admission_deadline() < time.monotonic()
+                assert access._run_header_probe(_path(env, "stats")) is None
+    finally:
+        access._ADMISSION_OVERRUNS.reset(token)
         access._HEADER_CACHE.clear()
-        _leave_remaining(core, getattr(
-            access, "_HEADER_PROBE_CLEANUP_RESERVE_S", 0.05) / 2)
-        assert access._stats_header_kind(_path(env, "stats")) is None
     assert launched == []
+    assert sink == []
+
+
+#: The 20 header bytes a successful fake probe returns (#1130 §5.3).
+_LATE_EXIT_HEADER = b"SQLite format 3\x00\x10\x00\x01\x01"
+
+
+@pytest.mark.parametrize("case, expected", [
+    pytest.param(case, expected, id=case) for case, expected in (
+        ("on_time", None),
+        ("late_communication", 0.015),
+        ("late_spawn_failure", 0.010),
+        ("late_bounded_wait", 0.020),
+        ("close_past_deadline", 0.005),
+        ("unbounded_wait", 0.3),
+        ("exception", 0.008),
+    )])
+def test_header_probe_records_a_late_exit_once(env, monkeypatch, case,
+                                               expected):
+    """AD19 as amended by #1130: the probe bounds the waits it requests, not
+    process creation, a timed wait's wake-up, a killed child's exit or the
+    stdout close, so any exit past its deadline D is recorded as an
+    admission overrun exactly once, from one read after every wait and the
+    close. On the controlled clock each case moves the clock in one phase.
+    Detects an admission that ran past its deadline without the
+    ``admission_overruns`` record #787 Task C's certification reads (a late
+    successful communication, a late spawn failure, a late bounded wait, a
+    late close or an exception), a doubled record on the unbounded-wait
+    path, a record read before the close, and a record of an on-time exit
+    (accuracy of the latency evidence)."""
+    access, core = env["access"], env["core"]
+    clock = _controlled_clock(monkeypatch)
+    reserve = 0.05                          # the AD19 literal, not the constant
+    path = _path(env, "stats")
+    marks: dict = {}
+
+    def move_to(at):
+        clock.advance(at - clock.now)
+
+    class _Stdout:
+        def close(self):
+            if case == "close_past_deadline":
+                move_to(marks["D"] + 0.005)
+
+    class _Probe(_FakeProbe):
+        def __init__(self):
+            super().__init__(_LATE_EXIT_HEADER)
+            self.stdout = _Stdout()
+
+        def communicate(self, timeout=None):
+            if case == "on_time":
+                return super().communicate(timeout)
+            if case == "late_communication":
+                move_to(marks["D"] + 0.015)
+                return super().communicate(timeout)
+            if case == "exception":
+                move_to(marks["D"] + 0.008)
+                raise RuntimeError("communication failed")
+            move_to(marks["D"] - reserve)   # the requested timeout expired
+            raise subprocess.TimeoutExpired("probe", timeout)
+
+        def wait(self, timeout=None):
+            if case == "late_bounded_wait":
+                move_to(marks["D"] + 0.020)
+            elif case == "unbounded_wait":
+                if timeout is not None:
+                    move_to(marks["D"])
+                    raise subprocess.TimeoutExpired("probe", timeout)
+                clock.advance(0.3)
+            return super().wait(timeout)
+
+    def popen(argv, **kwargs):
+        if case == "late_spawn_failure":
+            move_to(marks["D"] + 0.010)
+            raise OSError("fork was slow, then failed")
+        return _Probe()
+
+    monkeypatch.setattr(access.subprocess, "Popen", popen)
+    sink: list = []
+    token = access._ADMISSION_OVERRUNS.set(sink)
+    try:
+        with core.operation_deadline("interactive"):
+            deadline = access._header_probe_deadline()
+            marks["D"] = deadline
+            if case == "exception":
+                with pytest.raises(RuntimeError, match="communication"):
+                    access._run_header_probe(path)
+            else:
+                out = access._run_header_probe(path)
+                if case in ("on_time", "late_communication"):
+                    assert out == _LATE_EXIT_HEADER, out
+                else:
+                    assert out is None, out
+    finally:
+        access._ADMISSION_OVERRUNS.reset(token)
+    late = clock.now - deadline
+    if expected is None:
+        assert late <= 0, late
+        assert sink == [], sink
+        return
+    assert len(sink) == 1, (late, sink)
+    what, seconds = sink[0]
+    assert what == "stats_header_probe", sink
+    assert abs(seconds - late) <= _CLOCK_EXACT_S, (late, sink)
+    assert abs(seconds - expected) <= _CLOCK_EXACT_S, (late, sink)
 
 
 def test_header_probe_deadline_is_the_admission_deadline(env, monkeypatch):
@@ -735,17 +1080,73 @@ def stat_mode(p):
     return os.stat(p).st_mode & 0o777
 
 
-def test_data_dir_access_record_removed_when_private_again(env):
+@pytest.mark.parametrize("start_mode", [0o755, 0o700])
+def test_data_dir_access_record_removed_when_private_again(
+        env, monkeypatch, start_mode):
     """AD20: a directory that becomes private again has its record removed
     at the next owner start, so a later loss of the mode is never accepted
-    on a stale record."""
+    on a stale record. #1216 §5.8: a directory already private when the
+    owner starts takes `ensure_dirs()`'s fast path (no chmod), which still
+    retires the stale record (detects a fast path that leaves it, so a later
+    loss of the mode would be accepted)."""
     core = env["core"]
-    os.chmod(env["app"], 0o755)
+    os.chmod(env["app"], start_mode)
+    os.chmod(env["app"] / "logs", 0o700)
     record = _write_access_record(env)
+    chmods: list = []
+    real = core.os.chmod
+
+    def chmod(target, mode, *a, **kw):
+        chmods.append(os.fspath(target))
+        return real(target, mode, *a, **kw)
+
+    monkeypatch.setattr(core.os, "chmod", chmod)
     with core.establish_authority("process"):
         core.ensure_dirs()
     assert (os.stat(env["app"]).st_mode & 0o077) == 0
     assert not record.exists()
+    assert (os.fspath(env["app"]) in chmods) is (start_mode != 0o700), chmods
+
+
+def test_fast_path_mints_no_record_for_a_directory_that_loosens(
+        env, monkeypatch):
+    """AD20 revision 20 / #1216 §5.8 (Codex Q4): a record is minted only
+    after an actual chmod attempt. A data directory that is private at
+    `ensure_dirs()`'s stat and permissive a moment later takes the fast
+    path, which must not re-stat and record it, so the query keeps refusing
+    the permissive directory (detects a fast path that calls the
+    after-chmod minting rule with no chmod, authorizing a directory no
+    owner tried to harden)."""
+    access, core = env["access"], env["core"]
+    os.chmod(env["app"], 0o700)
+    os.chmod(env["app"] / "logs", 0o700)
+    app = os.fspath(env["app"])
+    real_stat, real_chmod = os.stat, os.chmod
+    loosened: list = []
+    chmods: list = []
+
+    def stat_(target, *a, **kw):
+        st = real_stat(target, *a, **kw)
+        if os.fspath(target) == app and not loosened:
+            loosened.append(True)
+            real_chmod(app, 0o755)
+        return st
+
+    def chmod(target, mode, *a, **kw):
+        chmods.append(os.fspath(target))
+        return real_chmod(target, mode, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(core.os, "stat", stat_)
+        m.setattr(core.os, "chmod", chmod)
+        with core.establish_authority("process"):
+            core.ensure_dirs()
+    assert loosened and chmods == [], chmods
+    assert not (env["app"] / "data-dir-access.json").exists()
+    with pytest.raises(core.StoreUnavailable) as info:
+        with access.QueryService.session("stats", policy="command"):
+            pass  # pragma: no cover
+    assert info.value.reason == "unavailable"
 
 
 def test_failfast_missing_lock_not_created(env):
@@ -775,8 +1176,8 @@ def test_legacy_stats_readable_with_obligation(env):
             core.open_db().close()
         except BaseException:
             pass
-    version = sqlite3.connect(path).execute(
-        "PRAGMA user_version").fetchone()[0]
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
     assert version <= core.LEGACY_STATS_HEAD
     with env["access"].QueryService.session("stats") as s:
         r = s.readiness["primary"]
@@ -972,6 +1373,91 @@ def test_a_live_stats_or_conversations_marker_stays_maintenance(env, store):
             with env["access"].QueryService.session(store):
                 pass  # pragma: no cover
         assert info.value.reason == "maintenance", owner
+
+
+class _ScriptedStatsFlock:
+    """`fcntl` stand-in for store access: each shared non-blocking attempt
+    raises the next scripted error; every other call is the real one."""
+
+    def __init__(self, script):
+        self.script = list(script)
+
+    def __getattr__(self, name):
+        return getattr(fcntl, name)
+
+    def flock(self, fd, operation):
+        if operation == fcntl.LOCK_SH | fcntl.LOCK_NB and self.script:
+            raise self.script.pop(0)("scripted")
+        return fcntl.flock(fd, operation)
+
+
+def _stats_diagnostic_refusal(env):
+    with pytest.raises(env["core"].StoreUnavailable) as info:
+        with env["access"].QueryService.session("stats", policy="diagnostic"):
+            pass  # pragma: no cover
+    exc = info.value
+    assert (exc.store, exc.reason, str(exc), type(exc)) == (
+        "stats", "maintenance", "stats.db maintenance is in progress",
+        env["core"].StoreUnavailable)
+    return exc
+
+
+def _lstat_identity(path):
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+@pytest.mark.parametrize("script, source", [
+    ([BlockingIOError], "lock"),
+    ([InterruptedError, InterruptedError], None),
+    ([InterruptedError, BlockingIOError], "lock"),
+])
+def test_stats_maintenance_refusal_names_lock_contention(
+        env, monkeypatch, script, source):
+    """#1053 §6.1 (failure: Doctor cannot tell a maintenance lock another
+    process holds from a signal-only expiry, so it reports a routine
+    rebuild as a damaged store, or reports an interrupted wait as running
+    maintenance). Only an attempt the lock refused names the lock; class,
+    reason and message are unchanged."""
+    core = env["core"]
+    monkeypatch.setattr(env["access"], "fcntl", _ScriptedStatsFlock(script))
+    deadlines = iter([1.0] * (len(script) - 1))
+    monkeypatch.setattr(core, "remaining_deadline",
+                        lambda: next(deadlines, 0.0))
+    exc = _stats_diagnostic_refusal(env)
+    assert getattr(exc, "maintenance_source", None) == source
+    assert getattr(exc, "maintenance_identity", None) is None
+
+
+@pytest.mark.parametrize("form", ["file", "directory"])
+def test_stats_maintenance_refusal_names_its_artifact(env, form):
+    """#1053 §6.1 (failure: a running `db repair` or a pending quarantine
+    reads as damage, or a replaced marker reads as the one Doctor saw).
+    A repair marker outranks a pending record, and its identity is the
+    owner-record file's in either #1020 form, unmoved by an AppleDouble-style
+    companion inside a directory marker; the pending record names itself."""
+    path = _path(env, "stats")
+    marker = env["store"]._stats_repair_marker(path)
+    pending = env["db"]._quarantine_pending_path(path)
+    pending.write_text("{}")
+    assert getattr(_stats_diagnostic_refusal(env), "maintenance_source",
+                   None) == "pending_quarantine"
+    assert _stats_diagnostic_refusal(env).maintenance_identity == (
+        _lstat_identity(pending))
+    if form == "file":
+        _write_owner_record(marker, "live")
+        owner_file = marker
+    else:
+        marker.mkdir()
+        owner_file = marker / "owner"
+        _write_owner_record(owner_file, "live")
+    exc = _stats_diagnostic_refusal(env)
+    assert exc.maintenance_source == "repair_marker"
+    assert exc.maintenance_identity == _lstat_identity(owner_file)
+    if form == "directory":
+        (marker / "._owner").write_bytes(b"\0" * 16)
+        assert _stats_diagnostic_refusal(env).maintenance_identity == (
+            _lstat_identity(owner_file))
 
 
 def test_an_owner_conversations_open_refused_at_cache_closes_its_connection(
@@ -1623,6 +2109,27 @@ def _observe_build(env, monkeypatch):
 
     monkeypatch.setitem(cctally.__dict__, "doctor_gather_state", gather)
 
+    # #973 spec 5.9: the Doctor payload memo keys on the quota conflict
+    # revision, read by the same Doctor precompute just before its memo
+    # lookup, through a Doctor diagnostic session; it is that precompute's
+    # window too.
+    doctor_mod = sys.modules.get("_cctally_doctor")
+    real_dependency = getattr(doctor_mod, "codex_quota_conflict_dependency",
+                              None)
+    if real_dependency is not None:
+        def dependency(*a, **k):
+            auth = core.current_authority()
+            with guard:
+                log.append(("doctor", "begin", auth.kind if auth else None))
+            try:
+                return real_dependency(*a, **k)
+            finally:
+                with guard:
+                    log.append(("doctor", "end", None))
+
+        monkeypatch.setattr(doctor_mod, "codex_quota_conflict_dependency",
+                            dependency)
+
     def observer(ev):
         with guard:
             log.append(("entry", ev.entry, ev.authority, ev.permitted))
@@ -1935,12 +2442,18 @@ class _AdmissionGrants:
             header = real_probe(path, *args, **kwargs)
             projection = bool(getattr(inside, "coherence", 0)
                               and getattr(inside, "readable", 0))
-            self.probes.append((unit_of(core.admission_budget()), clock.now,
-                                header, projection))
+            # #1199 §4.2: a build's stats admission has a budget of its own,
+            # so the read unit the projection check runs in is the one open
+            # when the check began.
+            unit = (inside.unit if projection
+                    else unit_of(core.admission_budget()))
+            self.probes.append((unit, clock.now, header, projection))
             return header
 
         def flagged(name, real):
             def call(*args, **kwargs):
+                if name == "coherence":
+                    inside.unit = unit_of(core.admission_budget())
                 setattr(inside, name, getattr(inside, name, 0) + 1)
                 try:
                     return real(*args, **kwargs)
@@ -2743,6 +3256,612 @@ def test_a_reused_stats_connection_carries_no_connection_setting(env):
     assert after == default
 
 
+# --- #1218 §5.15: consecutive statements as one read unit -----------------
+
+
+def _count_units(env, monkeypatch, reader):
+    units = []
+    real = reader._session
+
+    def session(stack, *args, **kwargs):
+        units.append(1)
+        return real(stack, *args, **kwargs)
+
+    monkeypatch.setattr(reader, "_session", session)
+    return units
+
+
+def test_a_read_group_is_one_unit_that_ends_with_its_block(env, monkeypatch):
+    """#1218: each small statement of a dashboard refresh opened its own
+    session (about 4 ms of CPU each, 206 ms per refresh). Detects a group
+    that still opens one per statement, and one whose stats.db lock outlives
+    the block: a status-line write must commit at once after it, and the
+    caller's next statement sees that write."""
+    _arm_stats_writer(env)
+    read_group = env["access"].read_group
+    count = "SELECT COUNT(*) FROM t787_writer"
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            units = _count_units(env, monkeypatch, reader)
+            with read_group(reader):
+                first = reader.execute(count).fetchone()[0]
+                with read_group(reader):        # nested: the same unit
+                    second = reader.execute(count).fetchone()[0]
+                assert reader.in_transaction, "the nested block ended the unit"
+                assert _stats_write_now(env) is not None, (
+                    "non-vacuity: the group held no lock")
+            assert units == [1] and not reader.in_transaction
+            assert _stats_write_now(env) is None
+            with read_group(reader):
+                pass
+            assert units == [1], "a group that reads nothing opened a unit"
+            after = reader.execute(count).fetchone()[0]
+        finally:
+            reader.close()
+    assert (first, second, after) == (0, 0, 1)
+
+
+def test_a_read_group_ends_its_unit_when_the_block_raises(env):
+    """Detects a stats.db lock left behind by a failed build step."""
+    _arm_stats_writer(env)
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            with pytest.raises(ZeroDivisionError):
+                with env["access"].read_group(reader):
+                    reader.execute("SELECT 1 FROM t787_writer").fetchall()
+                    raise ZeroDivisionError
+            assert not reader.in_transaction
+            assert _stats_write_now(env) is None
+        finally:
+            reader.close()
+
+
+def test_a_read_group_leaves_other_connections_alone(env):
+    """A kernel shared with the CLI and with owner connections runs the same
+    block. Detects a group that opens, or ends, a transaction the caller of
+    a plain connection owns."""
+    read_group = env["access"].read_group
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        with read_group(conn) as same:
+            assert same is conn and not conn.in_transaction
+        conn.execute("BEGIN")
+        with read_group(conn):
+            pass
+        assert conn.in_transaction
+    finally:
+        conn.close()
+
+
+def test_a_refused_read_group_leaves_each_statement_its_own_refusal(
+        env, monkeypatch):
+    """Detects a refusal raised outside the caller's handler for the first
+    statement, which would fail a whole build step instead of the one read;
+    one that never reaches that statement; and a unit opened later in the
+    refused block, whose reads would then share no snapshot with the rest."""
+    _arm_stats_writer(env)
+    count = "SELECT COUNT(*) FROM t787_writer"
+    read_group = env["access"].read_group
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        units = _count_units(env, monkeypatch, reader)
+        fh = open(_lock(env, "stats"), "r")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            with read_group(reader):
+                with pytest.raises(env["db"].StatsDbMaintenanceError):
+                    reader.execute(count)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                with read_group(reader):
+                    first = reader.execute(count).fetchone()[0]
+                    assert not reader.in_transaction
+                    assert _stats_write_now(env) is None
+                    second = reader.execute(count).fetchone()[0]
+        finally:
+            fh.close()
+            reader.close()
+    assert (first, second, len(units)) == (0, 1, 3)
+
+
+@pytest.mark.parametrize("read", ["execute", "stream"])
+def test_a_read_group_ends_with_the_snapshot_it_loses(env, read):
+    """SQLite ends the transaction on an I/O error. Detects a later statement
+    of the block reading on without the snapshot the earlier ones read, and
+    a block given up for an error that left the snapshot alone."""
+    _arm_stats_writer(env)
+    count = "SELECT COUNT(*) FROM t787_writer"
+
+    class Lost:
+        in_transaction = False
+
+        def execute(self, *_args):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    with env["core"].establish_authority("process"):
+        reader = _reusing_stats_reader(env)
+        try:
+            with env["access"].read_group(reader):
+                with pytest.raises(sqlite3.OperationalError):
+                    reader.execute("SELECT 1 FROM t787_absent")
+                assert reader.execute(count).fetchone()[0] == 0
+                assert reader.in_transaction
+                live = reader._unit
+                reader._unit = (types.SimpleNamespace(conn=Lost()), live[1])
+                with pytest.raises(sqlite3.OperationalError, match="I/O"):
+                    list(getattr(reader, read)(count))
+                reader._unit = live
+                with pytest.raises(sqlite3.OperationalError, match="I/O"):
+                    reader.execute(count)
+            assert reader.execute(count).fetchone()[0] == 0
+        finally:
+            reader.close()
+
+
+# --- #1216 §5.6: the doctor gather's kept cache and stats connections -----
+
+
+def _count_query_connects(env, monkeypatch):
+    """Fresh query connections per store (each `_connect_ro`)."""
+    access = env["access"]
+    connects: dict = {}
+    real_connect = access._connect_ro
+
+    def connect(store, path, policy, tag, **kwargs):
+        connects[store] = connects.get(store, 0) + 1
+        return real_connect(store, path, policy, tag, **kwargs)
+
+    monkeypatch.setattr(access, "_connect_ro", connect)
+    return connects
+
+
+@contextlib.contextmanager
+def _published_doctor_keeps(env):
+    """The gather's publication (`_doctor_gather_state_admitted`), without
+    the rest of the gather: one kept connection per store, closed at exit."""
+    access = env["access"]
+    keeps = {"cache": access._KeptConnection(),
+             "stats": access._KeptConnection()}
+    tokens = (access.DIAGNOSTIC_CACHE_KEEP.set(keeps["cache"]),
+              access.DIAGNOSTIC_STATS_KEEP.set(keeps["stats"]))
+    try:
+        yield keeps
+    finally:
+        access.DIAGNOSTIC_STATS_KEEP.reset(tokens[1])
+        access.DIAGNOSTIC_CACHE_KEEP.reset(tokens[0])
+        for keep in keeps.values():
+            keep.close()
+
+
+def _kept_unit(env, store, keeps):
+    return env["access"].QueryService.session(
+        store, policy="diagnostic", keep=keeps[store])
+
+
+def _holds_family_handle(env, store) -> bool:
+    pids = env["db"]._db_family_open_pids(_path(env, store))
+    assert pids is not None, "the platform could not list open handles"
+    return os.getpid() in pids
+
+
+@pytest.mark.parametrize("store", ["cache", "stats"])
+def test_a_doctor_keep_serves_consecutive_clean_units_with_one_connect(
+        env, monkeypatch, store):
+    """#1216 §5.6: each doctor diagnostic unit opened its own connection and
+    re-parsed the store's whole schema (cache.db's ~80 objects, about 2.5 ms
+    of CPU per unit on every 30 s refresh). Detects a gather unit that does
+    not reuse the gather's kept connection, and one that skips its own
+    transaction (each unit still begins). A read PRAGMA with an argument is
+    a read, not a taint."""
+    connects = _count_query_connects(env, monkeypatch)
+    began = []
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        for _ in range(3):
+            with _kept_unit(env, store, keeps) as session:
+                began.append(session.conn.in_transaction)
+                session.conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master").fetchone()
+                session.conn.execute(
+                    "PRAGMA table_info(sqlite_master)").fetchall()
+        assert _holds_family_handle(env, store) is True
+    assert began == [True, True, True]
+    assert connects.get(store) == 1, connects
+    assert _holds_family_handle(env, store) is False
+
+
+_TAINTS = [
+    ("temp write", lambda conn: conn.execute(
+        "CREATE TEMP TABLE t1216_temp(x)")),
+    ("pragma setter", lambda conn: conn.execute("PRAGMA cache_size=-4321")),
+    ("function registration", lambda conn: conn.create_function(
+        "f1216", 0, lambda: 1216)),
+    # Review finding 5: a cursor from a factory that is not a cursor class
+    # cannot be tracked, so a statement error it raises and the borrower
+    # catches would never mark the unit failed.
+    ("untrackable cursor factory", lambda conn: conn.cursor(
+        lambda c: sqlite3.Cursor(c)).execute("SELECT 1216").fetchone()),
+]
+
+
+@pytest.mark.parametrize("store", ["cache", "stats"])
+@pytest.mark.parametrize("taint", _TAINTS, ids=[t[0] for t in _TAINTS])
+def test_a_tainting_unit_is_followed_by_exactly_one_reconnect(
+        env, monkeypatch, store, taint):
+    """#1216 §5.6 (review N4): detects a unit's connection-level change (a
+    TEMP object, a PRAGMA setting, a registered function) reaching the
+    gather's next unit on a kept connection. A tainted unit's connection is
+    closed; the next unit connects once and is then kept again."""
+    _label, act = taint
+    access = env["access"]
+    with env["core"].establish_authority("process"):
+        with access.QueryService.session(store, policy="diagnostic") as s:
+            default = s.conn.execute("PRAGMA cache_size").fetchone()[0]
+    connects = _count_query_connects(env, monkeypatch)
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, store, keeps) as session:
+            session.conn.execute("SELECT COUNT(*) FROM sqlite_master")
+        with _kept_unit(env, store, keeps) as session:
+            act(session.conn)
+        for _ in range(2):
+            with _kept_unit(env, store, keeps) as session:
+                session.conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master").fetchone()
+        # The check runs last: reading `cache_size` is itself not a read
+        # PRAGMA, so it would taint the unit it runs in.
+        with _kept_unit(env, store, keeps) as session:
+            conn = session.conn
+            seen = [conn.execute("PRAGMA cache_size").fetchone()[0],
+                    conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0]]
+            try:
+                conn.execute("SELECT f1216()").fetchone()
+                seen.append("function survived")
+            except sqlite3.OperationalError:
+                pass
+    assert seen == [default, 0]
+    assert connects.get(store) == 2, connects
+
+
+def test_a_kept_connection_restores_the_openers_settings(env, monkeypatch):
+    """#1216 §5.6 (review F5): detects one borrower's row and text factories,
+    transaction control or trace callback reaching the next borrower of the
+    gather's kept connection. None of them taints the connection."""
+    connects = _count_query_connects(env, monkeypatch)
+    traced = []
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, "cache", keeps) as session:
+            conn = session.conn
+            opener = (conn.row_factory, conn.text_factory,
+                      conn.isolation_level)
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = bytes
+            conn.isolation_level = "DEFERRED"
+            conn.set_trace_callback(traced.append)
+            conn.execute("SELECT 1216").fetchone()
+        assert traced, "non-vacuity: the borrower's trace saw nothing"
+        traced.clear()
+        with _kept_unit(env, "cache", keeps) as session:
+            conn = session.conn
+            after = (conn.row_factory, conn.text_factory,
+                     conn.isolation_level)
+            row = conn.execute("SELECT 'x'").fetchone()
+    assert after == opener
+    assert type(row) is tuple and row == ("x",)
+    assert traced == []
+    assert connects.get("cache") == 1, connects
+
+
+def _overflowing(conn, form, *, explicit_cursor=False):
+    """A statement whose execute succeeds and whose fetch raises."""
+    sql = ("SELECT abs(v) FROM (SELECT 1 AS v UNION ALL "
+           "SELECT -9223372036854775807 - 1)")
+    cur = (conn.cursor().execute(sql) if explicit_cursor
+           else conn.execute(sql))
+    try:
+        if form == "fetchone":
+            while cur.fetchone() is not None:
+                pass
+        elif form == "fetchmany":
+            while cur.fetchmany(1):
+                pass
+        elif form == "fetchall":
+            cur.fetchall()
+        else:
+            for _row in cur:
+                pass
+    except sqlite3.OperationalError:
+        return cur
+    raise AssertionError(f"non-vacuity: {form} raised nothing")
+
+
+_FAILURES = [
+    ("execute", lambda conn: conn.execute("SELECT * FROM t1216_absent")),
+    ("cursor execute", lambda conn: conn.cursor().execute(
+        "SELECT * FROM t1216_absent")),
+    ("fetchone", lambda conn: _overflowing(conn, "fetchone")),
+    ("fetchmany", lambda conn: _overflowing(conn, "fetchmany")),
+    ("fetchall", lambda conn: _overflowing(conn, "fetchall")),
+    ("iteration", lambda conn: _overflowing(conn, "iteration")),
+    ("cursor iteration", lambda conn: _overflowing(
+        conn, "iteration", explicit_cursor=True)),
+]
+
+
+@pytest.mark.parametrize("failure", _FAILURES, ids=[f[0] for f in _FAILURES])
+def test_a_caught_statement_error_discards_the_kept_connection(
+        env, monkeypatch, failure):
+    """#1216 §5.6 (review N3): detects a statement error that the borrower
+    caught (doctor degrades on each) leaving its connection kept for the
+    next unit, at the execute and at every fetch form. The unit's retained
+    cursors are closed at its exit, so none keeps a statement live into the
+    next unit."""
+    _label, act = failure
+    connects = _count_query_connects(env, monkeypatch)
+    retained = []
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, "cache", keeps) as session:
+            retained.append(session.conn.execute("SELECT 1216"))
+            try:
+                cur = act(session.conn)
+            except sqlite3.OperationalError:
+                cur = None
+            if cur is not None:
+                retained.append(cur)
+        for _ in range(2):
+            with _kept_unit(env, "cache", keeps) as session:
+                session.conn.execute("SELECT 1").fetchone()
+    assert connects.get("cache") == 2, connects
+    for cur in retained:
+        with pytest.raises(sqlite3.ProgrammingError):
+            cur.fetchone()
+
+
+def test_a_clean_units_retained_cursors_are_closed_at_its_exit(
+        env, monkeypatch):
+    """#1216 §5.6: detects a cursor a borrower still holds after its clean
+    unit (from `conn.execute` or `conn.cursor().execute`, mid-iteration)
+    keeping a statement, and so a read snapshot, alive into the next unit
+    on the kept connection. Normal exhaustion is not a failure."""
+    connects = _count_query_connects(env, monkeypatch)
+    retained = []
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, "cache", keeps) as session:
+            conn = session.conn
+            many = "SELECT value FROM (SELECT 1 AS value UNION ALL SELECT 2)"
+            retained.append(conn.execute(many))
+            retained[-1].fetchone()
+            retained.append(conn.cursor().execute(many))
+            retained[-1].fetchone()
+            assert list(conn.execute(many)) == [(1,), (2,)]
+        with _kept_unit(env, "cache", keeps) as session:
+            session.conn.execute("SELECT 1").fetchone()
+    assert connects.get("cache") == 1, connects
+    for cur in retained:
+        with pytest.raises(sqlite3.ProgrammingError):
+            cur.fetchone()
+
+
+def test_the_plan_recorder_records_each_kept_statement_once(env):
+    """#1216 §5.6 (review R1): `_QueryConnection.execute` now runs its
+    statement on its own tracked cursor. Detects the composed #901 plan
+    recorder seeing one physical execution twice (or not at all) through
+    `conn.execute`, `conn.executemany` and `conn.cursor().execute`, a
+    maintenance statement no longer refused under it, and a failure it
+    hides from the unit."""
+    import _sql_plan_guard as guard
+    with env["core"].establish_authority("process"), \
+            guard.capture_sql_plans(roots=(REPO / "tests",)) as recorder, \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, "cache", keeps) as session:
+            conn = session.conn
+            assert [tuple(r) for r in conn.execute(
+                "SELECT 1216 AS shortcut")] == [(1216,)]
+            conn.cursor().execute("SELECT 1216 AS explicit").fetchall()
+            assert session.conn.execute(
+                "SELECT 1216 AS iterated UNION ALL SELECT 1217").fetchall()
+            unit = conn._unit_state
+            assert unit.failed is False, "normal exhaustion marked a failure"
+        with _kept_unit(env, "cache", keeps) as session:
+            conn = session.conn
+            conn.execute("CREATE TEMP TABLE t1216_many(x)")
+            conn.executemany("INSERT INTO t1216_many(x) VALUES (?)",
+                             [(1216,), (1217,)])
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("SELECT * FROM t1216_absent")
+            assert conn._unit_state.failed is True
+        # A refused maintenance statement is a violation of the operation,
+        # raised at the unit's exit.
+        with pytest.raises(env["core"].QueryAuthorityViolation):
+            with _kept_unit(env, "cache", keeps) as session:
+                with pytest.raises(sqlite3.DatabaseError):
+                    session.conn.execute("VACUUM")
+    recorded = [s.sql for s in recorder.statements if "1216" in s.sql]
+    for marker in ("shortcut", "explicit", "iterated", "t1216_absent",
+                   "t1216_many"):
+        assert len([sql for sql in recorded if marker in sql]) == 1, (
+            marker, recorded)
+
+
+def test_a_stats_borrower_error_after_a_fetch_reconnects(env, monkeypatch):
+    """#1216 §5.6 (review R2): a doctor stats borrower whose fetch succeeds
+    and whose own code then raises (malformed journal JSON, say) must not
+    leave the connection kept, and `close()`, which carries no outcome,
+    discards rather than parks. Detects either reaching the next unit on a
+    connection whose borrower failed."""
+    import _cctally_doctor as doctor
+    connects = _count_query_connects(env, monkeypatch)
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env):
+        with doctor._stats_ro_guarded() as pc:
+            pc.execute("SELECT 1").fetchone()
+        assert connects.get("stats") == 1
+        with doctor._stats_ro_guarded() as pc:
+            pc.execute("SELECT 1").fetchone()
+        assert connects.get("stats") == 1, "non-vacuity: no reuse"
+        with pytest.raises(UnicodeDecodeError):
+            with doctor._stats_ro_guarded() as pc:
+                pc.execute("SELECT 1").fetchone()
+                b"\xff".decode("utf-8")
+        with doctor._stats_ro_guarded() as pc:
+            pc.execute("SELECT 1").fetchone()
+        assert connects.get("stats") == 2, connects
+        pc = doctor._stats_ro_guarded()
+        pc.execute("SELECT 1").fetchone()
+        pc.close()
+        with doctor._stats_ro_guarded() as pc:
+            pc.execute("SELECT 1").fetchone()
+    assert connects.get("stats") == 3, connects
+
+
+def test_a_doctor_keep_reconnects_to_a_replaced_cache_file(env, monkeypatch):
+    """#1216 §5.6: detects the gather's kept cache connection read after
+    cache.db was replaced (it still names the old inode); the next unit
+    opens the file the path now names."""
+    path = _path(env, "cache")
+    connects = _count_query_connects(env, monkeypatch)
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        with _kept_unit(env, "cache", keeps) as session:
+            before = session.conn.execute(
+                "SELECT COUNT(*) FROM cache_meta WHERE key = 't1216'"
+            ).fetchone()[0]
+        src = sqlite3.connect(str(path))
+        replacement = path.with_name(path.name + ".replacement")
+        dst = sqlite3.connect(str(replacement))
+        src.backup(dst)
+        src.close()
+        dst.execute("INSERT INTO cache_meta(key, value) VALUES ('t1216', '1')")
+        dst.commit()
+        dst.close()
+        os.replace(replacement, path)
+        with _kept_unit(env, "cache", keeps) as session:
+            after = session.conn.execute(
+                "SELECT COUNT(*) FROM cache_meta WHERE key = 't1216'"
+            ).fetchone()[0]
+    assert (before, after) == (0, 1)
+    assert connects.get("cache") == 2, connects
+
+
+def test_a_kept_cache_unit_sees_another_writers_commit(env, monkeypatch):
+    """#1216 §5.6: detects a kept connection that carries its read snapshot
+    between units: a commit made between two units is visible to the
+    second, which still reuses the connection."""
+    path = _path(env, "cache")
+    connects = _count_query_connects(env, monkeypatch)
+    counts = []
+    with env["core"].establish_authority("process"), \
+            _published_doctor_keeps(env) as keeps:
+        for value in ("1", None):
+            with _kept_unit(env, "cache", keeps) as session:
+                counts.append(session.conn.execute(
+                    "SELECT COUNT(*) FROM cache_meta WHERE key = 't1216'"
+                ).fetchone()[0])
+            if value is not None:
+                writer = sqlite3.connect(str(path), timeout=5)
+                writer.execute(
+                    "INSERT INTO cache_meta(key, value) VALUES ('t1216', ?)",
+                    (value,))
+                writer.commit()
+                writer.close()
+    assert counts == [0, 1]
+    assert connects.get("cache") == 1, connects
+
+
+def test_only_the_published_cache_keep_may_be_lent(env):
+    """#1216 §5.6: detects a cache keep outside a doctor gather's
+    publication (which exists only under its shared maintenance lock)."""
+    access = env["access"]
+    with env["core"].establish_authority("process"):
+        with pytest.raises(ValueError):
+            with access.QueryService.session(
+                    "cache", policy="diagnostic",
+                    keep=access._KeptConnection()):
+                pass
+
+
+def _gather_keep_probe(env, monkeypatch):
+    """Records, inside the gather, which keeps it published, and at the
+    shared cache lock's release whether a cache-family handle is open."""
+    import _cctally_doctor as doctor
+    access = env["access"]
+    seen: dict = {"published": [], "handle_at_unlock": []}
+    real_impl = doctor._doctor_gather_state_impl
+
+    def impl(*args, **kwargs):
+        seen["published"].append((access.DIAGNOSTIC_CACHE_KEEP.get(),
+                                  access.DIAGNOSTIC_STATS_KEEP.get()))
+        return real_impl(*args, **kwargs)
+
+    lock_path = str(_lock(env, "cache"))
+    real_open = open
+
+    class _Lock:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def close(self):
+            seen["handle_at_unlock"].append(
+                _holds_family_handle(env, "cache"))
+            self._fh.close()
+
+    def watched_open(file, *args, **kwargs):
+        fh = real_open(file, *args, **kwargs)
+        return _Lock(fh) if str(file) == lock_path else fh
+
+    monkeypatch.setattr(doctor, "_doctor_gather_state_impl", impl)
+    monkeypatch.setattr(doctor, "open", watched_open, raising=False)
+    return doctor, seen
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+def test_a_doctor_gather_reuses_its_kept_connections(env, monkeypatch, cold):
+    """#1216 §5.6: an actual gather, warm and forced cold. Detects a gather
+    whose cache or stats units each connect, a kept cache connection still
+    open when the gather releases its shared cache maintenance lock (it would
+    hold the family's handles against a repair or a rebuild), and a gather
+    without that lock keeping one at all."""
+    doctor, seen = _gather_keep_probe(env, monkeypatch)
+    connects = _count_query_connects(env, monkeypatch)
+    units: dict = {}
+    access = env["access"]
+    real_build = access._build_session
+
+    def build(primary, *args, **kwargs):
+        units[primary] = units.get(primary, 0) + 1
+        return real_build(primary, *args, **kwargs)
+
+    monkeypatch.setattr(access, "_build_session", build)
+    now = dt.datetime(2026, 12, 20, 12, tzinfo=dt.timezone.utc)
+    doctor.doctor_gather_state(now_utc=now)
+    connects.clear()
+    units.clear()
+    doctor.doctor_gather_state(now_utc=now, force_cold_inputs=cold)
+    cache_keep, stats_keep = seen["published"][-1]
+    assert cache_keep is not None and stats_keep is not None
+    assert seen["handle_at_unlock"] and not any(seen["handle_at_unlock"])
+    for store in ("cache", "stats"):
+        assert units.get(store, 0) >= 3, (
+            f"non-vacuity: the gather ran {units.get(store, 0)} {store} units")
+        assert connects.get(store, 0) < units[store] / 2, (
+            f"{store}: {connects.get(store, 0)} connects for "
+            f"{units[store]} units")
+    assert not _holds_family_handle(env, "cache")
+    assert not _holds_family_handle(env, "stats")
+    _lock(env, "cache").unlink()
+    doctor.doctor_gather_state(now_utc=now)
+    cache_keep, stats_keep = seen["published"][-1]
+    assert cache_keep is None and stats_keep is not None
+
+
 def test_stats_session_waits_out_a_live_writer_journal(env):
     """stats.db is `journal_mode=DELETE`, so every writer transaction holds
     a `-journal` until it commits. A query session waits that transient
@@ -3304,7 +4423,9 @@ def test_explain_matches_base_on_fixable_store_state(
     rebuild worker is launched. Revision 31 (R30-2): `--source all` too,
     whose forked Codex provider reads the same stores; its startup runs
     once, in the parent, before the fork (a provider child converting
-    stats.db beside the parent's Claude read made one half unreadable)."""
+    stats.db beside the parent's Claude read made one half unreadable).
+    #1201: a cache behind 060 still serves Claude, but cannot certify the
+    Codex denominator, even if it contains the migration's columns."""
     from test_620_s2_diagnosis_sources import (_seed_claude,
                                                _seed_claude_blocks)
     core = env["core"]
@@ -3319,8 +4440,11 @@ def test_explain_matches_base_on_fixable_store_state(
             "--source", source]
     expected = _cli(env, capsys, argv)
     assert expected[0] == 0, expected
+    before_tier = state == "behind" and source == "all"
     if state == "wal_header":
         _set_stats_wal_header(env)
+    elif before_tier:
+        _stamp(_path(env, "cache"), 59)
     else:
         _seed(env, store, state)
     workers = []
@@ -3330,7 +4454,20 @@ def test_explain_matches_base_on_fixable_store_state(
     # The pricing warning is one-shot per process, so only the first run
     # in this process prints it.
     one_shot = "[cost] unknown model"
-    assert (rc, out) == expected[:2]
+    if before_tier:
+        # The forked provider alone must withhold, exactly as a direct
+        # Codex request does. Keep every other byte, including the summary.
+        direct_rc, direct_out, _ = _cli(env, capsys, [*argv[:-1], "codex"])
+        assert direct_rc == 3
+        codex = direct_out.split("== codex ·", 1)[1].split("Overall:", 1)[0]
+        assert "060_codex_service_tier" in codex
+        assert "withheld (provider_unavailable)" in codex
+        assert "$" not in codex
+        prefix, rest = expected[1].split("== codex ·", 1)
+        suffix = rest.split("== antigravity ·", 1)[1]
+        assert (rc, out) == (0, prefix + "== codex ·" + codex + "== antigravity ·" + suffix)
+    else:
+        assert (rc, out) == expected[:2]
     assert [ln for ln in err.splitlines() if one_shot not in ln] == [
         ln for ln in expected[2].splitlines() if one_shot not in ln]
     assert workers == []
@@ -3795,6 +4932,7 @@ def _dashboard_publisher(env, monkeypatch):
         assert len(hub.published) > before, "the tick published nothing"
         return hub.published[-1]
 
+    tick.ref, tick.hub = ref, hub
     return tick
 
 
@@ -5317,3 +6455,1604 @@ def test_a_projects_refusal_after_the_dispatch_read_is_retried(
     assert recovered.source_bundle.sources["all"].data["aggregates"][
         "projects"] == {"state": "available"}
     assert recovered.panel_retry is None and _memo()[1].panel_retry is None
+
+
+# ── #1216 §5.7: the narrowed build's owner cache open, deferred ───────────
+
+_DEFERRED_OPENER = "_tui_deferred_cache_owner_open"
+
+
+def _record_owner_opens_and_gathers(env, monkeypatch):
+    """Each `open_cache_db()` (through either binding) with the function
+    that called it, and each doctor gather, in order. A gather also records
+    the cache user_version a fresh WAL-aware connection reads at that
+    moment."""
+    cache, cc = env["cache"], sys.modules["cctally"]
+    real_open, real_gather = cache.open_cache_db, cc.doctor_gather_state
+    events: list = []
+    path = _path(env, "cache")
+
+    def open_cache_db(*args, **kwargs):
+        events.append(("open", sys._getframe(1).f_code.co_name))
+        return real_open(*args, **kwargs)
+
+    def gather(*args, **kwargs):
+        version = None
+        if path.exists():
+            probe = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                probe.close()
+        events.append(("gather", version, threading.get_ident()))
+        return real_gather(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "open_cache_db", open_cache_db)
+    monkeypatch.setattr(cc, "open_cache_db", open_cache_db)
+    monkeypatch.setattr(cc, "doctor_gather_state", gather)
+    return events
+
+
+def _narrowed_build(env, now, *, precompute=True):
+    core = env["core"]
+    with core.establish_authority("process"):
+        with core.operation_boundary("snapshot-build") as latch:
+            snap = env["ns"]["_tui_build_snapshot"](
+                now_utc=now, skip_sync=True, precompute_envelope=precompute,
+                runtime_bind="127.0.0.1")
+    assert not latch.violated, latch.events
+    return snap
+
+
+def _opens_by(events, caller):
+    return [i for i, e in enumerate(events) if e[:2] == ("open", caller)]
+
+
+def _gathers(events):
+    return [i for i, e in enumerate(events) if e[0] == "gather"]
+
+
+_DEFER_T0 = dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc)
+
+
+def test_a_narrowed_idle_build_defers_its_owner_cache_open_to_its_doctor(
+        env, monkeypatch):
+    """Detects (#1216 §5.7): the narrowed idle build's owner `open_cache_db`
+    (create, migrate, recover, fence) running on every idle tick although
+    the classifier finds no owner work, and, the other way, a deferral that
+    drops the open: a doctor memo miss in the same build must run the owner
+    open before its gather, and a fresh memo must run neither. The serving
+    and cut opens are recorded apart, so the owner open's absence is not a
+    recorder that saw nothing."""
+    sys.modules["_lib_snapshot_cache"].reset_doctor_memo()
+    events = _record_owner_opens_and_gathers(env, monkeypatch)
+    _narrowed_build(env, _DEFER_T0)
+    cold = list(events)
+    events.clear()
+    _narrowed_build(env, _DEFER_T0 + dt.timedelta(seconds=5))
+    warm = list(events)
+    assert not _opens_by(cold + warm, "_tui_build_owner_phase"), (cold, warm)
+    deferred, gathers = _opens_by(cold, _DEFERRED_OPENER), _gathers(cold)
+    assert len(deferred) == 1 and len(gathers) == 1, cold
+    assert deferred[0] < gathers[0], cold
+    assert not _opens_by(warm, _DEFERRED_OPENER) and not _gathers(warm), warm
+    assert [e for e in warm if e[0] == "open"], (
+        "non-vacuity: the idle build's serving and cut opens are recorded",
+        warm)
+    tui = sys.modules["_cctally_tui"]
+    assert tui._TUI_DEFERRED_CACHE_OWNER_OPEN.get() is None
+
+
+def test_a_wal_only_version_drift_is_migrated_before_the_doctor_gathers(
+        env, monkeypatch):
+    """Detects (#1216 §5.7, Codex Q3): a deferral that skips the owner open
+    on the classifier's word alone. The classifier reads the main file
+    without the WAL, so a cache.db whose `user_version` moved only in the
+    WAL classifies as current; the doctor's memo-miss gather must still run
+    over a store the owner open has brought back to head, as it did when
+    the owner phase always opened."""
+    sys.modules["_lib_snapshot_cache"].reset_doctor_memo()
+    path, head = _path(env, "cache"), _head(env, "cache")
+    keep = sqlite3.connect(path)
+    try:
+        keep.execute("PRAGMA wal_autocheckpoint=0")
+        assert keep.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        keep.execute(f"PRAGMA user_version={head - 1}")
+        keep.commit()
+        with open(path, "rb") as fh:
+            header = fh.read(100)
+        assert int.from_bytes(header[60:64], "big") == head, (
+            "premise: the drift lives only in the WAL")
+        assert env["cache"]._cache_attach_needs_owner_open is not None
+        with env["core"].establish_authority("process"):
+            assert env["cache"]._cache_attach_needs_owner_open() is False, (
+                "premise: the classifier sees a current store")
+        events = _record_owner_opens_and_gathers(env, monkeypatch)
+        _narrowed_build(env, _DEFER_T0)
+    finally:
+        keep.close()
+    gathers = [e for e in events if e[0] == "gather"]
+    assert gathers and gathers[0][1] == head, events
+
+
+@pytest.mark.parametrize("state", ["absent", "repair-marker", "non-head"])
+def test_an_owner_resolved_cache_state_opens_in_the_owner_phase(
+        env, monkeypatch, state):
+    """Detects (#1216 §5.7): a cache.db the owner must create, recover or
+    migrate (an absent store, a repair marker, a store behind head) deferred
+    past the owner phase, so the build's reads before the doctor would meet
+    an unopened store. Each opens in the owner phase, as before, with a
+    fresh doctor memo, which would otherwise run no owner open at all."""
+    path, db = _path(env, "cache"), env["db"]
+    sys.modules["_lib_snapshot_cache"].reset_doctor_memo()
+    _narrowed_build(env, _DEFER_T0)          # the doctor memo is now fresh
+    if state == "absent":
+        for suffix in ("", "-wal", "-shm"):
+            target = pathlib.Path(f"{path}{suffix}")
+            if target.exists():
+                target.unlink()
+    elif state == "repair-marker":
+        _write_owner_record(db._repair_marker_path(path), "dead")
+    else:
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(f"PRAGMA user_version={_head(env, 'cache') - 1}")
+            conn.commit()
+        finally:
+            conn.close()
+    events = _record_owner_opens_and_gathers(env, monkeypatch)
+    _narrowed_build(env, _DEFER_T0 + dt.timedelta(seconds=5))
+    assert _opens_by(events, "_tui_build_owner_phase"), events
+    assert not _opens_by(events, _DEFERRED_OPENER), events
+
+
+@pytest.mark.parametrize("exit_path", ["raise", "memo-hit", "no-precompute"])
+def test_the_deferral_ends_with_its_build(env, monkeypatch, exit_path):
+    """Detects (#1216 §5.7, review F8): a deferral that outlives its build.
+    A build that raises after deferring, one whose doctor memo is fresh and
+    one without envelope precomputation each leave the variable unset, and
+    a later standalone doctor gather and the owner recovery's unmemoized
+    recompute never run the deferred owner open."""
+    tui = sys.modules["_cctally_tui"]
+    sc = sys.modules["_lib_snapshot_cache"]
+    sc.reset_doctor_memo()
+    if exit_path == "memo-hit":
+        _narrowed_build(env, _DEFER_T0)
+    events = _record_owner_opens_and_gathers(env, monkeypatch)
+    later = _DEFER_T0 + dt.timedelta(seconds=5)
+    if exit_path == "raise":
+        class _Stop(BaseException):
+            pass
+
+        def stop(*_a, **_k):
+            raise _Stop()
+
+        with monkeypatch.context() as m:
+            m.setattr(tui, "_tui_precompute_envelope_config", stop)
+            with pytest.raises(_Stop):
+                _narrowed_build(env, later)
+        # Non-vacuity: the build deferred, and its doctor ran the open.
+        assert _opens_by(events, _DEFERRED_OPENER), events
+    else:
+        _narrowed_build(env, later, precompute=exit_path != "no-precompute")
+        assert not _opens_by(events, _DEFERRED_OPENER), events
+    assert not _opens_by(events, "_tui_build_owner_phase"), events
+    assert tui._TUI_DEFERRED_CACHE_OWNER_OPEN.get() is None
+    events.clear()
+    core = env["core"]
+    with core.establish_authority("process"):
+        tui._tui_precompute_doctor_payload(later, "127.0.0.1", use_memo=False)
+        sc.reset_doctor_memo()
+        tui._tui_precompute_doctor_payload(later, "127.0.0.1")
+    assert len(_gathers(events)) == 2, events
+    assert not _opens_by(events, _DEFERRED_OPENER), events
+
+
+# ── #1199: stats.db reads beside a live writer ───────────────────────────
+
+
+def _stats_rows(env, *, policy="interactive", attach=()):
+    with env["access"].QueryService.session(
+            "stats", policy=policy, attach=attach) as s:
+        return [x for (x,) in s.conn.execute(
+            "SELECT x FROM t787_writer ORDER BY x")]
+
+
+def _warm_stats_read(env):
+    """One committed row (1), read once, so the AD19 header verdict is known
+    and no later read spawns its probe."""
+    _arm_stats_writer(env)
+    assert _stats_write_now(env) is None
+    assert _stats_rows(env) == [1]
+
+
+@contextlib.contextmanager
+def _stats_writer(env, begin, *, hold_s=None):
+    """A second connection inside a stats.db write transaction that has
+    inserted row 2. It lives on its own thread and rolls back when the block
+    ends, or commits ``hold_s`` seconds after it took its lock. Yields the
+    event set at that commit."""
+    entered, leave, committed = (threading.Event() for _ in range(3))
+    errors: list = []
+
+    def write():
+        conn = sqlite3.connect(str(_path(env, "stats")), timeout=5,
+                               isolation_level=None)
+        try:
+            conn.execute(begin)
+            conn.execute("INSERT INTO t787_writer VALUES (2)")
+            assert pathlib.Path(f"{_path(env, 'stats')}-journal").exists()
+            entered.set()
+            if hold_s is not None and not leave.wait(hold_s):
+                conn.execute("COMMIT")
+                committed.set()
+            leave.wait(60)
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+            entered.set()
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=write, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(10)
+        assert not errors, errors
+        yield committed
+    finally:
+        leave.set()
+        thread.join(10)
+    assert not errors, errors
+
+
+def _count_stats_admissions(env, monkeypatch):
+    """Every admission of a stats.db read unit (`_build_session` call)."""
+    access = env["access"]
+    real = access._build_session
+    calls: list = []
+
+    def build(primary, *args, **kwargs):
+        if primary == "stats":
+            calls.append(primary)
+        return real(primary, *args, **kwargs)
+
+    monkeypatch.setattr(access, "_build_session", build)
+    return calls
+
+
+@pytest.mark.parametrize("allowance", [None, 2.0], ids=["request", "build"])
+def test_a_scoped_stats_read_proceeds_beside_a_reserved_writer(
+        env, allowance):
+    """#1199 §4.1. Detects a dashboard build or request that loses its stats
+    panels, or answers 404, because some cctally process has an uncommitted
+    transaction open: SQLite lets the read proceed on the committed state.
+    The uncommitted row must not show, and a `command` read inside the scope
+    and an `interactive` read outside one keep the bounded wait and its
+    refusal."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    with core.establish_authority("process"):
+        with _stats_writer(env, "BEGIN IMMEDIATE"):
+            with access.stats_beside_writer(allowance):
+                assert _stats_rows(env) == [1]
+                # The Projects reader's shape: stats with cache attached.
+                assert _stats_rows(env, attach=("cache",)) == [1]
+                with core.operation_deadline("interactive"):
+                    with pytest.raises(core.StoreUnavailable) as command:
+                        _stats_rows(env, policy="command")
+            with pytest.raises(core.StoreUnavailable) as unscoped:
+                _stats_rows(env)
+    for refused in (command.value, unscoped.value):
+        assert refused.reason == "unavailable"
+        assert str(refused) == access._STATS_JOURNAL_REFUSAL
+
+
+@pytest.mark.parametrize("attach", [(), ("cache",)],
+                         ids=["alone", "attached"])
+def test_a_build_waits_out_an_exclusive_writer(env, attach):
+    """#1199 §4.2. Detects a build that loses its stats panels to a commit
+    longer than SQLite's 250 ms busy wait. The read runs inside a held
+    read-model cut whose own admission budget is already spent, which is
+    where most of a build's stats reads run: drawing on that budget would
+    refuse it at once. A writer that outlasts the allowance ends the build
+    with the typed busy refusal, and an uncontended read after that still
+    succeeds, so a spent allowance never fails a build by itself. With
+    cache.db attached, SQLite first reads stats.db inside the ATTACH: the lock
+    must not be taken for cache.db's, which a build never waits for."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    env["cache"].open_cache_db().close()
+    with core.establish_authority("process"):
+        held = access.QueryService.held_snapshot(
+            "cache", purpose="read-model-cut")
+        try:
+            cut_budget = core.admission_budget()
+            cut_budget.debit(cut_budget.remaining_s)
+            with access.stats_beside_writer(2.0):
+                with _stats_writer(env, "BEGIN EXCLUSIVE",
+                                   hold_s=0.4) as committed:
+                    assert not committed.is_set()
+                    assert _stats_rows(env, attach=attach) == [1, 2]
+                assert core.admission_budget() is cut_budget
+            with access.stats_beside_writer(0.1):
+                with _stats_writer(env, "BEGIN EXCLUSIVE"):
+                    started = time.monotonic()
+                    with pytest.raises(core.StatsReadInterrupted) as ended:
+                        _stats_rows(env, attach=attach)
+                    waited = time.monotonic() - started
+                assert _stats_rows(env, attach=attach) == [1, 2]
+        finally:
+            held.release()
+    refusal = ended.value.refusal
+    assert (refusal.store, refusal.reason) == ("stats", "busy")
+    assert "locked" in str(refusal)
+    assert waited >= 0.1, waited
+
+
+def test_the_build_allowance_is_shared_and_never_replenished(
+        env, monkeypatch):
+    """#1199 §4.2. Detects an allowance that starts again per read unit, per
+    nested scope or per query phase: a build that reads stats.db in dozens
+    of units beside one long writer would then wait two seconds in each,
+    some of them under the ingest's cache writer flock. The second unit
+    meets a spent allowance, so it gets one admission and no busy wait."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    calls = _count_stats_admissions(env, monkeypatch)
+    with core.establish_authority("process"):
+        with _stats_writer(env, "BEGIN EXCLUSIVE"):
+            with access.stats_beside_writer(0.3) as scope:
+                with core.authority_scope("query", policy="interactive"):
+                    with pytest.raises(core.StatsReadInterrupted):
+                        _stats_rows(env)
+                assert scope.allowance_s <= 0
+                calls.clear()
+                started = time.monotonic()
+                with access.stats_beside_writer(2.0) as inner:
+                    with core.authority_scope("query", policy="interactive"):
+                        with pytest.raises(core.StatsReadInterrupted):
+                            _stats_rows(env)
+                elapsed = time.monotonic() - started
+                assert inner is scope
+    assert calls == ["stats"]
+    assert elapsed < 0.25, elapsed
+
+
+@pytest.mark.parametrize("limit", ["caller", "cut_pin"])
+def test_a_tighter_limit_ends_the_build_wait(env, limit):
+    """#1199 §4.2. Detects a build that keeps waiting for a writer past its
+    caller's deadline or past the pin ceiling of the cache snapshot it
+    holds, which keeps the cache WAL from being checkpointed."""
+    access, core = env["access"], env["core"]
+    import _cctally_read_model_query as rmq
+    _warm_stats_read(env)
+    with core.establish_authority("process"), contextlib.ExitStack() as stack:
+        if limit == "cut_pin":
+            handle = stack.enter_context(rmq.holding_cut(("claude",)))
+            assert handle is not None
+            handle.deadline = time.monotonic() + 0.1
+        else:
+            token = core._STORE_DEADLINE.set(time.monotonic() + 0.1)
+            stack.callback(core._STORE_DEADLINE.reset, token)
+        with _stats_writer(env, "BEGIN EXCLUSIVE"):
+            with access.stats_beside_writer(20.0):
+                started = time.monotonic()
+                with pytest.raises(core.StatsReadInterrupted) as ended:
+                    _stats_rows(env)
+                elapsed = time.monotonic() - started
+    assert ended.value.refusal.reason == "busy"
+    assert elapsed < 5.0, elapsed
+
+
+@pytest.mark.parametrize("allowance", [None, 0.0],
+                         ids=["request", "spent_build"])
+@pytest.mark.parametrize("persistent", [False, True],
+                         ids=["rolled_back", "persistent"])
+def test_a_hot_journal_is_rechecked_once(env, monkeypatch, allowance,
+                                         persistent):
+    """#1199 §4.1. A committing writer can look like a crashed one for an
+    instant, so SQLite's read-only rollback error (776) is checked once more,
+    on a fresh connection, even with the build's allowance spent. Detects a
+    panel lost to that instant, a reader that polls a crash's journal, and
+    one that touches it: only an owner may roll it back."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    _crash_stats_writer(env, hot=True)
+    journal = pathlib.Path(f"{_path(env, 'stats')}-journal")
+    hot = journal.read_bytes()
+    connects: list = []
+    real = access._connect_ro
+
+    def connect(store, *args, **kwargs):
+        if store == "stats":
+            connects.append(store)
+            if len(connects) == 2 and not persistent:
+                owner = sqlite3.connect(str(_path(env, "stats")))
+                owner.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                owner.close()
+                assert not journal.exists()
+        return real(store, *args, **kwargs)
+
+    monkeypatch.setattr(access, "_connect_ro", connect)
+    with core.establish_authority("process"):
+        with access.stats_beside_writer(allowance):
+            if not persistent:
+                assert _stats_rows(env) == [1]
+            else:
+                with pytest.raises(core.StoreUnavailable if allowance is None
+                                   else core.StatsReadInterrupted) as ended:
+                    _stats_rows(env)
+    assert connects == ["stats", "stats"]
+    if persistent:
+        refusal = (ended.value if allowance is None else ended.value.refusal)
+        assert refusal.rollback_required is True
+        assert (refusal.store, refusal.reason) == ("stats", "unavailable")
+        assert str(refusal) == access._STATS_JOURNAL_REFUSAL
+        assert journal.read_bytes() == hot
+
+
+def test_a_stats_maintenance_refusal_is_not_retried(env, monkeypatch):
+    """#1199 §4.2 item 4. Detects a build that waits two seconds for a real
+    rebuild, which can run for minutes, before it reports the maintenance."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    calls = _count_stats_admissions(env, monkeypatch)
+    with open(_lock(env, "stats"), "r") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with core.establish_authority("process"):
+            with access.stats_beside_writer(2.0):
+                started = time.monotonic()
+                with pytest.raises(core.StatsReadInterrupted) as ended:
+                    _stats_rows(env)
+                elapsed = time.monotonic() - started
+    assert ended.value.refusal.reason == "maintenance"
+    assert ended.value.refusal.maintenance_source == "lock"
+    assert calls == ["stats"]
+    assert elapsed < 0.2, elapsed
+
+
+def _failure_label(text, failures):
+    envelope = sys.modules["_cctally_dashboard_envelope"]
+    return envelope._sync_failure_envelope(text, failures)["label"]
+
+
+@pytest.mark.parametrize("cause, interrupted, reason, admissions", [
+    ("header_unread", True, "unavailable", 1),
+    ("binding", True, "busy", 2),
+    ("recovery", False, "recovery_pending", 1),
+    ("corrupt", False, "corrupt", 1),
+    ("attached", False, "busy", 1),
+])
+def test_what_a_build_never_waits_for(env, monkeypatch, cause, interrupted,
+                                      reason, admissions):
+    """#1199 §4.2 item 4 and §4.3. A header the probe could not read and a
+    file replaced twice during the open end the build, or a reader that
+    swallows `sqlite3.Error` would publish emptied panels; neither is a
+    writer to wait for, so neither is retried beyond the one binding retry an
+    admission already has. A pending recovery and corruption keep their
+    typed refusal, which the owner's recovery and the corruption status
+    read, and so does a locked cache.db attached to the read. Detects the
+    retries multiplying, either group taking the other's path, and a status
+    that says stats.db was locked when nothing locked it."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    attach, locker = (), None
+    calls = _count_stats_admissions(env, monkeypatch)
+    if cause == "header_unread":
+        monkeypatch.setattr(access, "_stats_header_kind", lambda _p: None)
+    elif cause == "binding":
+        real = access._read_store
+
+        def read(conn, store, schema, **kw):
+            out = real(conn, store, schema, **kw)
+            _replace_same_content(_path(env, "stats"))
+            return out
+
+        monkeypatch.setattr(access, "_read_store", read)
+    elif cause == "attached":
+        env["cache"].open_cache_db().close()
+        attach = ("cache",)
+        locker = sqlite3.connect(str(_path(env, "cache")),
+                                 isolation_level=None)
+        locker.execute("PRAGMA locking_mode=EXCLUSIVE")
+        locker.execute("BEGIN EXCLUSIVE")
+        monkeypatch.setattr(access, "_busy_timeout_seconds", lambda _p: 0.05)
+    else:
+        _seed(env, "stats", cause)
+    with core.establish_authority("process"):
+        with access.stats_beside_writer(2.0) as scope:
+            with pytest.raises(core.StatsReadInterrupted if interrupted
+                               else core.StoreUnavailable) as ended:
+                _stats_rows(env, attach=attach)
+            assert scope.allowance_s > 0
+    if locker is not None:
+        locker.close()
+    refusal = ended.value.refusal if interrupted else ended.value
+    assert (refusal.store, refusal.reason) == (
+        "cache" if attach else "stats", reason)
+    assert len(calls) == admissions
+    if interrupted:
+        pending = sys.modules["_cctally_tui"]._tui_stats_read_pending(refusal)
+        assert _failure_label(pending.errors[0], pending.failures) == (
+            "⚠ server sync error")
+
+
+def test_a_request_never_waits_past_its_own_budget(env, monkeypatch):
+    """#1199 §4.5. Detects a detail request that polls a long writer in a
+    loop, holding its HTTP thread, or that ends in the build's signal, which
+    no route handler catches."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    calls = _count_stats_admissions(env, monkeypatch)
+    with core.establish_authority("query", policy="interactive"):
+        with _stats_writer(env, "BEGIN EXCLUSIVE"):
+            with access.stats_beside_writer():
+                started = time.monotonic()
+                with pytest.raises(core.StoreUnavailable) as refused:
+                    _stats_rows(env)
+                elapsed = time.monotonic() - started
+    assert refused.value.reason == "busy"
+    assert len(calls) <= 2
+    assert elapsed < 1.0, elapsed
+
+
+def test_a_foreign_scope_counts_as_none(env):
+    """#1199 §4.1. Detects a worker thread that inherits a build's scope
+    through a copied context and then spends, or replenishes, an allowance
+    another thread is spending. It reads as a thread without a scope."""
+    access, core = env["access"], env["core"]
+    _warm_stats_read(env)
+    outcome: list = []
+
+    def read():
+        with core.establish_authority("process"):
+            try:
+                outcome.append(_stats_rows(env))
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                outcome.append(exc)
+
+    with _stats_writer(env, "BEGIN IMMEDIATE"):
+        with access.stats_beside_writer(2.0):
+            context = contextvars.copy_context()
+            thread = threading.Thread(target=context.run, args=(read,))
+            thread.start()
+            thread.join(10)
+    assert isinstance(outcome[0], core.StoreUnavailable), outcome
+    assert str(outcome[0]) == access._STATS_JOURNAL_REFUSAL
+
+
+_DETAIL_ROUTES = ("block", "qualified_block", "milestones")
+
+
+@contextlib.contextmanager
+def _detail_routes(env, monkeypatch):
+    """A dashboard server over a closed block with retained facts and a week
+    with milestones. Yields ``get(route) -> (status, headers, body)``."""
+    from http.client import HTTPConnection
+    from types import SimpleNamespace
+    from urllib.parse import quote
+    from test_dashboard_api_block import (
+        _FROZEN_START, _freeze_block_facts, _start_dashboard_server)
+    from test_milestone_history import _seed_full
+    from tests._support_http import PRESENCE_BACKSTOP_SECONDS, stop
+
+    ns = env["ns"]
+    utc = dt.timezone.utc
+    srv = _start_dashboard_server(ns, env["root"], monkeypatch)
+    try:
+        _freeze_block_facts(ns)
+        conn = ns["open_db"]()
+        try:
+            _seed_full(conn)
+            conn.execute("CREATE TABLE t787_writer (x INTEGER)")
+            conn.commit()
+            week = next(e["key"] for e in ns["build_claude_week_index"](conn)
+                        if e["start_at_utc"] == "2026-05-15T00:00:00Z")
+            view = ns["_dashboard_build_blocks_view"](
+                conn, dt.datetime(2026, 4, 22, 20, tzinfo=utc),
+                week_start_at=dt.datetime(2026, 4, 20, tzinfo=utc),
+                week_end_at=dt.datetime(2026, 4, 27, tzinfo=utc),
+                skip_sync=True)
+        finally:
+            conn.close()
+        snap = ns["_empty_dashboard_snapshot"]()
+        snap.blocks_panel = list(view.rows)
+        snap.generated_at = dt.datetime(2026, 4, 22, 20, tzinfo=utc)
+        claude = sys.modules["_cctally_tui"]._tui_project_claude_source_data(
+            ns["snapshot_to_envelope"](snap, now_utc=snap.generated_at))
+        block = next(r["key"] for r in claude["quota"]["blocks"]
+                     if r["start_at"] == _FROZEN_START)
+        snap.source_bundle = SimpleNamespace(sources={
+            "claude": SimpleNamespace(availability="ok", data=claude)})
+        ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
+        paths = {
+            "block": "/api/block/" + quote(_FROZEN_START, safe=""),
+            "qualified_block":
+                "/api/source/claude/block/" + quote(block, safe=""),
+            "milestones":
+                "/api/milestones/claude/week/" + quote(week, safe=""),
+        }
+
+        def get(route):
+            client = HTTPConnection("127.0.0.1", srv.server_address[1],
+                                    timeout=PRESENCE_BACKSTOP_SECONDS)
+            try:
+                client.request("GET", paths[route])
+                answer = client.getresponse()
+                return answer.status, dict(answer.getheaders()), answer.read()
+            finally:
+                client.close()
+
+        yield get
+    finally:
+        stop(srv, srv._test_thread)
+
+
+@contextlib.contextmanager
+def _held_stats_maintenance(env):
+    with open(_lock(env, "stats"), "r") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        yield
+
+
+def _assert_detail_unavailable(answer):
+    status, headers, body = answer
+    assert status == 503, answer
+    assert headers.get("Retry-After") == "1", headers
+    assert json.loads(body)["error"].endswith("detail unavailable"), body
+
+
+@pytest.mark.parametrize("route", _DETAIL_ROUTES)
+def test_detail_routes_answer_beside_a_stats_writer(env, monkeypatch, route):
+    """#1199 §4.5. Detects a modal that says "block not found" about a block
+    the panel lists, or answers 500 or different numbers, because a cctally
+    process is writing stats.db. An uncommitted transaction and a commit
+    shorter than the request's budget change nothing; a longer one, and
+    maintenance, answer the retryable 503 and never an absence. A corrupt
+    stats.db keeps the answer it had."""
+    with _detail_routes(env, monkeypatch) as get:
+        settled = get(route)
+        assert settled[0] == 200, settled
+        with _stats_writer(env, "BEGIN IMMEDIATE"):
+            assert get(route)[::2] == settled[::2]
+        with _stats_writer(env, "BEGIN EXCLUSIVE", hold_s=0.3):
+            assert get(route)[::2] == settled[::2]
+        with _stats_writer(env, "BEGIN EXCLUSIVE"):
+            _assert_detail_unavailable(get(route))
+        with _held_stats_maintenance(env):
+            _assert_detail_unavailable(get(route))
+        assert get(route)[::2] == settled[::2]
+        _seed(env, "stats", "corrupt")
+        corrupt = get(route)
+    assert corrupt[0] == {"block": 200, "qualified_block": 200,
+                          "milestones": 500}[route], corrupt
+
+
+@pytest.mark.parametrize("route", ["block", "qualified_block"])
+def test_a_refused_retained_facts_read_is_not_recomputed(
+        env, monkeypatch, route):
+    """#1199 §4.5. A closed block's retained total is frozen; its entries
+    are worth another amount by now. Detects a modal that shows the
+    recomputed total because the read of the retained one met a writer."""
+    dash = sys.modules["_cctally_dashboard"]
+    real = dash._retained_block_facts_or_none
+    with _detail_routes(env, monkeypatch) as get:
+        status, _headers, body = get(route)
+        settled = json.loads(body)
+        settled = settled.get("data", settled)
+        assert status == 200
+        assert settled["facts_source"] == "retained"
+        assert abs(settled["cost_usd"] - 4.5) < 1e-9
+        # Non-vacuity: recomputing would answer another total.
+        assert abs(settled["samples"][-1]["cum"] - 4.5) > 1.0
+
+        def beside_a_writer(*args, **kwargs):
+            with _stats_writer(env, "BEGIN EXCLUSIVE"):
+                return real(*args, **kwargs)
+
+        monkeypatch.setattr(dash, "_retained_block_facts_or_none",
+                            beside_a_writer)
+        _assert_detail_unavailable(get(route))
+
+
+@pytest.mark.parametrize("point, heals", [
+    ("first_probe", 0), ("post_heal_probe", 1), ("epoch_read", 0),
+    ("first_open", 0), ("malformed", 1),
+])
+def test_a_locked_stats_open_is_busy_not_corrupt(env, monkeypatch, point,
+                                                 heals):
+    """#1199 §4.7. Detects an owner open that calls a database another
+    process is committing to corrupt, tells the user to rebuild or repair it,
+    and hands it to the corruption heal. Every step of the live open that can
+    meet the lock, and a first open that lost the race to create the index,
+    says busy and closes its connection; a malformed file still takes the
+    corruption path."""
+    core, db, store = env["core"], env["db"], env["store"]
+    _arm_stats_writer(env)
+    path = _path(env, "stats")
+    good = path.read_bytes()
+    opened: list = []
+    healed: list = []
+    real_open, real_harden = store.stats_open_guarded, store._harden_stats_family
+
+    with contextlib.ExitStack() as writers:
+        def lock():
+            writers.enter_context(_stats_writer(env, "BEGIN EXCLUSIVE"))
+
+        def open_guarded(*args, **kwargs):
+            conn = real_open(*args, **kwargs)
+            conn.execute("PRAGMA busy_timeout=50")
+            opened.append(conn)
+            return conn
+
+        def harden(*args, **kwargs):
+            real_harden(*args, **kwargs)
+            if point == "epoch_read":       # the probe has passed
+                opened[-1].execute("PRAGMA busy_timeout=50")
+                lock()
+
+        def heal(_store, _exc, **_kw):
+            healed.append(point)
+            if point != "post_heal_probe":
+                return False
+            path.write_bytes(good)
+            lock()
+            return True
+
+        real_guard = store.stats_open_time_guard
+
+        @contextlib.contextmanager
+        def another_open_won(**kwargs):
+            with real_guard(**kwargs):
+                # While this first open waited, another one created the index
+                # and a writer has it.
+                path.write_bytes(good)
+                opened[-1].execute("PRAGMA busy_timeout=50")
+                lock()
+                yield
+
+        if point == "first_open":
+            path.unlink()
+            monkeypatch.setattr(store, "stats_open_time_guard",
+                                another_open_won)
+        monkeypatch.setattr(store, "stats_open_guarded", open_guarded)
+        monkeypatch.setattr(store, "_harden_stats_family", harden)
+        monkeypatch.setattr(store, "HEAL_HOOK", heal)
+        if point in ("post_heal_probe", "malformed"):
+            path.write_bytes(b"definitely not sqlite" * 256)
+        elif point == "first_probe":
+            lock()
+        with core.establish_authority("process"):
+            with pytest.raises(sqlite3.DatabaseError) as raised:
+                core.open_db()
+    if point == "malformed":
+        assert type(raised.value) is db.StatsDbCorruptError
+    else:
+        assert type(raised.value) is db.StatsDbBusyError, raised.value
+        assert isinstance(raised.value, sqlite3.OperationalError)
+        assert str(raised.value) == (
+            "stats.db is busy: another process kept it locked; try again")
+        assert db._is_sqlite_busy_error(raised.value.__cause__)
+    assert len(healed) == heals
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+
+def test_the_cli_reports_a_locked_stats_db_and_keeps_the_observation(env):
+    """#1199 §4.7. Detects a report beside a long writer that ends in a
+    traceback, exit 1 or repair advice, and a status-line reading lost
+    because the index it would be derived into was locked: the journal line is
+    durable first, and a later run applies it."""
+    _arm_stats_writer(env)
+    cli_env = dict(
+        os.environ, HOME=str(env["root"]), CCTALLY_DATA_DIR=str(env["app"]),
+        CCTALLY_DISABLE_DEV_AUTODETECT="1", CCTALLY_DISABLE_UPDATE_CHECK="1",
+        CCTALLY_DISABLE_TELEMETRY="1", TZ="Etc/UTC")
+    resets_at = int(time.time()) + 3 * 86400
+
+    def start(*argv):
+        return subprocess.Popen(
+            [sys.executable, str(REPO / "bin" / "cctally"), *argv],
+            env=cli_env, text=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def record(percent):
+        return start("record-usage", "--percent", str(percent),
+                     "--resets-at", str(resets_at))
+
+    def recorded():
+        conn = sqlite3.connect(str(_path(env, "stats")))
+        try:
+            return {row[0] for row in conn.execute(
+                "SELECT weekly_percent FROM weekly_usage_snapshots")}
+        finally:
+            conn.close()
+
+    with _stats_writer(env, "BEGIN EXCLUSIVE"):
+        report, writer = start("report"), record(21)
+        _out, err = report.communicate(timeout=100)
+        writer.communicate(timeout=100)
+    assert report.returncode == 3, err
+    assert err.strip().splitlines()[-1] == (
+        "cctally: stats.db is busy: another process kept it locked; try again")
+    assert 21.0 not in recorded()
+    journal = "".join(p.read_text() for p in sorted(
+        (env["app"] / "journal").glob("*.jsonl")))
+    assert '"record-usage"' in journal, journal
+    later = record(22)
+    _out, err = later.communicate(timeout=100)
+    assert later.returncode == 0, err
+    assert {21.0, 22.0} <= recorded()
+
+
+# ── #1199: a build that meets a stats.db writer keeps the frame ──────────
+
+
+_BUILD_PANELS = _CACHE_PANELS + ("forecast", "trend", "percent_milestones")
+
+
+def _shorten_stats_waits(env, monkeypatch):
+    """A writer in these tests holds its lock past every wait, so each wait
+    is made short: the owner open's busy timeout and the build allowance."""
+    store = env["store"]
+    real = store.apply_connection_policy
+
+    def policy(conn, name, **kwargs):
+        real(conn, name, **kwargs)
+        if name == "stats":
+            conn.execute("PRAGMA busy_timeout=50")
+
+    monkeypatch.setattr(store, "apply_connection_policy", policy)
+    real_open = store.stats_open_guarded
+
+    def open_guarded(*args, **kwargs):
+        conn = real_open(*args, **kwargs)
+        conn.execute("PRAGMA busy_timeout=50")
+        return conn
+
+    monkeypatch.setattr(store, "stats_open_guarded", open_guarded)
+    monkeypatch.setattr(env["access"], "STATS_BUILD_ALLOWANCE_S", 0.1)
+
+
+@contextlib.contextmanager
+def _contended_builds(env, monkeypatch, *, owner_open=False):
+    """Every build of the block meets another connection's EXCLUSIVE lock on
+    stats.db: from its owner phase's end on, or (``owner_open``) already at
+    that phase's own open. Yields the list of the build attempts."""
+    tui = sys.modules["_cctally_tui"]
+    real = tui._tui_build_owner_phase
+    attempts: list = []
+    with contextlib.ExitStack() as writers, monkeypatch.context() as patched:
+        _shorten_stats_waits(env, patched)
+
+        def owner_phase(*, skip_sync):
+            out = None if owner_open else real(skip_sync=skip_sync)
+            attempts.append(skip_sync)
+            if len(attempts) == 1:
+                writers.enter_context(_stats_writer(env, "BEGIN EXCLUSIVE"))
+            return real(skip_sync=skip_sync) if owner_open else out
+
+        patched.setattr(tui, "_tui_build_owner_phase", owner_phase)
+        yield attempts
+
+
+def _recorded_owner_phases(patched):
+    """The list of build attempts from here on, one item each."""
+    tui = sys.modules["_cctally_tui"]
+    real = tui._tui_build_owner_phase
+    attempts: list = []
+
+    def owner_phase(*, skip_sync):
+        attempts.append(skip_sync)
+        return real(skip_sync=skip_sync)
+
+    patched.setattr(tui, "_tui_build_owner_phase", owner_phase)
+    return attempts
+
+
+def _stats_status(snap):
+    return [(f.leg, f.database, f.refusal, f.refusal_source)
+            for f in snap.sync_failures]
+
+
+_BUSY_STATUS = [("stats-read", "stats", "busy", None)]
+
+
+def _publishing_surface(env, monkeypatch, surface):
+    """``(publish(), ref)`` for one of the three publishers of a snapshot
+    build."""
+    if surface != "tui":
+        tick = _dashboard_publisher(env, monkeypatch)
+        return (lambda **kw: tick(
+            skip_sync=kw.get("skip_sync", surface == "settings"))), tick.ref
+    core, tui = env["core"], sys.modules["_cctally_tui"]
+    ref = env["ns"]["_SnapshotRef"](tui._tui_empty_snapshot(_KEEP_NOW))
+    thread = tui._TuiSyncThread(ref, 60.0, skip_sync=False, now_utc=_KEEP_NOW)
+
+    def publish(**_kw):
+        with core.establish_authority("process"):
+            with core.operation_boundary("snapshot-build"):
+                thread._rebuild_once()
+        return ref.get()
+
+    return publish, ref
+
+
+@pytest.mark.parametrize("met_at", ["read", "owner_open"])
+@pytest.mark.parametrize("surface", ["ingest", "settings", "tui"])
+def test_a_contended_build_keeps_the_frame(env, monkeypatch, surface, met_at):
+    """#1199 §4.3. Detects a dashboard or terminal UI that empties its
+    panels, or stamps a fresh sync time over them, because another cctally
+    process kept stats.db locked for the length of one build. The frame stays
+    whole with the busy status alone, and the build after it runs in full
+    although nothing it reads has changed: the aborted one may already have
+    consumed input of its own tick."""
+    tui = sys.modules["_cctally_tui"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    publish, _ref = _publishing_surface(env, monkeypatch, surface)
+    first = publish(skip_sync=False)
+    assert first.last_sync_error is None, first.last_sync_error
+    assert first.sessions and first.current_week and first.percent_milestones
+    panels = _BUILD_PANELS + (
+        () if surface == "tui" else _DASHBOARD_CACHE_PANELS)
+    with _contended_builds(env, monkeypatch,
+                           owner_open=met_at == "owner_open") as attempts:
+        kept = publish()
+    assert len(attempts) == 1, "the refused build was repeated"
+    for field in panels:
+        assert getattr(kept, field) == getattr(first, field), field
+    assert kept.last_sync_at == (
+        None if surface == "settings" else first.last_sync_at)
+    assert kept.hydrating is False
+    assert _stats_status(kept) == _BUSY_STATUS, kept.sync_failures
+    assert "locked" in kept.last_sync_error, kept.last_sync_error
+    full = _counted(monkeypatch, tui, "_tui_build_sessions")
+    cleared = publish()
+    assert full["n"] >= 1, "the next build reused the idle frame"
+    assert cleared.last_sync_error is None, cleared.last_sync_error
+    assert cleared.sync_failures == ()
+    assert cleared.sessions == first.sessions
+    full["n"] = 0
+    publish(skip_sync=False)
+    assert surface == "tui" or full["n"] == 0, "idle reuse never came back"
+
+
+def test_a_swallowed_stats_refusal_still_ends_the_build(env, monkeypatch):
+    """#1199 §4.3. The dispatch signature's readers answer a refused read
+    with 0, as they answer an absent table. Detects a build that goes on from
+    there: it publishes emptied panels and memoizes them under a signature
+    that names no data."""
+    sc = sys.modules["_lib_snapshot_cache"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    first = tick(skip_sync=False)
+    _assert_coherent(first)
+    memo = _memo()
+    real = sc.compute_signature
+    met: list = []
+    with contextlib.ExitStack() as writers, monkeypatch.context() as patched:
+        _shorten_stats_waits(env, patched)
+
+        def compute(*args, **kwargs):
+            if not met:
+                met.append(True)
+                writers.enter_context(_stats_writer(env, "BEGIN EXCLUSIVE"))
+            return real(*args, **kwargs)
+
+        patched.setattr(sc, "compute_signature", compute)
+        kept = tick(skip_sync=False)
+    assert met, "precondition: the signature was read"
+    assert _stats_status(kept) == _BUSY_STATUS, kept.last_sync_error
+    assert kept.current_week == first.current_week
+    assert _memo()[0] == memo[0] and _memo()[1] is memo[1]
+
+
+@pytest.mark.parametrize("point", ["capture", "between", "fold"])
+def test_an_abort_releases_the_codex_overlay(env, monkeypatch, point):
+    """#1199 §4.3. A build holds the Codex source gate from its capture to
+    its fold. Detects a refused stats.db read that leaves it held, which
+    blocks every later share render until it times out, or that leaves the
+    caches half changed, so the next build publishes other Codex numbers than
+    an uninterrupted one."""
+    from _codex_zstd_fixtures import token_records, write_rollout
+    now = dt.datetime(2026, 7, 20, 12, tzinfo=dt.timezone.utc)
+    tui = sys.modules["_cctally_tui"]
+    sources = sys.modules["_cctally_dashboard_sources"]
+    _arm_stats_writer(env)
+    rollouts = (pathlib.Path(env["root"]) / ".codex" / "sessions"
+                / "2026" / "07" / "20")
+
+    def turns(name, count):
+        write_rollout(rollouts / f"rollout-{name}.jsonl", token_records(
+            count, session_id=f"00000000-0000-4000-8000-00000000000{name}"))
+
+    turns(1, 2)
+    tick = _dashboard_publisher(env, monkeypatch)
+    first = tick(skip_sync=False, now=now)
+    assert first.last_sync_error is None, first.last_sync_error
+    turns(2, 3)
+    seen: list = []
+    with contextlib.ExitStack() as writers, monkeypatch.context() as patched:
+        _shorten_stats_waits(env, patched)
+
+        def lock():
+            if not seen:
+                seen.append(point)
+                writers.enter_context(_stats_writer(env, "BEGIN EXCLUSIVE"))
+
+        def around(module, name, *, before):
+            real = getattr(module, name)
+
+            def wrapped(*args, **kwargs):
+                if before:
+                    lock()
+                try:
+                    out = real(*args, **kwargs)
+                except BaseException as exc:
+                    seen.append(type(exc).__name__)
+                    raise
+                if not before:
+                    lock()
+                return out
+
+            patched.setattr(module, name, wrapped)
+
+        if point == "capture":
+            around(sources, "codex_projection_coherence", before=True)
+        elif point == "between":
+            around(tui, "capture_codex_source_state", before=False)
+        else:
+            around(tui, "build_codex_source_state_from_capture", before=True)
+        kept = tick(skip_sync=False, now=now)
+    assert seen[:1] == [point], "precondition: the build reached the point"
+    assert (seen[1:] == ["StatsReadInterrupted"]) is (point != "between"), seen
+    assert _stats_status(kept) == _BUSY_STATUS, kept.last_sync_error
+    assert sources._CODEX_SOURCE_OPEN_OVERLAYS == 0
+    assert sources._CODEX_SOURCE_OWNER_SECTIONS == 0
+    after = tick(skip_sync=False, now=now).source_bundle.sources["codex"]
+    env["ns"]["_lib_snapshot_cache"].reset_dispatch_state()
+    sources.reset_codex_account_scope_cache()
+    cold = tick(skip_sync=False, now=now).source_bundle.sources["codex"]
+    assert after.data == cold.data
+    before = first.source_bundle.sources["codex"]
+    assert after.availability == cold.availability == before.availability
+    assert after.data != before.data, "the second rollout never arrived"
+
+
+@pytest.mark.parametrize("surface", ["ingest", "settings"])
+@pytest.mark.parametrize("held", ["incomplete", "seed", "deferral",
+                                  "populated_deferral"])
+def test_contention_over_an_incomplete_or_data_less_frame(
+        env, monkeypatch, held, surface):
+    """#1199 §4.3. Detects a frame that contention promotes: one whose panels
+    a failed read emptied, then kept as if it were whole and never repaired
+    (its panel retry is not due yet, so only the veto of idle reuse makes the
+    next build a full one); a loading frame that turns into "no data"; and a
+    rebuild that ended long ago, still announced because its status stayed
+    beside the new one."""
+    import dataclasses
+    tui, db = sys.modules["_cctally_tui"], env["db"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    _retry_clock(monkeypatch)
+    deferral = tui._tui_deferral_attribution(
+        db.StatsEpochRebuildDeferred("spawned"))
+    if held == "incomplete":
+        with monkeypatch.context() as patched:
+            _fail_once(patched, tui, "_tui_build_sessions",
+                       RuntimeError("1199 sessions"))
+            assert tick(skip_sync=False).store_leg_failed
+    elif held == "populated_deferral":
+        _assert_coherent(tick(skip_sync=False))
+        tick.ref.set(dataclasses.replace(
+            tick.ref.get(), hydrating=True, sync_failures=(deferral,),
+            last_sync_error="stats-open: rebuilding"))
+    else:
+        tick.ref.set(dataclasses.replace(
+            tick.ref.get(), hydrating=True,
+            source_bundle=tui._tui_hydrating_source_bundle(),
+            **({"sync_failures": (deferral,),
+                "last_sync_error": "stats-open: rebuilding"}
+               if held == "deferral" else {})))
+    prior = tick.ref.get()
+    with _contended_builds(env, monkeypatch) as attempts:
+        kept = tick(skip_sync=surface == "settings")
+    assert len(attempts) == 1
+    data_less = held in ("seed", "deferral")
+    assert kept.hydrating is data_less
+    assert tui._tui_snapshot_awaits_stats(kept) is data_less
+    assert kept.store_leg_failed is (held == "incomplete")
+    if data_less:
+        # #1179 restates the read status of unbuilt panels on refusal. The
+        # entire placeholder must still say loading, with no failed reads.
+        assert kept.source_bundle == prior.source_bundle
+        assert kept.panel_read_failures == ()
+        assert all(state.panel_read_failures == ((), ())
+                   for state in kept.source_bundle.sources.values())
+    else:
+        assert kept.source_bundle is prior.source_bundle
+    assert kept.sessions == prior.sessions
+    assert _stats_status(kept) == _BUSY_STATUS, kept.sync_failures
+    assert not tui._tui_snapshot_is_stats_deferral(kept)
+    after = tick(skip_sync=False)
+    _assert_coherent(after)
+    assert after.hydrating is False and not after.store_leg_failed
+
+
+@pytest.mark.parametrize("refusal", ["busy", "maintenance"])
+def test_partials_stop_after_one_contended_attempt(env, monkeypatch, refusal):
+    """#1199 §4.3. A partial build runs inside the ingest, under the cache
+    writer's flock. Detects an ingest that waits for the same stats.db writer
+    or maintenance command once per progress report while every cache reader
+    queues behind it, one that a partial's refusal ends, and a partial that
+    publishes nothing but a busy status over the loading dashboard."""
+    tui = sys.modules["_cctally_tui"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    monkeypatch.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 0.0)
+    monkeypatch.setattr(env["store"], "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.1)
+    real = tui.sync_cache
+    attempts: list = []
+
+    @contextlib.contextmanager
+    def maintained_builds():
+        with _held_stats_maintenance(env), monkeypatch.context() as patched:
+            yield _recorded_owner_phases(patched)
+
+    def sync(conn, **kwargs):
+        progress = kwargs.pop("progress", None)
+        if progress is not None and not attempts:
+            with (_contended_builds(env, monkeypatch) if refusal == "busy"
+                  else maintained_builds()) as builds:
+                for _ in range(3):
+                    progress(None)
+                attempts.append(len(builds))
+        return real(conn, progress=progress, **kwargs)
+
+    monkeypatch.setattr(tui, "sync_cache", sync)
+    final = tick(skip_sync=False)
+    assert attempts == [1]
+    assert tick.hub.published == [final]
+    _assert_coherent(final)
+
+
+def test_a_refused_first_build_keeps_the_partial_panels(env, monkeypatch):
+    """#1199 §4.3. Detects a first ingest whose panels, already filled by its
+    partial builds, go back to loading because stats.db was locked for its
+    final build. They stay, still marked as loading since the partial saw
+    only part of the ingest, until a build completes. When the next walk
+    fails, their partial totals must not stand as Claude's last complete
+    ones."""
+    tui = sys.modules["_cctally_tui"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    monkeypatch.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 0.0)
+    real, walk_fails = tui.sync_cache, []
+    with contextlib.ExitStack() as contended:
+        def sync(conn, **kwargs):
+            progress = kwargs.pop("progress", None)
+            if walk_fails:
+                raise RuntimeError("walk failed")
+            out = real(conn, **kwargs)
+            if not tick.hub.published:
+                progress(None)
+                contended.enter_context(_contended_builds(env, monkeypatch))
+            return out
+
+        monkeypatch.setattr(tui, "sync_cache", sync)
+        kept = tick(skip_sync=False)
+        partial = tick.hub.published[0]
+        assert partial.sessions and partial.hydrating, "precondition"
+        again = tick(skip_sync=False)
+    for frame in (kept, again):
+        assert frame.sessions == partial.sessions
+        assert frame.current_week == partial.current_week
+        assert frame.hydrating is True and frame.last_sync_at is None
+        assert _stats_status(frame) == _BUSY_STATUS, frame.last_sync_error
+    walk_fails.append(True)
+    failed = tick(skip_sync=False)
+    assert "walk failed" in failed.last_sync_error
+    assert failed.source_bundle.sources["claude"].availability == "unavailable"
+    assert not failed.sessions
+    walk_fails.clear()
+    done = tick(skip_sync=False)
+    _assert_coherent(done)
+    assert done.hydrating is False
+
+
+@pytest.mark.parametrize("mode", ["sync", "sync_read", "frozen",
+                                  "frozen_read"])
+def test_a_dashboard_starts_beside_a_busy_writer(env, monkeypatch, mode):
+    """#1199 §4.3 and §4.6. Detects a dashboard that does not start, or
+    starts on empty panels, because a cctally process holds stats.db: it
+    binds a loading frame that says so. A frozen dashboard has no sync thread
+    to replace that frame, so its settle loop must run for it, must survive a
+    maintenance command it meets on the way (which used to end it for good),
+    and must end on the first complete frame. An update check that republishes
+    the loading frame must not turn it into "no data"."""
+    from types import SimpleNamespace
+    dash, tui = sys.modules["_cctally_dashboard"], sys.modules["_cctally_tui"]
+    core = env["core"]
+    _seed_current_week(env)
+    _arm_stats_writer(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    with core.establish_authority("process"):
+        env["cache"].sync_cache(conn := env["cache"].open_cache_db())
+        conn.close()
+        with _contended_builds(env, monkeypatch,
+                               owner_open=mode != "frozen_read"):
+            with contextlib.ExitStack() as writers, \
+                    monkeypatch.context() as patched:
+                def lock(*_args):
+                    writers.enter_context(
+                        _stats_writer(env, "BEGIN EXCLUSIVE"))
+
+                if mode == "sync":
+                    lock()
+                elif mode == "sync_read":
+                    real_week = tui._tui_build_current_week
+
+                    def lock_then_read(*args, **kwargs):
+                        lock()
+                        return real_week(*args, **kwargs)
+
+                    patched.setattr(tui, "_tui_build_current_week",
+                                    lock_then_read)
+                initial = dash._dashboard_initial_snapshot(
+                    SimpleNamespace(no_sync=mode.startswith("frozen"),
+                                    host="127.0.0.1"),
+                    pinned_now=_KEEP_NOW, display_tz_pref_override=None)
+    assert initial.hydrating is True and not initial.sessions
+    assert tui._tui_is_hydrating_source_bundle(initial.source_bundle)
+    assert _stats_status(initial) == _BUSY_STATUS, initial.sync_failures
+    assert initial.doctor_payload and initial.envelope_precompute
+    assert initial.last_sync_at is None
+    assert tui._tui_snapshot_awaits_stats(initial)
+    tick.ref.set(initial)
+    env["ns"]["_DashboardUpdateCheckThread"](
+        threading.Event(), hub=tick.hub, snapshot_ref=tick.ref,
+        sync_lock=threading.Lock())._republish_with_fresh_envelope()
+    assert tick.hub.published[-1].hydrating is True
+    if mode.startswith("sync"):
+        _assert_coherent(tick(skip_sync=False))
+        return
+    frames: list = []
+    monkeypatch.setattr(env["store"], "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.2)
+
+    def locked(*, skip_sync):
+        with (contextlib.nullcontext() if frames
+              else _held_stats_maintenance(env)):
+            frames.append(tick(skip_sync=skip_sync))
+
+    thread = dash._make_frozen_deferral_settle_thread(
+        stop=threading.Event(), interval=0.05, ref=tick.ref, hub=tick.hub,
+        sync_lock=threading.Lock(), run_sync_now_locked=locked)
+    thread.start()
+    # timing-budget: a presence backstop; the loop ends by itself
+    thread.join(120)
+    assert not thread.is_alive()
+    assert len(frames) == 2, [f.last_sync_error for f in frames]
+    met, settled = frames
+    assert met.hydrating is True and tui._tui_snapshot_awaits_stats(met)
+    assert tui._tui_is_hydrating_source_bundle(met.source_bundle)
+    assert [f.refusal for f in met.sync_failures] == ["maintenance"]
+    _assert_coherent(settled)
+    assert settled.hydrating is False
+
+
+def _commit_reading(env, percent, minute):
+    """A status-line reading another process records: journal line, index
+    row and the milestones it crosses, in one committed ingest. On a thread
+    of its own, which inherits none of the build's narrowed authority."""
+    import _cctally_journal as journal
+    import _lib_journal as wire
+    at = f"2026-05-31T12:{minute:02d}:00Z"
+    resets_at = int(dt.datetime(2026, 6, 3, tzinfo=dt.timezone.utc)
+                    .timestamp())
+    failed: list = []
+
+    def commit():
+        try:
+            with env["core"].establish_authority("process"):
+                journal.append_record(wire.make_obs(
+                    at=at, src="statusline", provider="claude",
+                    payload={"weekly_percent": float(percent),
+                             "resets_at": resets_at, "source": "statusline",
+                             "captured_at": at}))
+                journal.run_stats_ingest(mode="authoritative")
+        except BaseException as exc:  # noqa: BLE001 — asserted below
+            failed.append(exc)
+
+    thread = threading.Thread(target=commit)
+    thread.start()
+    thread.join(60)
+    assert not thread.is_alive() and not failed, failed
+
+
+def _panel_percents(snap):
+    return (int(snap.current_week.used_pct + 1e-9),
+            snap.percent_milestones[-1].percent)
+
+
+@pytest.mark.parametrize("case", ["periodic", "frozen_first",
+                                  "frozen_first_same_mtime", "settle",
+                                  "every_build", "refused_repeat"])
+def test_a_commit_between_two_panel_reads_converges(env, monkeypatch, case):
+    """#1199 §4.3 (R1). Each panel reads stats.db on its own, so a reading
+    committed between two of them shows 10% used beside a 21% milestone. A
+    periodic build corrects that on its next tick. Detects a frozen dashboard
+    that keeps the disagreement for its whole life, in its first build or in
+    the last one of its settle loop; a check that trusts the file's
+    modification time, which two commits can share; a check that repeats
+    without end while a process keeps committing; and a refused repeat that
+    throws away the build completed before it, which no later tick redoes."""
+    from types import SimpleNamespace
+    dash, tui = sys.modules["_cctally_dashboard"], sys.modules["_cctally_tui"]
+    core = env["core"]
+    _seed_current_week(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    tick(skip_sync=False)
+    env["ns"]["_lib_snapshot_cache"].reset_dispatch_state()
+    path = _path(env, "stats")
+    real = tui._tui_build_current_week
+    builds: list = []
+
+    def read_then_commit(*args, **kwargs):
+        out = real(*args, **kwargs)
+        builds.append(out.used_pct)
+        if len(builds) == 1 or case == "every_build":
+            before = path.stat()
+            _commit_reading(env, 20 + len(builds), len(builds))
+            if case == "frozen_first_same_mtime":
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return out
+
+    monkeypatch.setattr(tui, "_tui_build_current_week", read_then_commit)
+    if case == "refused_repeat":
+        _arm_stats_writer(env)
+        real_build = tui._tui_build_snapshot
+        with contextlib.ExitStack() as contended:
+            def build(*args, **kwargs):
+                out = real_build(*args, **kwargs)
+                if len(builds) == 1:
+                    contended.enter_context(
+                        _contended_builds(env, monkeypatch))
+                return out
+
+            monkeypatch.setitem(env["ns"], "_tui_build_snapshot", build)
+            final = tick(skip_sync=True)
+        assert final.last_sync_error is None, final.last_sync_error
+        assert _panel_percents(final) == (10, 21)
+        return
+    if case == "periodic":
+        # Non-vacuity: this is the disagreement the other cases must not keep.
+        assert _panel_percents(tick(skip_sync=False)) == (10, 21)
+        assert len(builds) == 1, "a periodic build was repeated"
+        final = tick(skip_sync=False)
+    elif case == "settle":
+        final = tick(skip_sync=True)
+    else:
+        with core.establish_authority("process"):
+            with core.operation_boundary("snapshot-build"):
+                final = dash._dashboard_initial_snapshot(
+                    SimpleNamespace(no_sync=True, host="127.0.0.1"),
+                    pinned_now=_KEEP_NOW, display_tz_pref_override=None)
+    if case == "every_build":
+        assert len(builds) == 3
+        assert _panel_percents(final) == (22, 23)
+        return
+    assert len(builds) == 2
+    assert final.last_sync_error is None, final.last_sync_error
+    assert _panel_percents(final) == (21, 21)
+
+
+def test_an_unreadable_store_is_not_a_moving_one(env, monkeypatch):
+    """#1199 §4.3 (R1). Detects a frozen dashboard that runs every refresh
+    three times because a store that cannot be read at all, here for a data
+    directory that is not private, looks like one that keeps changing."""
+    _seed_current_week(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    _assert_coherent(tick(skip_sync=False))
+    monkeypatch.setattr(env["access"], "_private_data_dir_ok", lambda: False)
+    attempts = _recorded_owner_phases(monkeypatch)
+    tick(skip_sync=True)
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("variant, overlay", [
+    ("conventional", False), ("expressive", False), ("expressive", True)])
+def test_the_tui_empty_headers_show_a_failed_read(
+        env, monkeypatch, capsys, variant, overlay):
+    """#1199 §4.3. Detects a terminal UI that answers a refused stats.db read,
+    maintenance included, with advice to start recording usage, in a header,
+    a panel or a modal, to a user whose usage is recorded, and one that
+    crashes on an error text with braces in it. Without an error the advice
+    stays word for word."""
+    from types import SimpleNamespace
+    pytest.importorskip("rich")
+    tui, core = sys.modules["_cctally_tui"], env["core"]
+    monkeypatch.setenv("NO_COLOR", "1")
+    _arm_stats_writer(env)
+
+    def render():
+        runtime = tui.RuntimeState(
+            variant=variant, focus_index=3, session_scroll=0,
+            show_help=overlay, toast=None, color_enabled=False, tz="utc")
+        with core.establish_authority("process"):
+            assert tui._tui_render_once(
+                SimpleNamespace(force_size="140x45", snapshot_module=None),
+                runtime, now_utc=_KEEP_NOW) == 0
+        return capsys.readouterr().out.splitlines()
+
+    advice = {"conventional": "no data yet — run record-usage first",
+              "expressive": "no current-week data yet"}[variant]
+    empty = render()
+    assert advice in "\n".join(empty[:4])
+    assert "sync failed" not in "\n".join(empty)
+    with _contended_builds(env, monkeypatch):
+        failed = render()
+    head = "\n".join(failed[:4])
+    assert "record-usage" not in "\n".join(failed) and advice not in head
+    assert "⚠ sync failed: stats-read: database is locked" in head
+    if variant == "conventional":
+        assert "no data yet" in head
+    monkeypatch.setattr(env["store"], "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.1)
+    with _held_stats_maintenance(env):
+        maintained = render()
+    assert "⚠ sync failed: stats-read: stats.db" in "\n".join(maintained[:4])
+    assert "record-usage" not in "\n".join(maintained)
+
+    def refuse(**_kwargs):
+        raise tui._tui_stats_read_pending(RuntimeError('{"code": 5}'))
+
+    monkeypatch.setattr(tui, "_tui_build_snapshot", refuse)
+    assert 'stats-read: {"code": 5}' in "\n".join(render()[:4])
+    unread = tui._tui_empty_snapshot(
+        _KEEP_NOW, tui._tui_stats_read_pending(RuntimeError("refused")))
+    for snap, advised in ((tui._tui_empty_snapshot(_KEEP_NOW), True),
+                          (unread, False)):
+        for week, words in ((None, "No current week — run record-usage"),
+                            (object(), "No milestones yet — keep recording "
+                                       "usage.")):
+            _title, body = tui._tui_modal_current_week(
+                dataclasses.replace(snap, current_week=week), None, 80)
+            assert (words in "\n".join(body)) is advised
+            assert words.split(" — ")[0] in "\n".join(body)
+
+
+def _sync_failure_label(snap):
+    return _failure_label(snap.last_sync_error, snap.sync_failures)
+
+
+@pytest.mark.parametrize("evidence, met_at", [
+    ("lock", "owner_open"), ("lock", "read"), ("os_error", "owner_open"),
+    ("repair_marker", "owner_open"), ("repair_marker", "read"),
+    ("pending_quarantine", "read")])
+def test_maintenance_needs_lock_evidence(env, monkeypatch, evidence, met_at):
+    """#1199 §4.6. Detects a dashboard that reports a command maintaining
+    stats.db when none runs (a stranded marker or record, a lock call the
+    system refused), or that reads any of them as a cache repair. Only
+    another process's lock is proof, whichever read of the build met it."""
+    db, store = env["db"], env["store"]
+    tui = sys.modules["_cctally_tui"]
+    _seed_current_week(env)
+    _write_claude_turns(env, "keep", ("2026-05-31T10:00:00.000Z",))
+    tick = _dashboard_publisher(env, monkeypatch)
+    first = tick(skip_sync=False)
+    _assert_coherent(first)
+    monkeypatch.setattr(store, "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.1)
+    path = _path(env, "stats")
+    real_owner = tui._tui_build_owner_phase
+
+    with contextlib.ExitStack() as held:
+        def appear():
+            if evidence == "lock":
+                held.enter_context(_held_stats_maintenance(env))
+            elif evidence == "repair_marker":
+                marker = store._stats_repair_marker(path)
+                marker.write_text("{}")
+                held.callback(marker.unlink)
+            elif evidence == "pending_quarantine":
+                pending = db._quarantine_pending_path(path)
+                pending.write_text("{}")
+                held.callback(pending.unlink)
+            else:
+                real_flock = fcntl.flock
+
+                def flock(fh, operation):
+                    if getattr(fh, "name", None) == str(_lock(env, "stats")):
+                        raise OSError(errno.ENOLCK, "No locks available")
+                    return real_flock(fh, operation)
+
+                held.enter_context(monkeypatch.context()).setattr(
+                    store.fcntl, "flock", flock)
+
+        def owner_phase(*, skip_sync):
+            if met_at == "owner_open":
+                appear()
+            out = real_owner(skip_sync=skip_sync)
+            if met_at == "read":
+                appear()
+            return out
+
+        monkeypatch.setattr(tui, "_tui_build_owner_phase", owner_phase)
+        kept = tick(skip_sync=True)
+    monkeypatch.setattr(tui, "_tui_build_owner_phase", real_owner)
+    assert kept.current_week == first.current_week
+    assert _stats_status(kept) == [
+        ("stats-open", "stats", "maintenance",
+         "lock" if evidence == "lock" else None)], kept.last_sync_error
+    assert _sync_failure_label(kept) == (
+        "stats maintenance in progress" if evidence == "lock"
+        else "⚠ server sync error")
+    if met_at == "read":
+        # The ended build may have consumed input of its own tick.
+        full = _counted(monkeypatch, tui, "_tui_build_sessions")
+        _assert_coherent(tick(skip_sync=False))
+        assert full["n"] >= 1, "the next build reused the idle frame"
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_a_busy_stats_open_inside_the_codex_ingest_names_stats(
+        env, monkeypatch, routed):
+    """#1199 §4.4. The Codex ingest checks its quota projection against
+    stats.db. Detects that check's busy open reported as a failure of
+    cache.db, in process or by the child a bulk pass runs in, whose reply
+    carries the error's class name alone."""
+    import _lib_bulk_pass as bp
+    import _lib_bulk_predicate as predicate
+    from _codex_zstd_fixtures import token_records, write_rollout
+    now = dt.datetime(2026, 7, 20, 12, tzinfo=dt.timezone.utc)
+    tui = sys.modules["_cctally_tui"]
+    _arm_stats_writer(env)
+    write_rollout(
+        pathlib.Path(env["root"]) / ".codex" / "sessions" / "2026" / "07"
+        / "20" / "rollout-1.jsonl",
+        token_records(2, session_id="00000000-0000-4000-8000-000000000001"))
+    tick = _dashboard_publisher(env, monkeypatch)
+    _shorten_stats_waits(env, monkeypatch)
+    real_sync = tui.sync_codex_cache
+
+    def beside_a_writer(conn, **kwargs):
+        with _stats_writer(env, "BEGIN EXCLUSIVE"):
+            return real_sync(conn, **kwargs)
+
+    if routed:
+        class Coordinator:
+            build = "test"
+
+            def run(self, _request):
+                conn = env["cache"].open_cache_db()
+                try:
+                    beside_a_writer(conn)
+                except Exception as exc:
+                    raise bp.BulkChildFailed(
+                        bp._failure_from(exc, []), True) from None
+                finally:
+                    conn.close()
+
+        monkeypatch.setattr(bp, "coordinator", Coordinator)
+        monkeypatch.setattr(predicate, "is_bulk_pass",
+                            lambda *_a, **_kw: (True, "test"))
+    else:
+        monkeypatch.setattr(tui, "sync_codex_cache", beside_a_writer)
+    snap = tick(skip_sync=False, now=now)
+    assert ("sync-cache", "stats", "busy", None) in _stats_status(snap), (
+        snap.last_sync_error, snap.sync_failures)
+    assert _sync_failure_label(snap) == "⚠ stats database busy"

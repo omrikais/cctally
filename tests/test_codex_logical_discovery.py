@@ -264,24 +264,38 @@ def test_cache_module_has_no_unwrapped_selection():
     import ast
     source = (REPO_ROOT / "bin" / "_cctally_cache.py").read_text()
     allowed = {"_select_codex_container", "_probe_codex_containers"}
-    offenders = []
+    # #1216 §5.5: a selection is built only by the selector or by the pass
+    # helper, which reproduces the selector's own observations; a
+    # hand-built `SelectedContainer` or `ContainerFingerprint` elsewhere
+    # would be a selection that skips the archive leg. The one other
+    # fingerprint is the stored cursor's generation token, never a selection.
+    builders = {"SelectedContainer", "ContainerFingerprint"}
+    built_by = {"_CodexSelectionPass", "_codex_cursor_generation"}
+    offenders, built = [], []
 
     def visit(node, owner):
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef)):
                 visit(child, child.name if owner is None else owner)
                 continue
             if (isinstance(child, ast.Call)
                     and isinstance(child.func, ast.Attribute)
                     and isinstance(child.func.value, ast.Name)
-                    and child.func.value.id == "_rc"
-                    and child.func.attr in {"select_container", "probe_containers"}
-                    and owner not in allowed):
-                offenders.append((owner, child.lineno))
+                    and child.func.value.id == "_rc"):
+                if (child.func.attr in {"select_container", "probe_containers"}
+                        and owner not in allowed):
+                    offenders.append((owner, child.lineno))
+                if child.func.attr in builders:
+                    built.append((owner, child.func.attr))
+                    if owner not in built_by:
+                        offenders.append((owner, child.lineno))
             visit(child, owner)
 
     visit(ast.parse(source), None)
     assert offenders == []
+    # Non-vacuity: the helper builds both, so the pin watches a live seam.
+    assert {("_CodexSelectionPass", name) for name in builders} <= set(built)
 
 
 # ── #862 Task B: one enumeration per directory, paced inside ────────────────
@@ -363,7 +377,9 @@ def test_long_enumerations_reach_a_pacer_checkpoint(env, monkeypatch, layout):
     (day / NAME).write_bytes(b"")
     events = []
     cache_mod = _cc()
-    real_select = cache_mod._select_codex_container
+    # #1216 §5.5: every logical's selection runs through the pass helper (a
+    # dated plain file never reaches `_select_codex_container`).
+    real_select = cache_mod._CodexSelectionPass.select_identify
 
     def select(*args, **kwargs):
         events.append("select")
@@ -374,11 +390,12 @@ def test_long_enumerations_reach_a_pacer_checkpoint(env, monkeypatch, layout):
         return 0.0
 
     with monkeypatch.context() as m:
-        m.setattr(cache_mod, "_select_codex_container", select)
+        m.setattr(cache_mod._CodexSelectionPass, "select_identify", select)
         m.setattr(_pacer(), "auto_pace", checkpoint)
         found = cache_mod._discover_codex_files_with_roots()
     assert [f.source_path for f in found] == [day / NAME]
-    first = events.index("select") if "select" in events else len(events)
+    assert "select" in events
+    first = events.index("select")
     assert "checkpoint" in events[:first], events[:8]
 
 
@@ -509,3 +526,116 @@ def test_discovery_equals_the_glob_enumeration(env, tmp_path, monkeypatch,
     found, skipped, _direct, listings = candidate
     assert skipped == {"archive-unmapped": 1102}
     assert len(found) >= 6 and listings
+
+
+# ── #1216 §5.5: discovery selects without the objects, call for call ───────
+
+def _replaced_discovery(cache, *, skipped=None, report=None):
+    """`_discover_codex_files_with_roots` as it was before #1216 (2df73a473),
+    kept as the oracle: one `_select_codex_container` and one
+    `_codex_identity_path` per logical, in logical order."""
+    discovered, seen, memo = [], set(), {}
+    pacer = cache._lib_cpu_pacer
+    with pacer.bounded(pacer.LOCKED_PAUSE_BUDGET_SECONDS):
+        for root in cache._codex_provider_roots():
+            logicals = cache._codex_root_logicals(root, skipped=skipped,
+                                                  report=report)
+            for index, logical in enumerate(
+                    sorted(logicals, key=lambda path: str(path)), 1):
+                if index % cache._DISCOVERY_PACE_DIRECTORIES == 0:
+                    pacer.auto_pace()
+                selected = cache._select_codex_container(logical, [root])
+                if selected is None:
+                    continue
+                physical_path = cache._codex_identity_path(
+                    selected, root, memo=memo)
+                if physical_path in seen:
+                    continue
+                seen.add(physical_path)
+                discovered.append(cache.CodexDiscoveredFile(
+                    source_path=logical,
+                    physical_path=physical_path,
+                    provider_root=root.provider_root,
+                    walk_root=root.walk_root,
+                    source_root_key=root.source_root_key,
+                    container_kind=selected.kind,
+                    container_path=selected.path,
+                    container_fingerprint=selected.fingerprint,
+                    container_location=selected.location,
+                ))
+    return discovered
+
+
+@pytest.fixture
+def selection_estate(tmp_path, monkeypatch, request):
+    from _codex_zstd_fixtures import SelectionEstate
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    estate = SelectionEstate(tmp_path / "estate", request.param)
+    try:
+        if estate.locked is not None and os.access(estate.locked, os.R_OK):
+            pytest.skip("the runner can read a mode-000 directory")
+        monkeypatch.setenv("CODEX_HOME", estate.codex_home)
+        yield estate
+    finally:
+        estate.restore()
+
+
+from _codex_zstd_fixtures import SELECTION_CASES  # noqa: E402
+
+
+@pytest.mark.parametrize("selection_estate", SELECTION_CASES, indirect=True)
+def test_discovery_equals_the_replaced_selection_loop(selection_estate,
+                                                      monkeypatch):
+    """Detects (#1216 §5.5): an ingest discovery that skips, re-identifies
+    or mis-fingerprints a rollout, which re-reads or loses history. In every
+    estate (each census shape, a FIFO and a directory at a rollout's name,
+    and each deterministic interleaving with its injection reset per arm),
+    the descriptors (types, values, order), the archive-unmapped count, the
+    walk report, the work-counter deltas and the recorded system calls with
+    their pacer checkpoints must equal the replaced loop's. The shared
+    selection helper must actually run, and targeted qualification, which
+    stays independent, must agree with every descriptor it admits."""
+    from _lib_source_predicate import WalkReport
+    estate = selection_estate
+    cache = _cc()
+    work = sys.modules["_lib_work_counters"]
+    selections = []
+
+    def observe_helper(m, calls):
+        real = cache._CodexSelectionPass.select_identify
+
+        def select_identify(self, *args, **kwargs):
+            result = real(self, *args, **kwargs)
+            selections.append(result)
+            return result
+
+        m.setattr(cache._CodexSelectionPass, "select_identify",
+                  select_identify)
+
+    def arm(run, on_call=None):
+        skipped, report = {}, WalkReport()
+        value, calls, delta, fired = estate.observe(
+            monkeypatch, lambda: run(skipped=skipped, report=report),
+            pacer=_pacer(), counters=work, on_call=on_call)
+        return ((value, [type(item) for item in value], skipped, report,
+                 dict(report.aliases)), calls, delta, fired)
+
+    reference = arm(lambda **kw: _replaced_discovery(cache, **kw))
+    candidate = arm(cache._discover_codex_files_with_roots, observe_helper)
+    assert candidate[0] == reference[0]
+    assert candidate[1] == reference[1]
+    assert candidate[2] == reference[2]
+    assert candidate[3] == reference[3] and all(reference[3])
+    assert selections, "the selection helper never ran"
+    assert reference[2].get(work.SOURCE_STATS, {}).get("codex", 0) > 0
+    found = reference[0][0]
+    if estate.case == "plain-only":
+        assert ("pace",) in reference[1]
+    if not estate.faults:
+        qualified = cache._qualify_codex_targets(
+            {str(item.source_path) for item in found})
+        assert all(item in found for item in qualified)
+        if estate.case in ("plain-only", "zst-only", "both-spellings",
+                           "archive-shadowing", "archived-with-dated-dir"):
+            assert qualified

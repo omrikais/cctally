@@ -30,6 +30,8 @@ import { CacheBreakdownCard } from './CacheBreakdownCard';
 import { CacheReportSettings } from './CacheReportSettings';
 import { fmt } from '../lib/fmt';
 import {
+  failedSources,
+  panelReadState,
   presentationCacheReportComposition,
   presentationProviders,
   type ProviderPresentationSection,
@@ -334,7 +336,8 @@ function CanonicalCacheReportModal({ source }: { source: DashboardSelection }) {
   if (!cr) {
     // #443 F8 — the modal had no failure branch at all, printing an
     // unconditional "Loading…" over a snapshot that would never arrive.
-    const hydrating = presentationProviders(env, source).hydrating;
+    const hydrating = presentationProviders(env, source).hydrating
+      && failedSources(panelReadState(env, source, 'cache-report')).length === 0;
     return (
       <Modal title="Cache Report" accentClass="accent-teal">
         <div style={{ color: 'var(--text-dim)', padding: '20px 0' }}>

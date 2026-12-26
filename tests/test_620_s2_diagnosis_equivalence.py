@@ -116,9 +116,16 @@ def test_the_two_agree_under_source_all(both_surfaces):
     home, client = both_surfaces
     cli = _cli_payload(home, extra=("--source", "all"))
     route = _route_payload(client, query="&source=all")
-    assert [r["source"] for r in cli["results"]] == ["claude", "codex"]
+    # #1144 S1 §6.11.2 appends a CLI-only Antigravity result. With
+    # no Antigravity store, even the report-wide verdict and counts must
+    # still match the dashboard's two-provider answer.
+    assert [r["source"] for r in cli["results"]] == [
+        "claude", "codex", "antigravity"]
+    assert cli["results"][2]["code"] == "antigravity_store_absent"
+    assert [r["source"] for r in route["results"]] == ["claude", "codex"]
+    assert cli["results"][1]["denominator"]["usd"]["value"] > 0
     projection = _diag().canonical_projection
-    assert projection(cli) == projection(route)
+    assert projection({**cli, "results": cli["results"][:2]}) == projection(route)
 
 
 def test_the_two_agree_with_projects_revealed(both_surfaces):

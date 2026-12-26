@@ -281,6 +281,21 @@ def test_shape_traversal_terminates_on_a_helper_cycle(graph):
     assert base != changed, "a helper eight calls deep is still covered"
 
 
+def test_a_mutated_copy_never_answers_for_the_original(graph):
+    """#1158: a syntax fact is kept per node object. If a mutated copy's facts
+    answered for the original (or the original's for the copy), the guard
+    would compare a changed production query with its own unchanged shape and
+    pass it."""
+    [site] = [site for site in graph.dynamic_shapes((_BOUNDARY,))
+              if site[0] == _BOUNDARY]
+    before = G.site_shape_lines(graph, *site)
+    for transform in (_drop_account_scope, _reverse_ordering):
+        changed = G.site_shape_lines(
+            _mutate(graph, _BOUNDARY, transform), *site)
+        assert changed != before
+        assert G.site_shape_lines(graph, *site) == before
+
+
 def test_the_registry_passes_the_whole_guard(graph):
     assert G.guard_findings(R.REGISTRY, graph) == {
         "missing": [], "stale": [], "shape": [], "unresolved": []}

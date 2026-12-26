@@ -12,6 +12,17 @@ import pathlib
 import pytest
 
 import _lib_doctor as L
+from tests._doctor_maintenance_helpers import (
+    BLOCKED_ROWS as _BLOCKED_ROWS,
+    CACHE_CHECK_IDS as _CACHE_CHECK_IDS,
+    CACHE_DEPENDENT_ROW as _CACHE_DEPENDENT_ROW,
+    MAINTENANCE_DEPENDENT_ROWS as _DEPENDENT_ROWS,
+    MAINTENANCE_FILE_ROWS as _FILE_ROWS,
+    MAINTENANCE_WAIT as _MAINT_WAIT,
+    SEE_STATS_CHECK as _SEE_STATS_CHECK,
+    STATS_AND_CACHE_CHECK_IDS as _STATS_AND_CACHE_CHECK_IDS,
+    blocked_remediation as _blocked_remediation,
+)
 
 
 def test_doctor_iso_z_naive_means_utc_and_keeps_microseconds():
@@ -92,7 +103,12 @@ def test_doctor_state_has_required_fields():
         # and running dashboards' write telemetry.
         "conversations_db_page_size", "dashboard_disk_writes",
         # #294 S2: root-qualified Codex quota/lifecycle doctor inputs.
-        "codex_quota_windows", "codex_hook_roots",
+        "codex_quota_windows", "codex_quota_conflict_count", "codex_hook_roots",
+        # #973 F2: requalification debts parked on an unreadable generation.
+        "codex_quota_unqualified_rollout_count",
+        # #973 A2-3: why a quota history recovery is parked, when it is.
+        "codex_quota_recovery_parked",
+        "codex_quota_drain_yielding",
         "codex_lifecycle_activity_24h",
         # #719 §2.5: normalized Codex hook success-marker evidence.
         "codex_hook_liveness",
@@ -182,6 +198,8 @@ def test_doctor_state_has_required_fields():
         # #1018: the newest admitted reading and the freshness leg's
         # unavailable cause (data.latest_snapshot_age).
         "latest_reading_at", "freshness_unavailable_reason",
+        # #1145 S2 (spec 6.14): Claude presence and the Antigravity facts.
+        "claude_presence", "claude_presence_details", "antigravity",
     }
     assert fields == expected, fields ^ expected
 
@@ -961,6 +979,419 @@ def test_db_stats_file_open_failure_fails():
     r = L._check_db_stats_file(s)
     assert r.severity == "fail"
     assert r.details["exception"] == "database is locked"
+
+
+# ── #1053: confirmed stats.db maintenance (spec §6.4–§6.6) ────────────────
+
+_MAINT_ERROR = ("stats.db maintenance is in progress; retry after the "
+                "maintenance command exits")
+_MAINT_REFUSAL = {"store": "stats", "reason": "maintenance",
+                  "detail": "stats.db maintenance is in progress"}
+
+
+def _maint_status(file_outcome, reads=None, **extra):
+    """A gathered stats status whose file-status read had ``file_outcome``
+    (and the other reads ``reads``), shaped as the gather leaves it."""
+    status = {"path": "/x/stats.db", "user_version": 0, "registry_size": 13,
+              "migrations": [], "_reads": {"file_status": file_outcome,
+                                           **(reads or {})}}
+    if isinstance(file_outcome, tuple) or file_outcome == "error":
+        status["_open_error"] = _MAINT_ERROR
+        if file_outcome != "error":
+            status["_open_refusal"] = dict(_MAINT_REFUSAL)
+    elif file_outcome == "refused":
+        status["_open_error"] = "stats.db could not be read"
+        status["_open_refused"] = True
+        status["_open_refusal"] = {"store": "stats", "reason": "unavailable",
+                                   "detail": "stats.db could not be read"}
+    status.update(extra)
+    return status
+
+
+@pytest.mark.parametrize("kind", sorted(_FILE_ROWS))
+def test_db_stats_file_reports_confirmed_maintenance_as_a_warning(kind):
+    """#1053 §6.5 (failure: routine stats maintenance FAILs `db.stats.file`,
+    exits Doctor 2 and recommends `setup --uninstall --purge`). The kind's
+    row, no restore or purge advice, and the typed refusal in the details."""
+    r = L._check_db_stats_file(_state(
+        stats_db_status=_maint_status(("maintenance", kind))))
+    assert (r.severity, r.summary, r.remediation) == ("warn", *_FILE_ROWS[kind])
+    assert r.details == {"path": "/x/stats.db", "exception": _MAINT_ERROR,
+                         "refusal": _MAINT_REFUSAL, "maintenance": True,
+                         "maintenance_kind": kind}
+
+
+def test_db_stats_file_maintenance_precedence():
+    """#1053 §6.5 order (failure: an absent file under maintenance reads as
+    a fresh install or gets a fabricated exception; maintenance hides a live
+    rebuild; an open error or an absent unreadable file stops FAILing or
+    gets manufactured). Live rebuild, then maintenance, then the open error,
+    then the non-live rebuild, then absence with a kind, then absence."""
+    live = {"live": True, "artifacts": ["a"], "journalHighWater": ["s", 1]}
+    r = L._check_db_stats_file(_state(stats_db_status=_maint_status(
+        ("maintenance", "live_rebuild"), _interrupted_rebuild=live)))
+    assert (r.severity, r.summary) == ("warn", "stats.db rebuild is in progress")
+    absent = _maint_status(None, _file_exists=False)
+    absent["_reads"]["file_status"] = ("maintenance", "pending_quarantine")
+    r = L._check_db_stats_file(_state(stats_db_status=absent))
+    assert (r.severity, r.summary, r.remediation) == (
+        "warn", *_FILE_ROWS["pending_quarantine"])
+    assert r.details == {"path": "/x/stats.db", "maintenance": True,
+                         "maintenance_kind": "pending_quarantine"}
+    r = L._check_db_stats_file(_state(stats_db_status=_maint_status("error")))
+    assert (r.severity, r.summary) == ("fail", f"could not open: {_MAINT_ERROR}")
+    assert "maintenance" not in r.details
+    not_live = {"live": False, "artifacts": ["a"], "journalHighWater": ["s", 1]}
+    r = L._check_db_stats_file(_state(stats_db_status=_maint_status(
+        "absent_unreadable", _file_exists=False,
+        _interrupted_rebuild=not_live)))
+    assert (r.severity, r.summary) == (
+        "warn", "interrupted rebuild detected; next guarded open will recover")
+    r = L._check_db_stats_file(_state(stats_db_status=_maint_status(
+        "absent_unreadable", _file_exists=False)))
+    assert (r.severity, r.summary) == ("warn", "absent (fresh install)")
+    r = L._check_db_stats_file(_state(stats_db_status=_maint_status("refused")))
+    assert (r.severity, r.summary) == (
+        "warn", "unavailable (stats.db could not be read)")
+
+
+@pytest.mark.parametrize("beside", [{}, {"_interrupted_rebuild": {
+    "live": False, "artifacts": ["a"], "journalHighWater": ["s", 1]}}],
+    ids=["alone", "beside-an-interrupted-rebuild"])
+@pytest.mark.parametrize("present", [True, False])
+@pytest.mark.parametrize("kind", sorted(_BLOCKED_ROWS))
+def test_db_stats_file_fails_for_evidence_that_blocks_it(
+        kind, present, beside):
+    """#1220 T2 (failures: a block reads as damage or a fresh install; a
+    rebuild that the block prevents is offered instead; a command is named
+    for a file that could not be read)."""
+    status = _maint_status(("maintenance", kind), **beside)
+    if not present:
+        del status["_open_error"], status["_open_refusal"]
+        status["_file_exists"] = False
+    r = L._check_db_stats_file(_state(stats_db_status=status))
+    summary, _dependent, details = _BLOCKED_ROWS[kind]
+    assert (r.severity, r.summary, r.remediation) == (
+        "fail", summary, _blocked_remediation(kind))
+    # The refusal's own detail says that maintenance is in progress.
+    assert r.details == {"path": "/x/stats.db", **details, **(
+        {"exception": _MAINT_ERROR} if present else {})}
+    assert ("db unblock" in r.remediation) is kind.startswith("stranded_")
+
+
+@pytest.mark.parametrize("shown", [True, False],
+                         ids=["file-row-shows-it", "file-row-ok"])
+@pytest.mark.parametrize("kind", ["stranded_marker", "unverifiable_pending"])
+def test_dependent_checks_point_at_the_block(kind, shown):
+    """#1220 T2 (failure: a check that alone met the block names no way out,
+    or claims something about the store it did not read). Each check whose
+    placement the maintenance kinds share takes the same row."""
+    _summary, dependent, details = _BLOCKED_ROWS[kind]
+    row = ("warn", dependent,
+           _SEE_STATS_CHECK if shown else _blocked_remediation(kind))
+    blocked = ("maintenance", kind)
+    s = _state(
+        stats_db_status=_maint_status(blocked if shown else "ok", {
+            op: blocked for op in ("freshness", "integrity", "accounts",
+                                   "antigravity_quota")}),
+        stats_db_quick_check=None, db_quick_check_unavailable=("stats.db",),
+        latest_snapshot_at=None, latest_reading_at=None,
+        freshness_unavailable_reason="stats_unreadable",
+        forked_bucket_counts=None, accounts_state=_cost_attribution("done"),
+        antigravity={"setup": {"status": "installed"}, "quota": None,
+                     "spool_backlog": 0, "stalled": None})
+    for check in (L._check_data_latest_snapshot_age, L._check_db_integrity,
+                  L._check_data_forked_buckets,
+                  L._check_data_post_credit_milestones,
+                  L._check_accounts_claude_cost_attribution,
+                  L._check_data_antigravity_quota):
+        r = check(s)
+        assert (r.severity, r.summary, r.remediation) == row, r
+        assert {"refused_store": "stats.db", **details}.items() <= (
+            r.details.items()), r
+        assert "maintenance_kind" not in r.details, r
+    assert L._check_data_latest_snapshot_age(s).details[
+        "freshness_unavailable_reason"] == "stats_unreadable"
+    # A freshness read that recorded nothing falls back to the file status.
+    del s.stats_db_status["_reads"]["freshness"]
+    r = L._check_data_latest_snapshot_age(
+        dc.replace(s, freshness_unavailable_reason=None))
+    assert ((r.severity, r.summary, r.remediation) == row) is shown, r
+
+
+_AD25 = ("warn", "unavailable (stats.db could not be read)", None)
+
+
+@pytest.mark.parametrize("file_outcome, own, expected", [
+    # Rule 1: the read's own confirmed maintenance decides, even over an
+    # ordinary file-status refusal.
+    ("ok", ("maintenance", "lock"), "lock"),
+    ("refused", ("maintenance", "pending_quarantine"), "pending_quarantine"),
+    # Rule 2: an ordinary file-status refusal keeps today's store-wide AD25.
+    ("refused", "ok", _AD25),
+    # Rule 3: the read's own data decides; maintenance elsewhere never does.
+    (("maintenance", "lock"), "ok", "today"),
+    # Rule 4: the read's own ordinary refusal is today's AD25 row.
+    ("ok", "refused", _AD25),
+    # Rule 5: a genuine failure or an absence keeps today's result.
+    (("maintenance", "lock"), "error", "today"),
+    (("maintenance", "lock"), "absent", "today"),
+    (("maintenance", "lock"), "absent_unreadable", "today"),
+    # Rule 6: a read never attempted falls back to the file status.
+    (("maintenance", "live_rebuild"), None, "live_rebuild"),
+    (("maintenance", "transient"), None, "transient"),
+    ("ok", None, "today"),
+])
+def test_stats_dependent_check_resolves_from_its_own_read(
+        file_outcome, own, expected):
+    """#1053 §6.4 rules 1–6 (failure: one read's observation decides another
+    read's checks — a later refusal becomes a FAIL, a successful read is
+    overridden by maintenance seen elsewhere, or a late maintenance
+    observation is missed)."""
+    reads = {} if own is None else {"freshness": own}
+    s = _state(stats_db_status=_maint_status(file_outcome, reads),
+               credited_weeks=[])
+    r = L._check_data_post_credit_milestones(s)
+    if expected == "today":
+        assert (r.severity, r.summary) == ("ok", "no credited weeks")
+    elif expected == _AD25:
+        assert (r.severity, r.summary, r.remediation) == _AD25
+        assert r.details == {"refused_store": "stats.db"}
+    else:
+        assert (r.severity, r.summary, r.remediation) == (
+            "warn", *_DEPENDENT_ROWS[expected])
+        assert r.details == {"refused_store": "stats.db",
+                             "maintenance_kind": expected}
+
+
+#: The maintenance kinds behave alike in the precedence exceptions below;
+#: one that blocks stats.db takes the same places (#1220 T2).
+_EITHER_KIND = pytest.mark.parametrize("kind", ["lock", "stranded_marker"])
+
+
+@_EITHER_KIND
+def test_forked_buckets_keeps_counts_first_beside_maintenance(kind):
+    """#1053 §6.4 (failure: maintenance seen by the file status hides counts
+    the freshness read actually read, or a missing count FAILs under
+    maintenance)."""
+    counts = {"usage": 2, "cost": 0, "milestones": 0}
+    s = _state(stats_db_status=_maint_status(("maintenance", kind),
+                                             {"freshness": "ok"}),
+               forked_bucket_counts=counts)
+    assert L._check_data_forked_buckets(s).severity == "fail"
+    s = _state(stats_db_status=_maint_status("ok", {"freshness": (
+        "maintenance", "live_repair")}), forked_bucket_counts=None)
+    r = L._check_data_forked_buckets(s)
+    assert (r.severity, r.summary) == ("warn", _DEPENDENT_ROWS["live_repair"][0])
+
+
+# ── #1053 §6.9: proven cache.db maintenance (R7 fix round) ────────────────
+
+_CACHE_CHECK_FNS = {check_id: fn_name
+                    for _cat, _title, specs in L._CATEGORY_DEFINITIONS
+                    for check_id, fn_name in specs}
+
+
+def _cache_skipped_state(maintenance_kind=None, **overrides):
+    """A state as the gather leaves it when cache maintenance excluded every
+    cache probe: the fallback cache status (carrying ``_maintenance_kind``
+    only on proven contention) and every cache-derived input unread."""
+    status = {"path": "/x/cache.db", "user_version": 0, "registry_size": 40,
+              "migrations": [],
+              "_open_error": "cache maintenance excludes read probes"}
+    unread = ()
+    if maintenance_kind is not None:
+        status["_maintenance_kind"] = maintenance_kind
+        unread = ("cache.db",)
+    fields = dict(
+        cache_db_status=status, cache_entries_count=None,
+        cache_last_entry_at=None, codex_entries_count=None,
+        codex_last_entry_at=None, codex_project_metadata_health=None,
+        codex_project_metadata_error=None, codex_compressed_census=None,
+        codex_container_status=None, codex_maintenance_debt=None,
+        codex_quota_windows=[], pricing_coverage=None,
+        cache_db_page_count=None, cache_db_freelist_count=None,
+        cache_db_quick_check=None, stats_db_quick_check="ok",
+        db_quick_check_unavailable=unread,
+        accounts_state={"claude_cost_attribution": {},
+                        "codex_null_reset_anchors": 0,
+                        "codex_window_attribution": None},
+        antigravity={"stores": {"error": "cache.db could not be read"}})
+    fields.update(overrides)
+    return _state(**fields)
+
+
+@pytest.mark.parametrize("check_id", sorted(
+    _CACHE_CHECK_IDS + _STATS_AND_CACHE_CHECK_IDS + ("db.integrity",)))
+@pytest.mark.parametrize("maintenance_kind", ["lock", None])
+def test_cache_dependent_check_reports_proven_cache_maintenance(
+        check_id, maintenance_kind):
+    """#1053 §6.9 (failure: while cache maintenance holds its lock, a check
+    whose cache.db read was skipped reports a count, a lifecycle claim or an
+    OK about data Doctor never read — `data.parse_health` "no parse-health
+    data yet", `accounts.codex_reset_anchors` "complete"). Without proven
+    contention (a repair marker, a pending quarantine, a missing or
+    unopenable lock file, a signal-only expiry) no check claims cache
+    maintenance."""
+    s = _cache_skipped_state(maintenance_kind)
+    r = getattr(L, _CACHE_CHECK_FNS[check_id])(s)
+    assert r.id == check_id
+    if maintenance_kind is not None:
+        assert (r.severity, r.summary, r.remediation) == (
+            "warn", *_CACHE_DEPENDENT_ROW), r
+        assert r.details.get("refused_store") == "cache.db", r.details
+        assert r.details.get("maintenance_kind") == "lock", r.details
+    else:
+        assert r.summary != _CACHE_DEPENDENT_ROW[0], r
+        assert "maintenance_kind" not in (r.details or {}), r.details
+        assert (r.details or {}).get("refused_store") != "cache.db", r
+
+
+def test_cache_maintenance_keeps_the_first_refused_store():
+    """#1053 §6.9 (failure: proven cache maintenance overrides a store read
+    first — a refused stats.db read, a refused conversations.db read — or a
+    finding read from another store)."""
+    stats_refused = _maint_status("refused")
+    s = _cache_skipped_state("lock", stats_db_status=stats_refused)
+    for fn in (L._check_db_migrations_applied, L._check_db_version_ahead):
+        r = fn(s)
+        assert (r.severity, r.summary, r.remediation) == _AD25, r
+    s = _cache_skipped_state("lock", conversations_db_refused=True)
+    r = L._check_pricing_conversation_rollup_writer(s)
+    assert r.summary == "unavailable (conversations.db could not be read)"
+    s = _cache_skipped_state("lock", codex_prune_refusals=[
+        {"store": "conversations", "preservedFileCount": 1}])
+    assert L._check_data_codex_prune_safety(s).summary != (
+        _CACHE_DEPENDENT_ROW[0])
+
+
+def _migration(name, status):
+    return {"seq": 1, "name": name, "status": status}
+
+
+@_EITHER_KIND
+def test_migration_checks_keep_cache_findings_beside_stats_maintenance(kind):
+    """#1053 §6.4 migrations exception (failure: stats maintenance hides a
+    failed cache migration or a cache version ahead, reports the synthetic
+    pending rows of a maintenance-absent stats.db as pending, or shows the
+    unread stats `user_version: 0` as measured)."""
+    synthetic = [_migration(f"00{i}_x", "pending") for i in range(1, 4)]
+    stats = _maint_status(None, _file_exists=False, migrations=synthetic)
+    stats["_reads"]["file_status"] = ("maintenance", kind)
+    if kind == "lock":
+        row, details = _DEPENDENT_ROWS[kind], {"maintenance_kind": kind}
+        unavailable = {"unavailable": "maintenance", **details}
+    else:
+        _summary, dependent, details = _BLOCKED_ROWS[kind]
+        row = (dependent, _SEE_STATS_CHECK)
+        unavailable = {"unavailable": "blocked", **details}
+    cache_failed = _db_status([_migration("001_c", "failed")], registry_size=1)
+    r = L._check_db_migrations_applied(_state(stats_db_status=stats,
+                                              cache_db_status=cache_failed))
+    assert (r.severity, r.summary) == ("fail", "1 failed")
+    assert r.details["failed"] == [("cache.db", "001_c")]
+    assert r.details["by_db"]["stats.db"] == unavailable
+    cache_ok = _db_status(user_version=3, registry_size=3)
+    for check in (L._check_db_migrations_applied,
+                  L._check_db_migrations_pending, L._check_db_version_ahead):
+        r = check(_state(stats_db_status=stats, cache_db_status=cache_ok))
+        assert (r.severity, r.summary, r.remediation) == (
+            "warn", *row), check.__name__
+        assert r.details == {"refused_store": "stats.db", **details}
+    cache_pending = _db_status([_migration("001_c", "pending")],
+                               registry_size=1)
+    r = L._check_db_migrations_pending(_state(stats_db_status=stats,
+                                              cache_db_status=cache_pending))
+    assert (r.severity, r.summary) == ("warn", "1 pending")
+    assert r.details == {"pending": [("cache.db", "001_c")]}
+    ahead = _db_status(user_version=9, registry_size=3)
+    r = L._check_db_version_ahead(_state(stats_db_status=stats,
+                                         cache_db_status=ahead))
+    assert r.summary.startswith("cache.db ahead"), r.summary
+    assert r.details["stats.db"] == unavailable
+
+
+@pytest.mark.parametrize("kind, expected", [
+    ("lock", ("unavailable (stats.db maintenance in progress)",
+              "Retry after the stats.db maintenance finishes.")),
+    ("live_rebuild", ("unavailable (stats.db maintenance in progress)",
+                      "Retry after the stats.db maintenance finishes.")),
+    ("pending_quarantine", _DEPENDENT_ROWS["pending_quarantine"]),
+    ("transient", _DEPENDENT_ROWS["transient"]),
+])
+def test_latest_snapshot_age_names_the_maintenance_kind(kind, expected):
+    """#1053 §6.5 C6 (failure: a pending recovery or a changed state tells
+    the user to wait for maintenance that is not running). The reason key
+    stays `stats_maintenance`."""
+    s = _state(stats_db_status=_maint_status(
+        "ok", {"freshness": ("maintenance", kind)}),
+        latest_snapshot_at=None, latest_reading_at=None,
+        freshness_unavailable_reason="stats_maintenance")
+    r = L._check_data_latest_snapshot_age(s)
+    assert (r.severity, r.summary, r.remediation) == ("warn", *expected)
+    assert r.details["freshness_unavailable_reason"] == "stats_maintenance"
+
+
+@pytest.mark.parametrize("kind", ["lock", "transient"])
+def test_integrity_reports_maintenance_as_unread_not_corrupt(kind):
+    """#1053 §6.6 (failure: `db.integrity` calls a store under maintenance
+    corrupt and recommends `db repair`)."""
+    s = _state(stats_db_status=_maint_status(
+        "ok", {"integrity": ("maintenance", kind)}),
+        stats_db_quick_check=None, db_quick_check_unavailable=("stats.db",))
+    r = L._check_db_integrity(s)
+    assert (r.severity, r.summary, r.remediation) == (
+        "warn", *_DEPENDENT_ROWS[kind])
+    assert r.details["maintenance_kind"] == kind
+
+
+def _cost_attribution(state):
+    return {"by_provider": {"claude": 2}, "claude_cost_attribution": {
+        "totalRows": 10, "fallbackRows": 3, "fallbackRealAccountRows": 2,
+        "preservation": {"state": state, "saved": 4, "total": 9}}}
+
+
+@_EITHER_KIND
+def test_cost_attribution_stalled_export_outranks_stats_maintenance(kind):
+    """#1053 §6.4 exception (failure: stats maintenance hides the stalled
+    cost-attribution export, a cache.db finding with its own remedy)."""
+    stats = _maint_status("ok", {"accounts": ("maintenance", kind)})
+    r = L._check_accounts_claude_cost_attribution(_state(
+        stats_db_status=stats, accounts_state=_cost_attribution("stalled")))
+    assert r.severity == "warn"
+    assert r.summary.startswith(
+        "Recording existing Claude cost attribution is stalled"), r.summary
+    assert r.remediation == L._CLAUDE_COST_EXPORT_REMEDIATION
+    if kind != "lock":
+        assert _BLOCKED_ROWS[kind][2].items() <= r.details.items(), r
+        return
+    r = L._check_accounts_claude_cost_attribution(_state(
+        stats_db_status=stats, accounts_state=_cost_attribution("done")))
+    assert (r.severity, r.summary, r.remediation) == (
+        "warn", *_DEPENDENT_ROWS["lock"])
+
+
+@_EITHER_KIND
+def test_antigravity_quota_keeps_independent_findings_beside_maintenance(
+        kind):
+    """#1053 §6.4 exception (failure: stats maintenance hides a spool
+    backlog, or claims no reading since setup for readings it never read)."""
+    ag = {"setup": {"status": "installed"}, "installed_age_s": 3 * 86400,
+          "quota": {"identities": [], "diagnostics": {},
+                    "latest_capture_age_s": None},
+          "spool_backlog": 150, "stalled": None, "rejected_recent": 0}
+    stats = _maint_status("ok", {"antigravity_quota": ("maintenance", kind)})
+    row = (_DEPENDENT_ROWS[kind] if kind == "lock"
+           else (_BLOCKED_ROWS[kind][1], _blocked_remediation(kind)))
+    r = L._check_data_antigravity_quota(_state(stats_db_status=stats,
+                                               antigravity=ag))
+    assert (r.severity, r.summary, r.remediation) == (
+        "warn", row[0] + "; 150 readings waiting to be recorded", row[1])
+    idle = {"setup": {"status": "absent"}, "quota": None,
+            "spool_backlog": 0, "stalled": None}
+    r = L._check_data_antigravity_quota(_state(stats_db_status=stats,
+                                               antigravity=idle))
+    assert r.summary == "not applicable (status line not installed)"
 
 
 def test_db_cache_file_ok():

@@ -43,7 +43,7 @@ def test_root_and_setup_help_describe_both_providers(mod):
     setup_help = _top_choices(parser)["setup"].format_help()
 
     assert "Track Claude and Codex subscription usage" in root_help
-    assert "--source {claude,codex,all}" in root_help
+    assert "--source {claude,codex,antigravity,all}" in root_help
     assert "cctally codex quota" in root_help
     assert "Claude hook entries" in setup_help
     assert "native Codex handlers" in setup_help
@@ -51,6 +51,10 @@ def test_root_and_setup_help_describe_both_providers(mod):
 
 
 def test_root_provider_discovery_is_derived_from_source_choices(mod, monkeypatch):
+    """The root help's provider label and quick-start examples follow the
+    root-help provider tuple, while every ``--source`` choice list follows
+    its command's own set (#1144 S1 spec §6.1): a provider added to one never
+    leaks into the other, so a value can be admitted only with its handler."""
     parser_module = sys.modules["_cctally_parser"]
     monkeypatch.setattr(
         parser_module,
@@ -62,15 +66,27 @@ def test_root_provider_discovery_is_derived_from_source_choices(mod, monkeypatch
     root_help = mod.build_parser().format_help()
 
     assert "Claude, Codex, and Nova" in root_help
-    assert "--source {claude,codex,nova,all}" in root_help
     assert "keep Claude, Codex, and Nova quota percentages" in root_help
     assert "cctally report --source nova" in root_help
+    assert "--source {claude,codex,antigravity,all}" in root_help
 
-    project_parser = _top_choices(mod.build_parser())["project"]
-    source_action = next(
-        action for action in project_parser._actions
-        if "--source" in action.option_strings
-    )
+    def project_source(parser):
+        project_parser = _top_choices(parser)["project"]
+        return next(
+            action for action in project_parser._actions
+            if "--source" in action.option_strings
+        )
+
+    # #1144 S1: the analytics commands admit Antigravity (and #1145 S2: `report`).
+    assert tuple(project_source(mod.build_parser()).choices) == (
+        "claude", "codex", "antigravity", "all")
+
+    monkeypatch.setattr(
+        parser_module, "ANALYTICS_SOURCES", ("claude", "codex", "nova", "all"))
+    root_help = mod.build_parser().format_help()
+    source_action = project_source(mod.build_parser())
+
+    assert "--source {claude,codex,nova,all}" in root_help
     assert tuple(source_action.choices) == ("claude", "codex", "nova", "all")
     assert source_action.help == "Analytics provider."
 

@@ -325,6 +325,17 @@ class DoctorState:
     # #294 S2: root-qualified physical Codex quota freshness, per-root native
     # hook state, and lifecycle activity are gathered by _cctally_doctor.
     codex_quota_windows: Optional[list[dict]] = None
+    # #973 spec 5.9: unresolved quota disputes, by distinct (domain, K,
+    # class). Reported only when non-zero; never changes the severity.
+    codex_quota_conflict_count: int = 0
+    # #973 F2: requalification debts parked on a permanently incomplete
+    # generation (rollouts whose quota lines cannot all be read).
+    codex_quota_unqualified_rollout_count: int = 0
+    # #973 A2-3: the reason the quota history recovery is parked, or None.
+    codex_quota_recovery_parked: Optional[str] = None
+    # #973 FR1 (I12 g): the quota drain's consecutive WAL-backpressure
+    # yields once persistent (`codex_quota_drain_yielding`), or None.
+    codex_quota_drain_yielding: Optional[dict] = None
     codex_hook_roots: Optional[list[dict]] = None
     # #719 §2.5: normalized Codex hook success-marker evidence, enumerated in
     # `doctor_gather_state`. The kernel must stay filesystem-free.
@@ -502,6 +513,18 @@ class DoctorState:
     # #1018 C6: why freshness evidence could not be read — None,
     # "stats_maintenance" or "stats_unreadable".
     freshness_unavailable_reason: Optional[str] = None
+    # #1145 S2 §6.14 (F21): whether Claude Code is on this machine —
+    # "present", "history_only", "absent" or "unreadable" — and, when it is
+    # not "present", what the probes found (a failed probe's path, a capped
+    # scan). The default keeps a hand-built state Claude-present.
+    claude_presence: str = "present"
+    claude_presence_details: Optional[dict] = None
+    # #1145 S2 §6.14: the Antigravity facts behind the three Antigravity legs
+    # (setup status, spool and worker state, the latest quota frames, the
+    # fold diagnostics and S1's per-source store-probe outcomes), gathered
+    # read-only. None = not gathered: every Antigravity leg is then OK
+    # "not applicable".
+    antigravity: Optional[dict] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -908,6 +931,23 @@ def _db_file_check(label_id: str, label_title: str, status: Optional[dict],
                 "interrupted_rebuild": interrupted,
             },
         )
+    # #1053 §6.5: confirmed maintenance, only on explicit metadata (the
+    # file-status read's own outcome). A refused open reports here; an
+    # absent file with a maintenance kind reports after the non-live
+    # interrupted rebuild, as absence does. #1220 §6.5: evidence that blocks
+    # stats.db reports here for an absent file too, because the recovery
+    # that the interrupted-rebuild row promises cannot run past it.
+    reads = status.get("_reads") if isinstance(status.get("_reads"), dict) else {}
+    maintenance_kind = _maintenance_kind(reads.get("file_status"))
+    if maintenance_kind not in _STATS_MAINTENANCE_FILE_ROWS:
+        maintenance_kind = None
+    absent_maintenance = (maintenance_kind is not None
+                          and maintenance_kind not in _STATS_BLOCKED_KINDS
+                          and status.get("_file_exists") is False
+                          and not status.get("_open_error"))
+    if maintenance_kind is not None and not absent_maintenance:
+        return _db_file_maintenance_result(label_id, label_title, status,
+                                           maintenance_kind)
     if status.get("_open_error") and status.get("_open_refused"):
         # #787 / #861 AD20/AD22: the diagnostic session refused the store as
         # unavailable (a WAL-header stats.db the next owner open converts, a
@@ -943,6 +983,9 @@ def _db_file_check(label_id: str, label_title: str, status: Optional[dict],
                 "interrupted_rebuild": interrupted,
             },
         )
+    if absent_maintenance:
+        return _db_file_maintenance_result(label_id, label_title, status,
+                                           maintenance_kind)
     if status.get("_file_exists") is False:
         return CheckResult(
             id=label_id, title=label_title,
@@ -958,6 +1001,31 @@ def _db_file_check(label_id: str, label_title: str, status: Optional[dict],
         details={"path": status["path"],
                  "user_version": status["user_version"],
                  "registry_size": status["registry_size"]},
+    )
+
+
+def _db_file_maintenance_result(label_id: str, label_title: str,
+                                status: dict, kind: str,
+                                rows: Optional[dict] = None) -> CheckResult:
+    """#1053 §6.5: the file check's WARN under confirmed maintenance, with
+    the typed refusal when an exception occurred (never a fabricated one
+    for an absent file). ``rows`` is the store's wording table (§6.9:
+    `_CACHE_MAINTENANCE_FILE_ROWS` for cache.db). #1220 §6.5: evidence that
+    blocks stats.db until the user acts is a FAIL, without that refusal."""
+    summary, remediation = (rows or _STATS_MAINTENANCE_FILE_ROWS)[kind]
+    details = (_open_error_details(status) if status.get("_open_error")
+               else {"path": status["path"]})
+    blocked = kind in _STATS_BLOCKED_KINDS
+    if blocked:
+        # The store layer calls every refusal by a control maintenance.
+        details.pop("refusal", None)
+    else:
+        details["maintenance"] = True
+    details.update(_maintenance_details(kind))
+    return CheckResult(
+        id=label_id, title=label_title,
+        severity="fail" if blocked else "warn", summary=summary,
+        remediation=remediation, details=details,
     )
 
 
@@ -986,6 +1054,15 @@ def _check_db_cache_file(s: DoctorState) -> CheckResult:
             remediation="Run `cctally cache-sync --rebuild`",
             details={"repair_marker": marker},
         )
+    # #1053 §6.9: proven contention on the cache maintenance lock (the
+    # gather records it only then, and never beside a marker or a pending
+    # quarantine) is maintenance in progress, not an open failure.
+    status = s.cache_db_status
+    kind = status.get("_maintenance_kind") if isinstance(status, dict) else None
+    if kind in _CACHE_MAINTENANCE_FILE_ROWS:
+        return _db_file_maintenance_result("db.cache.file", "cache.db",
+                                           status, kind,
+                                           _CACHE_MAINTENANCE_FILE_ROWS)
     return _db_file_check("db.cache.file", "cache.db", s.cache_db_status,
                           "Run `cctally cache-sync --rebuild`")
 
@@ -1000,17 +1077,24 @@ def _migrations_by_status(status: Optional[dict]) -> dict[str, list[str]]:
 
 
 def _check_db_migrations_applied(s: DoctorState) -> CheckResult:
-    refused = _refused_dependency(s, "stats.db", "cache.db")
+    # #1053 §6.4: beside stats maintenance the cache.db half decides first.
+    kind = _stats_file_maintenance_kind(s)
+    refused = (_refused_dependency(s, "cache.db") if kind is not None
+               else _refused_dependency(s, "stats.db", "cache.db",
+                                        stats_read="file_status"))
     if refused is not None:
         return _refused_dependency_result(
             "db.migrations.applied", "Migrations", refused)
     both = {}
     for db_label, st in (("stats.db", s.stats_db_status), ("cache.db", s.cache_db_status)):
-        both[db_label] = _migrations_by_status(st)
-    any_failed = any(both[d]["failed"] for d in both)
-    any_skipped = any(both[d]["skipped"] for d in both)
+        both[db_label] = (_stats_unavailable_half(kind)
+                          if db_label == "stats.db" and kind is not None
+                          else _migrations_by_status(st))
+    any_failed = any(both[d].get("failed") for d in both)
+    any_skipped = any(both[d].get("skipped") for d in both)
     if any_failed:
-        failed = [(d, n) for d, info in both.items() for n in info["failed"]]
+        failed = [(d, n) for d, info in both.items()
+                  for n in info.get("failed", ())]
         return CheckResult(
             id="db.migrations.applied", title="Migrations",
             severity="fail",
@@ -1019,7 +1103,8 @@ def _check_db_migrations_applied(s: DoctorState) -> CheckResult:
             details={"failed": failed, "by_db": both},
         )
     if any_skipped:
-        skipped = [(d, n) for d, info in both.items() for n in info["skipped"]]
+        skipped = [(d, n) for d, info in both.items()
+                   for n in info.get("skipped", ())]
         return CheckResult(
             id="db.migrations.applied", title="Migrations",
             severity="warn",
@@ -1027,6 +1112,10 @@ def _check_db_migrations_applied(s: DoctorState) -> CheckResult:
             remediation="Run `cctally db unskip <name>` if you want to retry",
             details={"skipped": skipped, "by_db": both},
         )
+    if kind is not None:
+        return _refused_dependency_result(
+            "db.migrations.applied", "Migrations",
+            _stats_maintenance(s, kind))
     total_applied = sum(len(both[d]["applied"]) for d in both)
     total_registered = ((s.stats_db_status or {}).get("registry_size", 0)
                         + (s.cache_db_status or {}).get("registry_size", 0))
@@ -1040,15 +1129,25 @@ def _check_db_migrations_applied(s: DoctorState) -> CheckResult:
 
 
 def _check_db_migrations_pending(s: DoctorState) -> CheckResult:
+    # #1053 §6.4: beside stats maintenance only cache.db's rows are read;
+    # the synthetic pending rows of a maintenance-absent stats.db are not.
+    kind = _stats_file_maintenance_kind(s)
     both = {db: _migrations_by_status(st)
             for db, st in (("stats.db", s.stats_db_status),
-                           ("cache.db", s.cache_db_status))}
+                           ("cache.db", s.cache_db_status))
+            if not (db == "stats.db" and kind is not None)}
     pending = [(d, n) for d, info in both.items() for n in info["pending"]]
     if not pending:
-        refused = _refused_dependency(s, "stats.db", "cache.db")
+        refused = (_refused_dependency(s, "cache.db") if kind is not None
+                   else _refused_dependency(s, "stats.db", "cache.db",
+                                            stats_read="file_status"))
         if refused is not None:
             return _refused_dependency_result(
                 "db.migrations.pending", "Pending migrations", refused)
+        if kind is not None:
+            return _refused_dependency_result(
+                "db.migrations.pending", "Pending migrations",
+                _stats_maintenance(s, kind))
         return CheckResult(
             id="db.migrations.pending", title="Pending migrations",
             severity="ok", summary="none pending",
@@ -1096,7 +1195,7 @@ def _check_db_version_ahead(s: DoctorState) -> CheckResult:
             # current index as a mismatch; keep this in lockstep with core
             # (#496 S5b §6.1). It stays a literal because this kernel is pure and
             # must not import `_cctally_core`.
-            epoch = 1024
+            epoch = 1026
         mismatch = uv > legacy_head and uv != epoch
         return {"user_version": uv, "legacy_head": legacy_head, "epoch": epoch,
                 "mismatch": mismatch}
@@ -1108,14 +1207,19 @@ def _check_db_version_ahead(s: DoctorState) -> CheckResult:
         rs = status.get("registry_size", 0) or 0
         return {"user_version": uv, "registry_size": rs, "ahead": uv > rs}
 
-    stats = _eval_stats(s.stats_db_status)
+    # #1053 §6.4: beside stats maintenance the unread stats half is marked
+    # unavailable; a cache version ahead keeps its result.
+    kind = _stats_file_maintenance_kind(s)
+    stats = None if kind is not None else _eval_stats(s.stats_db_status)
     cache = _eval_cache(s.cache_db_status)
     stats_mismatch = bool(stats and stats["mismatch"])
     cache_ahead = bool(cache and cache["ahead"])
     if stats_mismatch:
         stats["journal_present"] = bool(s.journal_present)
         stats["journal_has_bytes"] = bool(s.journal_has_bytes)
-    details = {"stats.db": stats, "cache.db": cache}
+    details = {"stats.db": (_stats_unavailable_half(kind) if kind is not None
+                            else stats),
+               "cache.db": cache}
 
     if stats_mismatch:
         if not s.journal_has_bytes:
@@ -1146,7 +1250,11 @@ def _check_db_version_ahead(s: DoctorState) -> CheckResult:
             remediation="Auto-heals on next command, or run `cctally db recover --db cache`",
             details=details,
         )
-    refused = _refused_dependency(s, "stats.db", "cache.db")
+    refused = (_refused_dependency(s, "cache.db") if kind is not None
+               else _refused_dependency(s, "stats.db", "cache.db",
+                                        stats_read="file_status"))
+    if refused is None and kind is not None:
+        refused = _stats_maintenance(s, kind)
     if refused is not None:
         return _refused_dependency_result(
             "db.version_ahead", "Version ahead", refused)
@@ -1451,14 +1559,34 @@ def _check_data_latest_snapshot_age(s: DoctorState) -> CheckResult:
     candidate = max(valid) if valid else None
     cand_age = _age(candidate) if candidate is not None else None
     reason = s.freshness_unavailable_reason
+    reads = _stats_reads(s)
+    # #1053 §6.4: a freshness read that recorded nothing falls back to the
+    # file status's confirmed maintenance.
+    maintenance_kind = _maintenance_kind(reads.get("freshness"))
+    if maintenance_kind is None and "freshness" not in reads:
+        maintenance_kind = _maintenance_kind(reads.get("file_status"))
+        if reason is None and maintenance_kind is not None:
+            reason = ("stats_unreadable"
+                      if maintenance_kind in _STATS_BLOCKED_KINDS
+                      else "stats_maintenance")
 
     effective = candidate
+    blocked: dict = {}
     if candidate is not None and cand_age <= 300:
         sev, summary, rem = "ok", f"{cand_age}s ago", None
     elif reason:
         sev = "warn"
         summary, rem = _FRESHNESS_UNAVAILABLE.get(
             reason, _FRESHNESS_UNAVAILABLE["stats_unreadable"])
+        if (reason == "stats_maintenance"
+                and maintenance_kind in ("pending_quarantine", "transient")):
+            # #1053 §6.5: waiting is not the remedy for these two kinds.
+            summary, rem = _STATS_MAINTENANCE_DEPENDENT_ROWS[maintenance_kind]
+        elif maintenance_kind in _STATS_BLOCKED_KINDS:
+            # #1220 §6.5: the reason stays `stats_unreadable`.
+            summary, rem = _stats_dependent_row(s, maintenance_kind)
+            blocked = {"refused_store": "stats.db",
+                       **_maintenance_details(maintenance_kind)}
         effective = None
     elif candidate is not None and cand_age <= 3600:
         sev, summary = "warn", f"{cand_age}s ago"
@@ -1493,6 +1621,7 @@ def _check_data_latest_snapshot_age(s: DoctorState) -> CheckResult:
             _age(effective) if effective is not None else None
         ),
         "freshness_unavailable_reason": reason,
+        **blocked,
     })
     return CheckResult(
         id="data.latest_snapshot_age", title="Latest snapshot",
@@ -1680,6 +1809,52 @@ def _age_seconds(stamp: object, now_utc: dt.datetime) -> Optional[int]:
 #: Same hour as `CODEX_INGEST_BACKLOG_STUCK_SECONDS`, for the same reason.
 CODEX_REPLAY_DEFERRED_WARN_SECONDS = 3600
 
+#: The torn-`auth.json` remedy, shared by `accounts.codex_identity` and the
+#: torn-only blocked replay so the two cannot drift apart.
+CODEX_AUTH_TORN_REMEDIATION = (
+    "Check the Codex auth.json (re-run `codex login` if it is truncated), "
+    "then `cctally cache-sync --source codex`")
+
+
+def _codex_replay_positive_count(value: object) -> int | None:
+    """`value` when it is a positive int (never a bool), else None.
+
+    The blocked record is passed through the gather unvalidated, so an old or
+    damaged record can carry a missing, `None`, string or negative counter;
+    none of those is evidence of its cause.
+    """
+    if type(value) is int and value > 0:
+        return value
+    return None
+
+
+def _codex_replay_blocked_remediation(blocked: dict) -> str:
+    """The blocked replay's remedy, chosen by the cause its record carries.
+
+    `files_failed` counts rollouts that could not be read or stored;
+    `files_deferred_torn` counts rollouts deferred on a torn `auth.json`. Each
+    counter is classified on its own, so valid evidence in one is used even
+    when the other is missing or malformed (#1058).
+    """
+    failed = _codex_replay_positive_count(blocked.get("files_failed"))
+    torn = _codex_replay_positive_count(blocked.get("files_deferred_torn"))
+    if failed is not None and torn is not None:
+        return (f"{failed} Codex rollout file(s) could not be read or stored "
+                f"and {torn} were deferred on a torn Codex auth.json — run "
+                "`cctally cache-sync --source codex`, resolve any errors it "
+                "reports and check the Codex auth.json (re-run `codex login` "
+                "if it is truncated), then run it again")
+    if failed is not None:
+        return (f"{failed} Codex rollout file(s) could not be read or stored "
+                "— run `cctally cache-sync --source codex`, resolve any "
+                "errors it reports, then run it again")
+    if torn is not None:
+        return CODEX_AUTH_TORN_REMEDIATION
+    return ("Run `cctally cache-sync --source codex` and resolve what it "
+            "reports — a Codex rollout that could not be read or stored, or a "
+            "torn Codex auth.json (re-run `codex login` if it is truncated) — "
+            "then run it again")
+
 
 def _check_data_codex_replay(s: DoctorState) -> CheckResult:
     """WARN while a byte-zero Codex replay is STALLED rather than merely pending.
@@ -1690,8 +1865,9 @@ def _check_data_codex_replay(s: DoctorState) -> CheckResult:
     `"(unassigned)"` project the read path then prefers permanently — so the fix
     is never to drop it. But a whole-tree sync that runs and still cannot consume
     the marker (a persistently torn `auth.json`, a repeated per-file DB error)
-    holds that deferral open indefinitely, and `cache-sync` still exits 0. This
-    leg is the only standing signal that Codex transcript ingest has stopped.
+    holds that deferral open indefinitely, and the stall does not itself change
+    `cache-sync`'s exit status (#1058). This leg is the only standing signal
+    that Codex transcript ingest has stopped.
 
     A marker that is merely pending is NOT reported: it is the ordinary state
     between the migration and the next sync, and it clears on its own. The WARN
@@ -1731,8 +1907,7 @@ def _check_data_codex_replay(s: DoctorState) -> CheckResult:
             severity="warn",
             summary=(f"stalled since {at} — Codex transcript ingest is "
                      "deferred until it completes"),
-            remediation=("Check the Codex auth.json (re-run `codex login` if it "
-                         "is truncated), then `cctally cache-sync --source codex`"),
+            remediation=_codex_replay_blocked_remediation(blocked),
             details=details,
         )
     if s.codex_replay_pending and isinstance(deferred_since, str) and deferred_since:
@@ -1788,6 +1963,12 @@ def _check_data_codex_compressed_rollouts(s: DoctorState) -> CheckResult:
             "data.codex_compressed_rollouts", "Compressed Codex rollouts",
             refused)
     if s.codex_compressed_census is None:
+        # #1053 §6.9: proven cache maintenance left the census unread.
+        maintenance = _cache_maintenance(s)
+        if maintenance is not None:
+            return _refused_dependency_result(
+                "data.codex_compressed_rollouts",
+                "Compressed Codex rollouts", maintenance)
         return CheckResult(
             id="data.codex_compressed_rollouts", title="Compressed Codex rollouts",
             severity="warn", summary="unavailable (compressed Codex rollout census)",
@@ -2014,18 +2195,332 @@ def _store_refused(status: Optional[dict]) -> bool:
     return bool(status and status.get("_open_refused"))
 
 
-def _refused_dependency(s: DoctorState, *stores: str) -> Optional[str]:
+# ── #1220: stranded stats.db recovery evidence (spec §6.6) ───────────────
+
+#: The one definition of what clears a stranded stats.db control file. The
+#: command errors (`_cctally_db.stats_control_message`) print these too.
+STATS_UNBLOCK_COMMAND = "cctally db unblock --db stats"
+STATS_UNBLOCK_ADVICE = (
+    f"Run `{STATS_UNBLOCK_COMMAND}`. It moves the leftover file aside "
+    "without deleting anything, leaves a stats.db that has data as it is, "
+    "and rebuilds a missing one from the journal.")
+
+
+def stats_control_unreadable_advice(file_name: str) -> str:
+    """What to do about a control file that could not be read."""
+    return (f"Check the permissions of {file_name} in the cctally data "
+            "folder, then re-run Doctor.")
+
+
+#: §6.5: the evidence that blocks stats.db until the user acts, by kind, as
+#: the additive details a check reports beside it. The kinds travel like
+#: #1053's maintenance kinds, ``("maintenance", kind)``, and take the same
+#: places; no detail calls them maintenance.
+_STATS_BLOCKED_KINDS = {
+    "stranded_marker": {
+        "stranded": True, "stranded_evidence": "repair_marker",
+        "recovery_command": STATS_UNBLOCK_COMMAND},
+    "stranded_pending_invalid": {
+        "stranded": True, "stranded_evidence": "pending_quarantine",
+        "recovery_command": STATS_UNBLOCK_COMMAND,
+        "pending_reason": "invalid"},
+    "stranded_pending_unresumable": {
+        "stranded": True, "stranded_evidence": "pending_quarantine",
+        "recovery_command": STATS_UNBLOCK_COMMAND,
+        "pending_reason": "unresumable"},
+    "unverifiable_marker": {"unverifiable_evidence": "repair_marker"},
+    "unverifiable_pending": {"unverifiable_evidence": "pending_quarantine"},
+}
+_STRANDED_RECOVERY_ROWS = (
+    ("blocked by an interrupted stats.db recovery that cannot resume",
+     STATS_UNBLOCK_ADVICE),
+    ("unavailable (blocked by an interrupted stats.db recovery)",
+     STATS_UNBLOCK_ADVICE))
+
+
+def _unverifiable_rows(file_name: str) -> tuple:
+    advice = stats_control_unreadable_advice(file_name)
+    return (("a stats.db recovery file could not be read", advice),
+            ("unavailable (a stats.db recovery file could not be read)",
+             advice))
+
+
+#: §6.6: the file check's row and a dependent check's row, by kind. A
+#: dependent check points at the file check instead when that check shows
+#: the same block (`_stats_dependent_row`).
+_STATS_BLOCKED_ROWS = {
+    "stranded_marker": (
+        ("blocked by an interrupted stats.db repair", STATS_UNBLOCK_ADVICE),
+        ("unavailable (blocked by an interrupted stats.db repair)",
+         STATS_UNBLOCK_ADVICE)),
+    "stranded_pending_invalid": _STRANDED_RECOVERY_ROWS,
+    "stranded_pending_unresumable": _STRANDED_RECOVERY_ROWS,
+    "unverifiable_marker": _unverifiable_rows("stats.db.repairing"),
+    "unverifiable_pending": _unverifiable_rows(
+        "stats.db.quarantine-pending.json"),
+}
+
+
+# ── #1053: confirmed stats.db maintenance (spec §6.4–§6.6) ───────────────
+
+_STATS_MAINTENANCE_WAIT = "Wait for maintenance to finish, then re-run Doctor."
+_STATS_PENDING_REMEDIATION = (
+    "Start or restart `cctally dashboard` to retry it, then re-run Doctor.")
+_STATS_REBUILD_WAIT = (
+    "Wait for the active rebuild to finish, then re-run Doctor.")
+#: §6.5: `db.stats.file` under confirmed maintenance, by kind. A live
+#: interrupted rebuild keeps its own, earlier branch.
+_STATS_MAINTENANCE_FILE_ROWS = {
+    "lock": ("stats.db maintenance is in progress", _STATS_MAINTENANCE_WAIT),
+    "live_repair": ("stats.db maintenance is in progress",
+                    _STATS_MAINTENANCE_WAIT),
+    "pending_quarantine": ("an interrupted stats.db recovery is pending",
+                           _STATS_PENDING_REMEDIATION),
+    "transient": ("the stats.db maintenance state changed while Doctor was "
+                  "reading it", "Re-run Doctor."),
+    **{kind: row[0] for kind, row in _STATS_BLOCKED_ROWS.items()},
+}
+#: §6.9: `db.cache.file` under proven cache maintenance-lock contention.
+_CACHE_MAINTENANCE_FILE_ROWS = {
+    "lock": ("cache.db maintenance is in progress", _STATS_MAINTENANCE_WAIT),
+}
+#: §6.9: a check whose cache.db read that contention skipped. Like the stats
+#: rows below, each is self-contained and claims nothing it did not read.
+_CACHE_MAINTENANCE_DEPENDENT_ROWS = {
+    "lock": ("unavailable (cache.db maintenance in progress)",
+             _STATS_MAINTENANCE_WAIT),
+}
+#: §6.5: a check whose own stats read met confirmed maintenance. Each row is
+#: self-contained: `db.stats.file` can be OK (a later read was refused) and
+#: `--quiet` hides it.
+_STATS_MAINTENANCE_DEPENDENT_ROWS = {
+    "lock": ("unavailable (stats.db maintenance in progress)",
+             _STATS_MAINTENANCE_WAIT),
+    "live_repair": ("unavailable (stats.db maintenance in progress)",
+                    _STATS_MAINTENANCE_WAIT),
+    "live_rebuild": ("unavailable (stats.db rebuild in progress)",
+                     _STATS_REBUILD_WAIT),
+    "pending_quarantine": ("unavailable (stats.db recovery is pending)",
+                           _STATS_PENDING_REMEDIATION),
+    "transient": ("unavailable (stats.db maintenance state changed while "
+                  "Doctor read it)", "Re-run Doctor."),
+    **{kind: row[1] for kind, row in _STATS_BLOCKED_ROWS.items()},
+}
+
+
+class _StoreMaintenance(str):
+    """`_refused_dependency`'s answer for a read that met confirmed
+    maintenance: the store label, carrying the kind and the row a dependent
+    check shows (#1053 §6.5 for stats.db, §6.9 for cache.db)."""
+
+    kind: str
+    row: tuple
+
+    def __new__(cls, kind: str, store: str, row: tuple) -> "_StoreMaintenance":
+        label = super().__new__(cls, store)
+        label.kind = kind
+        label.row = row
+        return label
+
+
+def _cache_maintenance(s: DoctorState) -> Optional[_StoreMaintenance]:
+    """#1053 §6.9: the cache.db label when the gather proved cache
+    maintenance-lock contention (``_maintenance_kind``, recorded only then,
+    never beside a repair marker, a pending quarantine, a missing or
+    unopenable lock file or a signal-only expiry), else None."""
+    status = getattr(s, "cache_db_status", None)
+    kind = status.get("_maintenance_kind") if isinstance(status, dict) else None
+    if kind in _CACHE_MAINTENANCE_DEPENDENT_ROWS:
+        return _StoreMaintenance(kind, "cache.db",
+                                 _CACHE_MAINTENANCE_DEPENDENT_ROWS[kind])
+    return None
+
+
+def _stats_reads(s: DoctorState) -> dict:
+    """The gather's per-read stats outcomes (`stats_db_status["_reads"]`,
+    #1053 §6.3); empty for a hand-built state that recorded none."""
+    status = getattr(s, "stats_db_status", None)
+    if not isinstance(status, dict):
+        return {}
+    reads = status.get("_reads")
+    return reads if isinstance(reads, dict) else {}
+
+
+def _maintenance_kind(outcome) -> Optional[str]:
+    """The kind of a ``("maintenance", kind)`` outcome, else None."""
+    if (isinstance(outcome, tuple) and len(outcome) == 2
+            and outcome[0] == "maintenance"
+            and outcome[1] in _STATS_MAINTENANCE_DEPENDENT_ROWS):
+        return outcome[1]
+    return None
+
+
+def _maintenance_details(kind: str) -> dict:
+    """What a check's details say about ``kind``: its maintenance kind, or
+    the evidence that blocks stats.db (#1220 §6.5)."""
+    return dict(_STATS_BLOCKED_KINDS.get(kind) or {"maintenance_kind": kind})
+
+
+def _stats_dependent_row(s: DoctorState, kind: str) -> tuple:
+    """The ``(summary, remediation)`` of a check whose own stats read met
+    ``kind``. #1220 §6.6: beside a file check that shows the same block, the
+    remedy is stated once, there; a check that alone met it states it."""
+    summary, remediation = _STATS_MAINTENANCE_DEPENDENT_ROWS[kind]
+    if (kind in _STATS_BLOCKED_KINDS
+            and _maintenance_kind(_stats_reads(s).get("file_status")) == kind):
+        remediation = "See the stats.db check."
+    return summary, remediation
+
+
+def _stats_maintenance(s: DoctorState, kind: str) -> _StoreMaintenance:
+    """The stats.db label for a read that met ``kind``."""
+    return _StoreMaintenance(kind, "stats.db", _stats_dependent_row(s, kind))
+
+
+def _stats_read_resolution(s: DoctorState, op: str) -> tuple:
+    """Which observation owns the result of a check whose stats data the
+    read ``op`` supplies (#1053 spec §6.4): ``("maintenance", kind)``,
+    ``("refused", None)`` (today's AD25 row) or ``("today", None)`` (the
+    check evaluates as it does today).
+
+    **A read's own observation owns the checks it supplies; the file-status
+    read owns only its own checks and is a fallback for a read that recorded
+    nothing — except that an ordinary file-status refusal keeps today's
+    store-wide AD25 result for every check whose own read was not refused by
+    confirmed maintenance (rule 2).** For a check that calls
+    `_refused_dependency` today, with supplying read `op`, the first matching
+    rule decides:
+
+    1. Own outcome `("maintenance", k)` → the maintenance result for `k`.
+    2. File-status outcome `"refused"` → today's AD25 result (`unavailable
+       (stats.db could not be read)`), unchanged: ordinary refusal semantics
+       stay store-wide.
+    3. Own outcome `"ok"` → today's evaluation of the data it read;
+       maintenance seen by any other read never overrides it.
+    4. Own outcome `"refused"` → today's AD25 result.
+    5. Own outcome `"error"`, `"absent"` or `"absent_unreadable"` → today's
+       result: a genuine failure keeps its FAIL, an absent file today's
+       absent handling.
+    6. Nothing recorded (the read was never attempted, e.g. a gate skipped it)
+       → file-status outcome `("maintenance", k)` → the maintenance result;
+       otherwise today's result.
+
+    **Evidence that blocks stats.db (#1220 §6.5)** is a kind of its own
+    (`_STATS_BLOCKED_KINDS`): a leftover that no process owns, or a control
+    file that could not be read. It resolves and is placed exactly like a
+    maintenance kind; only its rows, its severity on `db.stats.file` (FAIL,
+    before a non-live interrupted rebuild, for an absent file too) and its
+    details differ, and freshness keeps the reason `stats_unreadable`.
+
+    **Placement.** A rule-1 or rule-6 maintenance result, and a rule-2 or
+    rule-4 refusal, is applied where the check calls `_refused_dependency`
+    today, with that call's existing precedence against independently
+    established findings (the deep journal scan and the durable sidecar
+    precede it in `journal.protocol` and `journal.legacy_writer`,
+    `bin/_lib_doctor.py:4443–4479,4764–4808`). Three exceptions keep an
+    independent finding visible under a stats maintenance result:
+
+    - `db.migrations.applied`, `db.migrations.pending`, `db.version_ahead`:
+      the cache.db half is evaluated first — an ordinary cache refusal keeps
+      today's result; a failed, skipped or pending cache migration and a cache
+      version ahead keep their existing result; only then the stats
+      maintenance result. The synthetic pending rows `_db_status_absent`
+      manufactures for a maintenance-absent stats.db are never reported as
+      pending, in summaries or details. Wherever one of these checks keeps a
+      cache result beside stats maintenance (for example a cache version
+      ahead), the stats half of its details is `{"unavailable": "maintenance",
+      "maintenance_kind": k}`, never the manufactured or refused status's
+      `user_version: 0` or empty migration list presented as measured.
+    - `accounts.claude_cost_attribution`: stats is consulted only when a
+      real-account fallback exists (unchanged); a stalled export (cache
+      evidence) outranks stats maintenance and keeps its WARN and remediation,
+      without the decoration-dependent fallback sentence.
+    - `data.antigravity_quota`: the applicability gate is unchanged (`not
+      applicable (status line not installed)` first). Under a maintenance
+      result, independently measured spool backlog, stalled-recording and
+      rejection findings are appended to the maintenance summary (`; `-joined,
+      the maintenance remediation kept), and no quota-derived claim (no
+      reading since setup, waiting for the first reading, stale or unusable
+      readings) is made. An ordinary refusal keeps today's placement.
+
+    **Special evaluators** use their own read's outcome directly (rule 2 does
+    not apply to them):
+
+    | Outcome of the check's own read | `db.stats.file` (`file_status`) | `data.latest_snapshot_age` (`freshness`; fresh positive evidence decides first, C6) | `db.integrity` (`integrity`) |
+    |---|---|---|---|
+    | `("maintenance", k)` | the §6.5 row for `k` (`live_rebuild` keeps today's branch) | reason `stats_maintenance`, §6.5 wording for `k` | the stats part of the unavailable row, §6.5 dependent wording for `k` |
+    | `"refused"` | today's `_open_refused` row | today's `stats_unreadable` | today's unavailable row |
+    | `"error"` | today's `_open_error` FAIL | today's `stats_unreadable` | today's FAIL |
+    | `"absent_unreadable"` | today's non-live interrupted-rebuild or absent WARN (never a manufactured open failure) | today's `stats_unreadable` | today's (the missing file is skipped) |
+    | `"absent"` | today's absent row | today's absent handling | today's |
+    | `"ok"` | today's | today's | today's |
+    | nothing recorded | — | file-status maintenance → `stats_maintenance`; otherwise today's | fast gather: today's `not checked (fast gather …)`; otherwise file-status maintenance → unavailable row, else today's |
+
+    `data.forked_buckets` keeps counts-first; with counts missing it applies
+    the generic rules (today's FAIL only when they yield today's result).
+    `data.post_credit_milestones` applies them before its `no data` result.
+    """
+    reads = _stats_reads(s)
+    own = reads.get(op)
+    kind = _maintenance_kind(own)
+    if kind is not None:
+        return ("maintenance", kind)                              # rule 1
+    if _store_refused(getattr(s, "stats_db_status", None)):
+        return ("refused", None)                                  # rule 2
+    if own == "refused":
+        return ("refused", None)                                  # rule 4
+    if own is not None:
+        return ("today", None)                                    # rules 3, 5
+    kind = _maintenance_kind(reads.get("file_status"))
+    if kind is not None:
+        return ("maintenance", kind)                              # rule 6
+    return ("today", None)
+
+
+def _stats_file_maintenance_kind(s: DoctorState) -> Optional[str]:
+    """The kind when the file-status read (the migration checks' own read)
+    met confirmed maintenance, else None."""
+    verdict, kind = _stats_read_resolution(s, "file_status")
+    return kind if verdict == "maintenance" else None
+
+
+def _stats_unavailable_half(kind: str) -> dict:
+    """§6.4: the stats half of a migration check's details beside stats
+    maintenance — never an unread `user_version` presented as measured."""
+    return {"unavailable": ("blocked" if kind in _STATS_BLOCKED_KINDS
+                            else "maintenance"), **_maintenance_details(kind)}
+
+
+def _refused_dependency(s: DoctorState, *stores: str,
+                        stats_read: Optional[str] = None) -> Optional[str]:
     """#787 / #861 AD25: the first of ``stores`` (``stats.db``, ``cache.db``,
     ``conversations.db``) whose diagnostic open was refused, or None. A
     hand-built state that omits a store's status (a kernel test's minimal
-    namespace) refused nothing."""
+    namespace) refused nothing.
+
+    #1053: ``stats_read`` names the stats read that supplies the check
+    (spec §6.3); stats.db then resolves by `_stats_read_resolution`, and a
+    confirmed maintenance answer is a `_StoreMaintenance` label carrying
+    its kind. Without it, stats.db keeps the file-status refusal alone.
+    §6.9: cache.db under proven maintenance-lock contention answers a
+    cache.db `_StoreMaintenance` label the same way."""
     for label in stores:
+        if label == "stats.db" and stats_read is not None:
+            verdict, kind = _stats_read_resolution(s, stats_read)
+            if verdict == "maintenance":
+                return _stats_maintenance(s, kind)
+            if verdict == "refused":
+                return label
+            continue
         if label == "stats.db" and _store_refused(
                 getattr(s, "stats_db_status", None)):
             return label
-        if label == "cache.db" and _store_refused(
-                getattr(s, "cache_db_status", None)):
-            return label
+        if label == "cache.db":
+            maintenance = _cache_maintenance(s)
+            if maintenance is not None:
+                return maintenance
+            if _store_refused(getattr(s, "cache_db_status", None)):
+                return label
         if label == "conversations.db" and getattr(
                 s, "conversations_db_refused", False):
             return label
@@ -2036,7 +2531,17 @@ def _refused_dependency_result(check_id: str, title: str,
                                store: str) -> CheckResult:
     """AD25: a check whose store was refused shows the existing unreadable
     sentence as a warning, never a count or a lifecycle claim about data it
-    never read."""
+    never read. #1053 §6.5 / §6.9: a read that met confirmed maintenance
+    shows its store's and kind's self-contained row instead."""
+    kind = getattr(store, "kind", None)
+    if kind is not None:
+        summary, remediation = store.row
+        return CheckResult(
+            id=check_id, title=title, severity="warn", summary=summary,
+            remediation=remediation,
+            details={"refused_store": str(store),
+                     **_maintenance_details(kind)},
+        )
     return CheckResult(
         id=check_id, title=title, severity="warn",
         summary=f"unavailable ({store} could not be read)",
@@ -2046,6 +2551,13 @@ def _refused_dependency_result(check_id: str, title: str,
 
 def _check_data_codex_project_metadata(s: DoctorState) -> CheckResult:
     """Report the identity-safe all-history Codex metadata partition."""
+    # #1053 §6.9: under proven cache maintenance the partition was not read,
+    # so its empty health is no evidence of a qualified store.
+    maintenance = _cache_maintenance(s)
+    if maintenance is not None:
+        return _refused_dependency_result(
+            "data.codex_project_metadata", "Codex project metadata",
+            maintenance)
     if s.codex_project_metadata_error is not None:
         refused = _refused_dependency(s, "cache.db")
         if refused is not None:
@@ -2102,8 +2614,105 @@ def _check_data_codex_project_metadata(s: DoctorState) -> CheckResult:
     )
 
 
+def _with_quota_conflicts(s: DoctorState, result: CheckResult) -> CheckResult:
+    """#973 spec 5.9: one summary clause and `conflicting_reading_count`,
+    only when disputes stand, so a store without them is byte-identical."""
+    conflicts = int(s.codex_quota_conflict_count or 0)
+    if conflicts <= 0:
+        return result
+    return dataclasses.replace(
+        result,
+        summary=(f"{result.summary}; {conflicts} conflicting "
+                 f"reading{'s' if conflicts != 1 else ''} kept uncounted"),
+        details={**result.details, "conflicting_reading_count": conflicts})
+
+
+def _with_unqualified_rollouts(s: DoctorState,
+                               result: CheckResult) -> CheckResult:
+    """#973 F2: one summary clause and `unqualified_rollout_count`, only when
+    a requalification debt is parked on a generation that cannot be read
+    whole, so a store without one is byte-identical. Severity unchanged:
+    the journal's history of those rollouts is kept as it is."""
+    unqualified = int(getattr(s, "codex_quota_unqualified_rollout_count", 0)
+                      or 0)
+    if unqualified <= 0:
+        return result
+    return dataclasses.replace(
+        result,
+        summary=(f"{result.summary}; {unqualified} "
+                 f"rollout{'s' if unqualified != 1 else ''} "
+                 "with unreadable quota lines"),
+        details={**result.details, "unqualified_rollout_count": unqualified})
+
+
+def _with_parked_recovery(s: DoctorState,
+                          result: CheckResult) -> CheckResult:
+    """#973 A2-3: one summary clause and `recovery_parked` (the reason),
+    only when the quota history recovery stopped retrying on its own, so a
+    store without one is byte-identical. Quota history stays withheld until
+    it completes, so an `ok` result becomes `warn`, with the explicit retry
+    as its remediation."""
+    parked = getattr(s, "codex_quota_recovery_parked", None)
+    if not parked:
+        return result
+    return dataclasses.replace(
+        result,
+        severity="warn" if result.severity == "ok" else result.severity,
+        summary=(f"{result.summary}; quota history recovery paused after "
+                 "repeated failures"),
+        remediation=(result.remediation
+                     or _PARKED_RECOVERY_REMEDIATIONS.get(str(parked))
+                     or "Run `cctally cache-sync --source codex` to retry "
+                        "the quota history recovery."),
+        details={**result.details, "recovery_parked": str(parked)})
+
+
+#: #973 FR1 (F8): a parked reason a retry cannot clear. The
+#: `inconsistentOccurrenceId` marker is removed only with the store it
+#: describes, so only the rebuild resumes the recovery.
+_PARKED_RECOVERY_REMEDIATIONS = {
+    "inconsistentOccurrenceId": (
+        "Run `cctally cache-sync --source codex --rebuild` to rebuild the "
+        "Codex quota history from the journal."),
+}
+
+
+def _with_yielding_drain(s: DoctorState,
+                         result: CheckResult) -> CheckResult:
+    """#973 FR1 (I12 g): one summary clause and `drain_yielding`, only when
+    the quota drain has yielded to WAL backpressure on consecutive runs (a
+    reader holding an old snapshot keeps `cache.db-wal` from being reset),
+    so a store without it is byte-identical. Quota history stays behind
+    until the reader closes, so an `ok` result becomes `warn`."""
+    yielding = getattr(s, "codex_quota_drain_yielding", None)
+    if not yielding:
+        return result
+    return dataclasses.replace(
+        result,
+        severity="warn" if result.severity == "ok" else result.severity,
+        summary=(f"{result.summary}; quota drain paused behind a reader "
+                 "holding cache.db open"),
+        # The reader-closing action comes first: nothing else the check
+        # suggests can move the quota history until the reader closes.
+        remediation=" ".join(filter(None, (
+            "Close the program holding cache.db open (a long-running "
+            "`cctally dashboard`, `cctally tui` or another reader), then "
+            "run `cctally db checkpoint --db cache`.",
+            result.remediation))),
+        details={**result.details, "drain_yielding": {
+            "yields": int(yielding.get("yields", 0) or 0),
+            "since": yielding.get("since"),
+            "wal_bytes": int(yielding.get("walBytes", 0) or 0)}})
+
+
 def _check_data_codex_quota(s: DoctorState) -> CheckResult:
     """Report local physical Codex quota evidence without fabricating a window."""
+    return _with_yielding_drain(s, _with_parked_recovery(
+        s, _with_unqualified_rollouts(
+            s, _with_quota_conflicts(s, _check_data_codex_quota_windows(s)))))
+
+
+def _check_data_codex_quota_windows(s: DoctorState) -> CheckResult:
     raw_windows = s.codex_quota_windows or []
     if not raw_windows:
         refused = _refused_dependency(s, "cache.db")
@@ -2456,8 +3065,17 @@ def _check_data_forked_buckets(s: DoctorState) -> CheckResult:
     needs attention.
     """
     counts = s.forked_bucket_counts
+    if counts is None and _stats_index_never_built(s):
+        # #1145 S2 §6.14: a machine without Claude Code that has not yet run
+        # a command creating the index has nothing to fork.
+        return CheckResult(
+            id="data.forked_buckets", title="Forked week buckets",
+            severity="ok", summary=_NO_STATS_INDEX, remediation=None,
+            details={"claude_presence": s.claude_presence},
+        )
     if counts is None:
-        refused = _refused_dependency(s, "stats.db")
+        refused = _refused_dependency(s, "stats.db",
+                                      stats_read="freshness")
         if refused is not None:
             return _refused_dependency_result(
                 "data.forked_buckets", "Forked week buckets", refused)
@@ -2515,7 +3133,8 @@ def _check_data_post_credit_milestones(s: DoctorState) -> CheckResult:
         OR latest_weekly_percent < 1.0 (= "new segment not started yet,
         which is expected on a fresh credit").
     """
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="freshness")
     if refused is not None:
         return _refused_dependency_result(
             "data.post_credit_milestones", "Post-credit milestones", refused)
@@ -3368,7 +3987,8 @@ def _check_db_integrity(s: DoctorState) -> CheckResult:
         return CheckResult(
             id="db.integrity", title="Integrity", severity="warn",
             summary=f"cache.db quick_check: {s.cache_db_quick_check}",
-            remediation=("cache.db is re-derivable — run "
+            remediation=("cache.db is re-derivable (except Antigravity calls"
+                         " whose source Antigravity has deleted) — run "
                          "`cctally cache-sync --rebuild`."),
             details=details,
         )
@@ -3394,6 +4014,29 @@ def _check_db_integrity(s: DoctorState) -> CheckResult:
         # #787 / #861 AD22: a store the diagnostic session refused was never
         # checked, so neither "quick_check ok" nor the fast-gather note is
         # true; the first such store is named, as the freshness leg does.
+        kind = (_maintenance_kind(_stats_reads(s).get("integrity"))
+                if unread[0] == "stats.db" else None)
+        if kind is not None:
+            # #1053 §6.6: maintenance left the store unread, not corrupt.
+            summary, remediation = _stats_dependent_row(s, kind)
+            return CheckResult(
+                id="db.integrity", title="Integrity", severity="warn",
+                summary=summary, remediation=remediation,
+                details={**details, **_maintenance_details(kind),
+                         **({"refused_store": "stats.db"}
+                            if kind in _STATS_BLOCKED_KINDS else {})},
+            )
+        maintenance = (_cache_maintenance(s) if unread[0] == "cache.db"
+                       else None)
+        if maintenance is not None:
+            # #1053 §6.9: proven cache maintenance left cache.db unchecked.
+            summary, remediation = maintenance.row
+            return CheckResult(
+                id="db.integrity", title="Integrity", severity="warn",
+                summary=summary, remediation=remediation,
+                details={**details, "refused_store": "cache.db",
+                         "maintenance_kind": maintenance.kind},
+            )
         return CheckResult(
             id="db.integrity", title="Integrity", severity="warn",
             summary=f"unavailable ({unread[0]} could not be read)",
@@ -4000,7 +4643,8 @@ def _check_journal_integrity(s: DoctorState) -> CheckResult:
 def _check_journal_index_freshness(s: DoctorState) -> CheckResult:
     """The stats index cursor vs. the journal high-water. A large unconsumed gap
     → WARN; a small gap or caught-up cursor → OK (with the gap shown)."""
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="journal_cursor")
     if refused is not None:
         return _refused_dependency_result(
             "journal.index_freshness", "Journal index", refused)
@@ -4390,7 +5034,8 @@ def _legacy_writer_count_result(s: DoctorState) -> CheckResult:
         # without one the leg is unavailable, never zero.
         sidecar = _lw.from_document((data or {}).get("evidence"))
         if sidecar is None or sidecar.excluded_count <= 0:
-            refused = _refused_dependency(s, "stats.db")
+            refused = _refused_dependency(s, "stats.db",
+                                          stats_read="legacy_writer")
             if refused is not None:
                 return _refused_dependency_result(
                     "journal.legacy_writer", "Legacy writer", refused)
@@ -4639,7 +5284,8 @@ def _check_accounting_outcome_quarantine(s: DoctorState) -> CheckResult:
     data = s.outcome_quarantine
     title = "Outcome quarantine"
     if not data or not data.get("available"):
-        refused = _refused_dependency(s, "stats.db")
+        refused = _refused_dependency(s, "stats.db",
+                                      stats_read="outcome_quarantine")
         if refused is not None:
             return _refused_dependency_result(
                 "accounting.outcome_quarantine", title, refused)
@@ -4701,7 +5347,8 @@ def _check_journal_protocol(s: DoctorState) -> CheckResult:
         and s.journal_protocol_violations is None
         and s.journal_protocol_acknowledged is None
     ):
-        refused = _refused_dependency(s, "stats.db")
+        refused = _refused_dependency(s, "stats.db",
+                                      stats_read="journal_protocol")
         if refused is not None:
             return _refused_dependency_result(
                 "journal.protocol", "Journal protocol", refused)
@@ -4835,7 +5482,8 @@ def _check_journal_quota_projection(s: DoctorState) -> CheckResult:
             severity="ok", summary="complete", remediation=None,
             details=details,
         )
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="quota_projection")
     if refused is not None:
         return _refused_dependency_result(
             "journal.quota_projection", "Quota projection", refused)
@@ -4883,7 +5531,8 @@ def _check_accounts_registry(s: DoctorState) -> CheckResult:
     (WARN → rebuild)."""
     # AD25: the registry fields are stats.db's; a refused read leaves them at
     # the gather's empty shape, which is not "no accounts".
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="accounts")
     if refused is not None:
         return _refused_dependency_result(
             "accounts.registry", "Account registry", refused)
@@ -4919,7 +5568,8 @@ def _check_accounts_registry(s: DoctorState) -> CheckResult:
 def _check_accounts_freshness(s: DoctorState) -> CheckResult:
     """Attribution freshness — how recently any account was last seen. Purely
     informational (always OK); a stale value just reports the age."""
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="accounts")
     if refused is not None:
         return _refused_dependency_result(
             "accounts.freshness", "Account attribution freshness", refused)
@@ -4975,8 +5625,7 @@ def _check_accounts_codex_identity(s: DoctorState) -> CheckResult:
             severity="warn",
             summary=(f"{files} Codex rollout(s) deferred — auth.json read torn; "
                      "no usage attributed from them"),
-            remediation=("Check the Codex auth.json (re-run `codex login` if it is "
-                         "truncated), then `cctally cache-sync --source codex`"),
+            remediation=CODEX_AUTH_TORN_REMEDIATION,
             details=details,
         )
     return CheckResult(
@@ -5050,7 +5699,8 @@ def _check_accounts_attribution(s: DoctorState) -> CheckResult:
     resolved active account (the stamping pipeline is broken), or while the
     identity is torn. This is the runtime complement to the structural
     writer-audit backstop for the account_key DEFAULT."""
-    refused = _refused_dependency(s, "stats.db")
+    refused = _refused_dependency(s, "stats.db",
+                                  stats_read="accounts")
     if refused is not None:
         return _refused_dependency_result(
             "accounts.attribution", "Account attribution", refused)
@@ -5110,14 +5760,24 @@ def _check_accounts_claude_cost_attribution(s: DoctorState) -> CheckResult:
     # AD25: the counts come from cache.db, and whether a real-account
     # fallback warns comes from the stats.db registry (R8 decoration).
     refused = st.get("claude_cost_attribution_refused_store")
+    if not refused:
+        # #1053 §6.9: under proven cache maintenance the counts were not read.
+        refused = _cache_maintenance(s)
     if not refused and real > 0:
-        refused = _refused_dependency(s, "stats.db")
-    if refused:
+        refused = _refused_dependency(s, "stats.db", stats_read="accounts")
+    pres = d.get("preservation") or {}
+    state = pres.get("state")
+    # #1053 §6.4: a stalled export (cache.db evidence) outranks stats
+    # maintenance; the decoration the unread registry decides is not
+    # claimed.
+    maintenance_kind = getattr(refused, "kind", None)
+    stalled_beside_maintenance = (maintenance_kind is not None
+                                  and refused == "stats.db"
+                                  and state == "stalled")
+    if refused and not stalled_beside_maintenance:
         return _refused_dependency_result(
             "accounts.claude_cost_attribution", "Claude cost attribution",
             refused)
-    pres = d.get("preservation") or {}
-    state = pres.get("state")
     saved = int(pres.get("saved") or 0)
     total = int(pres.get("total") or 0)
     sentences = []
@@ -5138,8 +5798,12 @@ def _check_accounts_claude_cost_attribution(s: DoctorState) -> CheckResult:
         sentences.append(
             "Claude cost decided in the last 7 days was attributed from "
             f"write-time account evidence ({m} rows)")
-    decorated = int((st.get("by_provider") or {}).get("claude") or 0) > 1
+    decorated = (not stalled_beside_maintenance
+                 and int((st.get("by_provider") or {}).get("claude") or 0) > 1)
     stalled = state == "stalled"
+    if stalled_beside_maintenance:
+        d.update(_maintenance_details(maintenance_kind),
+                 refused_store="stats.db")
     fallback_warn = decorated and real > 0
     remediation = [text for text, fired in (
         (_CLAUDE_COST_EXPORT_REMEDIATION, stalled),
@@ -5217,6 +5881,12 @@ def _check_accounts_codex_window_attribution(s: DoctorState) -> CheckResult:
             "accounts.codex_window_attribution", "Codex window attribution",
             st["refused_store"])
     if not isinstance(st, dict):
+        # #1053 §6.9: a probe proven cache maintenance declined read nothing.
+        maintenance = _cache_maintenance(s)
+        if maintenance is not None:
+            return _refused_dependency_result(
+                "accounts.codex_window_attribution",
+                "Codex window attribution", maintenance)
         # No cache.db, a cache too old to carry the derived table, or a probe
         # this run declined. Nothing to under-apply, so nothing to report.
         return CheckResult(
@@ -5259,6 +5929,370 @@ def _check_accounts_codex_window_attribution(s: DoctorState) -> CheckResult:
     )
 
 
+# ── #1145 S2 §6.14: Claude presence and the Antigravity legs ──────────────
+
+#: The eight Claude-only legs (spec §6.14). Without Claude Code each is OK
+#: "not applicable"; under `present` or `unreadable` each behaves as before.
+CLAUDE_GATED_CHECKS = frozenset({
+    "oauth.token_present", "data.latest_snapshot_age", "hooks.installed",
+    "hooks.recent_activity_24h", "hooks.last_fire_age",
+    "hooks.statusline_refresh_interval", "data.statusline_pipeline",
+    "accounts.identity",
+})
+#: The retained-evidence legs (cache, fork, credit, attribution) a
+#: `history_only` machine still assesses, described as historical.
+CLAUDE_HISTORICAL_CHECKS = frozenset({
+    "data.cache_sync_state", "data.forked_buckets",
+    "data.post_credit_milestones", "accounts.attribution",
+})
+CLAUDE_NOT_APPLICABLE = "not applicable (no Claude Code install)"
+_NO_STATS_INDEX = "not applicable (no stats index yet)"
+_HISTORICAL_SUFFIX = " (historical)"
+
+
+def _stats_index_never_built(s: DoctorState) -> bool:
+    """stats.db does not exist (ENOENT) on a machine without Claude Code.
+
+    An existing but unreadable stats.db, an interrupted rebuild or held
+    maintenance keeps today's result: only a plain absence is "no index
+    yet"."""
+    if s.claude_presence not in ("absent", "history_only"):
+        return False
+    status = s.stats_db_status if isinstance(s.stats_db_status, dict) else None
+    return bool(
+        status is not None
+        and status.get("_file_exists") is False
+        and not status.get("_open_error")
+        and not status.get("_interrupted_rebuild")
+        and not status.get("_interrupted_inspection_error")
+        and s.freshness_unavailable_reason is None)
+
+
+def _apply_claude_presence(check_id: str, result: CheckResult,
+                           s: DoctorState) -> CheckResult:
+    """The presence gate of spec §6.14, applied to one evaluated leg."""
+    presence = s.claude_presence
+    if presence == "present":
+        return result
+    if check_id in CLAUDE_GATED_CHECKS:
+        if presence in ("absent", "history_only"):
+            return dataclasses.replace(
+                result, severity="ok", summary=CLAUDE_NOT_APPLICABLE,
+                remediation=None, details={"claude_presence": presence},
+                remediation_on_ok=False)
+        # `unreadable` behaves as `present`; the failed probe is recorded so
+        # a real install's missing credentials are never hidden.
+        details = dict(result.details or {})
+        details["claude_presence"] = dict(
+            s.claude_presence_details or {}, state=presence)
+        return dataclasses.replace(result, details=details)
+    if (presence == "history_only" and check_id in CLAUDE_HISTORICAL_CHECKS
+            and not result.summary.startswith("not applicable")):
+        details = dict(result.details or {})
+        details["claude_presence"] = presence
+        return dataclasses.replace(
+            result, summary=result.summary + _HISTORICAL_SUFFIX,
+            details=details)
+    return result
+
+
+def _ag(s: DoctorState) -> dict:
+    return s.antigravity if isinstance(s.antigravity, dict) else {}
+
+
+_AG_SETUP_ID = "hooks.antigravity_statusline"
+_AG_SETUP_TITLE = "Antigravity status line"
+_AG_QUOTA_ID = "data.antigravity_quota"
+_AG_QUOTA_TITLE = "Antigravity quota"
+_AG_STORE_ID = "data.antigravity_store_revision"
+_AG_STORE_TITLE = "Antigravity store formats"
+_AG_NO_ANTIGRAVITY = "not applicable (no Antigravity)"
+_AG_INSTALLED = frozenset({"installed", "installed_chaining"})
+#: Setup states that mean a registration exists or existed here, so quota
+#: readings are expected.
+_AG_REGISTERED = frozenset({"installed", "installed_chaining", "pending",
+                            "receiver_missing", "drifted"})
+_AG_SPOOL_BACKLOG_WARN = 100
+_AG_NO_READING_WARN_SECONDS = 24 * 3600
+_AG_DIAGNOSTIC_RECENT_SECONDS = 7 * 24 * 3600
+_AG_DIAGNOSTIC_TEXT = {
+    "receipt_invalid": "{n} invalid receipt(s) refused",
+    "excluded_contradictory": "{n} contradictory receipt(s) excluded",
+}
+_AG_UNSUPPORTED = ("unsupported_revision", "unsupported_schema",
+                   "unsupported_legacy_pb")
+
+
+def _ag_setup_warning(setup: dict) -> "tuple[str, str] | None":
+    status = setup.get("status")
+    reason = setup.get("reason") or ""
+    if status == "drifted":
+        if reason.startswith("settings unreadable"):
+            return ("agy's settings could not be read",
+                    "Check ~/.gemini/antigravity-cli/settings.json, then run "
+                    "`cctally setup --antigravity --status`.")
+        manifest = setup.get("manifest") or "<data dir>/antigravity-setup/manifest.json"
+        return ("agy's status-line setting changed since cctally installed it",
+                "Close running agy sessions. To keep the registration, put back "
+                f"the statusLine value recorded as splice.value in {manifest}; if "
+                "agy's status line no longer runs cctally's receiver, delete that "
+                "manifest instead (the settings backups beside it stay). Then run "
+                "`cctally setup --antigravity`.")
+    if status == "pending":
+        return ("an Antigravity setup step was interrupted "
+                f"({setup.get('manifest_state')}; "
+                f"next: {setup.get('inferred') or 'unknown'})",
+                "Run `cctally setup --antigravity` (or `--uninstall`) again "
+                "to finish it.")
+    if status == "managed_elsewhere":
+        return ("agy's status line is managed by cctally from another data "
+                "directory",
+                "Uninstall it there first: `cctally setup --antigravity "
+                "--uninstall`.")
+    if status == "receiver_missing":
+        return ("the registered status-line receiver is missing",
+                "Run `cctally setup --antigravity --uninstall`, then "
+                "`cctally setup --antigravity`.")
+    return None
+
+
+def _check_hooks_antigravity_statusline(s: DoctorState) -> CheckResult:
+    """Spec §6.14: the agy status-line registration (§6.13's status), and
+    a hand-edited budget block the worker refuses."""
+    ag = _ag(s)
+    setup = ag.get("setup") if isinstance(ag.get("setup"), dict) else {}
+    status = setup.get("status")
+    roles = list(ag.get("roles") or ())
+    details = {"status": status, "manifest_state": setup.get("manifest_state"),
+               "inferred": setup.get("inferred"), "roles": roles,
+               "budget_refused": ag.get("budget_error")}
+    warnings, remediations = [], []
+    if setup.get("error"):
+        warnings.append("setup state could not be read")
+        remediations.append("Run `cctally setup --antigravity --status`.")
+        details["error"] = setup.get("error")
+    warning = _ag_setup_warning(setup)
+    if warning is not None:
+        warnings.append(warning[0])
+        remediations.append(warning[1])
+    if ag.get("budget_error"):
+        warnings.append("the budget.antigravity block in config.json is "
+                        f"refused ({ag['budget_error']})")
+        remediations.append("Correct it with `cctally budget set --vendor "
+                            "antigravity …`, or remove it with `cctally "
+                            "budget unset --vendor antigravity`.")
+    if warnings:
+        return CheckResult(
+            id=_AG_SETUP_ID, title=_AG_SETUP_TITLE, severity="warn",
+            summary="; ".join(warnings), remediation=" ".join(remediations),
+            details=details)
+    if status == "installed":
+        summary = "installed"
+    elif status == "installed_chaining":
+        summary = "installed (your own status line keeps running)"
+    elif status == "not_installed":
+        summary = ("not installed (optional: `cctally setup --antigravity` "
+                   "records quota)")
+    elif {"app", "ide"} & set(roles):
+        summary = "not applicable (App/IDE only; quota needs the agy CLI)"
+    else:
+        summary = _AG_NO_ANTIGRAVITY
+    return CheckResult(id=_AG_SETUP_ID, title=_AG_SETUP_TITLE, severity="ok",
+                       summary=summary, remediation=None, details=details)
+
+
+def _ag_age_text(age_s) -> str:
+    if age_s is None:
+        return "at an unknown time"
+    age_s = max(int(age_s), 0)
+    if age_s < 3600:
+        return f"{age_s // 60}m ago"
+    if age_s < 86400:
+        return f"{age_s // 3600}h ago"
+    return f"{age_s // 86400}d ago"
+
+
+def _check_data_antigravity_quota(s: DoctorState) -> CheckResult:
+    """Spec §6.14: is the agy status line being recorded?"""
+    ag = _ag(s)
+    setup = ag.get("setup") if isinstance(ag.get("setup"), dict) else {}
+    status = setup.get("status")
+    quota = ag.get("quota") if isinstance(ag.get("quota"), dict) else None
+    spool = ag.get("spool_backlog")
+    stalled = ag.get("stalled") if isinstance(ag.get("stalled"), dict) else None
+    rejected = int(ag.get("rejected_recent") or 0)
+    identities = list((quota or {}).get("identities") or ())
+    # Applicability comes from the setup status alone: Antigravity history
+    # is never pruned, so retained readings after an uninstall (or with
+    # agy's CLI directory gone) must not keep this check warning.
+    registered = status in _AG_REGISTERED
+    details = {
+        "setup_status": status,
+        "identity_count": len(identities),
+        "latest_capture_age_s": (quota or {}).get("latest_capture_age_s"),
+        "spool_backlog": spool,
+        "stalled": stalled,
+        "rejected_last_24h": rejected,
+        "diagnostics": (quota or {}).get("diagnostics") or {},
+        "identities": identities,
+    }
+    if not registered and not spool and stalled is None:
+        return CheckResult(
+            id=_AG_QUOTA_ID, title=_AG_QUOTA_TITLE, severity="ok",
+            summary="not applicable (status line not installed)",
+            remediation=None, details=details)
+    verdict, maintenance_kind = _stats_read_resolution(s, "antigravity_quota")
+    if verdict == "maintenance":
+        # #1053 §6.4: the readings were never read, so no quota-derived
+        # claim; the independently measured findings stay visible.
+        summary, remediation = _stats_dependent_row(s, maintenance_kind)
+        findings = [summary]
+        if isinstance(spool, int) and spool > _AG_SPOOL_BACKLOG_WARN:
+            findings.append(f"{spool} readings waiting to be recorded")
+        if stalled is not None:
+            findings.append("recording stalled (blocked by "
+                            f"{stalled.get('blocked_by') or 'unknown'})")
+        if registered and rejected:
+            findings.append(f"{rejected} status-line payload(s) rejected in "
+                            "the last 24 h")
+        return CheckResult(
+            id=_AG_QUOTA_ID, title=_AG_QUOTA_TITLE, severity="warn",
+            summary="; ".join(findings), remediation=remediation,
+            details={**details, "refused_store": "stats.db",
+                     **_maintenance_details(maintenance_kind)})
+    if quota is None or quota.get("error"):
+        refused = _refused_dependency(s, "stats.db",
+                                      stats_read="antigravity_quota")
+        if refused is not None:
+            return _refused_dependency_result(_AG_QUOTA_ID, _AG_QUOTA_TITLE,
+                                              refused)
+    warnings = []
+    # Not registered, the check only runs for leftover work (a spool or a
+    # stalled record): retained readings, rejections and diagnostics are
+    # history of a receiver that is no longer installed.
+    if registered and quota is not None and quota.get("error"):
+        warnings.append("quota readings could not be read")
+    installed_age = ag.get("installed_age_s")
+    if (not identities and status in _AG_INSTALLED
+            and isinstance(installed_age, (int, float))
+            and installed_age > _AG_NO_READING_WARN_SECONDS):
+        warnings.append("no reading recorded in the "
+                        f"{int(installed_age) // 3600} h since setup")
+    for identity in (identities if registered else ()):
+        frame_state = identity.get("frame_state")
+        if frame_state not in (None, "ok"):
+            warnings.append(f"latest reading unusable: {frame_state}")
+            continue
+        for bucket in identity.get("buckets") or ():
+            if bucket.get("state") == "unusable":
+                warnings.append("latest reading unusable: "
+                                f"{bucket.get('reason') or 'malformed_bucket'}")
+            elif bucket.get("stale"):
+                warnings.append(f"Last reading {_ag_age_text(bucket.get('age_s'))}")
+    if isinstance(spool, int) and spool > _AG_SPOOL_BACKLOG_WARN:
+        warnings.append(f"{spool} readings waiting to be recorded")
+    if stalled is not None:
+        warnings.append("recording stalled (blocked by "
+                        f"{stalled.get('blocked_by') or 'unknown'})")
+    if registered and rejected:
+        warnings.append(f"{rejected} status-line payload(s) rejected in the "
+                        "last 24 h")
+    for kind, text in (_AG_DIAGNOSTIC_TEXT.items() if registered else ()):
+        record = ((quota or {}).get("diagnostics") or {}).get(kind) or {}
+        count = int(record.get("count") or 0)
+        age = record.get("age_s")
+        if count and (age is None
+                      or age <= _AG_DIAGNOSTIC_RECENT_SECONDS):
+            warnings.append(text.format(n=count))
+    # One line per distinct problem, in first-seen order.
+    warnings = list(dict.fromkeys(warnings))
+    if warnings:
+        return CheckResult(
+            id=_AG_QUOTA_ID, title=_AG_QUOTA_TITLE, severity="warn",
+            summary="; ".join(warnings),
+            remediation=("Use agy, then run `cctally antigravity quota "
+                         "statusline` to record pending readings; see "
+                         "`cctally setup --antigravity --status`."),
+            details=details)
+    if not registered:
+        summary = "not applicable (status line not installed)"
+    elif not identities:
+        summary = "Waiting for the first agy status-line reading."
+    else:
+        summary = ("current (last reading "
+                   f"{_ag_age_text(details['latest_capture_age_s'])})")
+    return CheckResult(id=_AG_QUOTA_ID, title=_AG_QUOTA_TITLE, severity="ok",
+                       summary=summary, remediation=None, details=details)
+
+
+def _check_data_antigravity_store_revision(s: DoctorState) -> CheckResult:
+    """Spec §6.14: S1's retained per-source store-probe outcomes, reported
+    per source before they are aggregated, so a recognized source never
+    masks a refused sibling."""
+    ag = _ag(s)
+    stores = ag.get("stores") if isinstance(ag.get("stores"), dict) else None
+    if stores is None or stores.get("error"):
+        refused = _refused_dependency(s, "cache.db")
+        if refused is not None:
+            return _refused_dependency_result(_AG_STORE_ID, _AG_STORE_TITLE,
+                                              refused)
+    if stores is None:
+        return CheckResult(
+            id=_AG_STORE_ID, title=_AG_STORE_TITLE, severity="ok",
+            summary=_AG_NO_ANTIGRAVITY, remediation=None,
+            details={"sources": [], "not_examined_roots": 0})
+    sources = list(stores.get("sources") or ())
+    unexamined_roots = int(stores.get("not_examined_roots") or 0)
+    details = {"sources": sources, "not_examined_roots": unexamined_roots}
+    if stores.get("error"):
+        details["error"] = stores.get("error")
+        return CheckResult(
+            id=_AG_STORE_ID, title=_AG_STORE_TITLE, severity="warn",
+            summary="store outcomes could not be read",
+            remediation="Run `cctally cache-sync --source antigravity`.",
+            details=details)
+    if not sources and not unexamined_roots:
+        return CheckResult(
+            id=_AG_STORE_ID, title=_AG_STORE_TITLE, severity="ok",
+            summary=_AG_NO_ANTIGRAVITY, remediation=None, details=details)
+    by_class: dict = {}
+    for source in sources:
+        by_class.setdefault(source.get("class"), []).append(source)
+    unsupported = by_class.get("unsupported") or []
+    parts = []
+    recognized = len(by_class.get("recognized") or ())
+    if recognized:
+        parts.append(f"{recognized} store(s) recognized")
+    if unsupported:
+        outcomes: dict = {}
+        for source in unsupported:
+            outcomes[source.get("outcome")] = outcomes.get(
+                source.get("outcome"), 0) + 1
+        parts.append("{} in an unsupported format ({})".format(
+            len(unsupported), ", ".join(
+                f"{name} ×{outcomes[name]}" for name in _AG_UNSUPPORTED
+                if name in outcomes)))
+    undecodable = len(by_class.get("undecodable") or ())
+    if undecodable:
+        parts.append(f"{undecodable} with undecodable records")
+    unreadable = len(by_class.get("unreadable") or ())
+    if unreadable:
+        parts.append(f"{unreadable} could not be read last time")
+    not_examined = len(by_class.get("not_examined") or ()) + unexamined_roots
+    if not_examined:
+        parts.append(f"{not_examined} not examined yet")
+    summary = "; ".join(parts)
+    if unsupported:
+        return CheckResult(
+            id=_AG_STORE_ID, title=_AG_STORE_TITLE, severity="warn",
+            summary=summary,
+            remediation=("This Antigravity version writes a store format "
+                         "cctally does not read yet; update cctally."),
+            details=details)
+    return CheckResult(id=_AG_STORE_ID, title=_AG_STORE_TITLE, severity="ok",
+                       summary=summary, remediation=None, details=details)
+
+
 _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("install", "Install", (
         ("install.mode", "_check_install_dev_mode"),
@@ -5276,6 +6310,8 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
         ("hooks.codex_installed", "_check_hooks_codex_installed"),
         ("hooks.codex_recent_activity", "_check_hooks_codex_recent_activity"),
         ("hooks.codex_liveness_7d", "_check_hooks_codex_liveness_7d"),
+        # #1145 S2 §6.14: last, so every existing check keeps its order.
+        ("hooks.antigravity_statusline", "_check_hooks_antigravity_statusline"),
     )),
     ("auth", "Auth", (
         ("oauth.token_present", "_check_oauth_token_present"),
@@ -5328,6 +6364,10 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
         ("data.post_credit_milestones", "_check_data_post_credit_milestones"),
         ("data.conversation_sessions_rollup",
          "_check_data_conversation_sessions_rollup"),
+        # #1145 S2 §6.14: last, so every existing check keeps its order.
+        ("data.antigravity_quota", "_check_data_antigravity_quota"),
+        ("data.antigravity_store_revision",
+         "_check_data_antigravity_store_revision"),
     )),
     ("accounts", "Accounts", (
         ("accounts.identity", "_check_accounts_identity"),
@@ -5753,7 +6793,8 @@ def run_checks(state: DoctorState) -> DoctorReport:
     for cat_id, cat_title, check_specs in _CATEGORY_DEFINITIONS:
         results: list[CheckResult] = []
         for check_id, fn_name in check_specs:
-            r = _evaluate_one(check_id, fn_name, state)
+            r = _apply_claude_presence(
+                check_id, _evaluate_one(check_id, fn_name, state), state)
             results.append(r)
             counts[r.severity] = counts.get(r.severity, 0) + 1
         cat_sev = _max_severity([r.severity for r in results])

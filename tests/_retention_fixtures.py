@@ -140,6 +140,56 @@ TESTS_DIR = pathlib.Path(__file__).resolve().parent
 measure = acct.measure
 is_attributed = acct.is_attributed
 require_attributed = acct.require_attributed
+# #1136 §7: the offset log, its WAL classifier, the VFS-backed process
+# counter (an independent X) and the injected xSync failure.
+write_log = acct.write_log
+classify_wal_writes = acct.classify_wal_writes
+vfs_process_counter = acct.vfs_process_counter
+fail_sync = acct.fail_sync
+
+
+def class_bytes(log, file_class: str) -> int:
+    """The bytes a `write_log` slice wrote to files of one class."""
+    return sum(n for cls, _offset, n in log if cls == file_class)
+
+
+def foreign_backlog(db_path, pages: int, *, row_bytes: int = 3800) -> int:
+    """#1136 §7.1: another connection commits about ``pages`` WAL frames of
+    blob rows to a scratch table and leaves them un-checkpointed (the caller
+    holds another connection open, so this close is not the last). Returns
+    the frames it appended."""
+    _page_size, before = wal_frames(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        require_attributed(conn, "foreign writer")
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute("CREATE TABLE IF NOT EXISTS fx_backlog(b BLOB)")
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n "
+            "WHERE i < ?) INSERT INTO fx_backlog SELECT randomblob(?) FROM n",
+            (int(pages), int(row_bytes)))
+        conn.commit()
+    finally:
+        conn.close()
+    _page_size, after = wal_frames(db_path)
+    return len(after) - len(before)
+
+
+def attach_database(conn, path, schema: str = "fx_aux") -> None:
+    """#1136 §4.3 `attached`: a second database on the deletion connection."""
+    conn.execute("ATTACH DATABASE ? AS " + schema, (str(path),))
+
+
+def force_spills(monkeypatch, retention, kib: int = 8192) -> None:
+    """#1136 §7.1: a whole-group cache smaller than a large deletion's dirty
+    set, so pages spill to the WAL mid-transaction. A page spilled early and
+    dirtied again is rewritten in place, and the commit rewrites the checksum
+    of every frame after it. At this size a 6000-unit group spills late:
+    few in-place overwrites (o) each force a long checksum suffix (r), the
+    shape where 24r exceeds o(P + 24) and only the 48 covers. A much smaller
+    cache spills early and often, so o grows and L' covers again (measured
+    on the runner: 64 KiB gave o=1444, r=1768 for 3000 units)."""
+    monkeypatch.setattr(retention, "DELETION_GROUP_CACHE_KIB", int(kib))
 
 
 @contextlib.contextmanager

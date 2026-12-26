@@ -54,7 +54,8 @@ SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cctally-selfheal.XXXXXX")" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
 out=$(REPO_ROOT_RESOLVED="$REPO_ROOT" HOME="$SCRATCH" TZ=Etc/UTC \
-      CCTALLY_AS_OF="2026-05-08T23:00:00Z" python3 - <<'PY'
+      CCTALLY_AS_OF="2026-05-08T23:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+      python3 - <<'PY'
 import importlib.util
 import os
 import pathlib
@@ -129,12 +130,9 @@ print(f"blocks_after_tick1={blocks_after_tick1}")
 # Pin capturedAt 60s later than tick 1 so the block's last_observed_at_utc
 # (set by tick 1's maybe_update_five_hour_block call) is strictly older
 # than tick 2's snapshot — mirroring the real-world cadence (~30s status-
-# line ticks). Without the explicit offset, now_utc_iso() rounds to
-# seconds and tick 1 / tick 2 collide in the same second, masking the
-# probe-2 staleness check.
-later = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).replace(
-    microsecond=0
-).isoformat().replace("+00:00", "Z")
+# line ticks). Every tick is captured inside the 5h window: a later reading
+# records no 5h crossing (#876).
+later = "2026-05-08T23:01:00Z"
 saved = mod.insert_usage_snapshot(
     {
         "source": "statusline",
@@ -176,6 +174,7 @@ print(f"five_hour_milestone_1_before_heal={fhm1_before_heal}")
 # pre-probe layer detects the missing percent milestone (probe 1) and
 # the stale block last_observed_at_utc (probe 2), and materializes
 # both milestones.
+os.environ["CCTALLY_AS_OF"] = "2026-05-08T23:02:00Z"
 rc3 = call_record(81.0, 1.0)
 
 conn = mod.open_db()

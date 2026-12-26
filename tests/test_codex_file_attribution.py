@@ -631,6 +631,14 @@ def test_truncation_opens_a_fresh_decision_from_live_auth(ns, monkeypatch, tmp_p
 # Task 4 — ONE composite cache leg (spec section 3.4 / review F1, F2)
 # --------------------------------------------------------------------------
 
+def _quota_capture_instant(offset) -> str:
+    """One capture instant per integer offset (a non-integer offset, used to
+    probe value canonicality, keeps the base instant)."""
+    if type(offset) is not int:
+        return "2026-07-28T10:00:00Z"
+    return f"2026-07-28T10:{offset // 60 % 60:02d}:{offset % 60:02d}Z"
+
+
 def _quota_obs(jl, *, root="root-a", path="/codex/root-a/r.jsonl", offset=10,
                account=None):
     return jl.make_obs(
@@ -639,7 +647,10 @@ def _quota_obs(jl, *, root="root-a", path="/codex/root-a/r.jsonl", offset=10,
         payload={
             "kind": "quota_window_snapshot", "source": "codex",
             "source_root_key": root, "source_path": path,
-            "line_offset": offset, "captured_at_utc": "2026-07-28T10:00:00Z",
+            # #973: one capture instant per offset, so two offsets are two
+            # readings rather than a drift duplicate placement would alias.
+            "line_offset": offset,
+            "captured_at_utc": _quota_capture_instant(offset),
             "observed_slot": "primary",
             "logical_limit_key": '{"limitId":"native-primary"}',
             "limit_id": "native-primary", "limit_name": "Primary",
@@ -905,6 +916,117 @@ def test_rehydration_failure_defers_the_walk_without_minting_a_decision(
         assert _journal_ops(ns, "codex_file_account") == []
     finally:
         cache.close()
+
+
+
+@pytest.mark.parametrize("family", ["file_accounts", "window_attributions"])
+def test_a_busy_rehydration_refuses_typed_instead_of_deferring(
+        ns, monkeypatch, tmp_path, capsys, family):
+    """#1106 T3. Detects: a journal record past the rehydration cursor whose
+    write exhausts its wait for cache.db's lock (a competing writer) turns
+    into the `attribution_rehydration` deferral, so `codex-daily` serves
+    stale totals at exit 0 (or exits 1 untyped) instead of exiting 3 with the
+    busy sentence. The window family reaches the busy through the replay
+    wrapper's `__cause__`."""
+    provider_root, _rollout = _codex_root(tmp_path)
+    (provider_root / "auth.json").write_text(
+        _auth_json("acct-alpha", "alpha@example.com"))
+    monkeypatch.setenv("CODEX_HOME", str(provider_root))
+    import _cctally_db as db
+    import _cctally_journal as jr
+    import _lib_journal as jl
+
+    cache = ns["open_cache_db"]()
+    try:
+        # Twice: the first walk journals its own decision past the cursor its
+        # rehydration stored, and the second replays it, so the seeded record
+        # below is the only one past either family's cursor.
+        ns["sync_codex_cache"](cache)
+        ns["sync_codex_cache"](cache)
+    finally:
+        cache.close()
+    if family == "file_accounts":
+        jr.append_records([_file_account_op(jl, incarnation=7)])
+        table = "codex_file_accounts"
+    else:
+        jr.append_records([jl.make_codex_window_attribution(
+            "2026-07-20T10:30:00Z", account_key="a" * 32,
+            source_root_key="rk-synthetic", logical_limit_key="limit-weekly",
+            observed_slot="primary", window_minutes=10080,
+            raw_resets_at_utc=["2026-07-27T00:00:00Z"],
+            canonical_resets_at_utc="2026-07-27T00:00:00Z")])
+        table = "codex_window_attributions"
+
+    writer = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH),
+                             isolation_level=None, timeout=0)
+    writer.execute("PRAGMA busy_timeout = 0")
+    real = jr.rehydrate_codex_journal_families
+    seen = []
+
+    def held_rehydration(*args, **kwargs):
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            return real(*args, **kwargs)
+        except BaseException as exc:
+            seen.append(exc)
+            raise
+        finally:
+            writer.execute("ROLLBACK")
+
+    def snapshot(conn):
+        return (conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                conn.execute(
+                    "SELECT key, value FROM cache_meta WHERE key LIKE "
+                    "'codex_%cursor%' ORDER BY key").fetchall())
+
+    monkeypatch.setattr(jr, "rehydrate_codex_journal_families",
+                        held_rehydration)
+    cache = ns["open_cache_db"]()
+    try:
+        before = snapshot(cache)
+        cache.execute("PRAGMA busy_timeout = 200")
+        with pytest.raises(sqlite3.OperationalError) as info:
+            stats = ns["sync_codex_cache"](cache)
+            pytest.fail(
+                "the busy rehydration did not refuse: deferred_reason="
+                f"{stats.deferred_reason!r}")
+        assert len(seen) == 1, "the held writer never met the rehydration"
+        cause = seen[0] if family == "file_accounts" else seen[0].__cause__
+        if family == "window_attributions":
+            assert type(seen[0]).__name__ == (
+                "CodexWindowAttributionReplayFailed"), seen[0]
+        assert db._is_sqlite_busy_error(cause), repr(cause)
+        assert type(info.value).__name__ == "CodexCacheBusy", info.value
+        assert info.value.__cause__ is cause
+        assert snapshot(cache) == before, "the rehydration's writes stayed"
+        # The same busy through `codex-daily`: exit 3 with the sentence and no
+        # totals. Its own connection waits 200 ms, not the store's 15 s.
+        store_mod = sys.modules["_cctally_store"]
+        real_policy = store_mod.apply_connection_policy
+
+        def short_policy(conn, store, **kwargs):
+            real_policy(conn, store, **kwargs)
+            if store == "cache":
+                conn.execute("PRAGMA busy_timeout = 200")
+
+        monkeypatch.setattr(store_mod, "apply_connection_policy", short_policy)
+        capsys.readouterr()
+        code = ns["main"](["codex-daily"])
+        captured = capsys.readouterr()
+        assert len(seen) == 2, "the held writer never met the CLI's rehydration"
+        assert (code, captured.err.splitlines()[-1:], captured.out) == (
+            3, ["Codex totals are unavailable because cache.db stayed busy; "
+                "try again."], ""), captured.err
+        assert snapshot(cache) == before, "the CLI's rehydration writes stayed"
+        monkeypatch.setattr(store_mod, "apply_connection_policy", real_policy)
+        monkeypatch.setattr(jr, "rehydrate_codex_journal_families", real)
+        cache.execute("PRAGMA busy_timeout = 15000")
+        stats = ns["sync_codex_cache"](cache)
+        assert stats.deferred_reason is None
+        assert snapshot(cache)[0] == before[0] + 1
+    finally:
+        cache.close()
+        writer.close()
 
 
 def test_walk_persists_a_non_null_reset_anchor(ns, monkeypatch, tmp_path):
@@ -2249,3 +2371,731 @@ def test_one_pass_canonicalizes_each_directory_once_with_the_same_identities(
     # symlinked rollout; never one full resolution per rollout.
     resolved_files = [p for p in calls if str(p).endswith(".jsonl")]
     assert len(resolved_files) <= 1, resolved_files
+
+
+# --------------------------------------------------------------------------
+# #1187 S2 D8 — the planned quota-projection applier (spec §6.2, §8; AM-3,
+# AM-7). `_s2_run` prepares one store, seeds a valid predecessor certificate
+# over a journal range, and calls `_cache_applier` once with a batch. It sets
+# the bulk context only where the module defines it, so the shared tests run
+# unchanged on `main` (branch `t/1187-s2-baseline`) and at the head.
+# --------------------------------------------------------------------------
+
+import contextlib  # noqa: E402
+import dataclasses  # noqa: E402
+import fcntl  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import types  # noqa: E402
+
+from conftest import redirect_paths as _s2_redirect  # noqa: E402
+
+_S2_SEGMENT = "observations-2026-01.jsonl"
+_S2_RESET = "2026-07-28T15:00:00+00:00"
+_S2_ANCHOR = "2026-07-28T15:00:00Z"
+_S2_QUOTA_COLS = (
+    "source", "source_root_key", "source_path", "line_offset",
+    "logical_limit_key", "observed_slot", "window_minutes", "used_percent",
+    "resets_at_utc", "captured_at_utc", "observed_model", "account_key",
+    "canonical_resets_at_utc",
+)
+
+
+def _s2_journal_range() -> tuple:
+    """One journal segment, so `_coverage_advance_plan` resolves the batch's
+    range and the applier advances the certificate over it."""
+    _cctally_core.JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+    payload = b'{"v":1,"t":"obs"}\n' * 10
+    (_cctally_core.JOURNAL_DIR / _S2_SEGMENT).write_bytes(payload)
+    return (_S2_SEGMENT, 0), (_S2_SEGMENT, len(payload))
+
+
+def _s2_seed_predecessor(conn, cursor) -> None:
+    """A valid predecessor applied through exactly the batch's start."""
+    import _lib_cache_coverage as kernel
+    cert = kernel.advance(
+        None, covered=cursor, applied_through=cursor,
+        pinned_vector=[(cursor[0], 0, 0)], physical_seq=0)
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (kernel.CERTIFICATE_KEY,
+         json.dumps(cert, separators=(",", ":"), sort_keys=True)))
+    conn.commit()
+
+
+def _s2_rows(conn, table: str, drop=(), order: str = "") -> "list | None":
+    """A table's rows on every column but ``drop``; None when absent."""
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if not cols:
+        return None
+    keep = ", ".join(c for c in cols if c not in drop)
+    rows = conn.execute(f"SELECT {keep} FROM {table} {order}").fetchall()
+    return rows if order else sorted(rows, key=repr)
+
+
+def _s2_meta(conn, key):
+    row = conn.execute(
+        "SELECT value FROM cache_meta WHERE key = ?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _s2_snapshot() -> dict:
+    """The semantic state spec §6.2's equivalence names: authoritative rows by
+    natural key, both sequences, the certificate, the debt, the attribution
+    cursor, and the trigger-maintained ledger, feed and latest-state rows.
+    Wall-clock columns and the per-arm feed epoch are left out; the disposable
+    statement scratch (`accounting_insert_probe`) is excluded by the spec."""
+    import _cctally_cache as cc
+    conn = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
+    try:
+        cert = _s2_meta(conn, "codex_journal_coverage_certificate")
+        return {
+            "quota": sorted(conn.execute(
+                "SELECT " + ", ".join(_S2_QUOTA_COLS)
+                + " FROM quota_window_snapshots").fetchall(), key=repr),
+            "file_accounts": _s2_rows(conn, "codex_file_accounts"),
+            "incarnations": _s2_rows(conn, "codex_file_incarnations"),
+            "window_attributions": _s2_rows(conn, "codex_window_attributions"),
+            "physical_seq": _s2_meta(conn, "codex_physical_mutation_seq"),
+            "accounting_seq": _s2_meta(conn, "codex_accounting_mutation_seq"),
+            "certificate": None if cert is None else json.loads(cert),
+            "debt": _s2_meta(conn, cc.CODEX_FINALIZATION_DEBT_KEY),
+            "attribution_cursor": cc.load_codex_window_attribution_cursor(conn),
+            "quota_change_log": _s2_rows(
+                conn, "quota_window_change_log", ("seq",), "ORDER BY seq"),
+            "accounting_change_log": _s2_rows(
+                conn, "codex_accounting_change_log", ("seq",), "ORDER BY seq"),
+            "feed": _s2_rows(conn, "accounting_change_feed",
+                             ("seq", "captured_at"), "ORDER BY seq"),
+            "feed_state": _s2_rows(conn, "accounting_feed_state",
+                                   ("feed_epoch", "pruned_at")),
+            "quota_latest": _s2_rows(conn, "codex_quota_partition_latest"),
+        }
+    finally:
+        conn.close()
+
+
+class _S2TracingSqlite(types.ModuleType):
+    """`sqlite3` as `_cctally_journal` sees it during one applier call: every
+    connection it opens records ``(statement, in_transaction)``, and the
+    ``PRAGMA synchronous`` level in force at each ``commit()`` (read with the
+    trace off, so it never shows as a statement)."""
+
+    def __init__(self, real, trace: list, syncs: "list | None" = None):
+        super().__init__("sqlite3")
+        self._real = real
+        self._trace = trace
+        self._syncs = [] if syncs is None else syncs
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def connect(self, *args, **kwargs):
+        trace, syncs = self._trace, self._syncs
+
+        def traced(conn):
+            conn.set_trace_callback(
+                lambda sql: trace.append((sql, conn.in_transaction)))
+
+        class _Recording(self._real.Connection):
+            def commit(conn):
+                conn.set_trace_callback(None)
+                try:
+                    syncs.append(int(conn.execute(
+                        "PRAGMA synchronous").fetchone()[0]))
+                finally:
+                    traced(conn)
+                return super().commit()
+
+        kwargs.setdefault("factory", _Recording)
+        conn = self._real.connect(*args, **kwargs)
+        traced(conn)
+        return conn
+
+
+def _s2_run(ns, *, seed, batch, hold_flock=False, planned=True) -> dict:
+    """Run one applier call over a seeded store and report what it left.
+
+    ``seed`` is a zero-argument callable run after the store opens and before
+    the predecessor certificate is seeded; ``batch`` is the decoded batch.
+    Returns ``stop``, ``stderr``, the semantic ``before`` and ``after``
+    snapshots, ``committed`` (the certificate advanced over the batch's
+    range), the traced ``(statement, in_transaction)`` list of the applier's
+    own connection, and the candidate's ``record`` (None on `main`)."""
+    import _cctally_journal as jr
+    ns["open_cache_db"]().close()
+    seed()
+    cursor, end = _s2_journal_range()
+    conn = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
+    try:
+        _s2_seed_predecessor(conn, cursor)
+    finally:
+        conn.close()
+    before = _s2_snapshot()
+    trace: list = []
+    syncs: list = []
+    stderr = io.StringIO()
+    holder = None
+    if hold_flock:
+        holder = open(_cctally_core.CACHE_LOCK_PATH, "a+")
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    has_context = hasattr(jr, "CODEX_APPLIER_PLANNED")
+    token = jr.CODEX_APPLIER_PLANNED.set(True) if (
+        planned and has_context) else None
+    if hasattr(jr, "LAST_CODEX_APPLIER_RECORD"):
+        jr.LAST_CODEX_APPLIER_RECORD = None
+    real_sqlite3 = jr.sqlite3
+    jr.sqlite3 = _S2TracingSqlite(real_sqlite3, trace, syncs)
+    try:
+        with contextlib.redirect_stderr(stderr):
+            stop = jr._cache_applier(
+                batch, cursor=cursor, covered_to=end, decoded_end=end)
+    finally:
+        jr.sqlite3 = real_sqlite3
+        if token is not None:
+            jr.CODEX_APPLIER_PLANNED.reset(token)
+        if holder is not None:
+            holder.close()
+    after = _s2_snapshot()
+    cert = after["certificate"] or {}
+    return {
+        "stop": stop,
+        "stderr": stderr.getvalue(),
+        "before": before,
+        "after": after,
+        "committed": cert.get("appliedThrough") == [end[0], end[1]],
+        "trace": trace,
+        "syncs": syncs,
+        "record": getattr(jr, "LAST_CODEX_APPLIER_RECORD", None),
+    }
+
+
+def _s2_obs(path, offset, account, **overrides):
+    import _lib_journal as jl
+    return _bad_quota_obs(jl, path=path, offset=offset, account=account,
+                          **overrides)
+
+
+def _s2_plain_apply(records) -> None:
+    """Seed rows through today's applier (outside every context): an
+    uncovered observation lands first-write-wins with its own stamp."""
+    import _cctally_journal as jr
+    # #973: seeds sit at journal coordinates before every batch's "seg"
+    # ones, as an earlier ingest's records would.
+    assert jr._cache_applier(
+        [(r, "seed", i) for i, r in enumerate(records)]) is None
+
+
+def _s2_conflict(path, offset, observed, decided) -> str:
+    return ("[ingest] codex attribution conflict: "
+            f"{path}@{offset} observation stamped {observed} but the durable "
+            f"decision says {decided}; keeping the decision\n")
+
+
+@dataclasses.dataclass
+class _S2Case:
+    seed: object
+    batch: list
+    stop: "int | None"
+    committed: bool
+    #: ``{(file name, line offset): account_key}`` the store must end with.
+    quota: dict
+    physical_moves: bool
+    #: The exact stderr, or a prefix ending in ": " for one failure line.
+    stderr: str
+    hold_flock: bool = False
+    #: An extra witness over one arm's result.
+    check: object = None
+
+
+def _s2_quota_accounts(snapshot) -> dict:
+    """``{(file name, line offset): account_key}`` from a snapshot."""
+    out = {}
+    for row in snapshot["quota"]:
+        named = dict(zip(_S2_QUOTA_COLS, row))
+        out[(pathlib.Path(named["source_path"]).name,
+             named["line_offset"])] = named["account_key"]
+    return out
+
+
+def _s2_cases(ns, tmp_path) -> "dict[str, _S2Case]":
+    import _cctally_cache as cc
+    import _lib_journal as jl
+    r = tmp_path / "rollout.jsonl"
+    u = tmp_path / "uncovered.jsonl"
+    for path in (r, u):
+        if not path.exists():
+            path.write_text("{}\n")
+
+    def decide():
+        cache = ns["open_cache_db"]()
+        try:
+            _seed_decision(cache, path=r, account_key=KEY_A)
+        finally:
+            cache.close()
+
+    def map_row(incarnation_row: int):
+        cache = ns["open_cache_db"]()
+        try:
+            cc.record_codex_file_account(
+                cache, file_identity="fid-1", incarnation=2, from_offset=0,
+                root_scope="root-a", account_key=KEY_A,
+                decided_at_utc="2026-07-28T10:00:01Z")
+            cc.set_codex_file_incarnation(cache, "fid-1", incarnation_row)
+            cache.commit()
+        finally:
+            cache.close()
+
+    def arm_feed():
+        import _cctally_db as db
+        import _cctally_read_model_owner as owner
+        cache = ns["open_cache_db"]()
+        try:
+            # A completed Codex walk is the readiness evidence the arm reads.
+            cache.execute(
+                "INSERT INTO cache_meta(key, value) VALUES (?, '1')",
+                (db.ACCOUNTING_CODEX_COMPLETION_KEY,))
+            cache.commit()
+            owner.arm_owner_phase(cache)
+            assert cache.execute(
+                "SELECT state FROM accounting_provider_state "
+                "WHERE provider = 'codex'").fetchone() == ("ready",), (
+                "the feed must be armed and ready, or the case proves nothing")
+        finally:
+            cache.close()
+
+    def account_only_seed():
+        _s2_plain_apply([_s2_obs(r, 10, KEY_B), _s2_obs(r, 20, None)])
+        decide()
+
+    def feed_moved(out):
+        new = out["after"]["feed"][len(out["before"]["feed"]):]
+        assert any("quota_window_snapshots" in row for row in new), (
+            "the account change must reach the armed feed", new)
+
+    def merged(out):
+        anchors = {dict(zip(_S2_QUOTA_COLS, row))["canonical_resets_at_utc"]
+                   for row in out["after"]["quota"]}
+        assert anchors == {_S2_ANCHOR}, anchors
+
+    def map_restored(out):
+        assert [row[:5] for row in out["after"]["file_accounts"]] == [
+            ("fid-1", 1, 0, "root-a", KEY_A)]
+
+    def incarnation_advanced(out):
+        assert [row[:2] for row in out["after"]["incarnations"]] == [
+            ("fid-1", 2)]
+
+    def attribution_materialized(out):
+        assert len(out["after"]["window_attributions"]) == 1
+        assert out["after"]["attribution_cursor"] == (_S2_SEGMENT, 180)
+
+    def nothing_moved(out):
+        assert out["after"] == out["before"]
+
+    window_op = jl.make_codex_window_attribution(
+        "2026-07-28T10:00:02Z", account_key=KEY_A, source_root_key="root-a",
+        logical_limit_key='{"limitId":"native-primary"}',
+        observed_slot="primary", window_minutes=10080,
+        raw_resets_at_utc=[_S2_RESET], canonical_resets_at_utc=_S2_ANCHOR)
+
+    return {
+        "all_noops": _S2Case(
+            seed=lambda: (_s2_plain_apply([_s2_obs(r, 10, KEY_A),
+                                           _s2_obs(u, 10, KEY_B)]),
+                          decide()),
+            batch=[(_s2_obs(r, 10, KEY_A), "seg", 0),
+                   (_s2_obs(u, 10, KEY_B), "seg", 100)],
+            stop=None, committed=True,
+            quota={("rollout.jsonl", 10): KEY_A,
+                   ("uncovered.jsonl", 10): KEY_B},
+            physical_moves=False, stderr=""),
+        "account_only_upserts": _S2Case(
+            seed=account_only_seed,
+            batch=[(_s2_obs(r, 10, KEY_B), "seg", 0),
+                   (_s2_obs(r, 20, None), "seg", 100)],
+            stop=None, committed=True,
+            quota={("rollout.jsonl", 10): KEY_A,
+                   ("rollout.jsonl", 20): KEY_A},
+            physical_moves=True, stderr=_s2_conflict(r, 10, KEY_B, KEY_A)),
+        "repeated_key_check_violation": _S2Case(
+            seed=lambda: (_s2_plain_apply([_s2_obs(r, 10, KEY_B)]), decide()),
+            batch=[(_s2_obs(r, 10, KEY_B, used_percent=250.0), "seg", 0),
+                   (_s2_obs(r, 10, KEY_B), "seg", 100)],
+            stop=None, committed=True,
+            quota={("rollout.jsonl", 10): KEY_A},
+            physical_moves=True, stderr=_s2_conflict(r, 10, KEY_B, KEY_A)),
+        "sql_equivalent_key": _S2Case(
+            seed=lambda: None,
+            batch=[(_s2_obs(u, "5", KEY_B), "seg", 0),
+                   (_s2_obs(u, 5, KEY_A), "seg", 100)],
+            stop=None, committed=True,
+            quota={("uncovered.jsonl", 5): KEY_B},
+            physical_moves=True, stderr=""),
+        "noncanonical_file_account": _S2Case(
+            seed=lambda: map_row(2),
+            batch=[(_raw_decision_op(
+                file_identity="fid-1", incarnation=2, from_offset=0,
+                root_scope=["root-a"], account_key=KEY_A), "seg", 0)],
+            stop=0, committed=False, quota={}, physical_moves=False,
+            stderr="[ingest] cache leg write failed: ", check=nothing_moved),
+        "uncovered": _S2Case(
+            seed=lambda: _s2_plain_apply([_s2_obs(u, 10, KEY_B)]),
+            batch=[(_s2_obs(u, 10, KEY_A), "seg", 0)],
+            stop=None, committed=True,
+            quota={("uncovered.jsonl", 10): KEY_B},
+            physical_moves=False, stderr=""),
+        "missing_row": _S2Case(
+            seed=decide,
+            batch=[(_s2_obs(r, 10, KEY_B), "seg", 0)],
+            stop=None, committed=True,
+            quota={("rollout.jsonl", 10): KEY_A},
+            physical_moves=True, stderr=_s2_conflict(r, 10, KEY_B, KEY_A)),
+        "file_account_change": _S2Case(
+            seed=lambda: None,
+            batch=[(_file_account_op(jl), "seg", 0)],
+            stop=None, committed=True, quota={}, physical_moves=False,
+            stderr="", check=map_restored),
+        "incarnation_advance": _S2Case(
+            seed=lambda: map_row(1),
+            batch=[(_file_account_op(jl, incarnation=2), "seg", 0)],
+            stop=None, committed=True, quota={}, physical_moves=False,
+            stderr="", check=incarnation_advanced),
+        "attribution_record": _S2Case(
+            seed=lambda: _s2_plain_apply([_s2_obs(u, 10, KEY_B)]),
+            batch=[(_s2_obs(u, 10, KEY_B), "seg", 0),
+                   (window_op, "seg", 100)],
+            stop=None, committed=True,
+            quota={("uncovered.jsonl", 10): KEY_B},
+            physical_moves=False, stderr="", check=attribution_materialized),
+        "queued_anchor_merge": _S2Case(
+            seed=lambda: _s2_plain_apply([
+                _s2_obs(u, 10, KEY_B),
+                _s2_obs(u, 20, KEY_B,
+                        resets_at_utc="2026-07-28T15:15:00+00:00")]),
+            batch=[(_s2_obs(u, 30, KEY_B,
+                            resets_at_utc="2026-07-28T15:07:30+00:00"),
+                    "seg", 0)],
+            stop=None, committed=True,
+            quota={("uncovered.jsonl", 10): KEY_B,
+                   ("uncovered.jsonl", 20): KEY_B,
+                   ("uncovered.jsonl", 30): KEY_B},
+            physical_moves=True, stderr="", check=merged),
+        "busy_flock": _S2Case(
+            seed=account_only_seed,
+            batch=[(_s2_obs(r, 10, KEY_B), "seg", 0)],
+            stop=0, committed=False,
+            quota={("rollout.jsonl", 10): KEY_B},
+            physical_moves=False, stderr="", hold_flock=True,
+            check=nothing_moved),
+        "armed_feed": _S2Case(
+            seed=lambda: (arm_feed(), account_only_seed()),
+            batch=[(_s2_obs(r, 10, KEY_B), "seg", 0),
+                   (_s2_obs(r, 20, None), "seg", 100)],
+            stop=None, committed=True,
+            quota={("rollout.jsonl", 10): KEY_A,
+                   ("rollout.jsonl", 20): KEY_A},
+            physical_moves=True, stderr=_s2_conflict(r, 10, KEY_B, KEY_A),
+            check=feed_moved),
+    }
+
+
+_S2_CASE_NAMES = (
+    "all_noops", "account_only_upserts", "repeated_key_check_violation",
+    "sql_equivalent_key", "noncanonical_file_account", "uncovered",
+    "missing_row", "file_account_change", "incarnation_advance",
+    "attribution_record", "queued_anchor_merge", "busy_flock", "armed_feed",
+)
+
+
+def _s2_assert_case(case: _S2Case, out: dict) -> None:
+    """The case's witnesses: the stop, commit and certificate advance, the
+    rows changed or kept, the physical sequence, and the stderr lines."""
+    assert out["stop"] == case.stop, out["stderr"]
+    assert out["committed"] is case.committed, out["after"]["certificate"]
+    if not case.committed:
+        assert out["after"]["certificate"] == out["before"]["certificate"]
+    accounts = _s2_quota_accounts(out["after"])
+    for key, account in case.quota.items():
+        assert accounts.get(key, "<missing>") == account, (key, accounts)
+    moved = out["after"]["physical_seq"] != out["before"]["physical_seq"]
+    assert moved is case.physical_moves, (
+        out["before"]["physical_seq"], out["after"]["physical_seq"])
+    if case.stderr.endswith(": "):
+        assert out["stderr"].startswith(case.stderr), out["stderr"]
+        assert out["stderr"].count("\n") == 1, out["stderr"]
+    else:
+        assert out["stderr"] == case.stderr
+    if case.check is not None:
+        case.check(out)
+
+
+def _s2_pair(ns, monkeypatch, tmp_path, name: str) -> tuple:
+    """The case on two identically seeded stores: the bulk context (where the
+    module defines it) and the plain call."""
+    results = []
+    for planned in (True, False):
+        _s2_redirect(ns, monkeypatch,
+                     tmp_path / ("planned" if planned else "plain"))
+        case = _s2_cases(ns, tmp_path)[name]
+        results.append(_s2_run(ns, seed=case.seed, batch=case.batch,
+                               hold_flock=case.hold_flock, planned=planned))
+    return case, results[0], results[1]
+
+
+@pytest.mark.parametrize("name", _S2_CASE_NAMES)
+def test_s2_shared_equivalence(ns, monkeypatch, tmp_path, name):
+    """#1187 S2 D8 (A5; spec §6.2, §8 T-applier-equivalence; AM-3, AM-7).
+    Detects: a planned quota applier that commits different stored state than
+    today's applier for the same batch — a wrong account on a quota row, a
+    missed or extra finalization debt or physical-sequence bump, a
+    certificate advanced over records it did not apply, a lost trigger-fed
+    ledger or feed row — or that prints a conflict line twice, or skips a
+    record today's code prefix-stops on. Each case asserts its witness
+    (success, prefix-stop or rollback) with expected values written here, and
+    the bulk-context arm's whole semantic state and stderr equal the plain
+    arm's on the same tree."""
+    case, planned, plain = _s2_pair(ns, monkeypatch, tmp_path, name)
+    _s2_assert_case(case, planned)
+    _s2_assert_case(case, plain)
+    assert planned["after"] == plain["after"]
+    assert planned["stderr"] == plain["stderr"]
+
+
+#: What a bulk-context applier may read while it holds `cache.db`'s write
+#: lock (spec §8; AM-7): the guard tuple, the predecessor certificate and the
+#: finalization debt (all `cache_meta`), and the debt's NULL-model probe.
+_S2_MODEL_PROBE = (
+    "SELECT 1 FROM quota_window_snapshots "
+    "WHERE source='codex' AND observed_model IS NULL LIMIT 1")
+
+
+def _s2_in_lock_reads(trace) -> list:
+    """The reads between the applier's `BEGIN IMMEDIATE` and its `COMMIT`."""
+    statements = [" ".join(sql.split()) for sql, _tx in trace]
+    begin = statements.index("BEGIN IMMEDIATE")
+    end = next(i for i in range(begin + 1, len(statements))
+               if statements[i].upper().startswith("COMMIT"))
+    return [sql for sql in statements[begin + 1:end]
+            if re.match(r"(SELECT|PRAGMA|WITH)\b", sql, re.IGNORECASE)]
+
+
+def _s2_allowed_in_lock(sql: str) -> bool:
+    """The model probe, or a plain single-table `cache_meta` read."""
+    if sql == _S2_MODEL_PROBE:
+        return True
+    head, found, tail = sql.partition(" FROM cache_meta")
+    if not (found and head.upper().startswith("SELECT ")):
+        return False
+    rest = (head[len("SELECT "):] + " " + tail).upper()
+    return not any(word in rest for word in ("FROM ", "JOIN ", "SELECT "))
+
+
+def test_s2_red_reads_outside_write_lock(ns, tmp_path):
+    """#1187 S2 D8 defect reproduction (A4; spec §8 T-applier-reads-in-lock;
+    AM-7). Detects: the bulk pass's quota applier resolving its batch — the
+    attribution oracle, the reset-anchor resolver and the per-record
+    stored-account reads — while it holds `cache.db`'s write lock, which is
+    what held the writer for 88.8 ms in S1's phase S. Between `BEGIN
+    IMMEDIATE` and `COMMIT` only the guard, the certificate and the debt's
+    bounded reads may run. Positive witnesses: the planned upsert changed the
+    account and the certificate advanced. RED on `main`, which resolves
+    inside the transaction."""
+    case = _s2_cases(ns, tmp_path)["account_only_upserts"]
+    out = _s2_run(ns, seed=case.seed, batch=case.batch)
+    assert out["stop"] is None and out["committed"]
+    assert _s2_quota_accounts(out["after"])[("rollout.jsonl", 10)] == KEY_A
+    reads = _s2_in_lock_reads(out["trace"])
+    assert reads, "the write transaction reads at least the certificate"
+    disallowed = [sql for sql in reads if not _s2_allowed_in_lock(sql)]
+    assert not disallowed, (
+        "reads ran inside the applier's write transaction:\n"
+        + "\n".join(disallowed))
+
+
+# -- candidate-only: the planned applier's routing and failure handling ------
+
+#: Per shared case: the record kind, the fallback reason, how the call ended
+#: and, on the planned path, how many upserts it planned.
+_S2_ROUTES = {
+    "all_noops": ("applier_planned", None, "commit", 0),
+    "account_only_upserts": ("applier_planned", None, "commit", 2),
+    "repeated_key_check_violation": (
+        "applier_fallback", "repeated_key", "commit", 0),
+    "sql_equivalent_key": (
+        "applier_fallback", "noncanonical_value", "commit", 0),
+    "noncanonical_file_account": (
+        "applier_fallback", "noncanonical_value", "rollback", 0),
+    "uncovered": ("applier_planned", None, "commit", 0),
+    "missing_row": ("applier_fallback", "missing_row", "commit", 0),
+    "file_account_change": (
+        "applier_fallback", "file_account_write", "commit", 0),
+    "incarnation_advance": (
+        "applier_fallback", "file_account_write", "commit", 0),
+    "attribution_record": (
+        "applier_fallback", "attribution_record", "commit", 0),
+    "queued_anchor_merge": (
+        "applier_fallback", "pending_merge", "commit", 0),
+    "busy_flock": ("applier_fallback", None, "stop", 0),
+    "armed_feed": ("applier_planned", None, "commit", 2),
+}
+
+
+def _s2_candidate(ns):
+    import _cctally_journal as jr
+    if not hasattr(jr, "CODEX_APPLIER_PLANNED"):
+        pytest.skip("candidate-only: the planned applier is not in this tree")
+    return jr
+
+
+@pytest.mark.parametrize("name", _S2_CASE_NAMES)
+def test_s2_cand_routing(ns, tmp_path, name):
+    """#1187 S2 D8 (spec §6.2, AM-3). Detects: a bulk-context batch planned
+    when the plan cannot prove today's result — a repeated or SQL-converted
+    key, an unbindable value, a file-account write, an attribution record, a
+    queued anchor merge, a missing row — which would commit a different
+    stored account than today's applier; or a provable batch silently taking
+    the slow path, which leaves the bulk pass holding the write lock for its
+    reads. Also that the evidence record's clocks bracket the write
+    transaction in order, and that every commit of the bulk context runs
+    under the cache store policy's ``synchronous`` level (AM-14): a bare
+    connection keeps SQLite's FULL, which in WAL mode syncs every frame the
+    bulk pass's NORMAL writers left unsynced inside the write lock (the
+    certificate writer's 98.7 ms commit in W-C 1, AM-13)."""
+    import _cctally_store
+    jr = _s2_candidate(ns)
+    case = _s2_cases(ns, tmp_path)[name]
+    out = _s2_run(ns, seed=case.seed, batch=case.batch,
+                  hold_flock=case.hold_flock)
+    _s2_assert_case(case, out)
+    kind, reason, ended_by, upserts = _S2_ROUTES[name]
+    rec = out["record"]
+    assert (rec["kind"], rec["reason"], rec["ended_by"]) == (
+        kind, reason, ended_by), rec
+    assert rec["planned_upserts"] == upserts and rec["context"] is True
+    assert rec["pending_merges"] == int(reason == "pending_merge")
+    if ended_by == "commit":
+        clocks = [rec[k] for k in ("b0", "b1", "e0", "e1")]
+        assert all(isinstance(c, float) for c in clocks), rec
+        assert clocks == sorted(clocks), rec
+        want = {"OFF": 0, "NORMAL": 1, "FULL": 2}[
+            _cctally_store.STORE_POLICY["cache"].synchronous]
+        assert out["syncs"] and set(out["syncs"]) == {want}, out["syncs"]
+    if ended_by == "stop":
+        assert rec["stop"] == case.stop
+        assert [rec[k] for k in ("b0", "b1", "e0", "e1")] == [None] * 4
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced"])
+def test_s2_cand_guard_certificate(ns, monkeypatch, tmp_path, change):
+    """#1187 S2 D8 (spec §6.2 G, AM-1). Detects: a planned batch executed
+    against a coverage certificate that changed between its plan and its
+    write transaction, which would extend a certificate the plan never saw
+    (or mint one nobody validated). The guard must send the batch down
+    today's body, which loads the certificate inside the transaction: the
+    accounts still change, and a removed or non-extendable certificate is
+    left exactly as the other writer stored it."""
+    jr = _s2_candidate(ns)
+    case = _s2_cases(ns, tmp_path)["account_only_upserts"]
+    replacement = json.dumps({"coverageVersion": -1})
+    real_plan = jr._plan_codex_applier
+
+    def plan_then_interfere(*args):
+        plan = real_plan(*args)
+        other = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH), timeout=5)
+        try:
+            if change == "removed":
+                other.execute(
+                    "DELETE FROM cache_meta WHERE key = ?",
+                    ("codex_journal_coverage_certificate",))
+            else:
+                other.execute(
+                    "UPDATE cache_meta SET value = ? WHERE key = ?",
+                    (replacement, "codex_journal_coverage_certificate"))
+            other.commit()
+        finally:
+            other.close()
+        return plan
+
+    monkeypatch.setattr(jr, "_plan_codex_applier", plan_then_interfere)
+    out = _s2_run(ns, seed=case.seed, batch=case.batch)
+    rec = out["record"]
+    assert (rec["kind"], rec["reason"], rec["ended_by"]) == (
+        "applier_fallback", "guard_mismatch", "commit"), rec
+    assert out["stop"] is None
+    assert _s2_quota_accounts(out["after"])[("rollout.jsonl", 10)] == KEY_A
+    assert out["after"]["certificate"] == (
+        None if change == "removed" else json.loads(replacement))
+    assert out["stderr"] == _s2_conflict(
+        tmp_path / "rollout.jsonl", 10, KEY_B, KEY_A)
+
+
+@pytest.mark.parametrize("name,reason", [
+    ("account_only_upserts", None), ("missing_row", "missing_row")])
+def test_s2_cand_sqlite_error(ns, monkeypatch, tmp_path, name, reason):
+    """#1187 S2 D8 (spec §6.2 step 7). Detects: a write failure inside the
+    bulk context committing part of a batch, advancing the certificate over
+    records it did not apply, or — on the planned path — printing conflict
+    lines for a batch that rolled back. Both paths must prefix-stop exactly
+    as today: the cursor holds, nothing is stored, one failure line."""
+    jr = _s2_candidate(ns)
+    import _cctally_cache as cc
+    case = _s2_cases(ns, tmp_path)[name]
+
+    real_bump = cc._bump_codex_physical_mutation_seq
+    armed = []
+
+    def fail(conn):
+        # Armed after the seed, so only the measured call fails.
+        if armed:
+            raise sqlite3.OperationalError("injected")
+        return real_bump(conn)
+
+    monkeypatch.setattr(cc, "_bump_codex_physical_mutation_seq", fail)
+    out = _s2_run(ns, seed=lambda: (case.seed(), armed.append(True)),
+                  batch=case.batch)
+    rec = out["record"]
+    assert (rec["kind"], rec["reason"], rec["ended_by"]) == (
+        "applier_planned" if reason is None else "applier_fallback",
+        reason, "rollback"), rec
+    assert out["stop"] == 0 and rec["stop"] == 0
+    assert out["after"] == out["before"]
+    assert out["stderr"].endswith("[ingest] cache leg write failed: injected\n")
+    if reason is None:
+        assert out["stderr"] == "[ingest] cache leg write failed: injected\n"
+
+
+def test_s2_cand_context_restored_after_failure(ns, monkeypatch, tmp_path):
+    """#1187 S2 D8 (spec §6.2). Detects: the bulk context leaking past the
+    accounting operation that set it — after an exception, every later
+    writer on the thread (hooks, ticks, reconciles) would take the planned
+    path. The operation's sync must run inside the context, and the context
+    must be False again once the operation raised."""
+    jr = _s2_candidate(ns)
+    import _cctally_cache as cc
+    import _lib_bulk_operations as bulk
+    from types import SimpleNamespace
+
+    with pytest.raises(RuntimeError, match="inner"):
+        with bulk.codex_applier_planning():
+            assert jr.CODEX_APPLIER_PLANNED.get() is True
+            raise RuntimeError("inner")
+    assert jr.CODEX_APPLIER_PLANNED.get() is False
+
+    ns["open_cache_db"]().close()
+    seen = []
+
+    def discovery_sync(*_args, **_kwargs):
+        seen.append(jr.CODEX_APPLIER_PLANNED.get())
+        raise RuntimeError("sync failed")
+
+    monkeypatch.setattr(bulk, "enter_bulk_writer_policy", lambda: None)
+    monkeypatch.setattr(bulk, "_apply_accounting_budget", lambda conn: None)
+    monkeypatch.setattr(cc, "discovery_sync", discovery_sync)
+    with pytest.raises(RuntimeError, match="sync failed"):
+        bulk._op_codex_accounting(SimpleNamespace(args={}),
+                                  SimpleNamespace(opened=lambda: None))
+    assert seen == [True]
+    assert jr.CODEX_APPLIER_PLANNED.get() is False

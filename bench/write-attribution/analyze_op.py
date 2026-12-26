@@ -95,6 +95,16 @@ def independent_charge(rows: int, geometry: dict, coefficients: dict) -> int:
                                     page_size))
 
 
+def _reservation_of(op: dict):
+    """The reservation R a deletion receipt records: `reserved_bytes` from
+    version 3 on (#1136), else its charge (a version-2 charge is R)."""
+    version = op.get("reservation_version")
+    if isinstance(version, int) and not isinstance(version, bool) \
+            and version >= 3:
+        return op.get("reserved_bytes")
+    return op.get("charged_bytes")
+
+
 def classify_frames(frames, usable: int, page_size: int) -> dict:
     """Frame identities -> distinct pointer-map pages M, distinct other pages
     D and repeated frames of each class. `frames`: page numbers in write
@@ -143,6 +153,11 @@ def deletion_receipt(*, op: dict, frames, frame_source: str, geometry,
         "recordedInputs": {k: op.get(k) for k in (
             "page_count", "usable_size", "page_size", "pointer_map_cap")},
         "recordedCharge": op.get("charged_bytes"),
+        # #1136: a version-3 deletion records its reservation R apart from
+        # its durable charge after the settlement (None when unknown).
+        "recordedReservation": _reservation_of(op),
+        "settlement": op.get("settlement"),
+        "chargeBasis": op.get("charge_basis"),
     }
     if invalid:
         receipt.update(validity={"pass": False, "reasons": invalid},
@@ -186,12 +201,16 @@ def deletion_receipt(*, op: dict, frames, frame_source: str, geometry,
         if classes["M"] > m_cap:
             i4.append(f"M = {classes['M']} > M_cap = {m_cap}")
     coverage = []
-    if op.get("charged_bytes") != recomputed:
-        coverage.append(f"recorded charge {op.get('charged_bytes')} != "
+    reservation = _reservation_of(op)
+    charge = op.get("charged_bytes")
+    if reservation != recomputed:
+        coverage.append(f"recorded reservation {reservation} != "
                         f"recomputed {recomputed}")
-    if attributable > (op.get("charged_bytes") or 0):
-        coverage.append(f"attributable {attributable} > charged "
-                        f"{op.get('charged_bytes')}")
+    if charge is None:
+        coverage.append("the durable charge is unknown (settlement "
+                        f"{op.get('settlement')})")
+    elif attributable > charge:
+        coverage.append(f"attributable {attributable} > charged {charge}")
     calibration = []
     per_row = (coefficients["perRowFallback"] if fallback
                else coefficients["perRow"])
@@ -460,8 +479,11 @@ def analyze(run: str, mode: str, *, control: "str | None" = None,
     baseline = _exit_snapshot(run, "baseline-ckpt")
     bytes_ = merge(*parts)
     units = report.get("rows") or report.get("pages") or 0
-    charges = sum(int(op.get("charged_bytes") or 0) for op in ops)
-    committed = charges == int(report.get("chargedBytes") or 0)
+    # #1136: an unknown durable charge (None) leaves the ledger delta
+    # unreconciled, never matched as a zero.
+    committed = (all(op.get("charged_bytes") is not None for op in ops)
+                 and sum(int(op["charged_bytes"]) for op in ops)
+                 == int(report.get("chargedBytes") or 0))
     frames_log = os.path.join(run, f"wtrace.{report['pid']}.frames")
     wal_name = f"{db_name}-wal"
     single = len(ops) == 1

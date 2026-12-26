@@ -2759,8 +2759,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         # Note: build_trend_view returns rows oldest-first (chronological);
         # cmd_report's JSON contract is newest-first to mirror
         # get_recent_weeks's order — we reverse below.
-        view = c.build_trend_view(conn, now_utc=_command_as_of(), n=args.weeks,
-                                 display_tz=tz, account_key=acct_key)
+        # #1195 6.9: a reset-affected week live-computes its cost through
+        # the Claude sync; a cache.db busy there refuses (exit 3).
+        with c.claude_totals_boundary():
+            view = c.build_trend_view(
+                conn, now_utc=_command_as_of(), n=args.weeks,
+                display_tz=tz, account_key=acct_key)
         # Serialize TuiTrendRow → today's camelCase keys. Order:
         # newest-first (matches the prior cmd_report behavior).
         # Map week_start_date → original WeekRef ISO strings so the
@@ -3034,11 +3038,12 @@ def _cmd_forecast_body(args: argparse.Namespace, stack) -> int:
     # ``ForecastOutput`` math result so every downstream renderer here
     # (text / JSON / status-line / share) reuses the same projection,
     # verdict, budgets, and per-method rate fields without recomputing.
-    view = c.build_forecast_view(
-        conn, now_utc=now_utc, targets=tuple(targets),
-        skip_sync=args.no_sync, display_tz=args._resolved_tz,
-        account_key=acct_key,
-    )
+    with c.claude_totals_boundary():  # #1195 6.9: a busy refuses (exit 3)
+        view = c.build_forecast_view(
+            conn, now_utc=now_utc, targets=tuple(targets),
+            skip_sync=args.no_sync, display_tz=args._resolved_tz,
+            account_key=acct_key,
+        )
     inputs = view.output.inputs if view.output is not None else None
     if inputs is None:
         # No snapshot for the current week.
@@ -3432,6 +3437,7 @@ def _build_vendor_budget_inputs(
     back-compat misnomer — they back documented ``--json`` fields, spec §9).
     """
     c = _cctally()
+    vendor = c.stats_first_budget_vendor(vendor).id   # #1145 S2: unknown raises
     if vendor == "claude" and period == "subscription-week":
         conn = _store_access.statement_reader("stats")   # #787 AD21
         try:
@@ -3503,6 +3509,20 @@ def cmd_budget(args: argparse.Namespace) -> int:
     vendor = getattr(args, "vendor", "claude") or "claude"
     raw_period = getattr(args, "period", None)
     period = _normalize_budget_period(raw_period)
+    # #1145 S2 §6.11: every vendor branch resolves through the descriptor
+    # table; an unknown vendor raises instead of falling back.
+    vendor = c.budget_vendor(vendor).id
+    if vendor == "antigravity":
+        # An Antigravity budget is vendor-wide: every `--project` form
+        # (set, unset and status) refuses before any write, as the Codex
+        # forms do, rather than silently acting on the vendor-wide budget.
+        if getattr(args, "project", None) is not None:
+            eprint(
+                "cctally budget: --project budgets are Claude / subscription-week "
+                "only; drop --vendor/--period"
+            )
+            return 2
+        return _cmd_budget_antigravity(args, action, period)
     if action in {"set", "unset"}:
         if getattr(args, "project", None) is not None and (
             vendor != "claude" or period is not None
@@ -3575,7 +3595,12 @@ def cmd_budget(args: argparse.Namespace) -> int:
     if has_projects:
         pj_conn = _store_access.statement_reader("stats")   # #787 AD21
         try:
-            project_rows = _build_project_budget_rows(pj_conn, budget_cfg, now_utc)
+            # #1195 6.9/6.10: the configured projects' Claude spend is read
+            # first; a cache.db busy there refuses (exit 3) before the Codex
+            # and global legs run.
+            with c.claude_totals_boundary():
+                project_rows = _build_project_budget_rows(
+                    pj_conn, budget_cfg, now_utc)
         finally:
             pj_conn.close()
         project_window_resolved = project_rows is not None
@@ -3589,12 +3614,16 @@ def cmd_budget(args: argparse.Namespace) -> int:
         # Codex spend reads the cache DB — no stats connection needed here;
         # _build_vendor_budget_inputs opens one lazily only for the
         # Claude+subscription-week branch (code-review #2).
-        codex_inputs = _build_vendor_budget_inputs(
-            vendor="codex", period=codex_cfg["period"],
-            target_usd=codex_cfg["amount_usd"],
-            alert_thresholds=codex_cfg["alert_thresholds"],
-            now_utc=now_utc, config=config, tz=tz,
-        )
+        # #1106 6.7: the displayed Codex spend's ingest found cache.db busy;
+        # exit 3 with the totals sentence, no budget rendered. #1195 6.14:
+        # also a Claude busy its reconciliation's replay met.
+        with c.codex_busy_boundary(c.CodexTotalsBusy):
+            codex_inputs = _build_vendor_budget_inputs(
+                vendor="codex", period=codex_cfg["period"],
+                target_usd=codex_cfg["amount_usd"],
+                alert_thresholds=codex_cfg["alert_thresholds"],
+                now_utc=now_utc, config=config, tz=tz,
+            )
         codex_status = c.compute_budget_status(codex_inputs)
         # Opportunistic Codex-budget alert firing (spec §6 trigger 2) — the
         # INTERACTIVE backstop for spend that crosses a threshold BETWEEN
@@ -3657,11 +3686,13 @@ def cmd_budget(args: argparse.Namespace) -> int:
             codex_status=codex_status, tz=tz,
         )
 
-    inputs = _build_vendor_budget_inputs(
-        vendor="claude", period=claude_period,
-        target_usd=target, alert_thresholds=budget_cfg["alert_thresholds"],
-        now_utc=now_utc, config=config, tz=tz,
-    )
+    with c.claude_totals_boundary():  # #1195 6.9: a busy refuses (exit 3)
+        inputs = _build_vendor_budget_inputs(
+            vendor="claude", period=claude_period,
+            target_usd=target,
+            alert_thresholds=budget_cfg["alert_thresholds"],
+            now_utc=now_utc, config=config, tz=tz,
+        )
     if inputs is None:
         # Claude/subscription-week with no usage snapshot yet → no resolvable
         # week window (spec §6 worst case). Calendar periods never reach here.
@@ -4038,6 +4069,215 @@ def _cmd_budget_unset(args: argparse.Namespace) -> int:
             "status": "unset", "weekly_usd": None}))
         return 0
     print("Weekly budget cleared")
+    return 0
+
+
+# ── #1145 S2 §6.11: the Antigravity budget ──────────────────────────────
+
+#: Appendix C: the wording of an unproven verdict.
+ANTIGRAVITY_UNPROVEN_TEXT = ("unknown — Antigravity spend could not be read "
+                             "completely: {reason}")
+
+
+def _antigravity_spent_text(status) -> str:
+    """``—`` for no priced calls, ``≥ $X (partial: <reason>)`` for a lower
+    bound, ``$X`` when complete, ``unknown`` when unproven."""
+    if status.coverage == "unproven":
+        return "unknown"
+    if status.priced_lower_bound is None:
+        return "—"
+    amount = f"${status.priced_lower_bound:,.2f}"
+    if status.coverage == "partial":
+        return f"≥ {amount} (partial: {status.coverage_reason})"
+    return amount
+
+
+def _antigravity_verdict_text(status) -> str:
+    if status.coverage == "unproven":
+        return ANTIGRAVITY_UNPROVEN_TEXT.format(reason=status.coverage_reason)
+    if status.verdict == "unknown":
+        return "unknown (partial)"
+    return status.verdict
+
+
+def _antigravity_budget_json(status) -> dict:
+    return {
+        "schemaVersion": _BUDGET_JSON_SCHEMA_VERSION,
+        "status": "set",
+        "vendor": "antigravity",
+        "amountUsd": status.amount,
+        "period": status.period,
+        # The CLI contract's `…Z` form (#1145 S2 amendment A1).
+        "periodStartAt": _iso_z(status.period_start),
+        "periodEndAt": _iso_z(status.period_end),
+        "pricedLowerBoundUsd": status.priced_lower_bound,
+        "consumptionPct": status.consumption_pct,
+        "coverage": {"state": status.coverage, "reason": status.coverage_reason},
+        "verdict": status.verdict,
+        "alertsEnabled": status.alerts_enabled,
+        "alertThresholds": list(status.alert_thresholds),
+        "alertsLatched": list(status.latched),
+        "trailing24hUsd": "unsupported",
+        "pace": "unsupported",
+        "projection": "unsupported",
+    }
+
+
+def _antigravity_budget_snapshot(args, status, tz):
+    c = _cctally()
+    lib = c._share_load_lib()
+    tz_label = c._share_display_tz_label(getattr(args, "_resolved_tz", None))
+    label = _civil_period_label(status.period, status.period_start, status.period_end, tz)
+    pct = status.consumption_pct
+    rows = (
+        lib.Row(cells={"metric": lib.TextCell("Spent so far"),
+                       "value": lib.TextCell(_antigravity_spent_text(status))}),
+        lib.Row(cells={"metric": lib.TextCell("Consumption"),
+                       "value": (lib.PercentCell(pct) if pct is not None
+                                 else lib.TextCell("unknown"))}),
+        lib.Row(cells={"metric": lib.TextCell("Coverage"),
+                       "value": lib.TextCell(status.coverage)}),
+        lib.Row(cells={"metric": lib.TextCell("Pace and projection"),
+                       "value": lib.TextCell("unsupported")}),
+    )
+    return lib.ShareSnapshot(
+        cmd="budget",
+        title=f"Antigravity budget — {label}",
+        subtitle=None,
+        period=lib.PeriodSpec(start=status.period_start, end=status.period_end,
+                              display_tz=tz_label, label=label),
+        columns=(lib.ColumnSpec(key="metric", label="Metric", align="left"),
+                 lib.ColumnSpec(key="value", label="Value", align="right",
+                                emphasis=True)),
+        rows=rows,
+        chart=None,
+        totals=(lib.Totalled(label="Verdict",
+                             value=_antigravity_verdict_text(status).upper()),
+                lib.Totalled(label="Budget", value=f"${status.amount:,.2f}")),
+        notes=(),
+        generated_at=c._share_now_utc(),
+        version=c._share_resolve_version(),
+        source="antigravity",
+        source_label="Antigravity",
+    )
+
+
+def _render_antigravity_budget(status, tz) -> "list[str]":
+    label = _civil_period_label(status.period, status.period_start, status.period_end, tz)
+    pct = status.consumption_pct
+    lines = [
+        f"Antigravity budget · {label}",
+        f"  Budget:       ${status.amount:,.2f}",
+        f"  Spent:        {_antigravity_spent_text(status)}",
+        f"  Consumption:  {'unknown' if pct is None else f'{pct:.1f}%'}",
+        f"  Verdict:      {_antigravity_verdict_text(status)}",
+        "  Pace, trailing 24h and projection: unsupported for Antigravity",
+    ]
+    if status.alerts_enabled and status.alert_thresholds:
+        lines.append("  Alerts:       "
+                     + " ".join(f"{t}%" for t in status.alert_thresholds))
+    else:
+        lines.append("  Alerts:       off")
+    return lines
+
+
+def _cmd_budget_antigravity(args: argparse.Namespace, action, period) -> int:
+    """`cctally budget [set AMOUNT | unset] --vendor antigravity` (§6.11).
+
+    Status syncs the Antigravity stores and renders the vendor-wide budget;
+    it never claims (claims are the quota worker's budget leg, R-6). Every
+    form refuses a data directory inside a protected root."""
+    import pathlib
+    import _cctally_core as core
+    import _lib_antigravity_paths as paths
+    c = _cctally()
+    if paths.writer_refused(core.APP_DIR, os.environ, pathlib.Path.home()):
+        eprint(f"cctally budget: {paths.PROTECTED_DATA_DIR_MESSAGE}")
+        return 2
+    if period == "subscription-week":
+        eprint("cctally budget: Antigravity has no subscription week; use "
+               "--period calendar-week or --period calendar-month")
+        return 2
+    as_json = bool(getattr(args, "json", False))
+    if action == "set":
+        raw = getattr(args, "amount", None)
+        try:
+            amount = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            amount = None
+        if amount is None or not math.isfinite(amount) or amount <= 0:
+            eprint("cctally budget: `set --vendor antigravity` requires a positive "
+                   "amount, e.g. cctally budget set 50 --vendor antigravity")
+            return 2
+        try:
+            block = c._cctally_milestones.budget_set_antigravity(amount, period=period)
+        except _BudgetConfigError as exc:
+            eprint(f"cctally budget: {exc}")
+            return 2
+        if as_json:
+            print(json.dumps({
+                "schemaVersion": _BUDGET_JSON_SCHEMA_VERSION, "status": "set",
+                "vendor": "antigravity", "amount_usd": block["amount_usd"],
+                "period": block["period"], "alerts_enabled": block["alerts_enabled"],
+                "alert_thresholds": list(block["alert_thresholds"])}))
+            return 0
+        alerts = "alerts on" if block["alerts_enabled"] else "alerts off"
+        thresholds = (" · thresholds " + " ".join(f"{t}%" for t in block["alert_thresholds"])
+                      if block["alert_thresholds"] else " · no thresholds")
+        print(f"Antigravity budget set to ${block['amount_usd']:,.2f} · "
+              f"{block['period']} · {alerts}{thresholds}")
+        return 0
+    if action == "unset":
+        try:
+            removed = c._cctally_milestones.budget_unset_antigravity()
+        except _BudgetConfigError as exc:
+            eprint(f"cctally budget: {exc}")
+            return 2
+        if as_json:
+            print(json.dumps({"schemaVersion": _BUDGET_JSON_SCHEMA_VERSION,
+                              "status": "unset" if removed else "noop",
+                              "vendor": "antigravity"}))
+            return 0
+        print("Antigravity budget cleared" if removed else "No Antigravity budget set")
+        return 0
+
+    c._share_validate_args(args)
+    config = c._load_claude_config_for_args(args)  # honors --config read-only
+    args._resolved_tz = c.resolve_display_tz(args, config)
+    tz = args._resolved_tz
+    try:
+        block = c.budget_vendor("antigravity").config_reader(config)
+    except _BudgetConfigError as exc:
+        eprint(f"cctally budget: {exc}")
+        return 2
+    if block is None:
+        if as_json:
+            print(json.dumps({"schemaVersion": _BUDGET_JSON_SCHEMA_VERSION,
+                              "status": "unset", "vendor": "antigravity"}))
+        else:
+            print("No Antigravity budget set. Set one with: "
+                  "cctally budget set <amount> --vendor antigravity")
+        return 0
+    now_utc = _command_as_of()
+    stats = None
+    try:
+        stats = _store_access.statement_reader("stats")
+    except Exception:  # noqa: BLE001 — the latched list is decoration only
+        stats = None
+    try:
+        status, _sync = c._cctally_milestones.read_antigravity_budget_status(
+            config, now=now_utc, tz=tz, stats_conn=stats)
+    finally:
+        if stats is not None:
+            stats.close()
+    if getattr(args, "format", None):
+        c._share_render_and_emit(_antigravity_budget_snapshot(args, status, tz), args)
+        return 0
+    if as_json:
+        print(json.dumps(_antigravity_budget_json(status)))
+        return 0
+    for line in _render_antigravity_budget(status, tz):
+        print(line)
     return 0
 
 

@@ -98,7 +98,27 @@ SCENARIOS = {
     # `min_free_bytes` and doctor exits 2. It is also the harness's detector
     # of a lost pin on a host above the floor.
     "43-retained-artifacts-below-free-floor": "all_ok",
+    # #1145 S2 §6.14 (F21, F18): machines without Claude Code. A Codex-only
+    # home exactly as §5.3 reproduced it (pristine: no stats index yet) and a
+    # healthy Antigravity-only home exit 0; a `claude` executable without
+    # credentials still FAILs. Every other scenario carries a stub `claude`
+    # on the scrubbed PATH, so it keeps the Claude-present rows it pins.
+    "44-codex-only-healthy":        "codex_only_healthy",
+    "45-antigravity-only-healthy":  "antigravity_only_healthy",
+    "46-claude-present-missing-credentials": "claude_present_missing_credentials",
 }
+
+#: #1145 S2: the scenarios with no `claude` executable. Every other scenario
+#: gets `write_claude_stub` first (bin/cctally-doctor-test empties the fixed
+#: probe list through CCTALLY_DOCTOR_CLAUDE_PROBES, so only the scrubbed PATH
+#: can make a scenario Claude-present).
+NO_CLAUDE_SCENARIOS = frozenset({
+    "44-codex-only-healthy", "45-antigravity-only-healthy",
+})
+
+#: #1145 S2: the Antigravity-only scenario's one reading, a minute before the
+#: harness's CCTALLY_AS_OF (2026-05-13T14:22:31Z), so it is current.
+_AG_CAPTURED = "2026-05-13T14:21:31Z"
 
 # user_version sentinel bumped well past either registry head so the
 # version-ahead check fires regardless of how many migrations ship later
@@ -186,6 +206,16 @@ def _common_setup_preamble() -> str:
           }
         }
         JSON
+        }
+
+        # #1145 S2: a stub `claude` on the scrubbed PATH — the executable
+        # evidence that makes a scenario Claude-present (spec §6.14).
+        write_claude_stub() {
+          cat > "$HARNESS_FAKE_HOME/.local/bin/claude" <<'SH'
+        #!/bin/sh
+        exit 0
+        SH
+          chmod +x "$HARNESS_FAKE_HOME/.local/bin/claude"
         }
 
         write_codex_hooks() {
@@ -388,6 +418,25 @@ def _scenario_body(slug: str) -> str:
             PY
             """)
         return _scenario_body("all_ok") + journal
+    if slug == "codex_only_healthy":
+        # §5.3: HOME holds only a Codex sessions directory; nothing has run.
+        return textwrap.dedent("""\
+            mkdir -p "$HARNESS_FAKE_HOME/.codex/sessions/2026/12/11"
+            """)
+    if slug == "antigravity_only_healthy":
+        # agy's CLI root with an installed cctally status line and one current
+        # reading, recorded through the real setup, journal and fold.
+        return textwrap.dedent("""\
+            mkdir -p "$HARNESS_FAKE_HOME/.gemini/antigravity-cli"
+            printf '{\\n  "model": "fixture"\\n}\\n' \\
+                > "$HARNESS_FAKE_HOME/.gemini/antigravity-cli/settings.json"
+            python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-antigravity-healthy \\
+                "$HARNESS_FAKE_HOME"
+            """)
+    if slug == "claude_present_missing_credentials":
+        # A `claude` executable (the preamble's stub) and nothing else: no
+        # credentials, no settings, no snapshot.
+        return ""
     raise SystemExit(f"unknown scenario slug: {slug}")
 
 
@@ -415,6 +464,7 @@ def main():
     p.add_argument("--emit-snapshot", choices=["all_ok", "stale_1h"])
     p.add_argument("--emit-codex-cache", action="store_true")
     p.add_argument("--emit-account-bound", choices=["clear"])
+    p.add_argument("--emit-antigravity-healthy", action="store_true")
     p.add_argument("--emit-empty-codex-project-metadata", action="store_true")
     p.add_argument("--emit-retention", choices=[
         "retained_artifacts_over_budget", "retained_artifacts_protected",
@@ -437,6 +487,9 @@ def main():
 
     if args.emit_snapshot and args.path:
         _emit_snapshot(args.emit_snapshot, pathlib.Path(args.path))
+        return
+    if args.emit_antigravity_healthy and args.path:
+        _emit_antigravity_healthy(pathlib.Path(args.path))
         return
     if args.emit_account_bound and args.path:
         _emit_account_bound(pathlib.Path(args.path))
@@ -466,8 +519,9 @@ def main():
     for dir_name, slug in SCENARIOS.items():
         d = root / dir_name
         d.mkdir(parents=True, exist_ok=True)
+        stub = "" if dir_name in NO_CLAUDE_SCENARIOS else "write_claude_stub\n"
         (d / "setup.sh").write_text(
-            (_common_setup_preamble() + _scenario_body(slug)).replace(
+            (_common_setup_preamble() + stub + _scenario_body(slug)).replace(
                 "{USER_FACING_WRAPPERS}", USER_FACING_WRAPPERS
             )
         )
@@ -662,6 +716,79 @@ def _emit_account_bound(home: pathlib.Path) -> None:
         cache.commit()
     finally:
         cache.close()
+
+
+def _emit_antigravity_healthy(home: pathlib.Path) -> None:
+    """#1145 S2: install cctally's agy status line under ``home`` through the
+    real setup, then record one current reading through the real receipt
+    builder, journal append and stats fold, at pinned clocks."""
+    import datetime as dt
+    import importlib.machinery
+    import importlib.util
+    import json
+    import os
+    import sys
+
+    def pinned(text):
+        return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+    os.environ["HOME"] = str(home)
+    os.environ.pop("CCTALLY_DATA_DIR", None)
+    os.environ.pop("ANTIGRAVITY_DATA_DIR", None)
+    os.environ["CCTALLY_DISABLE_DEV_AUTODETECT"] = "1"
+    os.environ["CCTALLY_DISABLE_TELEMETRY"] = "1"
+    os.environ["CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER"] = "1"
+    bin_dir = str(ENTRY_POINT.parent)
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    loader = importlib.machinery.SourceFileLoader("cctally", str(ENTRY_POINT))
+    spec = importlib.util.spec_from_loader("cctally", loader)
+    cctally = importlib.util.module_from_spec(spec)
+    sys.modules["cctally"] = cctally
+    loader.exec_module(cctally)
+    import _cctally_core as core
+    core.establish_script_owner()
+    core._init_paths_from_env()
+    import _cctally_journal as jr
+    import _lib_accounts as A
+    import _lib_antigravity_paths as AP
+    import _lib_antigravity_quota as Q
+    import _lib_antigravity_setup as AS
+    import _lib_journal as J
+
+    core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    result = AS.antigravity_install(core.APP_DIR, home, force_dev=True)
+    if result.exit_code != 0:
+        raise SystemExit(f"antigravity setup exited {result.exit_code}: {result.lines}")
+    manifest = json.loads(AP.manifest_path(core.APP_DIR).read_text())
+    captured = pinned(_AG_CAPTURED)
+    payload = {"plan_tier": "Pro", "version": "1.20.3",
+               "email": "fixture@example.test", "quota": {
+                   "gemini-5h": {"remaining_fraction": 0.9,
+                                 "reset_time": "2026-05-13T17:00:00Z"},
+                   "gemini-weekly": {"remaining_fraction": 0.75,
+                                     "reset_time": "2026-05-16T00:00:00Z"},
+                   "3p-5h": {"remaining_fraction": 0.6,
+                             "reset_time": "2026-05-13T17:00:00Z"},
+                   "3p-weekly": {"remaining_fraction": 0.5,
+                                 "reset_time": "2026-05-17T00:00:00Z"}}}
+    frame = Q.normalize_frame(json.dumps(payload).encode("utf-8"), captured)
+    account = A.account_key("antigravity", frame.email)
+    receipt = Q.build_receipt(
+        frame, registration_id=manifest["registration_id"],
+        profile_key=Q.profile_key(AP.cli_root(home)), account_key=account,
+        alert_gates="off", alert_rules=None, captured_at=captured,
+        nonce="%032x" % 1)
+    record = J.make_obs(at=receipt["captured_at"], src="antigravity-statusline",
+                        provider="antigravity", account=account,
+                        payload={"kind": "antigravity_quota_receipt", **receipt})
+    jr._utc_now = lambda: captured
+    jr._now_iso = lambda: _AG_CAPTURED
+    jr._evidence_now = lambda: captured
+    with core.establish_authority("process"):
+        core.open_db().close()
+        jr.append_record(record, now_utc=captured)
+        jr.run_stats_ingest(mode="authoritative")
 
 
 def _emit_snapshot(slug: str, db_path: pathlib.Path) -> None:

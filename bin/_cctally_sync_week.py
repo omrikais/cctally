@@ -222,12 +222,17 @@ def _cmd_sync_week_via_ingest(c, args: argparse.Namespace) -> int:
         payload=_sync_payload,
     )
     _jr.append_record(op)
-    res = _jr.run_stats_ingest(mode="authoritative")
-    # authoritative blocks up to the ingest-lock timeout; on the rare timeout
-    # (busy lock) it returns ran=False without consuming the op — retry once so
-    # the CLI observes its own write.
-    if not res.ran:
+    # #1195 6.9: the op's fold syncs the Claude cache (and so may a pending
+    # observation replayed before it); a cache.db busy, raised directly or
+    # wrapped by the correction-recovery retry, refuses `sync-week` and
+    # `report --sync-current` (exit 3). The cycle is report-owned.
+    with c.claude_totals_boundary():
         res = _jr.run_stats_ingest(mode="authoritative")
+        # authoritative blocks up to the ingest-lock timeout; on the rare
+        # timeout (busy lock) it returns ran=False without consuming the op —
+        # retry once so the CLI observes its own write.
+        if not res.ran:
+            res = _jr.run_stats_ingest(mode="authoritative")
 
     conn = open_db()
     try:

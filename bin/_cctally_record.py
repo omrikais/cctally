@@ -184,6 +184,7 @@ def _cctally():
 
 # === Honest imports from extracted homes ===================================
 # Spec 2026-05-17-cctally-core-kernel-extraction.md §3.3.
+import _cctally_five_hour_close as _five_hour_close
 import _cctally_core
 from _cctally_core import (
     eprint,
@@ -946,6 +947,12 @@ def maybe_record_milestone(
                 retained_selection=retained_selection,
             )
         except Exception as exc:
+            # #1195 6.9: inside a report boundary (a report's own cycle, or a
+            # Codex command's reconciliation) a cache busy is the report's
+            # refusal; swallowing it would make the report wait again or
+            # print totals. Unmarked callers keep the log-and-skip below.
+            if _cctally().report_owned_busy(exc):
+                raise
             # The snapshot read below would now return a row from an EARLIER
             # crossing, so recording here stamps that older cumulative onto
             # this threshold — a write-once row with a $0.00 marginal and a
@@ -1239,6 +1246,10 @@ def _record_budget_milestone_for_vendor(
     ``budget_usd`` / ``spent_usd`` / ``consumption_pct`` keyword args.
     """
     import _cctally_cache  # for the fail-closed AccountAttributionUnavailable skip (#341)
+    import _cctally_milestones
+    # #1145 S2 §6.11: an unknown vendor raises, and Antigravity never rides
+    # this stats-first path (its claims are the quota worker's budget leg).
+    vendor = _cctally_milestones.stats_first_budget_vendor(vendor).id
     now_utc = _as_of_or_command(as_of)
     if vendor == "codex" and as_of is None:
         # The source scan and durable crossing must share an exact cutoff.
@@ -2435,8 +2446,11 @@ def _five_hour_ownership_windows(
     target_reset: dt.datetime,
     load_start: dt.datetime,
     load_end: dt.datetime,
+    strict: bool = False,
 ) -> "list[Any]":
     """Every canonical window that can claim an entry in the load range.
+    ``strict`` (a window-end close, #876) raises where a failed query or an
+    unreadable competitor is otherwise left out: a close is final.
 
     The target is always present, so a caller can price it even before its
     own row exists. The rest come from ``five_hour_blocks`` for the same
@@ -2472,6 +2486,8 @@ def _five_hour_ownership_windows(
             ),
         ).fetchall()
     except sqlite3.DatabaseError:
+        if strict:
+            raise
         return windows
     for row in rows:
         try:
@@ -2483,6 +2499,8 @@ def _five_hour_ownership_windows(
                 "five_hour_blocks.five_hour_resets_at",
             ).astimezone(dt.timezone.utc)
         except ValueError:
+            if strict:
+                raise
             continue
         windows.append(_lib_blocks.OwnedWindow(
             key=int(row["five_hour_window_key"]), start=start, reset=reset,
@@ -2513,6 +2531,10 @@ def _compute_block_totals(
     *,
     owner_key: Any,
     windows: "Iterable[Any]",
+    population: str,
+    account_key: "str | None" = None,
+    held: "Any | None" = None,
+    entries: "Iterable[Any] | None" = None,
     skip_sync: bool = False,
     pricing_evidence: "dict | None" = None,
     owned_entries: "list | None" = None,
@@ -2536,6 +2558,14 @@ def _compute_block_totals(
     half-open ``[start, reset)`` interval. An entry at the cutoff is loaded;
     whether it is priced is then ownership's decision.
 
+    ``population`` says whose entries count (#876 spec 4.7): ``"account"``
+    loads only ``account_key``'s, from the cache alone, and raises
+    ``AccountAttributionUnavailable`` when the cache cannot answer;
+    ``"historical"`` is the rule before #876, which loads every account's.
+    ``held`` (`_cctally_five_hour_close.HeldRequests`) names the requests
+    another closed block counted; an owned one is left out. ``entries`` is an
+    already-loaded population for the range, so nothing is read.
+
     Used by the live write path (maybe_update_five_hour_block) and the
     historical backfill (_backfill_five_hour_blocks /
     _backfill_five_hour_block_models / _backfill_five_hour_block_projects).
@@ -2558,18 +2588,24 @@ def _compute_block_totals(
             f"_compute_block_totals: owner_key {owner_key!r} is absent from "
             f"the competing-window context"
         )
-    if _BLOCK_TOTALS_ENGINE is not None:
+    if population not in ("account", "historical") or (
+            population == "account") != (account_key is not None):
+        raise ValueError(
+            f"_compute_block_totals: population {population!r} with account "
+            f"{account_key!r}")
+    if _BLOCK_TOTALS_ENGINE is not None and entries is None:
         # #1003 D1: inside a scratch replay the engine answers exactly as the
         # body below would. It ignores ``skip_sync``, as the replay's
         # `_joined_entries` adapter does.
         return _BLOCK_TOTALS_ENGINE.totals(
             block_start_at, range_end, owner_key=owner_key,
-            windows=ownership_windows, pricing_evidence=pricing_evidence,
-            owned_entries=owned_entries,
+            windows=ownership_windows, account_key=account_key, held=held,
+            pricing_evidence=pricing_evidence, owned_entries=owned_entries,
         )
     return _block_totals_reprice(
         block_start_at, range_end, owner_key=owner_key,
-        ownership_windows=ownership_windows, skip_sync=skip_sync,
+        ownership_windows=ownership_windows, account_key=account_key,
+        held=held, entries=entries, skip_sync=skip_sync,
         pricing_evidence=pricing_evidence, owned_entries=owned_entries,
     )
 
@@ -2580,25 +2616,39 @@ def _block_totals_reprice(
     *,
     owner_key: Any,
     ownership_windows: "list[Any]",
+    account_key: "str | None",
+    held: "Any | None",
+    entries: "Iterable[Any] | None" = None,
     skip_sync: bool = False,
     pricing_evidence: "dict | None" = None,
     owned_entries: "list | None" = None,
 ) -> dict[str, Any]:
-    """`_compute_block_totals`' full re-price: load every entry of the range,
-    partition by owner, price and fold each owned one. The engine-free path,
+    """`_compute_block_totals`' full re-price: load every entry of the range
+    (``account_key``'s only, or everyone's when it is None), partition by
+    owner, price and fold each owned one ``held`` leaves. The engine-free path,
     and the engine's own answer for a range too large to cache and its
     shadow check (#1003 D1)."""
     missing_without_raw = set()
     observed_raw = set()
 
     def _priced():
-        loaded = get_claude_session_entries(
-            block_start_at, range_end, skip_sync=skip_sync,
-        )
+        if entries is not None:
+            loaded = entries
+        elif account_key is None:
+            loaded = get_claude_session_entries(
+                block_start_at, range_end, skip_sync=skip_sync,
+            )
+        else:
+            loaded = get_claude_session_entries(
+                block_start_at, range_end, skip_sync=skip_sync,
+                account_key=account_key, for_block_totals=True,
+            )
         owned, _unowned = _lib_blocks.partition_entries_by_owner(
             loaded, ownership_windows,
         )
         for entry in owned[owner_key]:
+            if held is not None and held.holds(entry.msg_id, entry.req_id):
+                continue
             if owned_entries is not None:
                 owned_entries.append(entry)
             if pricing_evidence is not None and (
@@ -2645,7 +2695,9 @@ def _block_totals_reprice(
     return result
 
 
-def _block_pricing_provenance_json(pricing_evidence: dict) -> str:
+def _block_pricing_provenance_json(
+    pricing_evidence: dict, *, cost_basis: "str | None" = None,
+) -> str:
     """The computation-time pricing provenance of one block's totals, from
     the ``pricing_evidence`` `_compute_block_totals` filled while computing
     them: the ONE spelling the live upsert and the rebuild's open-block
@@ -2654,7 +2706,8 @@ def _block_pricing_provenance_json(pricing_evidence: dict) -> str:
 
     It describes the pricing used for THESE computed totals. A later
     successor closes the block without recomputing it, so looking up cards
-    while harvesting the close would describe the wrong binary."""
+    while harvesting the close would describe the wrong binary.
+    ``cost_basis`` names what a window-end close's totals cover (#876)."""
     import _lib_pricing
     pricing_marker = {
         "version": 1,
@@ -2663,6 +2716,8 @@ def _block_pricing_provenance_json(pricing_evidence: dict) -> str:
     }
     if pricing_evidence.get("uncertainModels"):
         pricing_marker["uncertainModels"] = pricing_evidence["uncertainModels"]
+    if cost_basis is not None:
+        pricing_marker["costBasis"] = cost_basis
     return json.dumps(pricing_marker, sort_keys=True, separators=(",", ":"))
 
 
@@ -2712,7 +2767,7 @@ def _flag_blocks_spanning_week_resets(conn, account_key: str) -> None:
 
 def _refresh_open_five_hour_block(conn, journal_ctx, account_key: str,
                                   five_hour_window_key: int, *,
-                                  as_of: str) -> int:
+                                  as_of: str, accounting: bool = True) -> int:
     """Project one OPEN block of ``(account_key, five_hour_window_key)``
     through the shared capture-order pair (#956 class 1, spec 4.5.1). The
     ownership context is every block window of the account whose interval
@@ -2756,7 +2811,7 @@ def _refresh_open_five_hour_block(conn, journal_ctx, account_key: str,
     )
     _fh.project_open_block_end(
         conn, block, end, ownership=ownership, journal_ctx=journal_ctx,
-        as_of=as_of)
+        as_of=as_of, accounting=accounting)
     return 1
 
 
@@ -2912,7 +2967,15 @@ def maybe_update_five_hour_block(
     `block_id = 0` to the new block (spec 4.6.5). Only the step-4b pipeline
     passes ``opening_record_id``, so a seed is never created by step 4a's
     replay or its flush, and every seed falls inside harvest's change-counted
-    window."""
+    window.
+
+    #876: with an ingest context, once the journal holds a marked observation
+    (`_cctally_five_hour_close.close_rule_active`), the totals and crossings
+    count only the account's own usage without requests a closed block already
+    holds, and a reading at or past the block's `reading_boundary` neither
+    updates an existing block nor records a crossing."""
+    import _cctally_cache  # the fail-closed AccountAttributionUnavailable
+
     five_hour_percent = saved.get("fiveHourPercent")
     five_hour_resets_at = saved.get("fiveHourResetsAt")
     five_hour_window_key = saved.get("fiveHourWindowKey")
@@ -3020,6 +3083,23 @@ def maybe_update_five_hour_block(
         # Step 6 (totals) — done outside the transaction so the
         # cache.db read doesn't hold the stats.db write lock open.
         captured_at_dt = parse_iso_datetime(captured_at, "capturedAt")
+        # #876: a direct caller without an ingest context keeps the
+        # historical rule.
+        window_end_rule = (journal_ctx is not None
+                           and _five_hour_close.close_rule_active(conn))
+        # #876 spec 4.2: in a replay, a window whose retained close is a
+        # window-end close is closed by that record only.
+        retained_closes = getattr(journal_ctx, "retained_closes", None)
+        if window_end_rule and prior is not None:
+            boundary = _five_hour_close.reading_boundary(
+                conn, account_key=account_key,
+                five_hour_window_key=int(five_hour_window_key))
+            if (boundary is not None
+                    and captured_at_dt.timestamp() >= boundary):
+                # Spec 4.6: a late reading neither moves an existing block
+                # nor records a crossing.
+                _flag_blocks_spanning_week_resets(conn, account_key)
+                return
         ownership_windows = _five_hour_ownership_windows(
             conn,
             account_key=account_key,
@@ -3036,14 +3116,33 @@ def maybe_update_five_hour_block(
         # (`project_open_block_end`), which also feeds `db rederive`'s
         # `block_source_evidence` sink (#869) from the population behind the
         # totals it applies.
-        totals = _compute_block_totals(
-            block_start_dt, captured_at_dt,
-            owner_key=int(five_hour_window_key),
-            windows=ownership_windows,
-            pricing_evidence=pricing_evidence,
-        )
-        pricing_provenance_json = _block_pricing_provenance_json(
-            pricing_evidence)
+        def _totals_at_capture(**options):
+            return _compute_block_totals(
+                block_start_dt, captured_at_dt,
+                owner_key=int(five_hour_window_key),
+                windows=ownership_windows, **options)
+
+        totals_unavailable = None
+        if window_end_rule:
+            try:
+                totals = _totals_at_capture(
+                    population="account", account_key=account_key,
+                    held=_five_hour_close.held_beside_open_block(
+                        conn, journal_ctx, account_key,
+                        window_key=int(five_hour_window_key),
+                        block_start=block_start_dt),
+                    pricing_evidence=pricing_evidence)
+            except _cctally_cache.AccountAttributionUnavailable as exc:
+                # As for weekly milestones (#341): nothing is priced from an
+                # incomplete store, and the next healthy reading crosses.
+                totals_unavailable = exc
+                totals = fold_block_totals(()).as_legacy_dict()
+        else:
+            totals = _totals_at_capture(
+                population="historical", pricing_evidence=pricing_evidence)
+        pricing_provenance_json = (
+            None if totals_unavailable is not None
+            else _block_pricing_provenance_json(pricing_evidence))
 
         # Hoist alerts config above BEGIN (M1 + M2): single read serves
         # all per-pct iterations in the catch-up case, AND keeps the
@@ -3096,19 +3195,41 @@ def maybe_update_five_hour_block(
             # never ingest/retry wall time.
             # Read into sets without a history-sized SQL sort; each emission
             # set is sorted below before frozen closure events are emitted.
-            closing_rows = conn.execute(
-                "SELECT id, five_hour_window_key FROM five_hour_blocks "
-                "WHERE is_closed = 0 AND account_key = ? "
-                "AND (five_hour_window_key < ? "
-                "     OR unixepoch(five_hour_resets_at) < unixepoch(?))",
-                (account_key, int(five_hour_window_key), now_iso),
-            ).fetchall()
+            if window_end_rule:
+                # #876 spec 4.2: only a block without an opening row still
+                # closes here, on a successor's arrival, because a rebuild
+                # could otherwise lose it. The ingest sweep
+                # (`close_due_five_hour_blocks`) closes every other one.
+                closing_rows = conn.execute(
+                    "SELECT id, five_hour_window_key FROM five_hour_blocks "
+                    "WHERE is_closed = 0 AND account_key = ? "
+                    "AND five_hour_window_key < ? AND NOT EXISTS ("
+                    "  SELECT 1 FROM five_hour_block_openings AS o"
+                    "   WHERE o.account_key = five_hour_blocks.account_key"
+                    "     AND o.five_hour_window_key ="
+                    "         five_hour_blocks.five_hour_window_key)",
+                    (account_key, int(five_hour_window_key)),
+                ).fetchall()
+            else:
+                closing_rows = conn.execute(
+                    "SELECT id, five_hour_window_key FROM five_hour_blocks "
+                    "WHERE is_closed = 0 AND account_key = ? "
+                    "AND (five_hour_window_key < ? "
+                    "     OR unixepoch(five_hour_resets_at) < unixepoch(?))",
+                    (account_key, int(five_hour_window_key), now_iso),
+                ).fetchall()
+            if retained_closes is not None:
+                closing_rows = [
+                    row for row in closing_rows
+                    if (account_key, int(row["five_hour_window_key"]))
+                    not in retained_closes.windows]
             closing_ids = {int(row["id"]) for row in closing_rows}
             # A lost-commit retry replays the frozen event before reprocessing
             # its trigger observation. Re-emit that exact duplicate only when
             # this retained trigger clock matches the frozen closure clock;
-            # later ordinary observations do not churn duplicate lines.
-            retry_close_ids = {
+            # later ordinary observations do not churn duplicate lines. A close
+            # under the window-end rule always has its line (#876 spec 4.2).
+            retry_close_ids = set() if window_end_rule else {
                 int(row["id"])
                 for row in conn.execute(
                     "SELECT id FROM five_hour_blocks "
@@ -3134,40 +3255,23 @@ def maybe_update_five_hour_block(
                 only={(account_key, int(row["five_hour_window_key"]))
                       for row in closing_rows})
 
-            # Step 5: close any STRICTLY OLDER open block. `<` not `!=`
-            # — record-usage runs in parallel via background hook-tick &
-            # detach + status-line ticks; an older invocation completing
-            # after a newer one would close the now-current block under
-            # `!=`. With `<`, an older invocation only closes still-older
-            # blocks. window_key is a 10-min-floored monotonic epoch.
-            conn.execute(
-                """
-                UPDATE five_hour_blocks
-                   SET is_closed = 1, last_updated_at_utc = ?
-                 WHERE is_closed = 0
-                   AND account_key = ?
-                   AND five_hour_window_key < ?
-                """,
-                (now_iso, account_key, int(five_hour_window_key)),
-            )
-
-            # Step 5b: natural-expiration sweep. The close-older predicate
-            # above only fires when a strictly-newer window arrives. A user
-            # who lets a block expire without a successor (idle / shut down
-            # past the 5h reset) would otherwise leave the row at
-            # is_closed = 0 forever. Idempotent (only flips 0 → 1); safe to
-            # re-run every tick. Normalize through unixepoch() because retained
-            # reset/capture stamps may use different equivalent UTC suffixes.
-            conn.execute(
-                """
-                UPDATE five_hour_blocks
-                   SET is_closed = 1, last_updated_at_utc = ?
-                 WHERE is_closed = 0
-                   AND account_key = ?
-                   AND unixepoch(five_hour_resets_at) < unixepoch(?)
-                """,
-                (now_iso, account_key, now_iso),
-            )
+            # Steps 5 and 5b: close exactly the transition set read above, in
+            # this same transaction. Under the historical rule that is any
+            # STRICTLY OLDER open block (`<` not `!=`: record-usage runs in
+            # parallel, so an older invocation completing after a newer one
+            # must not close the now-current block; the key is a 10-min-floored
+            # monotonic epoch), and any block past its natural expiry, which a
+            # user who lets a window expire without a successor would otherwise
+            # leave open forever.
+            for closing_id in sorted(closing_ids):
+                conn.execute(
+                    """
+                    UPDATE five_hour_blocks
+                       SET is_closed = 1, last_updated_at_utc = ?
+                     WHERE id = ? AND is_closed = 0
+                    """,
+                    (now_iso, closing_id),
+                )
 
             # Step 7: atomic upsert. Single statement collapses the
             # insert-vs-update branches and is race-safe: when two
@@ -3297,6 +3401,12 @@ def maybe_update_five_hour_block(
             # `is_closed = 0` so it is idempotent + a no-op for a legacy own-conn
             # caller whose backfill already closed the historical block. `<`
             # instant-compares resets_at against now_iso, same as the sweep.
+            # Under the window-end rule the ingest sweep closes it (#876).
+            blocks_were_empty = (
+                blocks_were_empty and not window_end_rule
+                and (retained_closes is None
+                     or (account_key, int(five_hour_window_key))
+                     not in retained_closes.windows))
             if blocks_were_empty:
                 conn.execute(
                     "UPDATE five_hour_blocks SET is_closed = 1, last_updated_at_utc = ? "
@@ -3363,6 +3473,33 @@ def maybe_update_five_hour_block(
                     float(five_hour_percent), max_existing
                 )
                 start_threshold = milestone_range.start
+                if milestone_range and window_end_rule:
+                    boundary = _five_hour_close.reading_boundary(
+                        conn, account_key=account_key,
+                        five_hour_window_key=int(five_hour_window_key))
+                    if (boundary is not None
+                            and captured_at_dt.timestamp() >= boundary):
+                        # A window's first reading opened its block, late.
+                        milestone_range = range(0)
+                    elif totals_unavailable is None:
+                        # A crossing is recorded once, so its money leaves
+                        # out what ANY closed block of the account counted.
+                        try:
+                            totals = _totals_at_capture(
+                                population="account", account_key=account_key,
+                                held=_five_hour_close.held_requests(
+                                    conn, journal_ctx, account_key,
+                                    window_key=int(five_hour_window_key),
+                                    not_before=None),
+                                skip_sync=True)
+                        except (_cctally_cache.
+                                AccountAttributionUnavailable) as exc:
+                            totals_unavailable = exc
+                    if milestone_range and totals_unavailable is not None:
+                        eprint("[5h-block] account usage unavailable, "
+                               "skipping this crossing: "
+                               f"{totals_unavailable}")
+                        milestone_range = range(0)
 
                 if milestone_range:
                     # block_id was resolved above (before the children writes) and
@@ -4474,7 +4611,18 @@ def _fire_in_place_credit(conn, week_start_date, cur_end_canon, weekly_percent,
     row's identity under the epoch-1013 partial unique index and, through
     ``week_reset_identity_parts``, the journal's identity for the event too.
     ``None`` keeps the legacy tuple identity, which is what a caller with no
-    journal line gets."""
+    journal line gets.
+
+    #1238: a completion from the journal's origin first asks what the
+    retained decisions make of this drop. When another reset stands for it,
+    neither the insert nor the cleanup below runs."""
+    if ctx is not None and ctx.scratch_retention is not None:
+        observed_pre_credit_pct = ctx.scratch_retention.settle_reset(
+            conn, account_key, origin_observation_id, observed_pre_credit_pct)
+        if observed_pre_credit_pct is None:
+            mark_account_open_blocks_dirty(
+                conn, ctx, account_key, as_of=as_of)
+            return
     effective_iso = effective_dt.isoformat(timespec="seconds")
     # #750 S3 §1.5/§1.8. Deduplication is EXACT-ORIGIN ONLY, and it is the
     # epoch-1013 partial unique indexes that perform it: a row naming an origin
@@ -6580,11 +6728,12 @@ def cmd_record_credit(args) -> int:
                   f"{plan.from_pct:g}% -> {plan.to_pct:g}% "
                   f"(effective {plan.effective_iso})")
         return 0
-    except _cctally().StatsDbCorruptError:
+    except (_cctally().StatsDbCorruptError, _cctally().StatsDbBusyError):
         # #279 S1 F4: the global corrupt-DB contract (one-line diagnosis +
         # exit 2) wins over record-credit's documented exit-3 DB-error mapping.
         # StatsDbCorruptError subclasses sqlite3.DatabaseError, so without this
-        # re-raise the handler below would swallow it and return 3.
+        # re-raise the handler below would swallow it and return 3. A stats.db
+        # another process kept locked (#1199) goes the same way.
         raise
     except sqlite3.DatabaseError as e:
         # Documented exit 3 (docs/commands/record-credit.md "3 — a database
@@ -6878,6 +7027,15 @@ def _record_usage_bound_locked(
         raw[_jr.DETECTOR_POLICY_KEY] = _jr.DETECTOR_POLICY
     elif _jr.PLAN_DETECTOR_POLICY_KEY in publication:
         raw[_jr.DETECTOR_POLICY_KEY] = publication[_jr.PLAN_DETECTOR_POLICY_KEY]
+    # #876 spec 4.1: the window-end close policy, recorded the same way. The
+    # plan carries it inside its weekly provenance.
+    import _lib_five_hour_close as _close
+    if publication is None:
+        raw[_close.CLOSE_POLICY_KEY] = _close.CLOSE_POLICY
+    else:
+        weekly = (publication.get("provenance") or {}).get("sevenDay") or {}
+        if _close.PLAN_CLOSE_POLICY_KEY in weekly:
+            raw[_close.CLOSE_POLICY_KEY] = weekly[_close.PLAN_CLOSE_POLICY_KEY]
     import _lib_accounts
     # Observe-and-stamp (#341, spec §1): resolve the active Claude account from
     # ~/.claude.json (stable-read, mtime-cached) and stamp the usage obs with it.
@@ -7936,7 +8094,24 @@ def _cmd_hook_tick_codex(
         return 0
     finally:
         release_lifecycle_locks(locks)
-        if outcome is not None and outcome.request_verify:
+        try:
+            # #973 C9/C18: an outstanding quota recovery obligation is
+            # whole-history work the hook never runs inline; it requests the
+            # detached verify worker, which drives it to completion in bounded
+            # units. One read-only probe; the request itself is throttled.
+            # #973 A2-3: only while the obligation's retry admission admits
+            # an automatic attempt. A parked or backed-off recovery requests
+            # nothing, not even for other verify work: the worker would
+            # return at once while the obligation is held, and that work's
+            # durable debt waits for it to clear.
+            import _cctally_journal
+            owes_recovery = _cctally_journal._cache_owes_quota_recovery()
+            admitted = (owes_recovery
+                        and _cctally_journal._cache_quota_recovery_admitted())
+        except Exception:  # noqa: BLE001 - hooks stay a silent no-op
+            owes_recovery = admitted = False
+        if admitted or (not owes_recovery and outcome is not None
+                        and outcome.request_verify):
             try:
                 import _cctally_quota
                 _cctally_quota._defer_codex_quota_verification()
@@ -8928,6 +9103,12 @@ def _pipeline_claude_usage(ctx, rec):
         ctx.event_sink is not None
         and rec.get("id") in ctx.held_weekly_observation_ids
     )
+    # #1238: a completion from the journal's origin holds the readings its
+    # plan names stale replays, at the plan's basis. A reviewed one is never
+    # among them.
+    stale_basis = (None if ctx.scratch_retention is None
+                   else ctx.scratch_retention.stale_hold(rec.get("id")))
+    hold_weekly_axis = hold_weekly_axis or stale_basis is not None
 
     c = _cctally()
     conn = ctx.conn
@@ -9016,6 +9197,12 @@ def _pipeline_claude_usage(ctx, rec):
                         > _cctally()._FIVE_HOUR_JITTER_FLOOR_SECONDS * 3):
                     raise ValueError("planned five-hour window key is invalid")
                 five_hour_window_key = planned_key
+            elif (ctx.scratch_retention is not None
+                    and not _lib_account_protocol.is_stamped(rec)):
+                # #1238: a legacy reading joins the window its history names.
+                five_hour_window_key = ctx.scratch_retention.window_key(
+                    rec.get("id"), account_key, fh_epoch,
+                    five_hour_window_key)
         except (ValueError, TypeError) as exc:
             eprint(f"[ingest] 5h window-key derivation failed: {exc}")
 
@@ -9025,7 +9212,16 @@ def _pipeline_claude_usage(ctx, rec):
     # historical decisions under replay and `db rederive`.
     fold_policy = jr.fold_policy_of(payload)
     reviewed_weekly_basis = None
-    if hold_weekly_axis:
+    if stale_basis is not None:
+        reviewed_weekly_basis = jr.WeeklyBasis(
+            snapshot_id=0,
+            captured_at_utc=dt.datetime.fromtimestamp(
+                stale_basis.at, tz=dt.timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            weekly_percent=stale_basis.weekly_pct,
+            week_start_date=week_start_date, week_end_date=week_end_date,
+            week_start_at=week_start_at, week_end_at=week_end_at)
+    elif hold_weekly_axis:
         reviewed_weekly_basis = (
             ctx.reviewed_weekly_basis_by_account.get(account_key)
             or jr._latest_weekly_basis(conn, account_key)
@@ -9084,6 +9280,10 @@ def _pipeline_claude_usage(ctx, rec):
             weekly_outcomes_allowed=gate["sevenDay"].allowed,
             five_hour_outcomes_allowed=gate["fiveHour"].allowed,
             fold_policy=fold_policy)
+    if (ctx.scratch_retention is not None
+            and ctx.scratch_retention.apply_due_resets(
+                conn, account_key, rec.get("id"))):
+        mark_account_open_blocks_dirty(conn, ctx, account_key, as_of=as_of)
 
     # 2. Accept/skip DECISION (clamp + dedup), made ONCE and journaled via the
     #    snapshot_accept evt (so replay never re-derives it — spec §5.3).
@@ -9371,6 +9571,19 @@ def _pipeline_claude_usage(ctx, rec):
             _write_hwm_five_hour(five_hour_window_key, five_hour_percent)
 
 
+def _pipeline_close_due_blocks(ctx, rec):
+    """The window-end close sweep (#876 spec 4.2): once per Claude usage
+    observation, after `_pipeline_claude_usage` whichever way that returned.
+    Live ingest only; a scratch replay's hook list leaves it out, because a
+    replay applies the closes the journal retained and never decides one."""
+    if not _five_hour_close.is_claude_usage(rec):
+        return
+    _five_hour_close.close_due_five_hour_blocks(
+        ctx, rec,
+        account_key=rec.get("account") or _lib_accounts.UNATTRIBUTED,
+        captured_at=rec["payload"].get("captured_at") or ctx.as_of_for(rec))
+
+
 def _pipeline_record_credit(ctx, rec):
     """Op-derivation hook for a ``record-credit`` op line (spec §5.3 event+effects).
 
@@ -9450,8 +9663,8 @@ def _register_ingest_pipeline_hooks():
     and the ``not in`` guard makes a bare re-import of this module without a
     journal reset a no-op rather than a double-registration."""
     import _cctally_journal as jr
-    for hook in (_pipeline_claude_usage, _pipeline_record_credit,
-                 _pipeline_sync_week):
+    for hook in (_pipeline_claude_usage, _pipeline_close_due_blocks,
+                 _pipeline_record_credit, _pipeline_sync_week):
         if hook not in jr.PIPELINE:
             jr.PIPELINE.append(hook)
 

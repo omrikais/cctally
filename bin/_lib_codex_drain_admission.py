@@ -34,6 +34,9 @@ record ``cctally-claude-waiter v1 <pid> <expiry_ns>`` (expiry on this module's
 monotonic clock). The record is written at registration (expiry: the hook's
 acquisition deadline) and once on acquiring the writer lock (expiry: now plus
 the hold allowance); nothing else renews it, least of all an observation.
+The hook also registers when the refusal comes from an Antigravity write
+transaction (its provider lock busy), and every Antigravity writer checks the
+waiter before taking its lock set (#1144 S1 §6.7).
 Drains probe the file read-only with ``LOCK_SH | LOCK_NB``: the waiter is
 fresh only while the probe is refused AND the record parses, is unexpired and
 is at most ``max(T, hold allowance)`` ahead. A fresh waiter is reported as the
@@ -68,6 +71,10 @@ CLAUDE_WAITER_SENTINEL = "claude-waiter"
 #: T: how long a refused Claude hook may wait for ``cache.db.lock``.
 CLAUDE_HOOK_DRAIN_WAIT_SECONDS = 5.0
 CLAUDE_HOOK_DRAIN_POLL_SECONDS = 0.05
+#: The hook's poll behind an Antigravity write transaction (#1144 S1): those
+#: hold ``cache.db.lock`` for milliseconds, so a 50 ms step would dominate
+#: the wait it ends.
+CLAUDE_HOOK_ANTIGRAVITY_POLL_SECONDS = 0.001
 #: How long the waiter stays fresh once its hook holds ``cache.db.lock``.
 CLAUDE_WAITER_HOLD_ALLOWANCE_SECONDS = 15.0
 #: The drain's step while only the Claude waiter is fresh.

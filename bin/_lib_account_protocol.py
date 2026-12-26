@@ -121,6 +121,7 @@ FAMILIES = (
     "administrative",
     "protocol",
     "codex",
+    "antigravity",
     "unknown",
 )
 
@@ -143,6 +144,9 @@ _CLAUDE_OP_KINDS = frozenset((
 _CODEX_OP_KINDS = frozenset((
     "codex_file_account", "codex_window_attribution",
     "codex_window_attribution_retract",
+    # #973 C7: raw quota evidence and verified corrections, a subjectless
+    # Codex machinery op admitted exactly like a Codex quota observation.
+    "codex_quota_occurrence",
 ))
 _ADMIN_OP_KINDS = frozenset((
     "journal_protocol_resolution", "claude_weekly_observation_decision",
@@ -163,6 +167,10 @@ _CLAUDE_EVT_KINDS = frozenset((
 #: quota source (``payload.source == "codex"``, the source every Codex quota
 #: identity carries and every Codex quota table filters on).
 _QUOTA_EVT_KINDS = frozenset(("quota_alert_arming", "quota_threshold_event"))
+#: #1145 S2 spec 6.5 (`_lib_journal.ANTIGRAVITY_RECEIPT_KIND`). An
+#: Antigravity record is admitted by its current stamps like any
+#: non-Codex family: never Codex-only.
+_ANTIGRAVITY_RECEIPT_KIND = "antigravity_quota_receipt"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -656,6 +664,8 @@ def _family(record: dict) -> tuple[str, bool]:
             return ("claude-observation", False)
         if provider == "codex" and kind == "quota_window_snapshot":
             return ("codex", True)
+        if provider == "antigravity" and kind == _ANTIGRAVITY_RECEIPT_KIND:
+            return ("antigravity", False)
         return ("unknown", False)
     if t == "op":
         if kind in _CODEX_OP_KINDS:
@@ -663,6 +673,9 @@ def _family(record: dict) -> tuple[str, bool]:
         if kind in ("account_observe", "account_label"):
             if payload.get("provider") == "codex":
                 return ("codex", True)
+            if (kind == "account_label"
+                    and payload.get("provider") == "antigravity"):
+                return ("antigravity", False)
             return ("claude-op", False)
         if kind in _CLAUDE_OP_KINDS:
             return ("claude-op", False)
@@ -677,10 +690,14 @@ def _family(record: dict) -> tuple[str, bool]:
         if kind == "budget":
             if payload.get("vendor") == "codex":
                 return ("codex", True)
+            if payload.get("vendor") == "antigravity":
+                return ("antigravity", False)
             return ("claude-event", False)
         if kind in _QUOTA_EVT_KINDS:
             if payload.get("source") == "codex":
                 return ("codex", True)
+            if payload.get("source") == "antigravity":
+                return ("antigravity", False)
             return ("claude-event", False)
         return ("unknown", False)
     return ("unknown", False)

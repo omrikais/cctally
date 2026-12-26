@@ -231,6 +231,8 @@ The line is part of the message body, so `alerts.log` is unchanged.
 | `project_budget` | `cctally project --since <start> --until <last day> --project <name>` |
 | `projected` | `cctally forecast --explain`, or `cctally budget` for a budget metric |
 | `quota` | `cctally codex quota breakdown --reset-at <reset>` |
+| `quota` (Antigravity) | `cctally antigravity quota breakdown --bucket <id> --reset-at <reset>` |
+| `antigravity_budget` | `cctally budget --vendor antigravity` |
 
 `cctally budget` and `cctally forecast` take no window selector: each reports
 whichever window is live when you run it. An alert whose window has already
@@ -267,6 +269,16 @@ described in [`percent-breakdown`](percent-breakdown.md): after an in-place
 weekly credit, no milestone is recorded until usage passes the pre-credit
 peak.
 
+## Antigravity
+
+Antigravity quota and budget alerts use the same gates, notifier and `alerts.log` as the other axes, but a detached cctally worker fires them, not `record-usage`. The worker runs after an `agy` status-line callback publishes a reading, so nothing fires until [`cctally setup --antigravity`](setup.md#antigravity-status-line---antigravity) is installed and `agy` is running.
+
+- **Quota.** Each reading is checked against the `alerts.quota` rules whose `source` is `antigravity` (by default 90% and 95% of each bucket) and fires `Antigravity <Pool> <window> quota <n>%`, for example `Antigravity Gemini weekly quota 90%`. The rules and the two gates (`alerts.enabled` and `alerts.quota.enabled`) are read when the reading is captured, so turning alerts off stops later readings from qualifying. A threshold the cycle had already crossed when alerts were turned on, or when a new threshold was added, is recorded as backfill and does not fire. A reset-ambiguous cycle (see [`antigravity quota`](antigravity-quota.md#cycles-and-reset-times)) never fires.
+- **Budget.** `Antigravity budget <n>%` fires when the vendor-wide Antigravity budget's priced spend crosses a threshold; see [`budget`](budget.md#antigravity-budget).
+- **`alerts.log`.** Quota lines keep axis `quota` with window `antigravity:<bucket>@<reset>`; budget lines use axis `antigravity_budget` with window `antigravity:budget@<period start>`. The eight fields are unchanged.
+- **Dashboard and TUI.** Antigravity alerts appear only as OS notifications and in `alerts.log`; the dashboard's alert panel and the TUI show Claude and Codex alerts only.
+- **Test.** `cctally alerts test --axis antigravity-quota` and `--axis antigravity-budget` send the real titles through the notifier.
+
 ## Limitations
 
 - **No popup exit-code detection.** `Popen` is fire-and-forget;
@@ -288,5 +300,6 @@ cctally alerts test
 cctally alerts test --axis five-hour --threshold 95
 cctally alerts test --axis quota --threshold 90
 cctally alerts test --axis meter-rate-change
+cctally alerts test --axis antigravity-quota --threshold 90
 cctally config get alerts.enabled
 ```

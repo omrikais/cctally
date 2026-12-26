@@ -686,6 +686,7 @@ _BASE_TABLES = frozenset({
     "codex_session_files", "codex_conversation_threads", "codex_source_roots",
     "codex_file_incarnations", "codex_file_accounts",
     "codex_window_attributions", "quota_window_snapshots", "cache_meta",
+    "antigravity_attempts",
     "schema_migrations", "accounting_change_feed", "accounting_feed_state",
     "accounting_provider_state", "read_model_counts", "codex_retired_copies",
     "codex_cursor_facts",
@@ -726,6 +727,10 @@ def _plan_violations(conn, sql: str) -> "list[str]":
 
 
 def test_every_trigger_statement_reads_through_indexes(conn, db):
+    # #1144 S1: the three-provider shape, so the Antigravity triggers are
+    # planned too (a legacy store carries none of them).
+    db._apply_accounting_read_models(
+        conn, recreate=True, providers=db.ACCOUNTING_ALL_PROVIDERS)
     triggers = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
         " AND name LIKE 'trg_rm_%'").fetchall()
@@ -763,7 +768,21 @@ def test_the_schema_apply_adds_the_failure_columns_to_an_earlier_054_store(
     conn.execute(head.rstrip().rstrip(",") + ")")
     assert "failed_token" not in {str(row[1]) for row in conn.execute(
         "PRAGMA table_info(accounting_feed_consumers)")}
-    db._apply_accounting_read_models(conn)
+    db._apply_accounting_read_models(conn, providers=db.accounting_shape(conn))
     columns = {str(row[1]) for row in conn.execute(
         "PRAGMA table_info(accounting_feed_consumers)")}
     assert {"failed_token", "failed_seq", "failed_reason"} <= columns
+
+
+def test_codex_tier_only_correction_updates_feed_and_path(conn):
+    """A warm reader must retract Fast if a request is corrected to Standard."""
+    _arm(conn)
+    _codex_row(conn)
+    conn.execute("UPDATE codex_session_entries SET service_tier='fast'")
+    conn.execute("UPDATE codex_session_entries SET service_tier='standard'")
+    assert conn.execute(
+        "SELECT o13, n13 FROM accounting_change_feed WHERE provider='codex' "
+        "AND op='update' ORDER BY seq").fetchall() == [(None, "fast"), ("fast", "standard")]
+    assert conn.execute(
+        "SELECT change_kind FROM codex_accounting_change_log ORDER BY seq"
+    ).fetchall() == [("path",), ("path",), ("path",)]

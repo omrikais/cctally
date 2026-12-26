@@ -263,6 +263,11 @@ def test_trigger_fires_only_on_a_compared_value_change(ns, table):
             conn.commit()
             assert _seq(conn) == before, f"excluded {column}"
         for column in cls.compared:
+            if (table, column) == ("budget_milestones", "vendor"):
+                # #1145 S2: the owner predicate is `vendor = 'claude'`, so no
+                # other vendor keeps the row Claude's; leaving ownership is
+                # test_alert_tables_track_only_claude_owned_rows' case.
+                continue
             value = _changed_value(conn, table, column, key)
             conn.execute(
                 f"UPDATE {table} SET {column} = ? WHERE {keycol} = ?",
@@ -455,6 +460,101 @@ def test_alert_tables_track_only_claude_owned_rows(ns, table, column, codex,
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (key,))
         conn.commit()
         assert _seq(conn) == moved_to_codex, "a Codex row is not tracked"
+
+
+def test_antigravity_rows_move_neither_claude_identity(ns):
+    """#1145 S2 §6.6. Detects: an Antigravity budget latch or quota fold row
+    advancing Claude's content revision or changing its alert digest (every
+    Antigravity alert would rebuild the Claude dashboard source), and a
+    digest predicate that drops a legacy NULL-period Claude row or admits a
+    vendor other than ``claude``. Amendment A1: the same for the derived
+    quota pair and interval rows."""
+    import _lib_dashboard_sources as lds
+
+    def digest(conn):
+        # Claude's and Codex's: an Antigravity row is content of neither.
+        return (lds._stats_relations_digest_cold(
+                    conn, lds._CLAUDE_STATS_DIGEST_RELATIONS),
+                lds._stats_relations_digest_cold(
+                    conn, lds._CODEX_STATS_DIGEST_RELATIONS))
+
+    def quota_rows(conn):
+        # The settlement's terminal claim and arming row (§6.12).
+        ident = dict(source="antigravity", source_root_key="p" * 16,
+                     logical_limit_key="gemini", observed_slot="gemini-5h",
+                     window_minutes=300, account_key="unattributed")
+        _insert(conn, "quota_threshold_events", **ident,
+                resets_at_utc="2026-12-10T05:00:00.000Z", threshold=90,
+                qualifying_kind="actual", qualifying_percent=91.0,
+                severity="warn", created_at_utc="2026-12-10T00:00:00.000Z",
+                disposition="alerted", alerted_at="2026-12-10T00:00:00.000Z")
+        _insert(conn, "quota_alert_arming", **ident, rule_fingerprint="f",
+                activated_at_utc="2026-12-10T00:00:00.000Z")
+
+    def budget(conn, vendor, period, threshold):
+        return _insert(
+            conn, "budget_milestones", vendor=vendor,
+            period_start_at="2026-12-01T00:00:00Z", period=period,
+            threshold=threshold, budget_usd=50.0, spent_usd=46.0,
+            consumption_pct=92.0, crossed_at_utc="2026-12-10T00:00:00Z",
+            alerted_at="2026-12-10T00:00:00Z")
+
+    with _raw(_fresh(ns)) as conn:
+        _seed_every_table(conn)
+        conn.commit()
+        seq, dig = _seq(conn), digest(conn)
+        # Antigravity: insert, update, delete — the budget latch and a frame.
+        key = budget(conn, "antigravity", "calendar-month", 90)
+        conn.execute(
+            "INSERT INTO antigravity_quota_frames (receipt_id, "
+            "journal_segment, journal_offset, captured_at_utc, profile_key, "
+            "account_key, plan, alert_gates, alert_rules, agy_version, "
+            "frame_state) VALUES ('agq1-x','s',0,'2026-12-10T00:00:00.000Z',"
+            "'p','unattributed','pro','off',NULL,NULL,'ok')")
+        conn.execute(
+            "INSERT INTO antigravity_quota_pairs VALUES ('p','unattributed',"
+            "'2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z')")
+        conn.execute(
+            "INSERT INTO antigravity_quota_intervals VALUES ('p','unattributed',"
+            "'gemini-5h',1,1,1,'2026-12-10T00:00:00.000Z','agq1-x',10.0,"
+            "'2026-12-10T00:00:00.000Z','agq1-x',10.0,10.0,NULL,NULL)")
+        quota_rows(conn)
+        conn.commit()
+        assert (_seq(conn), digest(conn)) == (seq, dig), "insert"
+        conn.execute("UPDATE budget_milestones SET alerted_at = 'y' "
+                     "WHERE id = ?", (key,))
+        conn.execute("UPDATE antigravity_quota_frames SET plan = 'ultra'")
+        conn.execute("UPDATE antigravity_quota_pairs SET last_captured_at_utc = 'z'")
+        conn.execute("UPDATE antigravity_quota_intervals SET max_used_percent = 20.0")
+        conn.execute("UPDATE quota_threshold_events SET severity = 'critical' "
+                     "WHERE source = 'antigravity'")
+        conn.execute("UPDATE quota_alert_arming SET rule_fingerprint = 'g' "
+                     "WHERE source = 'antigravity'")
+        conn.commit()
+        assert (_seq(conn), digest(conn)) == (seq, dig), "update"
+        conn.execute("DELETE FROM budget_milestones WHERE id = ?", (key,))
+        conn.execute("DELETE FROM antigravity_quota_frames")
+        conn.execute("DELETE FROM antigravity_quota_pairs")
+        conn.execute("DELETE FROM antigravity_quota_intervals")
+        conn.execute("DELETE FROM quota_threshold_events WHERE source = 'antigravity'")
+        conn.execute("DELETE FROM quota_alert_arming WHERE source = 'antigravity'")
+        conn.commit()
+        assert (_seq(conn), digest(conn)) == (seq, dig), "delete"
+        # A vendor that is neither Claude nor Codex is not Claude content.
+        budget(conn, "other", None, 90)
+        conn.commit()
+        assert digest(conn) == dig, "a nonstandard vendor reached the digest"
+        # Positive controls: a legacy NULL-period Claude row reaches the
+        # digest, and a Claude update moves the revision.
+        legacy = budget(conn, "claude", None, 75)
+        conn.commit()
+        legacy_dig = digest(conn)
+        assert legacy_dig[0] != dig[0], "a legacy NULL-period Claude row is lost"
+        conn.execute("UPDATE budget_milestones SET alerted_at = 'z' "
+                     "WHERE id = ?", (legacy,))
+        conn.commit()
+        assert _seq(conn) > seq, "a Claude budget update is not tracked"
+        assert digest(conn) != legacy_dig
 
 
 def test_trigger_lookups_use_an_index_without_a_temp_btree(ns):

@@ -46,7 +46,7 @@ _UUID_RE = re.compile(
 # assembled items' anchors (canonical rendered-anchor rule), never a decode.
 CLAUDE_ITEM_KEY_DOMAIN = b"cctally-claude-item-key-v1\0"
 
-_DEFAULT_SPEED = "standard"
+_DEFAULT_SPEED = "auto"
 
 
 # ── ConversationRef + resolution (§5.1) ───────────────────────────────────────

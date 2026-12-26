@@ -179,6 +179,9 @@ def _rebuild(cache):
     import _cctally_cache
 
     _cctally_cache._clear_codex_derived_rows(cache)
+    # The rebuild's recovery completes before anything reads (#973 A2-4: a
+    # held obligation withholds every quota read).
+    _cctally_cache.clear_codex_quota_obligation(cache)
     cache.commit()
     _seed(cache)
 
@@ -715,13 +718,15 @@ def _seed_bounded(cache, *, history=0, recent_closed=0):
         resets=_iso(NOW + dt.timedelta(days=1)), percent=70.0)
     add(root=ROOT_RETIRED, captured=_iso(NOW - dt.timedelta(days=2)),
         resets=_iso(NOW - dt.timedelta(days=1)), percent=71.0)
-    # Closed windows captured in the week after NOW, newest first by line.
+    # A closed window captured in the week after NOW, newest first by line.
+    # One window, as rollouts repeat it, so the rows are one raw partition: a
+    # partition of its own per row would measure the supplement of #1222.
     for index in range(recent_closed):
         captured = NOW + dt.timedelta(days=7) - dt.timedelta(minutes=index)
         _bounded_row(cache, root=ROOT_LIVE,
                      path=f"/synthetic/codex/recent/{index % 89}.jsonl",
                      offset=index, captured=_iso(captured),
-                     resets=_iso(captured + dt.timedelta(minutes=30)),
+                     resets=_iso(NOW + dt.timedelta(days=7, minutes=30)),
                      percent=float(index % 100))
     # Retained history no bound admits: captured before the cutoff, reset
     # long past.
@@ -759,7 +764,9 @@ def test_the_bounded_recent_read_equals_the_single_statement_query(
         bounded_store, monkeypatch):
     """Detects: the dashboard quota card, its cycle and the account it
     attributes being computed from a different top-N population than the
-    single ordered query defines (a wrong or missing window on the card)."""
+    single ordered query defines (a wrong or missing window on the card), and
+    (#888 S2 L4g) a selection deadline that changes the population it
+    describes or differs between the two plans."""
     import _cctally_core
     import _cctally_quota as quota
 
@@ -778,6 +785,7 @@ def test_the_bounded_recent_read_equals_the_single_statement_query(
     clocks = (NOW, FIVE_HOUR_RESET, WEEK_RESET, NOW - dt.timedelta(days=30),
               NOW + dt.timedelta(days=400))
     seen = set()
+    deadlines = set()
     try:
         for clock in clocks:
             for max_rows in (1, 3, 8, 1000):
@@ -787,6 +795,18 @@ def test_the_bounded_recent_read_equals_the_single_statement_query(
                         cache_conn=conn, **kwargs)
                     want = single_statement(**kwargs)
                     assert got == want, (clock, max_rows, roots)
+                    indexed_deadline = quota.QuotaSelectionDeadline()
+                    single_deadline = quota.QuotaSelectionDeadline()
+                    assert quota.load_codex_quota_observations(
+                        cache_conn=conn, selection_deadline=indexed_deadline,
+                        **kwargs) == got, (clock, max_rows, roots)
+                    assert single_statement(
+                        selection_deadline=single_deadline, **kwargs) == want
+                    assert indexed_deadline.at == single_deadline.at, (
+                        clock, max_rows, roots)
+                    if indexed_deadline.at is not None:
+                        assert indexed_deadline.at > clock
+                        deadlines.add(max_rows)
                     for observation in got:
                         seen.add((
                             observation.resets_at > clock,
@@ -797,19 +817,25 @@ def test_the_bounded_recent_read_equals_the_single_statement_query(
     # Non-vacuity: active rows, recent closed rows and an active row captured
     # before the cutoff were all selected somewhere.
     assert {(True, True), (False, True), (True, False)} <= seen, seen
+    # Positive control: saturated and unsaturated reads both dated a change.
+    assert {1, 1000} <= deadlines, deadlines
 
 
+@pytest.mark.parametrize("with_deadline", [False, True],
+                         ids=["plain", "selection_deadline"])
 @pytest.mark.parametrize("shape", ["history", "recent"])
 def test_the_bounded_recent_read_does_not_grow_with_retained_history(
-        monkeypatch, tmp_path, shape):
+        monkeypatch, tmp_path, shape, with_deadline):
     """Detects: the dashboard re-reading all retained Codex quota history on
     every tick (idle and full-tick CPU that grows with the store), and a
     closed-window walk that does not stop at its cap ("recent": thousands of
-    closed rows inside the 35 days, five taken)."""
+    closed rows inside the 35 days, five taken). With the #888 S2 selection
+    deadline (L4g), it also detects an accumulator that adds history work."""
     clock, max_rows = (NOW, 1000) if shape == "history" else (
         NOW + dt.timedelta(days=10), 5)
     work = {}
     results = {}
+    deadlines = {}
     for history in (20, 4_000):
         root = tmp_path / str(history)
         root.mkdir()
@@ -832,11 +858,18 @@ def test_the_bounded_recent_read_does_not_grow_with_retained_history(
             return 0
         try:
             kwargs = _bounded_kwargs(clock, max_rows, {ROOT_LIVE})
-            quota.load_codex_quota_observations(cache_conn=conn, **kwargs)
+            plain = quota.load_codex_quota_observations(
+                cache_conn=conn, **kwargs)
+            accumulator = None
+            if with_deadline:
+                accumulator = quota.QuotaSelectionDeadline()
+                kwargs["selection_deadline"] = accumulator
             conn.set_progress_handler(tick, 10)
             results[history] = quota.load_codex_quota_observations(
                 cache_conn=conn, **kwargs)
             conn.set_progress_handler(None, 0)
+            assert results[history] == plain
+            deadlines[history] = None if accumulator is None else accumulator.at
         finally:
             conn.close()
         work[history] = steps[0]
@@ -845,8 +878,141 @@ def test_the_bounded_recent_read_does_not_grow_with_retained_history(
     else:
         assert len(results[20]) == len(results[4_000]) == max_rows
     assert results[20], "non-vacuity: the read selected rows"
+    if with_deadline:
+        # Positive control: the deadline-enabled read dated a change, the same
+        # one whatever history lies outside its bounds.
+        assert deadlines[20] is not None and deadlines[20] > clock, deadlines
+        assert deadlines[20] == deadlines[4_000], deadlines
     # Less than one VM instruction per extra retained row.
     assert (work[4_000] - work[20]) * 10 < 4_000 - 20, work
+
+
+# ── #1222: the supplement of a saturated bounded recent read ─────────────────
+
+HIDDEN_CAP = 5
+#: VM instructions the supplement's statements may spend per added item.
+#: Measured on the runner: 0, 0, 4 and 43. The last two leave half again as
+#: much, rounded up, for another SQLite's code generation.
+SUPPLEMENT_BOUNDS = {
+    "older": 1, "future": 1, "not_admitted": 6, "admitted": 65}
+
+
+def _hidden_window_store(monkeypatch, tmp_path, *, grow=None, count=0):
+    """Account A's one eligible reading (27%) behind a cap that account B's
+    newer rows fill, plus ``count`` more rows of the ``grow`` kind."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    captured = NOW - dt.timedelta(hours=3)
+
+    def a_row(line, at, percent, **changed):
+        _observation(cache, **{
+            "root": ROOT_LIVE, "limit": "weekly", "captured": _iso(at),
+            "resets": _iso(WEEK_RESET), "percent": percent,
+            "line_offset": line, "account_key": ACCOUNT_A, **changed})
+
+    cache = ns["open_cache_db"]()
+    try:
+        a_row(1, captured, 27.0)
+        for index in range(HIDDEN_CAP):
+            a_row(10 + index, NOW - dt.timedelta(seconds=1 + index), 60.0,
+                  account_key=ACCOUNT_B)
+        for index in range(count):
+            line = 1_000 + index
+            if grow == "older":
+                a_row(line, captured - dt.timedelta(seconds=1 + index), 20.0)
+            elif grow == "future":
+                a_row(line, NOW + dt.timedelta(seconds=1 + index), 90.0)
+            else:
+                # One closed window of its own per row.
+                at = NOW - dt.timedelta(
+                    days=40 if grow == "not_admitted" else 10, minutes=index)
+                a_row(line, at, 10.0,
+                      resets=_iso(at + dt.timedelta(seconds=30)))
+        cache.commit()
+    finally:
+        cache.close()
+
+
+def _hidden_reading(read):
+    return [(o.used_percent, o.supplement) for o in read
+            if o.identity.account_key == ACCOUNT_A and o.captured_at <= NOW]
+
+
+def test_1222_the_supplement_seeks_one_partition_at_a_time(
+        monkeypatch, tmp_path):
+    """Detects: the dashboard's saturated read scanning or sorting retained
+    Codex history to find a hidden account's newest reading."""
+    import _cctally_quota as quota
+
+    # A future row makes A's newest second unusable, so all three supplement
+    # statements run.
+    _hidden_window_store(monkeypatch, tmp_path, grow="future", count=1)
+    statements = [
+        statement for statement in _loader_statements(
+            selection_deadline=quota.QuotaSelectionDeadline(),
+            **_bounded_kwargs(NOW, HIDDEN_CAP, {ROOT_LIVE}))
+        if "_cctally_quota._codex_quota_witnesses" in statement.call_sites]
+    assert len(statements) == 3, [s.sql for s in statements]
+    witness, older, later = statements
+    key = "source=? AND " + "<expr>=? AND " * 9
+    assert len(witness.plan) == 2, witness.plan
+    assert witness.plan[0].startswith("SEARCH s USING PRIMARY KEY ("), (
+        witness.plan)
+    assert witness.plan[1] == (
+        "SEARCH q USING INDEX idx_qws_partition_capture "
+        f"({key}<expr>=?)"), witness.plan
+    assert older.plan == ((
+        "SEARCH q USING INDEX idx_qws_partition_capture "
+        f"({key}<expr>>? AND <expr><?)"),)
+    assert later.plan == ((
+        "SEARCH q USING INDEX idx_qws_partition_capture "
+        f"({key}<expr>>?)"),)
+
+
+@pytest.mark.parametrize("grow", sorted(SUPPLEMENT_BOUNDS))
+def test_1222_the_supplement_does_not_grow_with_retained_history(
+        monkeypatch, tmp_path, grow):
+    """Detects: a dashboard tick whose cost grows with the readings of a
+    window, with windows outside the 35 days, or with captures ahead of the
+    clock, once one account fills the cap."""
+    import _cctally_core
+    import _cctally_quota as quota
+
+    work = {}
+    for count in (20, 2_020):
+        root = tmp_path / str(count)
+        root.mkdir()
+        _hidden_window_store(monkeypatch, root, grow=grow, count=count)
+        steps = [0]
+
+        def tick():
+            steps[0] += 1
+            return 0
+
+        real = quota._codex_quota_witnesses
+
+        def counted(conn, **kwargs):
+            conn.set_progress_handler(tick, 1)
+            try:
+                return real(conn, **kwargs)
+            finally:
+                conn.set_progress_handler(None, 0)
+
+        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(quota, "_codex_quota_witnesses", counted)
+                read = quota.load_codex_quota_observations(
+                    cache_conn=conn,
+                    selection_deadline=quota.QuotaSelectionDeadline(),
+                    **_bounded_kwargs(NOW, HIDDEN_CAP, {ROOT_LIVE}))
+        finally:
+            conn.close()
+        assert _hidden_reading(read) == [(27.0, True)], count
+        work[count] = steps[0]
+    assert work[20], "non-vacuity: the supplement's statements were counted"
+    per_item = (work[2_020] - work[20]) / 2_000
+    assert per_item < SUPPLEMENT_BOUNDS[grow], work
 
 
 # ── #862 I8t: the adoption unit's canonical-reset range ──────────────────────

@@ -44,12 +44,23 @@ only, and adds 7d-drift columns plus a `⚡` reset-crossing marker.
 | Block Start | Status | 5h % | Cost | $/1% | 7d % range | Δ7d |
 
 - **Block Start** — `block_start_at` formatted `YYYY-MM-DD HH:MM <zone>`. Crossed-reset rows render with a leading `⚡ ` prefix on this cell (mirroring the `~` heuristic-anchor convention in `cctally blocks`).
-- **Status** — `ACTIVE` (open block) or `closed`.
+- **Status** — `ACTIVE` (the window is running), `pending` (the block is not the current one and its final cost is not settled yet) or `closed`. See [What a block's cost covers](#what-a-blocks-cost-covers).
 - **5h %** — `final_five_hour_percent`; live for the active row.
-- **Cost** — `total_cost_usd` (recomputed every tick from `session_entries`).
+- **Cost** — `total_cost_usd`. It is recomputed on every usage reading while the block is open, and final once the block closes. A `†` after it means the cost stops before the window's reset.
 - **$/1%** — `cost / 5h%`. Renders `—` when 5h% < 0.5 (matches `report` $/1% clamp).
 - **7d % range** — `seven_day_pct_at_block_start → seven_day_pct_at_block_end`, e.g. `62.5→66.7`. Right side is the latest live 7d% for the active row. Either side renders `—` when it is withheld; see below.
 - **Δ7d** — signed pp delta (`end − start`); `—` when `crossed_seven_day_reset=1`, when `seven_day_pct_at_block_start` is null, or when either side is withheld.
+
+### What a block's cost covers
+
+A block closes about ten minutes after its window resets, at the next Claude usage reading of its account. Its cost then counts everything its account used from the start of the window to its reset, including work done after the last usage reading, and a request that continues past the reset is counted once.
+
+- **`pending`** — the block is no longer the current one, and it has not closed yet. Usually its window has reset, and it is waiting for that reading or for a complete read of the local transcripts. A block also reads `pending` before its reset when a new window has already replaced it, or when you have switched to another account. Its cost is provisional and can still rise. The footer explains the status.
+- **`†`** — the cost counts usage only up to the last usage reading before the reset. Blocks that an earlier cctally version closed look like this, and so can a few blocks that were open while you upgraded. They keep their recorded cost: `cctally db rederive` does not extend it to the reset.
+
+Usage recorded while cctally could not tell which Claude account was active belongs to no known account, so a block of a known account does not include it.
+
+`5h %`, the `7d % range` and `lastObservedAtUtc` always describe the last usage reading, not the reset. A block can therefore cost more than its percentage suggests when a lot was used after that reading, and its `$/1%` is higher for the same reason.
 
 ### A weekly percentage a credit retired is withheld, not shown
 
@@ -69,7 +80,14 @@ No implicit date filter; capped at **last 50 rows** descending by `block_start_a
 <N> blocks · cost: $<sum>[ · ⚡ = block crossed weekly reset]
 ```
 
-The `⚡` legend only appears when at least one row crossed.
+The `⚡` legend only appears when at least one row crossed. Two more lines follow when a listed block needs them:
+
+```
+† = cost counted only up to the last usage reading
+pending = final cost not settled yet
+```
+
+Shared output (`--format md`, `html` or `svg`) carries one note instead when it includes such a block.
 
 ## Examples
 
@@ -96,6 +114,7 @@ cctally five-hour-blocks --breakdown project --json
       "status":                   "active",
       "finalFiveHourPercent":     66.7,
       "totalCost":                81.45,
+      "costBasis":                "openLastObservation",
       "dollarsPerPercent":        1.22,
       "inputTokens":              12345,
       "outputTokens":             67890,
@@ -111,6 +130,17 @@ cctally five-hour-blocks --breakdown project --json
   ]
 }
 ```
+
+`costBasis` says what `totalCost` counts:
+
+| Value | Meaning |
+| --- | --- |
+| `openLastObservation` | The block is open: usage up to the last reading. **The cost is provisional.** |
+| `windowEnd` | Final, and complete through the window's reset. |
+| `lastObservation` | Final, but only up to the last reading. |
+| `null` | The block was closed by a version this one does not know. |
+
+`status` is `active` or `closed` and has no value for a pending block, which reads `closed`. Check `costBasis` for `openLastObservation` before you treat a `closed` block's cost as final.
 
 `modelBreakdowns` / `projectBreakdowns` are mutually exclusive: each is
 present only under the matching `--breakdown` value, omitted otherwise.

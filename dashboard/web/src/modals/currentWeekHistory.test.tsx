@@ -9,7 +9,8 @@ import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import { installGlobalKeydown, registeredBindings, uninstallGlobalKeydown } from '../store/keymap';
 import { clearMilestoneHistoryCacheForTests } from './milestoneHistory';
 import codexFixture from '../../__tests__/fixtures/envelope.json';
-import type { Envelope, WeekIndexEntry } from '../types/envelope';
+import { makeHydratingEntry, makeSourceEnvelope, makeSourcesMap } from '../test-utils/sourceEnvelope';
+import type { ClaudeAccountWeekEnvelope, Envelope, WeekIndexEntry } from '../types/envelope';
 
 function idxEntry(key: string, opts: Partial<WeekIndexEntry> = {}): WeekIndexEntry {
   return {
@@ -90,6 +91,8 @@ function mockFetch(payload: unknown) {
 }
 
 beforeEach(() => {
+  // An account focus is persisted, so one test's would seed the next.
+  localStorage.clear();
   _resetForTests();
   clearMilestoneHistoryCacheForTests();
   dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'claude' });
@@ -807,6 +810,265 @@ describe('#836 — the decorated Claude navigator is the displayed account’s',
     await waitFor(() => expect(cellsOf()).toEqual(['—']));
     expect(document.querySelector('#mcw-5h-table')?.textContent).not.toContain('42%');
     expect(spy).toHaveBeenLastCalledWith(qualified('milestone_cycle:post-reset', ALICE));
+  });
+
+  // #960 — the same navigator under an account FOCUS. The owner's envelope is
+  // Alice's in every frame and never moves: only the focus does. A modal that
+  // reads `env.current_week` therefore shows Alice's 20% / $1.11 for Bob.
+  describe('under an account focus (#960)', () => {
+    const PAST = INDEX.slice(1);
+
+    const child = (
+      account: string, label: string, over: Record<string, unknown>,
+    ): ClaudeAccountWeekEnvelope => ({
+      state: 'available',
+      account_label: label,
+      week_label: `${label} week`,
+      current_week: {
+        ...accountEnv(account, label, { weeklyUsd: over.weeklyUsd as number }).current_week!,
+        ...over,
+      },
+    });
+    const ended = (label: string, week_index: WeekIndexEntry[]): ClaudeAccountWeekEnvelope => ({
+      state: 'no_current_reading', account_label: label, week_label: null, current_week: null, week_index,
+    });
+
+    function twoAccountEnv(
+      bob: ClaudeAccountWeekEnvelope = child(BOB, 'Bob', {
+        used_pct: 47, spent_usd: 9, five_hour_pct: 50, weeklyUsd: 2.22,
+      }),
+    ): Envelope {
+      const slice = makeSourceEnvelope();
+      (slice.sources.claude.data as unknown as { accounts: unknown }).accounts = [
+        { accountKey: ALICE, label: 'Alice' }, { accountKey: BOB, label: 'Bob' },
+      ];
+      return {
+        ...accountEnv(ALICE, 'Alice', { weeklyUsd: 1.11 }),
+        claude_current_weeks: {
+          [ALICE]: child(ALICE, 'Alice', { used_pct: 20, weeklyUsd: 1.11 }),
+          [BOB]: bob,
+        },
+        ...slice,
+      } as Envelope;
+    }
+
+    const focus = (account: string) => act(() => dispatch({
+      type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'provider', account,
+    }));
+    const text = () => document.body.textContent ?? '';
+    const shareButton = () => screen.queryByRole('button', { name: /share/i });
+
+    it('shows the focused account’s cycle, its live 5h percent and its history', async () => {
+      const { spy } = deferredFetch();
+      updateSnapshot(twoAccountEnv());
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      expect(document.querySelector('#mcw-week-pill')?.textContent).toBe('Bob week');
+      expect(badgeLabels()).toEqual(['Bob']);
+      expect(document.querySelector('#mcw-bignum')?.textContent).toBe('47.0%');
+      expect(document.querySelector('#mcw-spent')?.textContent).toBe('$9.00');
+      // 50% need not have crossed an integer threshold in the retained rows.
+      expect(document.querySelector('#mcw-five-hour')?.textContent).toBe('50%');
+      expect(document.querySelector('#mcw-table')?.textContent).toContain('2.22');
+      expect(shareButton()).not.toBeNull();
+      await waitFor(() => expect(spy).toHaveBeenCalledWith(qualified('milestone_cycle:current', BOB)));
+      // Under All accounts the owner's labelled card stays, without the 5h.
+      focus('all');
+      expect(badgeLabels()).toEqual(['Alice']);
+      expect(document.querySelector('#mcw-bignum')?.textContent).toBe('20.0%');
+      expect(document.querySelector('#mcw-five-hour')).toBeNull();
+    });
+
+    it('starts the switched-to account on its own current cycle in the same render', async () => {
+      const { pending } = deferredFetch();
+      updateSnapshot(twoAccountEnv());
+      focus(ALICE);
+      const commits: string[] = [];
+      render(
+        <Profiler id="cw" onRender={() => { commits.push(text()); }}>
+          <CurrentWeekModal />
+        </Profiler>,
+      );
+      await waitFor(() => expect(pending).toHaveLength(1));
+      fireEvent.click(screen.getByLabelText('Older cycle'));
+      await waitFor(() => expect(pending).toHaveLength(2));
+      await act(async () => pending[1].succeed(
+        cyclePayload('milestone_cycle:post-reset', ALICE, 'Alice', { usd: 9.99 })));
+      await waitFor(() => expect(text()).toContain('9.99'));
+
+      // Bob's index carries the very same keys and stamps as Alice's.
+      commits.length = 0;
+      focus(BOB);
+      expect(commits.length).toBeGreaterThan(0);
+      for (const commit of commits) {
+        expect(commit).toContain('Current Cycle — per-percent milestones');
+        expect(commit).toContain('47.0%');
+        expect(commit).not.toContain('9.99');
+        expect(commit).not.toContain('Alice');
+      }
+      // Returning to Alice does not revive the cycle she was left on.
+      focus(ALICE);
+      expect(document.querySelector('#mcw-bignum')?.textContent).toBe('20.0%');
+      expect(text()).not.toContain('9.99');
+    });
+
+    // All accounts shows the owner, Alice. Focusing Alice names the same
+    // account in another mode, and must not inherit where that mode was left.
+    it('resets when only the focus mode changes', async () => {
+      const { pending } = deferredFetch();
+      updateSnapshot(twoAccountEnv());
+      render(<CurrentWeekModal />);
+      fireEvent.click(screen.getByLabelText('Older cycle'));
+      expect(text()).not.toContain('Current Cycle');
+      await waitFor(() => expect(pending.length).toBeGreaterThan(0));
+      focus(ALICE);
+      expect(text()).toContain('Current Cycle — per-percent milestones');
+    });
+
+    for (const outcome of ['success', 'error'] as const) {
+      it(`discards a late ${outcome} for the account that lost the focus`, async () => {
+        const { pending } = deferredFetch();
+        updateSnapshot(twoAccountEnv());
+        focus(ALICE);
+        render(<CurrentWeekModal />);
+        await waitFor(() => expect(pending).toHaveLength(1));
+        expect(pending[0].url).toBe(qualified('milestone_cycle:current', ALICE));
+        focus(BOB);
+        await act(async () => {
+          if (outcome === 'success') pending[0].succeed(cyclePayload('milestone_cycle:current', ALICE, 'Alice'));
+          else pending[0].fail(404);
+        });
+        expect(text()).not.toContain('Alice');
+        expect(text()).not.toContain('Couldn’t load');
+        expect(document.querySelector('#mcw-blocknav')?.textContent).toContain('Current block');
+        expect(pending[1].url).toBe(qualified('milestone_cycle:current', BOB));
+        await act(async () => pending[1].succeed(cyclePayload('milestone_cycle:current', BOB, 'Bob')));
+        await waitFor(() => expect(screen.getByText('Block 1 of 1')).toBeTruthy());
+        expect(document.querySelector('#mcw-blocknav')?.textContent).toContain('Bob');
+      });
+    }
+
+    it('keeps the selected cycle when only the focused label changes', () => {
+      deferredFetch();
+      updateSnapshot(twoAccountEnv());
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      fireEvent.click(screen.getByLabelText('Older cycle'));
+      act(() => updateSnapshot(twoAccountEnv(child(BOB, 'Bob (home)', { used_pct: 47, weeklyUsd: 2.22 }))));
+      expect(badgeLabels()).toEqual(['Bob (home)']);
+      expect(text()).not.toContain('Current Cycle');
+    });
+
+    // The failure detected: an account whose week ended either shows a figure
+    // (the ended week's or Alice's) as current, or strands its history.
+    it('steps from the unavailable position into the past cycles and back', async () => {
+      const { pending } = deferredFetch();
+      installGlobalKeydown();
+      updateSnapshot(twoAccountEnv(ended('Bob', PAST)));
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      const atUnavailable = () => {
+        expect(document.querySelector('#mcw-week-pill')?.textContent).toBe('no current reading');
+        expect(badgeLabels()).toEqual(['Bob']);
+        expect(screen.getByText('No current reading for Bob. Past cycles are still available.')).toBeTruthy();
+        for (const id of ['mcw-bignum', 'mcw-spent', 'mcw-table', 'mcw-empty', 'mcw-blocknav', 'mcw-5h-table']) {
+          expect(document.querySelector(`#${id}`)).toBeNull();
+        }
+        expect(shareButton()).toBeNull();
+        expect(screen.getByLabelText<HTMLButtonElement>('Newer cycle').disabled).toBe(true);
+      };
+      atUnavailable();
+      expect(pending).toHaveLength(0);
+
+      fireEvent.click(screen.getByLabelText('Older cycle'));
+      await waitFor(() => expect(pending).toHaveLength(1));
+      // The NEWEST past cycle, not the one before it.
+      expect(pending[0].url).toBe(qualified('milestone_cycle:post-reset', BOB));
+      await act(async () => pending[0].succeed(cyclePayload('milestone_cycle:post-reset', BOB, 'Bob', { usd: 4.44 })));
+      await waitFor(() => expect(text()).toContain('4.44'));
+      expect(text()).not.toContain('No current reading');
+      fireEvent.click(screen.getByLabelText('Newer cycle'));
+      atUnavailable();
+
+      fireEvent.keyDown(document, { key: 'ArrowLeft' });
+      fireEvent.keyDown(document, { key: 'ArrowDown' });
+      await waitFor(() => expect(text()).toContain('4.44'));
+      fireEvent.keyDown(document, { key: 'ArrowUp' });
+      atUnavailable();
+    });
+
+    it.each<[string, ClaudeAccountWeekEnvelope, string]>([
+      ['no reading and no history', ended('Bob', []), 'No current reading for Bob.'],
+      ['a failed build', { ...ended('Bob', []), state: 'build_failed' },
+        "Couldn't load Bob's current cycle. Press Sync now (r) to try again."],
+      ['no quota cycle', { ...ended('Bob', []), state: 'unattributed' }, 'Unattributed usage has no quota cycle.'],
+    ])('states %s and offers no figure, history or share', (_name, bob, statement) => {
+      const { spy } = deferredFetch();
+      updateSnapshot(twoAccountEnv(bob));
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      expect(screen.getByText(statement)).toBeTruthy();
+      expect(screen.queryByText(/Couldn't read/)).toBeNull();
+      expect(badgeLabels()).toEqual(['Bob']);
+      expect(document.querySelector('#mcw-bignum')).toBeNull();
+      expect(screen.queryByLabelText('Older cycle')).toBeNull();
+      expect(shareButton()).toBeNull();
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    // A frame without a roster says nothing about Bob; Alice's card in it is
+    // the most tempting wrong answer.
+    const rosterless = (over: Record<string, unknown>): Envelope => ({
+      ...accountEnv(ALICE, 'Alice', { weeklyUsd: 1.11 }), ...makeSourceEnvelope(), ...over,
+    } as unknown as Envelope);
+    it.each<[string, () => Envelope, string]>([
+      ['a hydrating frame', () => rosterless({ hydrating: true }), 'Loading…'],
+      ['an unavailable Claude source', () => rosterless(makeSourceEnvelope({
+        sources: makeSourcesMap({
+          claude: { ...makeHydratingEntry(), availability: 'unavailable', last_success_at: '2026-05-18T11:00:00Z' } as never,
+        }),
+      }) as unknown as Record<string, unknown>), "the selected account's current cycle isn't available yet."],
+      ['a null card', () => rosterless({ current_week: null }), "the selected account's current cycle isn't available yet."],
+    ])('waits for the focused account through %s', (_name, frame, statement) => {
+      deferredFetch();
+      updateSnapshot(frame());
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      expect(screen.getByText(statement)).toBeTruthy();
+      expect(text()).not.toContain('Alice');
+      expect(text()).not.toContain('1.11');
+      expect(document.querySelector('#mcw-bignum')).toBeNull();
+      expect(shareButton()).toBeNull();
+      act(() => updateSnapshot(twoAccountEnv()));
+      expect(document.querySelector('#mcw-bignum')?.textContent).toBe('47.0%');
+      expect(badgeLabels()).toEqual(['Bob']);
+    });
+
+    it('keeps the opened past cycle across a frame that lost the account', async () => {
+      const { pending } = deferredFetch();
+      updateSnapshot(twoAccountEnv());
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      fireEvent.click(screen.getByLabelText('Older cycle'));
+      await waitFor(() => expect(pending.length).toBeGreaterThan(1));
+      act(() => updateSnapshot(rosterless({ hydrating: true })));
+      expect(text()).not.toContain('no longer available');
+      expect(screen.getByText('Loading…')).toBeTruthy();
+      act(() => updateSnapshot(twoAccountEnv()));
+      expect(text()).not.toContain('Current Cycle');
+      expect(badgeLabels()).toEqual(['Bob']);
+    });
+
+    it('drops a stored focus on a proven single-account store', () => {
+      mockFetch(HISTORIC_CYCLE_PAYLOAD);
+      const env = { ...accountEnv(null, null), ...makeSourceEnvelope() } as Envelope;
+      updateSnapshot(env);
+      focus(BOB);
+      render(<CurrentWeekModal />);
+      expect(document.querySelector('#mcw-bignum')?.textContent).toBe('20.0%');
+      expect(badgeLabels()).toEqual([]);
+      expect(shareButton()).not.toBeNull();
+    });
   });
 });
 

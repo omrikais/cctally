@@ -92,6 +92,12 @@ clock: committing a caught-up or targeted plan advances the journal cursor
 without reading any source the tickets did not name, so neither a steady tick
 rate nor a steady ticket stream over one busy file can defer the walk.
 
+While Codex sessions are active, the accounting and the transcript certificate
+would expire together. The dashboard's periodic loop then replaces the
+accounting one early, with one extra walk (`certificate_separated`, #1218), so
+that the two walks do not share one CPU burst. An idle dashboard adds no walk,
+and its two walks can still coincide.
+
 `bin/cctally-bench` registers `frontier.caught_up` over a full-seeded two-
 provider store and reports the total tracked provider-file count beside the
 timing. This is the reproducible scaling discriminator: the baseline and

@@ -32,6 +32,7 @@ import {
   subscribeStore,
   topmostStoreFocusLayer,
 } from '../store/store';
+import { FETCHED_REPORT, fetchedReportIsNewer } from '../store/doctor';
 import { useKeymap } from '../hooks/useKeymap';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { useScrollLock } from '../hooks/useScrollLock';
@@ -99,25 +100,22 @@ export function DoctorModal(): JSX.Element | null {
   }, [open, refresh]);
 
   // DOC-2 (#253): reconcile the SSE-fed Doctor chip to the freshest report.
-  // /api/doctor recomputes fresh (like the SSE block), so a manual fetch can
-  // be newer than the chip's last SSE tick. Feed it back into the store slice
-  // the chip reads. Guard on generated_at so a slow in-flight fetch can't
-  // clobber a newer SSE tick. /api/doctor has no `fingerprint`; nothing on the
-  // client consumes it for display and the next SSE tick overwrites this
-  // transient value, so a synthetic marker is honest and safe.
+  // /api/doctor computes live while the SSE block is a server memo, so a
+  // manual fetch can be newer than the chip's last SSE tick. Feed it back into
+  // the store slice the chip reads, where it stays until a newer report
+  // arrives (#1221). Guard on generated_at so a slow in-flight fetch can't
+  // clobber a newer SSE tick. /api/doctor has no `fingerprint`, so the marker
+  // records where the report came from.
   useEffect(() => {
     if (!report) return;
-    const prev = getState().doctor;
-    const prevAt = prev ? Date.parse(prev.generated_at) : NaN;
-    const nextAt = Date.parse(report.generated_at);
-    if (prev && Number.isFinite(prevAt) && Number.isFinite(nextAt) && nextAt <= prevAt) return;
+    if (!fetchedReportIsNewer(getState().doctor, report.generated_at)) return;
     dispatch({
       type: 'SET_DOCTOR_AGGREGATE',
       doctor: {
         severity: report.overall.severity,
         counts: report.overall.counts,
         generated_at: report.generated_at,
-        fingerprint: 'client-reconcile',
+        fingerprint: FETCHED_REPORT,
         rebuild_worker: rebuildWorkerAggregate(report),
       },
     });

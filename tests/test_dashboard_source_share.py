@@ -498,6 +498,112 @@ def test_current_week_hero_freshness_changes_disclosure_digest_and_composer_drif
         stop(server, thread)
 
 
+def test_1222_a_focused_codex_share_discloses_its_own_evidence_age(
+    monkeypatch, tmp_path,
+):
+    """#1222: the merged hero describes the first account. Detects its stale
+    note printed on another account's export, and a stale account exported
+    without the note because the first one is fresh."""
+    ns = load_script()
+    server, thread = _boot(ns, tmp_path, monkeypatch)
+    note = "Codex current-week spend is based on stale provider-cycle evidence."
+    stale, fresh = "a" * 32, "b" * 32
+    try:
+        for hero in ("stale", "fresh"):
+            _set_hero_freshness(ns, codex=hero)
+            bundle = ns["DashboardHTTPHandler"].snapshot_ref.get().source_bundle
+            codex = bundle.sources["codex"]
+            data = dict(codex.data)
+            data["accounts"] = (
+                {"accountKey": stale, "cycleFreshness": "stale"},
+                {"accountKey": fresh})
+            data["account_scopes"] = {
+                key: {"periods": data["periods"]} for key in (stale, fresh)}
+            snap = ns["DashboardHTTPHandler"].snapshot_ref.get()
+            changed = replace(codex, data=data)
+            snap.source_bundle = replace(bundle, sources={
+                **bundle.sources, "codex": changed,
+                "all": compose_all_state(bundle.sources["claude"], changed)})
+            for account, disclosed in ((stale, True), (fresh, False)):
+                status, result = _request(
+                    server, "POST", "/api/share/render", {
+                        "panel": "current-week",
+                        "template_id": "current-week-recap",
+                        "source": "codex", "account": account,
+                        "options": {"format": "md", "theme": "light",
+                                    "reveal_projects": False}})
+                assert status == 200, result
+                assert (note in result["body"]) is disclosed, (hero, account)
+    finally:
+        stop(server, thread)
+
+
+@pytest.mark.parametrize(
+    ("focused", "spent"), ((False, True), (True, True), (True, False)))
+def test_1222_a_current_week_share_exports_the_resolved_cycle(focused, spent):
+    """#1222: an account can hold two live weekly windows. Detects an export of
+    the one that started later, which the card and the modal do not show, and
+    one that takes another account's cycle from the merged hero. A window with
+    no spend yet has no weekly row; the export then states it at $0.00, as its
+    card does, not the spend of another window."""
+    ns = load_script()
+    import _cctally_dashboard_share as share
+    import _lib_share as ls
+
+    now = dt.datetime(2026, 7, 20, tzinfo=UTC)
+    # The resolved cycle's own start is 90 s after its period's: a period
+    # merges starts that differ by provider jitter.
+    cycle = {"start_at": "2026-07-15T00:01:30+00:00",
+             "resets_at": "2026-07-22T00:01:30+00:00"}
+    other = {"start_at": "2026-07-16T00:00:00+00:00",
+             "resets_at": "2026-07-23T00:00:00+00:00"}
+    rows = tuple(
+        {"label": start[5:10] + " 00:00", "cost_usd": cost, "total_tokens": 1,
+         "start_at": start, "end_at": end}
+        for start, end, cost in (
+            ("2026-07-08T00:00:00+00:00", "2026-07-15T00:00:00+00:00", 5.0),
+            ("2026-07-15T00:00:00+00:00", "2026-07-22T00:01:30+00:00", 8.0),
+            (other["start_at"], other["resets_at"], 3.0))
+        if spent or cost != 8.0)
+    state = _state("codex", now, total_cost=1.0)
+    data = dict(state.data)
+    data["periods"] = {**data["periods"],
+                       "weekly": {**data["periods"]["weekly"], "rows": rows}}
+    data["hero"] = {**data["hero"], "cycle": other if focused else cycle}
+    if focused:
+        data["hero"]["cycles"] = (
+            {"accountKey": "b" * 32, **other}, {"accountKey": "a" * 32, **cycle})
+        data["account_scopes"] = {"a" * 32: {"periods": data["periods"]}}
+    state = share._share_scope_codex_state(
+        replace(state, data=data), "a" * 32 if focused else None)
+    snapshot = share._build_codex_source_share_snapshot(
+        ls, state=state, panel="current-week",
+        template_id="current-week-recap", options={})
+    assert snapshot.period.start.replace(minute=0, second=0) == dt.datetime(
+        2026, 7, 15, tzinfo=UTC)
+    assert [row.cells["cost"].usd for row in snapshot.rows] == [
+        8.0 if spent else 0.0]
+
+
+@pytest.mark.parametrize("panel", ("current-week", "weekly", "trend"))
+def test_1222_a_codex_weekly_share_states_its_cycles_real_start(panel):
+    """#1222: a Codex weekly row is labelled `08-08 19:00`, which is no date.
+    Detects an export that states the last seven days, or an empty range, as
+    the period of a cycle that began at another instant."""
+    ns = load_script()
+    import _cctally_dashboard_share as share
+
+    now = dt.datetime(2026, 8, 12, tzinfo=UTC)
+    starts = [dt.datetime(2026, 8, day, 19, tzinfo=UTC) for day in (1, 8)]
+    rows = [{"label": f"{start:%m-%d %H:%M}", "start_at": start.isoformat()}
+            for start in starts]
+    bounds = share._share_codex_period_bounds(
+        state=_state("codex", now, total_cost=1.0), panel=panel, options={},
+        rows=rows[-1:] if panel == "current-week" else rows,
+        display_tz="America/New_York")
+    assert bounds == (starts[-1 if panel == "current-week" else 0], now)
+
+
 @pytest.mark.parametrize(
     ("claude_freshness", "codex_freshness", "expected", "absent"),
     (
@@ -1322,6 +1428,37 @@ def test_a_codex_blocks_artifact_states_a_full_iso_block_start(tmp_path, monkeyp
     cell = snap.rows[0].cells["label"]
     assert cell.text == "2026-05-07T13:00:00Z", cell.text
     assert "May" not in cell.text
+
+
+@pytest.mark.parametrize("pool_facts, suffix", [
+    ({}, ""),
+    ({"model_pools": ({"model_pool": "gpt-5.3-codex-spark",
+                       "current_percent": 36.0},)}, ""),
+    ({"model_scoped": True, "model_pool": "gpt-5.3-codex-spark"},
+     " (gpt-5.3-codex-spark only)"),
+])
+def test_1074_a_shared_blocks_artifact_names_a_model_only_window(
+    tmp_path, monkeypatch, pool_facts, suffix,
+):
+    """Detects an exported artifact that states one model's separate limit as
+    the account's usage, and an account row whose cell gained text."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    ls = ns["_share_load_lib"]()
+    share = ns["_load_sibling"]("_cctally_dashboard_share")
+    now = dt.datetime(2026, 7, 16, tzinfo=UTC)
+    state = _m5_blocks_state(now)
+    quota = state.data["quota"]
+    state = replace(state, data={**state.data, "quota": {
+        **quota, "blocks": ({**quota["blocks"][0], **pool_facts},)}})
+    snap = share._build_codex_source_share_snapshot(
+        ls, state=state, panel="blocks", template_id="blocks-recap",
+        options={"format": "md", "theme": "light", "reveal_projects": False,
+                 "display_tz": "Etc/UTC"},
+    )
+    assert {key: cell.text for key, cell in snap.rows[0].cells.items()} == {
+        "label": f"2026-05-07T13:00:00Z{suffix}", "usage": "32.5%",
+        "resets": "2026-05-07T18:00:00+00:00"}
 
 
 @pytest.mark.parametrize(
@@ -2279,44 +2416,65 @@ def test_a_codex_period_share_folds_off_the_marked_owner_thread(
     raised off the owner thread, so the share failed. Detects: a Codex
     period share that raises (or answers an error) because it mutates
     owner state from a request thread, or whose bytes differ from the
-    isolated fold's, or that changes the owner's accounting carrier."""
+    isolated fold's, or that changes or clears the owner's accounting
+    carrier, or whose fold runs on the owner thread or after unmarking it."""
+    import importlib
     import _lib_snapshot_cache as sc
     ns = load_script()
     server, thread = _boot(ns, tmp_path, monkeypatch)
-    request = dict(source_marker="codex", panel="daily",
-                   template_id="daily-recap",
-                   options={"period": {"kind": "previous"}})
-    # The isolated fold: the same share with no owner thread marked.
-    monkeypatch.setattr(sc, "_OWNER_THREAD_IDENT", None)
-    isolated_status, isolated = _render(server, **request)
-    assert isolated_status == 200, (isolated_status, isolated)
-    # A LIVE owner thread: a finished thread's ident can be reused by the
-    # request thread, which would then pass the owner assertion.
     marked, done = threading.Event(), threading.Event()
-
-    def owner_main():
-        sc.mark_owner_thread()
-        marked.set()
-        done.wait(PRESENCE_BACKSTOP_SECONDS)
-
-    owner = threading.Thread(target=owner_main, daemon=True)
-    owner.start()
-    assert marked.wait(PRESENCE_BACKSTOP_SECONDS)
-    assert sc._OWNER_THREAD_IDENT not in (None, threading.get_ident())
-    import importlib
-    sources = importlib.import_module("_cctally_dashboard_sources")
-    reached: list = []
-    for name in ("capture_codex_source_state",
-                 "build_codex_source_state_from_capture"):
-        real = getattr(sources, name)
-
-        def spy(*a, _real=real, _name=name, **k):
-            reached.append(_name)
-            return _real(*a, **k)
-
-        monkeypatch.setattr(sources, name, spy)
-    carrier = dict(sc._CODEX_ACCOUNTING_CACHE_STATE)
+    owner = None
     try:
+        # Both renders compare bytes, and a `previous` period plus the
+        # artifact's `generated_at` read the share clock at one-second
+        # resolution: pin it, or two equivalent shares differ when wall time
+        # crosses a second between the requests (#1162; the race this file's
+        # other equality tests pin away).
+        _s3_pin_clock(ns, monkeypatch)
+        request = dict(source_marker="codex", panel="daily",
+                       template_id="daily-recap",
+                       options={"period": {"kind": "previous"}})
+        # The owner's carrier retains a value, so a share that clears or
+        # replaces the carrier's contents fails the identity check below (an
+        # empty carrier would pass it either way).
+        retained = object()
+        monkeypatch.setitem(sc._CODEX_ACCOUNTING_CACHE_STATE,
+                            "retained_by_the_owner", retained)
+        # The isolated fold: the same share with no owner thread marked.
+        monkeypatch.setattr(sc, "_OWNER_THREAD_IDENT", None)
+        isolated_status, isolated = _render(server, **request)
+        assert isolated_status == 200, (isolated_status, isolated)
+        # A LIVE owner thread: a finished thread's ident can be reused by the
+        # request thread, which would then pass the owner assertion.
+
+        def owner_main():
+            sc.mark_owner_thread()
+            marked.set()
+            done.wait(PRESENCE_BACKSTOP_SECONDS)
+
+        started = threading.Thread(target=owner_main, daemon=True)
+        started.start()
+        owner = started
+        assert marked.wait(PRESENCE_BACKSTOP_SECONDS)
+        owner_ident = owner.ident
+        assert sc._OWNER_THREAD_IDENT == owner_ident != threading.get_ident()
+        sources = importlib.import_module("_cctally_dashboard_sources")
+        reached: list = []
+        for name in ("capture_codex_source_state",
+                     "build_codex_source_state_from_capture"):
+            real = getattr(sources, name)
+
+            def spy(*a, _real=real, _name=name, **k):
+                # The thread each call ran on, and the owner marked at that
+                # moment: a share that unmarked the owner disarms its guard.
+                reached.append((_name, threading.get_ident(),
+                                sc._OWNER_THREAD_IDENT))
+                return _real(*a, **k)
+
+            monkeypatch.setattr(sources, name, spy)
+        carrier = dict(sc._CODEX_ACCOUNTING_CACHE_STATE)
+        assert carrier.get("retained_by_the_owner") is retained, (
+            "non-vacuity: the owner's carrier retains a value", carrier)
         status, result = _render(server, **request)
         assert status == 200, ("the Codex period share failed off the "
                                "owner thread", status, result)
@@ -2327,9 +2485,714 @@ def test_a_codex_period_share_folds_off_the_marked_owner_thread(
         assert state.keys() == carrier.keys() and all(
             state[key] is carrier[key] for key in carrier), (
             "the share changed the owner's accounting carrier")
-        assert "capture_codex_source_state" in reached, (
-            "non-vacuity: the route reached the Codex fold", reached)
+        for name in ("capture_codex_source_state",
+                     "build_codex_source_state_from_capture"):
+            assert any(n == name and ident != owner_ident
+                       and marker == owner_ident
+                       for n, ident, marker in reached), (
+                "non-vacuity: the route ran the Codex fold off the marked "
+                "owner thread", name, owner_ident, reached)
     finally:
         done.set()
-        owner.join(PRESENCE_BACKSTOP_SECONDS)
+        if owner is not None:
+            owner.join(PRESENCE_BACKSTOP_SECONDS)
         stop(server, thread)
+
+
+# ── #960: the Current Week share follows the focused Claude account ──────
+#
+# The Current Week artifact was always the card owner's: a flow focused on
+# another Claude account exported the owner's percentage and reset over every
+# account's daily spend and projects.
+
+_960_A, _960_B, _960_C = "a" * 32, "b" * 32, "c" * 32
+_960_CODEX = "d" * 32
+_960_NOW = dt.datetime(2026, 4, 30, 11, 0, 30, tzinfo=UTC)
+_960_WEEK = ("2026-04-27T00:00:00+00:00", "2026-05-04T00:00:00+00:00")
+_960_ENDS_TODAY = ("2026-04-23T18:00:00+00:00", "2026-04-30T18:00:00+00:00")
+
+
+def _960_seed(ns):
+    """Alice owns the card at 21%. Bob is at 41% after a credit at 06:00 on
+    29 April that starts his cycle there. Cleo has no reading at all."""
+    conn = ns["open_db"]()
+    try:
+        for key, label in ((_960_A, "alice"), (_960_B, "bob"),
+                           (_960_C, "cleo")):
+            conn.execute(
+                "INSERT INTO accounts (account_key, provider, natural_id,"
+                " label) VALUES (?, 'claude', ?, ?)", (key, label, label))
+        conn.execute(
+            "INSERT INTO week_reset_events (detected_at_utc,"
+            " old_week_end_at, new_week_end_at, effective_reset_at_utc,"
+            " account_key) VALUES ('2026-04-29T06:00:00Z', ?, ?,"
+            " '2026-04-29T06:00:00Z', ?)",
+            (_960_WEEK[1], _960_WEEK[1], _960_B))
+        for key, percent, captured in (
+                (_960_B, 41.0, "2026-04-30T10:45:00Z"),
+                (_960_A, 21.0, "2026-04-30T11:00:00Z")):
+            conn.execute(
+                "INSERT INTO weekly_usage_snapshots (week_start_date,"
+                " week_end_date, week_start_at, week_end_at,"
+                " captured_at_utc, weekly_percent, weekly_observation_held,"
+                " account_key, payload_json) VALUES ('2026-04-27',"
+                " '2026-05-04', ?, ?, ?, ?, 0, ?, '{}')",
+                (*_960_WEEK, captured, percent, key))
+        conn.commit()
+    finally:
+        conn.close()
+    cache = ns["open_cache_db"]()
+    try:
+        for mid, ts, usd, key, project in (
+                ("a1", "2026-04-29T12:00:00Z", 6.0, _960_A, "/w/alpha"),
+                ("a2", "2026-04-30T10:30:00Z", 4.5, _960_A, "/w/alpha"),
+                # Before Bob's credit: the nominal week holds it, his does not.
+                ("b0", "2026-04-28T12:00:00Z", 99.0, _960_B, "/w/before"),
+                ("b1", "2026-04-29T12:00:00Z", 30.0, _960_B, "/w/bravo"),
+                # 29 April in UTC, 30 April in Tokyo.
+                ("b2", "2026-04-29T23:30:00Z", 11.0, _960_B, "/w/beacon")):
+            path = f"/p/{mid}.jsonl"
+            cache.execute(
+                "INSERT INTO session_entries (source_path, line_offset,"
+                " timestamp_utc, model, msg_id, req_id, input_tokens,"
+                " output_tokens, cache_create_tokens, cache_read_tokens,"
+                " cost_usd_raw, account_key) VALUES (?, 0, ?,"
+                " 'claude-opus-4-7', ?, ?, 10, 100, 0, 0, ?, ?)",
+                (path, ts, mid, "r-" + mid, usd, key))
+            cache.execute(
+                "INSERT INTO session_files (path, size_bytes, mtime_ns,"
+                " last_byte_offset, last_ingested_at, session_id,"
+                " project_path) VALUES (?, 1, 1, 1, '2026-04-30T11:00:00Z',"
+                " ?, ?)", (path, "s-" + mid, project))
+        cache.commit()
+    finally:
+        cache.close()
+
+
+class _960Share:
+    """A dashboard serving a real two-reading build of `_960_seed`, beside a
+    decorated Codex state, with every snapshot handed to the kernel kept."""
+
+    def __init__(self, ns, tmp_path, monkeypatch):
+        self.ns = ns
+        self.server, self.thread = _boot(ns, tmp_path, monkeypatch)
+        _960_seed(ns)
+        self.set_now(monkeypatch, _960_NOW)
+        snap = ns["_tui_build_snapshot"](
+            now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
+            precompute_envelope=True, runtime_bind="127.0.0.1")
+        assert {c.account_key: c.state for c in snap.claude_account_weeks} \
+            == {_960_A: "available", _960_B: "available",
+                _960_C: "no_current_reading"}, "precondition"
+        served = ns["DashboardHTTPHandler"].snapshot_ref.get()
+        claude, codex = (served.source_bundle.sources[s]
+                         for s in ("claude", "codex"))
+        scoped = _state("codex", _960_NOW, total_cost=77.25).data
+        codex = replace(codex, data={
+            **codex.data, "account_scopes": {_960_CODEX: scoped}})
+        snap.source_bundle = SourceDashboardBundle(
+            source_schema_version=SOURCE_SCHEMA_VERSION,
+            default_source="claude",
+            source_order=("claude", "codex", "all"),
+            sources={"claude": claude, "codex": codex,
+                     "all": compose_all_state(claude, codex)})
+        self.publish(snap)
+        self.kernel = []
+        lib = ns["_share_load_lib"]()
+        real_render, real_compose = lib.render, lib.compose
+
+        def render(snapshot, **kwargs):
+            self.kernel.append((snapshot,))
+            return real_render(snapshot, **kwargs)
+
+        def compose(sections, **kwargs):
+            self.kernel.append(tuple(s.snap for s in sections))
+            return real_compose(sections, **kwargs)
+
+        monkeypatch.setattr(lib, "render", render)
+        monkeypatch.setattr(lib, "compose", compose)
+
+    def set_now(self, monkeypatch, moment):
+        monkeypatch.setitem(self.ns, "_share_now_utc", lambda: moment)
+        monkeypatch.setenv(
+            "CCTALLY_AS_OF", moment.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def publish(self, snap):
+        self.snap = snap
+        self.ns["DashboardHTTPHandler"].snapshot_ref = (
+            self.ns["_SnapshotRef"](snap))
+
+    def recipe(self, claude_account, *, panel="current-week",
+               template="current-week-detail", source="claude", options=None,
+               **extra):
+        return {
+            "panel": panel, "template_id": template, "source": source,
+            "options": {"format": "md", "theme": "light",
+                        "reveal_projects": False, "display_tz": "Etc/UTC",
+                        **(options or {})},
+            "claude_account": claude_account, **extra}
+
+    def render(self, *args, **kwargs):
+        return _request(self.server, "POST", "/api/share/render",
+                        self.recipe(*args, **kwargs))
+
+    def compose(self, *recipes):
+        return _request(self.server, "POST", "/api/share/compose", {
+            "title": "t", "theme": "light", "format": "md",
+            "no_branding": False, "reveal_projects": False,
+            "sections": [{"snapshot": r} for r in recipes]})
+
+
+@pytest.fixture
+def share960(monkeypatch, tmp_path):
+    share = _960Share(load_script(), tmp_path, monkeypatch)
+    yield share
+    stop(share.server, share.thread)
+
+
+def _960_facts(snapshot):
+    """The figures one built Current Week section states."""
+    return {
+        "projects": {r.cells["project"].label: r.cells["cost"].usd
+                     for r in snapshot.rows},
+        "daily": [(p.x_label, p.y_value) for p in snapshot.chart.points],
+        "totals": {t.label: t.value for t in snapshot.totals},
+        "period": (snapshot.period.start, snapshot.period.end),
+    }
+
+
+def _960_assert_bob(snapshot, daily):
+    from _lib_forecast import corrected_percent_point
+    facts = _960_facts(snapshot)
+    assert facts["projects"] == {"/w/bravo": 30.0, "/w/beacon": 11.0}
+    assert facts["daily"] == daily
+    assert sum(cost for _day, cost in facts["daily"]) == pytest.approx(41.0)
+    assert facts["totals"] == {
+        "$ spent": "$41.00", "% used": "41.0%",
+        "$/% rate": f"${41.0 / corrected_percent_point(41.0):.3f}",
+        "Days remaining": "3.5"}
+    assert facts["period"] == (
+        dt.datetime(2026, 4, 29, 6, tzinfo=UTC),
+        dt.datetime(2026, 5, 4, tzinfo=UTC)), (
+        "the credit's effective start, not the nominal seven days")
+
+
+@pytest.mark.parametrize("template", [
+    "current-week-recap", "current-week-visual", "current-week-detail"])
+@pytest.mark.parametrize("zone, daily", [
+    ("Etc/UTC", [("2026-04-29", 41.0), ("2026-04-30", 0.0)]),
+    ("Asia/Tokyo", [("2026-04-29", 30.0), ("2026-04-30", 11.0)]),
+])
+def test_960_a_focused_claude_share_is_that_accounts_only(
+        share960, template, zone, daily):
+    """#960 A8. Detects: a share focused on Bob built from the owner's card,
+    the merged daily rows or projects, his spend before the credit, days
+    grouped in another zone, or a seven-day period from the nominal start."""
+    status, result = share960.render(
+        _960_B, template=template, options={"display_tz": zone})
+    assert status == 200, result
+    (snapshot,), = share960.kernel
+    if template == "current-week-detail":
+        _960_assert_bob(snapshot, daily)
+    facts = _960_facts(snapshot)
+    assert facts["daily"] == daily
+    assert facts["period"][0] == dt.datetime(2026, 4, 29, 6, tzinfo=UTC)
+    assert "2026-04-29" in result["body"] and "2026-04-27" not in result["body"]
+    for leaked in (_960_A, _960_B, "alpha", "before", "bob", "21.0%"):
+        assert leaked not in result["body"], leaked
+    meta = result["snapshot"]
+    assert (meta["claude_account"], meta["claude_account_label"]) == (
+        _960_B, "Account B")
+    assert "account" not in meta
+
+
+def test_960_both_focuses_scope_their_own_half_under_all(share960):
+    """#960 A8. Detects: the Claude focus dropped or applied to the Codex
+    half (or the reverse) when both are set under All."""
+    status, result = share960.render(
+        _960_B, source="all", account=_960_CODEX,
+        options={"reveal_projects": True})
+    assert status == 200, result
+    (claude, codex), = share960.kernel
+    _960_assert_bob(claude, [("2026-04-29", 41.0), ("2026-04-30", 0.0)])
+    assert "$77.25" in result["body"] and "$2.00" not in result["body"]
+    assert codex.source == "codex"
+    meta = result["snapshot"]
+    assert (meta["account"], meta["claude_account"],
+            meta["claude_account_label"]) == (_960_CODEX, _960_B, "bob")
+
+
+def test_960_an_unfocused_share_describes_the_account_its_modal_shows(
+        share960):
+    """#960 A7. Detects: a report opened under All accounts that states one
+    account's spend and percentage over every account's days and projects, a
+    null qualifier treated as a focus, or an echoed key nobody asked for."""
+    status, focused_null = share960.render(None)
+    assert status == 200
+    payload = share960.recipe(None)
+    del payload["claude_account"]
+    status, absent = _request(
+        share960.server, "POST", "/api/share/render", payload)
+    assert status == 200
+    assert absent["body"] == focused_null["body"]
+    assert absent["snapshot"]["data_digest"] == \
+        focused_null["snapshot"]["data_digest"]
+    assert "claude_account" not in absent["snapshot"]
+    facts = _960_facts(share960.kernel[0][0])
+    assert facts["projects"] == {"/w/alpha": 10.5}
+    assert sum(cost for _day, cost in facts["daily"]) == pytest.approx(10.5)
+    assert (facts["totals"]["$ spent"], facts["totals"]["% used"]) == (
+        "$10.50", "21.0%")
+    assert "_Account A_" in absent["body"] and "alice" not in absent["body"]
+
+
+def test_960_an_unfocused_share_survives_a_failed_account_read(share960):
+    """#960 A7. Detects: a report nobody scoped refused, or one naming an
+    account it does not describe, because the card owner's own read failed."""
+    built = share960.snap
+    share960.publish(replace(built, claude_account_weeks=tuple(
+        replace(c, state="build_failed", current_week=None)
+        for c in built.claude_account_weeks)))
+    status, result = share960.render(None)
+    assert status == 200
+    assert share960.kernel[0][0].subtitle is None
+    assert "Account" not in result["body"]
+
+
+@pytest.mark.parametrize("reveal", [False, True])
+def test_960_each_scoped_section_names_its_account(share960, reveal):
+    """#960 A7. Detects: two accounts' sections of one report that cannot be
+    told apart, or a real account label printed because project names, the
+    only thing the toggle mentions, were revealed."""
+    recipes = [share960.recipe(key, options={"reveal_projects": reveal})
+               for key in (_960_A, _960_B)]
+    status, result = _request(share960.server, "POST", "/api/share/compose", {
+        "title": "t", "theme": "light", "format": "md", "no_branding": False,
+        "reveal_projects": reveal,
+        "sections": [{"snapshot": recipe} for recipe in recipes]})
+    assert status == 200, result
+    assert [s.subtitle for s in share960.kernel[-1]] == [
+        "Account A", "Account B"]
+    assert "alice" not in result["body"] and "bob" not in result["body"]
+    assert ("bravo" in result["body"]) is reveal
+
+
+_960_REFUSED = {
+    "code": "source_capability_unavailable",
+    "error": "source capability unavailable"}
+
+
+@pytest.mark.parametrize("claude_account, kwargs", [
+    pytest.param("e" * 32, {}, id="unknown"),
+    pytest.param("*", {}, id="every-account"),
+    pytest.param("unattributed", {}, id="unattributed"),
+    pytest.param(_960_C, {}, id="no-reading"),
+    pytest.param("bob", {}, id="not-a-key"),
+    pytest.param(7, {}, id="not-a-string"),
+    pytest.param(_960_B, {"source": "codex"}, id="codex-source"),
+    pytest.param(_960_B, {"panel": "forecast", "template": "forecast-recap"},
+                 id="another-panel"),
+])
+def test_960_a_claude_account_the_server_cannot_serve_is_refused(
+        share960, claude_account, kwargs):
+    """#960 A8. Detects: a qualifier the server cannot honor answered with
+    the owner's figures, by render or by compose."""
+    assert share960.render(claude_account, **kwargs) == (400, _960_REFUSED)
+    assert share960.compose(share960.recipe(claude_account, **kwargs)) == (
+        400, _960_REFUSED)
+    assert share960.kernel == []
+
+
+def test_960_a_child_the_snapshot_no_longer_answers_for_is_refused(
+        share960, monkeypatch):
+    """#960 A8. Detects: a share of a failed read, of a cycle that ended
+    after the build, or of a key captured before decoration disappeared."""
+    built = share960.snap
+    for children in (
+            tuple(replace(c, state="build_failed", current_week=None)
+                  if c.account_key == _960_B else c
+                  for c in built.claude_account_weeks), ()):
+        share960.publish(replace(built, claude_account_weeks=children))
+        assert share960.render(_960_B) == (400, _960_REFUSED)
+    share960.publish(built)
+    end = dt.datetime(2026, 5, 4, tzinfo=UTC)
+    share960.set_now(monkeypatch, end - dt.timedelta(seconds=1))
+    assert share960.render(_960_B)[0] == 200
+    share960.set_now(monkeypatch, end)
+    assert share960.render(_960_B) == (400, _960_REFUSED)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_960_a_store_the_fold_cannot_read_refuses_the_share(
+        share960, monkeypatch, streaming):
+    """#960 A8. Detects: an unreadable cache answered with an empty $0.00
+    week for a focused account; #1179: or, once its rows stream, with a
+    server error."""
+    import sqlite3
+    import _cctally_core
+    import _cctally_dashboard as dash
+
+    def unavailable(*_a, **_k):
+        if streaming:
+            raise sqlite3.OperationalError("disk I/O error")
+        raise _cctally_core.StoreUnavailable("maintenance")
+
+    monkeypatch.setattr(dash, "get_claude_session_entries", unavailable)
+    assert share960.render(_960_B) == (400, _960_REFUSED)
+
+
+@pytest.mark.parametrize("when", ["held-after-a-failed-walk",
+                                  "refilling-before", "refilling-between"])
+def test_960_a_refill_never_yields_a_partial_focused_share(
+        share960, monkeypatch, when):
+    """#960 A8. Detects: a share whose figures agree with each other but
+    cover half-refilled rows, in particular a refill that starts between the
+    early check and the fold's first row."""
+    import sqlite3
+    import _cctally_core
+    import _cctally_db as db
+    import _cctally_read_model_serving as serving
+
+    def start_refill():
+        # Another process's writer: this thread may hold query authority only.
+        conn = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH), timeout=10)
+        try:
+            assert db.accounting_rebuild_transition(conn, "claude"), (
+                "precondition: an armed store")
+            conn.commit()
+        finally:
+            conn.close()
+
+    import _cctally_read_model_owner as owner
+    conn = share960.ns["open_cache_db"]()
+    try:
+        assert owner.arm_owner_phase(conn).armed
+    finally:
+        conn.close()
+    assert share960.render(_960_B)[0] == 200, "precondition: servable"
+    share960.kernel.clear()
+    if when == "held-after-a-failed-walk":
+        monkeypatch.setattr(
+            serving, "failed_providers", lambda: frozenset({"claude"}))
+    elif when == "refilling-before":
+        start_refill()
+    else:
+        early = serving.refuse_rebuilding
+
+        def then_refill(providers):
+            early(providers)
+            start_refill()
+
+        monkeypatch.setattr(serving, "refuse_rebuilding", then_refill)
+    warning = (serving.FAILED_WARNING if when == "held-after-a-failed-walk"
+               else serving.UNAVAILABLE_WARNING)
+    assert share960.render(_960_B) == (503, serving.rebuilding_body(warning))
+    assert share960.kernel == []
+
+
+def test_960_a_stale_child_carries_the_evidence_note(share960):
+    """#960 A8. Detects: the staleness note read from the owner's card."""
+    built = share960.snap
+
+    def label(value):
+        share960.publish(replace(built, claude_account_weeks=tuple(
+            replace(c, current_week=replace(
+                c.current_week, freshness_label=value))
+            if c.account_key == _960_B else c
+            for c in built.claude_account_weeks)))
+        status, result = share960.render(_960_B)
+        assert status == 200
+        return "stale provider-cycle evidence" in result["body"]
+
+    assert label("stale") and not label("fresh")
+
+
+def test_960_the_claude_account_is_part_of_the_digest(share960):
+    """#960 A8. Detects: two focuses with equal content sharing one digest,
+    so a basket section stays "current" after its account changed."""
+    import _cctally_dashboard_share as share
+    inputs = [
+        share._share_digest_input(
+            panel="current-week", template_id="current-week-recap",
+            source="claude", snapshots=(), claude_account=key)
+        for key in (None, _960_A, _960_B)]
+    assert inputs[0] == {
+        "panel": "current-week", "template_id": "current-week-recap",
+        "source": "claude", "snapshots": []}
+    assert len({json.dumps(i, sort_keys=True) for i in inputs}) == 3
+    assert share._SHARE_DATA_DIGEST_VERSION == 4
+
+
+def test_960_a_basket_section_keeps_its_claude_account(share960):
+    """#960 A8. Detects: a composed document that drops one section's
+    account, or reports the section as drifted against its own preview."""
+    recipes = []
+    for key in (_960_A, _960_B):
+        status, result = share960.render(key)
+        assert status == 200
+        meta = result["snapshot"]
+        recipes.append(share960.recipe(
+            key, data_digest_at_add=meta["data_digest"],
+            data_digest_version_at_add=meta["data_digest_version"]))
+    share960.kernel.clear()
+    status, composed = share960.compose(*recipes)
+    assert status == 200, composed
+    (alice, bob), = share960.kernel
+    assert _960_facts(alice)["projects"] == {"/w/alpha": 10.5}
+    _960_assert_bob(bob, [("2026-04-29", 41.0), ("2026-04-30", 0.0)])
+    assert [r["drift_detected"]
+            for r in composed["snapshot"]["section_results"]] == [False, False]
+    recipes[0]["claude_account"] = _960_B
+    status, composed = share960.compose(*recipes)
+    assert [r["drift_detected"]
+            for r in composed["snapshot"]["section_results"]] == [True, False]
+
+
+def test_960_history_keeps_the_claude_account(share960):
+    """#960 A8. Detects: a recent share that replays unqualified, in either
+    row shape, and a stored recipe that every replay would refuse."""
+    def post(payload):
+        return _request(share960.server, "POST", "/api/share/history", payload)
+
+    row = {**share960.recipe(_960_B), "format": "md", "destination": "copy"}
+    status, stored = post(row)
+    assert (status, stored["claude_account"]) == (200, _960_B)
+    composed = {"kind": "composed", "composite": {"title": "t"},
+                "sections": [share960.recipe(_960_B),
+                             share960.recipe(None)]}
+    status, stored = post(composed)
+    assert status == 200, stored
+    assert [s.get("claude_account") for s in stored["sections"]] == [
+        _960_B, None]
+    assert "claude_account" not in stored["sections"][1]
+    _status, listed = _request(share960.server, "GET", "/api/share/history")
+    assert listed["history"][0]["claude_account"] == _960_B
+    assert listed["history"][1]["sections"] == stored["sections"]
+
+    assert post({**row, "source": "codex"}) == (400, _960_REFUSED)
+    assert post({**composed, "claude_account": _960_B})[0] == 400
+    composed["sections"][0]["panel"] = "trend"
+    composed["sections"][0]["template_id"] = "trend-recap"
+    status, refused = post(composed)
+    assert (status, refused["field"]) == (400, "sections[0].claude_account")
+
+
+# ── #1179: a share is refused when a read behind it failed ───────────────
+#
+# A failed panel read leaves an empty list, so the artifact stated $0.00 (or
+# listed no project) for a period whose rows exist.
+
+_1179_NOW = dt.datetime(2026, 7, 16, 12, tzinfo=UTC)
+_1179_REFUSED = (400, {"code": "source_capability_unavailable",
+                       "error": "source capability unavailable"})
+
+
+def _1179_both(server, source, panel, *, options=None):
+    """One recipe's answer from both routes that build a share."""
+    recipe = {
+        "panel": panel, "template_id": f"{panel}-recap", "source": source,
+        "options": {"format": "md", "theme": "light",
+                    "reveal_projects": False, "display_tz": "Etc/UTC",
+                    **(options or {})}}
+    return (
+        _request(server, "POST", "/api/share/render", recipe),
+        _request(server, "POST", "/api/share/compose", {
+            "title": "t", "theme": "light", "format": "md",
+            "no_branding": False, "reveal_projects": False,
+            "sections": [{"snapshot": recipe}]}))
+
+
+def _1179_publish(ns, *, legacy=(), codex=((), ()), **panels):
+    """Serve ``panels`` with these failed reads recorded beside them."""
+    _s3_replace_source(ns, "codex", replace(
+        _s3_codex_state(ns), panel_read_failures=codex))
+    snap = replace(
+        ns["DashboardHTTPHandler"].snapshot_ref.get(),
+        panel_read_failures=tuple(legacy), **panels)
+    ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
+
+
+@pytest.fixture
+def share1179(monkeypatch, tmp_path):
+    ns = load_script()
+    server, thread = _boot(ns, tmp_path, monkeypatch)
+    monkeypatch.setitem(ns, "_share_now_utc", lambda: _1179_NOW)
+    # The artifact's `generated_at` is a clock of its own, in whole seconds:
+    # unpinned, two equal reports differ when a second passes between them.
+    monkeypatch.setenv("CCTALLY_AS_OF", _1179_NOW.isoformat())
+    yield ns, server
+    stop(server, thread)
+
+
+_1179_CHILD = ((), (("a" * 32, ("blocks",)),))
+
+
+@pytest.mark.parametrize("source, panel, failures, refused", [
+    ("claude", "blocks", {"legacy": ("blocks",)}, True),
+    # The report lists the daily rows beside the card's figures.
+    ("claude", "current-week", {"legacy": ("daily",)}, True),
+    ("codex", "trend", {"codex": (("weekly",), ())}, True),
+    ("codex", "current-week", {"codex": (("weekly",), ())}, True),
+    # The merged Blocks list is the union of the accounts'.
+    ("codex", "blocks", {"codex": _1179_CHILD}, True),
+    ("all", "daily", {"legacy": ("daily",)}, True),
+    ("all", "weekly", {"codex": (("weekly",), ())}, True),
+    ("claude", "sessions", {}, False),
+    ("claude", "daily", {"legacy": ("blocks",),
+                         "codex": (("weekly",), ())}, False),
+    ("codex", "daily", {"legacy": ("daily",),
+                        "codex": (("weekly",), ())}, False),
+])
+def test_1179_a_share_of_a_failed_read_is_refused(
+        share1179, source, panel, failures, refused):
+    """Detects: a zero or empty report exported for a panel that says its
+    data could not be read; or a healthy panel, a genuinely empty one
+    included, refused for some other panel's or provider's failure."""
+    ns, server = share1179
+    _1179_publish(ns, **failures)
+    for answer in _1179_both(server, source, panel):
+        if refused:
+            assert answer == _1179_REFUSED
+        else:
+            assert answer[0] == 200, answer
+
+
+@pytest.mark.parametrize("source", ["claude", "codex", "all"])
+def test_1179_a_past_period_is_judged_by_its_own_reads(
+        share1179, monkeypatch, source):
+    """Detects: a past period that could not be read answered with an empty
+    report or a bare server error, and one that was read again refused for
+    the current period's failure."""
+    import sqlite3
+    ns, server = share1179
+    past = {"period": {"kind": "previous"}}
+    share = __import__("sys").modules["_cctally_dashboard_share"]
+    fresh = {"state": _s3_codex_state(ns)}
+    monkeypatch.setattr(share, "_share_codex_state_for_period",
+                        lambda *_a, **_k: fresh["state"])
+    _1179_publish(ns, legacy=("weekly",), codex=(("weekly",), ()))
+    for answer in _1179_both(server, source, "weekly", options=past):
+        assert answer[0] == 200, answer
+
+    _1179_publish(ns)
+    if source != "claude":
+        fresh["state"] = replace(
+            fresh["state"], panel_read_failures=(("weekly",), ()))
+        for answer in _1179_both(server, source, "weekly", options=past):
+            assert answer == _1179_REFUSED
+        fresh["state"] = replace(
+            fresh["state"], panel_read_failures=((), ()))
+    if source != "codex":
+        failed = []
+
+        def unreadable(*_a, **_k):
+            failed.append(True)
+            raise sqlite3.OperationalError("1179 fault")
+
+        monkeypatch.setitem(ns, "_dashboard_build_weekly_periods", unreadable)
+        for answer in _1179_both(server, source, "weekly", options=past):
+            assert answer == _1179_REFUSED
+        assert len(failed) == 2
+
+
+def _1179_rows(panel):
+    """One priced row for a Claude panel whose report lists its projects."""
+    start = _1179_NOW - dt.timedelta(hours=2)
+    models = [{"model": "claude-opus-4-7", "cost_usd": 3.0}]
+    return {
+        "daily": {"daily_panel": [SimpleNamespace(
+            date="2026-07-16", cost_usd=3.0, models=models)]},
+        "monthly": {"monthly_periods": [SimpleNamespace(
+            label="2026-07", cost_usd=3.0, models=models)]},
+        "blocks": {"blocks_panel": [SimpleNamespace(
+            start_at=start.isoformat(),
+            end_at=(start + dt.timedelta(hours=5)).isoformat(),
+            cost_usd=3.0, is_active=True, cost_basis=None,
+            last_observed_at=None)]},
+    }[panel]
+
+
+@pytest.mark.parametrize("panel, read", [
+    ("daily", "projects"), ("daily", "projects per day"),
+    ("monthly", "projects"), ("blocks", "projects"),
+    ("blocks", "projects per block"),
+])
+def test_1179_a_share_never_omits_projects_it_could_not_read(
+        share1179, monkeypatch, panel, read):
+    """Detects: a report whose total has a cost while its project list is
+    silently empty. Each breakdown swallowed its own failed read, and the
+    refusal is a ValueError, which the panels' date guards caught."""
+    import sqlite3
+    import sys
+    ns, server = share1179
+    _1179_publish(ns, **_1179_rows(panel))
+    dash = sys.modules["_cctally_dashboard"]
+    real = dash.get_claude_session_entries
+    fault = {"on": False, "failed": 0}
+
+    def entries(*args, **kwargs):
+        folded = "consume" in kwargs    # only the panel-wide list folds
+        if fault["on"] and folded is (read == "projects"):
+            fault["failed"] += 1
+            raise sqlite3.OperationalError("1179 fault")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dash, "get_claude_session_entries", entries)
+    healthy = [body["body"] for status, body in
+               _1179_both(server, "claude", panel) if status == 200]
+    assert len(healthy) == 2 and "$3.00" in healthy[0]
+    fault["on"] = True
+    for answer in _1179_both(server, "claude", panel):
+        assert answer == _1179_REFUSED
+    assert fault["failed"] == 2
+    fault["on"] = False
+    assert _1179_both(server, "claude", panel)[0][1]["body"] == healthy[0]
+
+
+def test_1179_the_older_share_refusals_keep_their_own_answers(
+        share1179, monkeypatch):
+    """Detects: an invalid period or a refill in progress, each of which
+    tells the reader what to do, answered with the generic refusal."""
+    import _cctally_read_model_serving as serving
+    ns, server = share1179
+    _1179_publish(ns, legacy=("weekly",), codex=(("weekly",), ()))
+    for status, body in _1179_both(
+            server, "all", "weekly", options={"period": {"kind": "bogus"}}):
+        assert status == 400 and body["field"].endswith("options.period.kind")
+
+    monkeypatch.setattr(
+        serving, "failed_providers", lambda: frozenset({"codex"}))
+    for answer in _1179_both(
+            server, "all", "weekly", options={"period": {"kind": "previous"}}):
+        assert answer == (503, serving.rebuilding_body(serving.FAILED_WARNING))
+
+
+def test_1179_a_focused_report_ignores_the_merged_daily_failure(share960):
+    """Detects: an account's own report, priced from its own entries, refused
+    because the merged daily rows failed; or an unscoped one that lists those
+    rows exported without them."""
+    share960.publish(replace(share960.snap, panel_read_failures=("daily",)))
+    for account in (_960_B, None):    # None: the card owner's own report
+        assert share960.render(account)[0] == 200
+        assert share960.compose(share960.recipe(account))[0] == 200
+    share960.publish(replace(share960.snap, claude_account_weeks=()))
+    assert share960.render(None) == _1179_REFUSED
+    assert share960.compose(share960.recipe(None)) == _1179_REFUSED
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_1179_a_focused_codex_share_is_judged_by_its_own_reads(share960, own):
+    """Detects: one Codex account's zero report exported because only the
+    provider's list was checked, or its healthy report refused because the
+    provider's or another account's read failed."""
+    failures = (("weekly",), ()) if not own else (
+        (), ((_960_CODEX, ("weekly",)),))
+    _s3_replace_source(share960.ns, "codex", replace(
+        _s3_codex_state(share960.ns), panel_read_failures=failures))
+    recipe = share960.recipe(
+        None, source="codex", panel="weekly", template="weekly-recap",
+        account=_960_CODEX)
+    for status, body in (
+            _request(share960.server, "POST", "/api/share/render", recipe),
+            share960.compose(recipe)):
+        assert ((status, body) == _1179_REFUSED) if own else status == 200

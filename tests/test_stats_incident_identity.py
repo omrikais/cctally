@@ -225,6 +225,7 @@ def test_trigger_set_is_closed_and_complete():
         "corruption-heal",
         "interrupted-rebuild-recovery",
         "db-rebuild",
+        "db-unblock",
         "journal-repair-acknowledge",
         "journal-repair-recovery",
         "rederive-apply",

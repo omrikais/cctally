@@ -291,7 +291,8 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
 {
     begin_scenario B_block_first_insert
 
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T11:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 25 --resets-at "$RESETS_7D" \
         --five-hour-percent 10 --five-hour-resets-at "$BASE"
 
@@ -307,16 +308,8 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
 
     assert_eq "$window_key" "$BASE" "window_key (canonical-floored)"
     assert_eq "$final_pct"  "10.0"  "final_five_hour_percent"
-    # is_closed=1 here because:
-    # (a) BASE = 2025-04-30T12:00Z is historical relative to test wall-clock,
-    # (b) on the first record-usage call against a fresh DB, insert_usage_snapshot
-    #     inserts the snapshot, then maybe_update_five_hour_block reopens the DB
-    #     and the backfill gate fires (snapshots present, blocks empty),
-    # (c) the backfill's is_closed = (resets_at < now) rule (spec §4.1 step 7)
-    #     marks BASE-anchored blocks closed.
-    # Real fresh installs have current BASE → is_closed=0; this is a
-    # harness artifact of using historical BASE for determinism.
-    assert_eq "$is_closed"  "1"     "is_closed"
+    # The reading was taken inside its window, so the block is still open.
+    assert_eq "$is_closed"  "0"     "is_closed"
     assert_eq "$pct_start_7d" "25.0" "seven_day_pct_at_block_start"
     assert_eq "$pct_end_7d"   "25.0" "seven_day_pct_at_block_end"
     assert_eq "$crossed"    "0"     "crossed_seven_day_reset"
@@ -372,19 +365,23 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
     finish_scenario C_block_update_in_window 3
 }
 
-# ─── Scenario D: new window closes the strictly-older block ──────────
+# ─── Scenario D: a settled older block closes on the next reading ────
 {
     begin_scenario D_close_older_block
 
     # First window (BASE).
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T11:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 25 --resets-at "$RESETS_7D" \
         --five-hour-percent 10 --five-hour-resets-at "$BASE"
 
-    # Second window 5h later. 18000 s = 5h, well past the 600 s jitter
-    # bucket, so this collapses to a strictly-greater canonical key.
+    # A reading of the second window, taken ten minutes after the first one
+    # ended, closes the first (#876). Second window 5h later. 18000 s = 5h,
+    # well past the 600 s jitter bucket, so this collapses to a
+    # strictly-greater canonical key.
     NEW_BASE=$((BASE + 18000))
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T12:10:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 27 --resets-at "$RESETS_7D" \
         --five-hour-percent 5 --five-hour-resets-at "$NEW_BASE"
 
@@ -404,7 +401,8 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
 {
     begin_scenario E_first_observation_no_synth
 
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T11:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 25 --resets-at "$RESETS_7D" \
         --five-hour-percent 47 --five-hour-resets-at "$BASE"
 
@@ -428,12 +426,14 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
     begin_scenario F_subsequent_crossings
 
     # First tick at 47%: one milestone (47).
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T11:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 25 --resets-at "$RESETS_7D" \
         --five-hour-percent 47 --five-hour-resets-at "$BASE"
 
     # Second tick at 50% (vary --percent to dodge dedup).
-    record_usage "$home" \
+    _CCTALLY_TICK_AS_OF="2025-04-30T11:01:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
+        record_usage "$home" \
         --percent 26 --resets-at "$RESETS_7D" \
         --five-hour-percent 50 --five-hour-resets-at "$BASE"
 

@@ -269,7 +269,8 @@ def _projections(account_keys):
 def _record_historical_policy(monkeypatch):
     """Record as the release before spec 4.7 revision 6 did: the raw
     observations carry no fold-policy revision, so ingest, rebuild and
-    rederive all apply the historical fold policy. (A five-hour credit's
+    rederive all apply the historical fold policy, and no close-policy marker,
+    so a successor's first reading closes its predecessor (#876 spec 4.1). (A five-hour credit's
     stale-replica cleanup is not part of the fold policy: since fix round
     K15 it retires an unheld row in place under every policy.)"""
     import _lib_journal
@@ -278,6 +279,7 @@ def _record_historical_policy(monkeypatch):
     def make_obs(**kwargs):
         payload = dict(kwargs.get("payload") or {})
         payload.pop("fold_policy", None)
+        payload.pop("five_hour_close_policy", None)
         return real(**{**kwargs, "payload": payload})
 
     monkeypatch.setattr(_lib_journal, "make_obs", make_obs)
@@ -559,6 +561,9 @@ def test_m19_rejects_a_rebuild_that_changes_an_open_block_accounting_column(
 #: the recorder's [now-10m, now+6h] band throughout the trace).
 _CLOSE_RESET = NOW + 600
 _SUCCESSOR_RESET = _CLOSE_RESET + 5 * 3600
+#: When the window of `_CLOSE_RESET` closes, in seconds from NOW: ten minutes
+#: after its reset (#876 spec 4.2), whatever successor was read before.
+_SETTLED = _CLOSE_RESET + 600 - NOW
 
 
 def _block_close_trace(ns, monkeypatch, tmp_path, *, rebuild):
@@ -568,8 +573,8 @@ def _block_close_trace(ns, monkeypatch, tmp_path, *, rebuild):
     the window's FIRST snapshot (the band started at floor10 of the arming
     tick); since #943 the band starts at the arming capture, so that genuine
     earlier reading survives.
-    ``rebuild`` runs a real `db rebuild` there. A reading of the successor
-    window (t=6) then closes the block. Returns the open block before the
+    ``rebuild`` runs a real `db rebuild` there. A reading ten minutes after
+    the window's reset then closes the block (#876 spec 4.2). Returns the open block before the
     successor, the surviving snapshots' first capture, the closed row and
     the durable close payload."""
     import _cctally_journal as jr
@@ -605,7 +610,7 @@ def _block_close_trace(ns, monkeypatch, tmp_path, *, rebuild):
     finally:
         conn.close()
     assert credits == 1, "non-vacuity: an in-place five-hour credit"
-    _tick(monkeypatch, 6)
+    _tick(monkeypatch, _SETTLED)
     _record(app, "B", 40, 20, _SUCCESSOR_RESET)
     conn = app.open_db()
     try:
@@ -864,13 +869,18 @@ def _journal_records():
 
 def _close_payloads():
     """Every durable `five_hour_block_close` payload, keyed by window, with
-    `last_updated_at_utc` (row-write bookkeeping) left out."""
+    `last_updated_at_utc` (row-write bookkeeping) and the line offset of the
+    observation that closed it (other journals hold other lines) left out."""
     closes = {}
     for record in _journal_records():
         payload = record.get("payload") or {}
         if payload.get("kind") == "five_hour_block_close":
             kept = {k: v for k, v in payload.items()
                     if k not in _BLOCK_UNCOMPARED}
+            closed_by = (kept.get("_pricing") or {}).get("closedBy")
+            if closed_by is not None:
+                kept["_pricing"] = {**kept["_pricing"],
+                                    "closedBy": closed_by["id"]}
             closes.setdefault(
                 (payload["account_key"], payload["five_hour_window_key"]),
                 []).append(json.dumps(kept, sort_keys=True, default=str))
@@ -945,7 +955,7 @@ def _ooo_across_stages(r):
 
 
 def _ooo_across_close(r):
-    r.bound("C", 1200, 40, 20, _OVERLAP_SUCCESSOR_RESET)
+    r.bound("C", _OVERLAP_RESET + 600 - NOW, 40, 20, _OVERLAP_SUCCESSOR_RESET)
 
 
 def _ooo_across_expect(states):
@@ -1006,7 +1016,7 @@ def _credit_stages(r):
 
 
 def _credit_close(r):
-    r.bound("S", 300, 40, 20, _SUCCESSOR_RESET)
+    r.bound("S", _SETTLED, 40, 20, _SUCCESSOR_RESET)
 
 
 def _credit_expect(states, recorder):
@@ -1041,7 +1051,7 @@ def _force_stages_force(r):
 
 
 def _force_close(r):
-    r.bound("S", 8, 6, 20, _SUCCESSOR_RESET)
+    r.bound("S", _SETTLED, 6, 20, _SUCCESSOR_RESET)
 
 
 def _force_expect(states):
@@ -1070,8 +1080,9 @@ def _held_rollover_stages(r):
 
 def _held_rollover_expect(states):
     [state] = states
+    # A successor's reading does not close its predecessor (#876 spec 4.2).
     _expect_block(_window_of(state, _CLOSE_RESET), end_at=0, final=30.0,
-                  weekly_end=63.0, entries=1, is_closed=1)
+                  weekly_end=63.0, entries=1, is_closed=0)
     successor = _window_of(state, _SUCCESSOR_RESET)
     # The fold-effective weekly value (63), never the raw reading (60).
     assert successor["seven_day_pct_at_block_start"] == 63.0, successor

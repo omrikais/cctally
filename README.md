@@ -133,13 +133,21 @@ See [docs/commands/blocks.md](docs/commands/blocks.md) and [docs/commands/five-h
 
 ## Codex
 
-If you also use OpenAI's Codex CLI, cctally tracks it with the same depth. `cctally codex daily`, `monthly`, and `session` are drop-in replacements for the ccusage codex commands, reading from your local `~/.codex/sessions/`, archived threads in `~/.codex/archived_sessions/` included. `cctally codex weekly` adds a subscription week rollup, and `cctally codex quota` shows your native Codex rate limit windows.
+If you also use OpenAI's Codex CLI, cctally tracks it with the same depth. `cctally codex daily`, `monthly`, and `session` are drop-in replacements for the ccusage codex commands, reading from your local `~/.codex/sessions/`, archived threads in `~/.codex/archived_sessions/` included. `cctally codex weekly` rolls usage up by calendar week by default, and `--current-window` reports the Codex 7-day quota window you are in now. `cctally codex quota` shows your native Codex rate limit windows.
 
 <p align="center">
   <img src="docs/img/cli-codex-daily.svg" alt="cctally codex daily: Codex cost by day">
 </p>
 
 See [docs/commands/codex.md](docs/commands/codex.md) and [docs/commands/codex-quota.md](docs/commands/codex-quota.md).
+
+## Antigravity
+
+If you use Google Antigravity (the App, the CLI or the IDE), `cctally antigravity daily`, `weekly`, `monthly` and `session` report its usage from the conversation stores those clients keep under `~/.gemini/`, and `project`, `diff`, `range-cost`, `cache-report` and `explain` accept `--source antigravity` or include it in `--source all`. Stores are copied before they are read, so Antigravity's own files are never changed, and each call is counted once even when it appears in a backup or a second store. Antigravity totals count only calls retained locally (a lower bound), and Cost is a dated API-equivalent list price, not a subscription charge.
+
+To track the Antigravity quota the `agy` CLI shows (Gemini and third-party, 5-hour and weekly), run `cctally setup --antigravity` once; it registers cctally as `agy`'s status line, keeps any status line you already had, and `--uninstall` puts it back (byte for byte when nothing else changed the file). `cctally antigravity quota` then shows history, current status, forecasts and reset cycles, quota alerts fire through the usual notifier, and `cctally budget --vendor antigravity` sets a vendor-wide Antigravity budget.
+
+See [docs/commands/antigravity.md](docs/commands/antigravity.md), [docs/commands/antigravity-quota.md](docs/commands/antigravity-quota.md) and [docs/antigravity-cost-coverage.md](docs/antigravity-cost-coverage.md).
 
 ## Terminal UI
 
@@ -153,11 +161,11 @@ See [docs/commands/tui.md](docs/commands/tui.md).
 
 ## ccusage compatibility
 
-cctally started as a local replacement for [ccusage](https://github.com/ryoppippi/ccusage) and stays drop-in compatible: `cctally claude <cmd>` and `cctally codex <cmd>` accept your ccusage commands verbatim. It is also fast: first table on 30 days of session data took about 2.6 seconds against about 31 seconds for ccusage (about 12x, measured 2026-05-05; methodology in [bench/README.md](https://github.com/omrikais/cctally/blob/main/bench/README.md)).
+cctally started as a local replacement for [ccusage](https://github.com/ryoppippi/ccusage) and stays drop-in compatible: `cctally claude <cmd>`, `cctally codex <cmd>` and `cctally antigravity <cmd>` accept your ccusage commands verbatim. It is also fast: first table on 30 days of session data took about 2.6 seconds against about 31 seconds for ccusage (about 12x, measured 2026-05-05; methodology in [bench/README.md](https://github.com/omrikais/cctally/blob/main/bench/README.md)).
 
 ## Privacy
 
-Everything runs locally against your own `~/.claude` and `~/.codex` data; session content is never uploaded. The only telemetry is an anonymous, opt-out install-count beat (a rotating one-way token, the version, and a coarse OS family, at most once a day). Turn it off any time with `cctally telemetry off`. The full transparency page is [docs/telemetry.md](docs/telemetry.md).
+Everything runs locally against your own `~/.claude`, `~/.codex` and `~/.gemini` data; session content is never uploaded. The only telemetry is an anonymous, opt-out install-count beat (a rotating one-way token, the version, and a coarse OS family, at most once a day). Turn it off any time with `cctally telemetry off`. The full transparency page is [docs/telemetry.md](docs/telemetry.md).
 
 ## Documentation
 

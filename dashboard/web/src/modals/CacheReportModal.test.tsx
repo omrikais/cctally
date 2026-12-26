@@ -879,6 +879,16 @@ describe('<CacheReportModal /> #443 S1 failed branch', () => {
     expect(screen.getByText(/could not be built/i)).toBeInTheDocument();
   });
 
+  // Detects an endless "(loading)" over a read that already failed (#1179).
+  it('states a failed read while a rebuild nobody runs keeps the frame hydrating', () => {
+    const e = baseEnvelope();
+    e.hydrating = true;
+    e.panel_read_failures = { claude: { retrying: true, legacy: ['cache-report'] } };
+    updateSnapshot(e);
+    render(<CacheReportModal />);
+    expect(screen.getByText(/could not be built/i)).toBeInTheDocument();
+  });
+
   it('still says Loading… while hydrating', () => {
     const e = baseEnvelope();
     e.hydrating = true;

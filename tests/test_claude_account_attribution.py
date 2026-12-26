@@ -923,6 +923,204 @@ def test_a_streaming_upgrade_keeps_the_account_and_link(ing):
     assert len(_decision_ops("m-x")) == 1
 
 
+def _rewrite(env, file, records):
+    """Rewrite ``file`` in place (same inode) with ``(at, tag, out)``
+    records."""
+    with (env.root / f"{file}.jsonl").open("r+") as fh:
+        fh.truncate(0)
+    for at, tag, out in records:
+        _line(env, at, tag, file=file, out=out)
+
+
+def _physical(env):
+    """``msg_id -> (file stem, line_offset, account, link, output_tokens)``."""
+    conn = env.ns["open_cache_db"]()
+    try:
+        return {r[0]: (pathlib.Path(r[1]).stem,) + tuple(r[2:]) for r in
+                conn.execute(
+                    "SELECT msg_id, source_path, line_offset, account_key,"
+                    " attribution_decision_key, output_tokens"
+                    " FROM session_entries")}
+    finally:
+        conn.close()
+
+
+def test_a_rewrite_never_takes_a_key_another_file_owns(ing):
+    """Detects (#1172 A5, Codex Q1): a rewrite that lands a key another file
+    owns at an occupied offset displacing the occupant, or moving that key's
+    ownership (its source, first account stamp or link) while its higher
+    token copy must still win the usage."""
+    a = _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "3", file="s1")
+    _line(ing, "2026-10-09T10:01:00Z", "1", file="s2")
+    _sync(ing)
+    before = _physical(ing)
+    assert before["m-3"][:3] == ("s1", 0, a) and before["m-3"][3]
+    _login("B")
+    _rewrite(ing, "s2", [("2026-10-09T10:01:00Z", "3", 900)])
+    _sync(ing)
+    after = _physical(ing)
+    assert after == {"m-1": before["m-1"],
+                     "m-3": before["m-3"][:4] + (900,)}
+    assert len(_decision_ops("m-3")) == 1
+
+
+def test_a_relocated_key_keeps_its_stamp_link_and_winner(ing):
+    """Detects (#1172 A4, Codex Q1): a displaced key that reappears at a new
+    offset losing its first account stamp, its attribution link or its
+    winning usage (a lower-token copy under another login re-decided, or
+    winning), or the new key taking the old record's account."""
+    a = _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1", out=900)
+    _sync(ing)
+    before = _physical(ing)["m-a"]
+    assert before[3] is not None
+    b = _login("B")
+    _rewrite(ing, "s1", [("2026-10-09T10:02:00Z", "n", 500),
+                         ("2026-10-09T10:01:00Z", "a", 500)])
+    _sync(ing)
+    width = (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1
+    after = _physical(ing)
+    assert after["m-a"] == ("s1", width, a, before[3], 900)
+    assert after["m-n"][:3] == ("s1", 0, b)
+    assert len(_decision_ops("m-a")) == 1
+
+
+
+def _record(at, tag, out, pad=0) -> bytes:
+    """One keyed record as ``_line`` writes it, optionally padded (a
+    ``uuid`` of ``pad`` bytes) so it outgrows a reader's buffer."""
+    obj = {"type": "assistant", "timestamp": at, "sessionId": "s1",
+           "cwd": "/home/u/proj", "requestId": f"r-{tag}",
+           "message": {"id": f"m-{tag}", "model": MODEL, "usage": {
+               "input_tokens": 1000, "output_tokens": out,
+               "cache_creation_input_tokens": 0,
+               "cache_read_input_tokens": 0}}}
+    if pad:
+        obj["uuid"] = "u-" + "p" * pad
+    return (json.dumps(obj) + "\n").encode()
+
+
+def _deferral_marker(env):
+    conn = env.ns["open_cache_db"]()
+    try:
+        return conn.execute(
+            "SELECT deferred_incarnation FROM session_files").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_an_unread_overwrite_during_a_completing_walk_retires_nothing(ing):
+    """Detects (#1193 spec 7(b), the third verification): a deferred file's
+    completing walk raced by an in-place overwrite of its unread region (the
+    stored key ``A`` replaced there by an equal-width ``Y`` and rewritten
+    after it, beyond the bytes already read) retiring ``A`` or re-deciding
+    its account from the moved file. The read must settle with nothing
+    retired, and the next syncs must relocate ``A`` with its 900 tokens,
+    first account and link, as the direct complete rewrite does."""
+    import _cctally_cache as cc
+    a = _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1", out=900)
+    _sync(ing)
+    before = _physical(ing)["m-a"]
+    assert before[3] is not None
+    b = _login("B")
+    path = ing.root / "s1.jsonl"
+    x = _record("2026-10-09T10:02:00Z", "x", 500, pad=20000)
+    y = _record("2026-10-09T10:03:00Z", "y", 500)
+    a500 = _record("2026-10-09T10:01:00Z", "a", 500)
+    assert len(y) == len(a500)
+    with path.open("r+b") as fh:
+        fh.write(x + a500[:-1])
+    _sync(ing)
+    marker = _deferral_marker(ing)
+    assert marker is not None
+    assert _physical(ing) == {"m-a": before}
+    with path.open("r+b") as fh:
+        fh.write(x + a500)
+    real = cc._DigestingReader.readline
+    fired = []
+
+    def readline(self):
+        line = real(self)
+        if not fired and line == x:
+            fired.append(True)
+            with path.open("r+b") as fh:
+                fh.seek(len(x))
+                fh.write(y + a500)
+        return line
+    ing.mp.setattr(cc._DigestingReader, "readline", readline)
+    stats = _sync(ing)
+    ing.mp.setattr(cc._DigestingReader, "readline", real)
+    assert fired
+    assert _physical(ing) == {"m-a": before}
+    assert _deferral_marker(ing) == marker
+    assert str(path) not in stats.outstanding_paths
+    assert stats.files_deferred_incomplete == 1
+    _sync(ing)
+    _sync(ing)
+    after = _physical(ing)
+    assert after["m-a"] == ("s1", len(x) + len(y), a, before[3], 900)
+    assert after["m-x"][:3] == ("s1", 0, b)
+    assert after["m-y"][:3] == ("s1", len(x), b)
+    assert len(_decision_ops("m-a")) == 1
+
+def test_an_unlinked_displaced_row_keeps_a_durable_decision(ing):
+    """Detects (#1172 spec 4.5): a displaced row with no attribution link
+    (pre-upgrade history) overwritten before its stamp is exported, so the
+    retired record's account is lost to every later rebuild; and the export
+    widened past the displaced rows, so a retained unlinked row of the same
+    file (``m-c``, at an offset the rewrite does not claim: it falls inside
+    the longer ``m-n`` line) is exported and linked as preserved history
+    instead of staying with normal attribution, which never reaches it."""
+    _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1")
+    _line(ing, "2026-10-09T10:01:00Z", "b", file="s1")
+    _sync(ing)
+    width = (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1
+    seeded = accts.account_key("claude", "Z")
+    conn = ing.ns["open_cache_db"]()
+    try:
+        conn.execute(
+            "UPDATE session_entries SET msg_id='m-old', req_id='r-old',"
+            " account_key=?, attribution_decision_key=NULL"
+            " WHERE line_offset=0", (seeded,))
+        # An identity with no decision anywhere, unlinked, at an offset the
+        # rewrite does not claim: retained, never displaced.
+        conn.execute(
+            "UPDATE session_entries SET msg_id='m-c', req_id='r-c',"
+            " account_key=?, attribution_decision_key=NULL"
+            " WHERE line_offset=?", (seeded, width))
+        conn.commit()
+    finally:
+        conn.close()
+    _login("B")
+    _rewrite(ing, "s1", [("2026-10-09T10:01:00Z", "n", 50000),
+                         ("2026-10-09T10:01:00Z", "d", 500)])
+    assert (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1 > width
+    _sync(ing)
+    physical = _physical(ing)
+    assert set(physical) == {"m-n", "m-d", "m-c"}
+    assert physical["m-c"][1:4] == (width, seeded, None)
+    conn = ing.ns["open_cache_db"]()
+    try:
+        assert conn.execute(
+            "SELECT account_key, basis FROM claude_cost_decisions"
+            " WHERE msg_id='m-old'").fetchall() == [
+                (seeded, "preserved_history")]
+        assert conn.execute(
+            "SELECT 1 FROM claude_cost_decisions"
+            " WHERE msg_id='m-c'").fetchall() == []
+    finally:
+        conn.close()
+    assert len(_decision_ops("m-old")) == 1
+    assert _decision_ops("m-c") == []
+
+
 def test_an_unchanged_tick_does_no_attribution_work(ing):
     """Detects: a hook tick that replays, appends or writes attribution rows
     (and so moves the dashboard's mutation signal) with nothing to ingest."""
@@ -1440,6 +1638,55 @@ def test_a_crash_inside_an_open_batch_commits_none_of_it(ing):
         f"m-{i}": (a, "timeline_agreement", None, 500) for i in range(1, 5)}
 
 
+def test_1195_a_busy_after_an_append_refuses_and_replays_once(ing):
+    """#1195 T4 (A2). s1 is released into the open batch; s2 appends its
+    decision, then an exhausted cache.db wait stops its write. Detects: a
+    busy isolated as s2's failure, so s1 commits and the call returns totals
+    without s2; a refusal that leaves either file's rows committed; journal
+    decision operations lost with the rolled-back batch; and a next sync
+    that decides them again (a second journal operation, possibly another
+    identity) instead of replaying them once."""
+    import sqlite3 as _sqlite3
+    import _cctally_cache as cc
+    a = accts.account_key("claude", "A")
+    _obs("A", "2026-10-09T10:00:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "1", file="s1")
+    _line(ing, "2026-10-09T10:01:00Z", "2", file="s2")
+    _obs("A", "2026-10-09T10:02:00Z")
+    _login("B")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _batch_files(ing, 2)
+    real_bump = cc._bump_mutation_seq
+    bumps: list = []
+
+    def second_file_busy(conn):
+        bumps.append(1)
+        if len(bumps) == 2:
+            exc = _sqlite3.OperationalError("database is locked")
+            exc.sqlite_errorcode = _sqlite3.SQLITE_BUSY
+            exc.sqlite_errorname = "SQLITE_BUSY"
+            raise exc
+        return real_bump(conn)
+    ing.mp.setattr(cc, "_bump_mutation_seq", second_file_busy)
+    with pytest.raises(cc.ClaudeCacheBusy):
+        stats = _sync(ing)
+        pytest.fail(f"the busy did not refuse: {stats}")
+    assert len(bumps) == 2, "the busy never reached the second file"
+    # Both files rolled back; the journal holds both decisions.
+    assert _rows(ing) == {}
+    assert not any(c[1] for c in _cursors(ing).values()), _cursors(ing)
+    journaled = {tag: _decision_ops(f"m-{tag}") for tag in ("1", "2")}
+    assert all(len(ops) == 1 for ops in journaled.values()), journaled
+    ops_before = _decision_ops()
+    ing.mp.setattr(cc, "_bump_mutation_seq", real_bump)
+    _sync(ing)
+    assert _decision_ops() == ops_before
+    assert {tag: _decision_ops(f"m-{tag}") for tag in ("1", "2")} == journaled
+    assert _rows(ing) == {
+        f"m-{i}": (a, "timeline_agreement", None, 500) for i in (1, 2)}
+    assert _decision_keys(ing) == {"m-1", "m-2"}
+
+
 @pytest.mark.parametrize("mode", ["savepoint", "lost_transaction",
                                   "restored_then_lost", "restore_fails"])
 def test_a_rollback_after_an_append_never_decides_again(ing, mode):
@@ -1525,6 +1772,48 @@ def test_a_rollback_after_an_append_never_decides_again(ing, mode):
     assert {r[0] for r in rows.values()} == {a}
     for tag in ("a", "b", "x"):
         assert len(_decision_ops(f"m-{tag}")) == 1, tag
+
+
+def test_a_rollback_after_a_displacement_keeps_the_old_rows(ing):
+    """Detects (#1172 spec 4.6): a displacement or its generation rotation
+    written outside the file's savepoint, so a failure after both leaves
+    overwritten rows, a rotated generation or an advanced cursor; or the
+    rewrite's journaled decision lost and decided a second time."""
+    import sqlite3 as _sqlite3
+    import _cctally_cache as cc
+
+    def generation():
+        conn = ing.ns["open_cache_db"]()
+        try:
+            return cc._read_claude_accounting_generation(conn)
+        finally:
+            conn.close()
+    _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1", out=900)
+    _sync(ing)
+    rows, cursors, gen = _physical(ing), _cursors(ing), generation()
+    _login("B")
+    _rewrite(ing, "s1", [("2026-10-09T10:02:00Z", "n", 500),
+                         ("2026-10-09T10:01:00Z", "a", 500)])
+    real = getattr(cc, "_apply_claude_displacements", None)
+    applied = []
+
+    def fail_after(*args, **kwargs):
+        applied.append(real(*args, **kwargs))
+        raise _sqlite3.OperationalError("simulated failure after displacing")
+    ing.mp.setattr(cc, "_apply_claude_displacements", fail_after,
+                   raising=False)
+    stats = _sync(ing)
+    assert applied and stats.files_failed == 1
+    assert (_physical(ing), _cursors(ing), generation()) == (
+        rows, cursors, gen)
+    assert "m-n" in _decision_keys(ing)
+    ing.mp.setattr(cc, "_apply_claude_displacements", real)
+    _sync(ing)
+    assert set(_physical(ing)) == {"m-a", "m-n"}
+    assert generation() != gen
+    assert len(_decision_ops("m-n")) == 1
 
 
 def _precommit_probe(ing):

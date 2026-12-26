@@ -12,6 +12,10 @@ tests confirm the bucketing + sort + cap.
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
+import sys
+
+import pytest
 
 from conftest import load_script, redirect_paths
 
@@ -108,16 +112,27 @@ def test_top_projects_helper_empty_entries_returns_empty(monkeypatch):
     assert out == []
 
 
-def test_top_projects_helper_swallows_query_errors(monkeypatch):
-    """If `get_claude_session_entries` raises (e.g., HOME unset), the
-    helper returns []. Share render must not blow up because the rollup
-    can't be computed."""
+def test_top_projects_helper_refuses_an_unreadable_store(monkeypatch):
+    """Detects a report that lists no project because the entries could not
+    be read (#1179): the helper used to answer with an empty list, which is
+    what a period without entries looks like."""
     ns = load_script()
+    from _cctally_dashboard_sources import SourceCapabilityUnavailable
+
     def boom(*a, **kw):
         raise RuntimeError("test: cache db not available")
-    monkeypatch.setitem(ns, "get_claude_session_entries", boom)
-    out = ns["_share_top_projects_for_range"](_now(), _now())
-    assert out == []
+
+    def boom_midway(*a, consume, **kw):
+        def rows():
+            raise sqlite3.OperationalError("disk I/O error")
+            yield
+        return consume(rows())
+
+    for reader in (boom, boom_midway):
+        monkeypatch.setattr(sys.modules["_cctally_dashboard"],
+                            "get_claude_session_entries", reader)
+        with pytest.raises(SourceCapabilityUnavailable):
+            ns["_share_top_projects_for_range"](_now(), _now())
 
 
 def test_top_projects_helper_streams_real_cache_without_materializing(

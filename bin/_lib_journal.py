@@ -495,6 +495,25 @@ def make_obs(at: str, src: str, provider: str, payload: dict,
     return {"v": LINE_VERSION, **core, "id": content_id(core)}
 
 
+#: #1145 S2 spec 6.5: the payload kind and producer of a journaled
+#: Antigravity quota receipt (the body is `_lib_antigravity_quota`'s
+#: receipt). Admission names the family by this kind; the stats fold reads
+#: it.
+ANTIGRAVITY_RECEIPT_KIND = "antigravity_quota_receipt"
+ANTIGRAVITY_RECEIPT_SRC = "antigravity-statusline"
+
+
+def make_antigravity_receipt_obs(receipt: dict) -> dict:
+    """The one ``obs`` line that journals an Antigravity quota receipt
+    (spec 6.5): stamped at the receipt's capture time, with the top-level
+    ``account`` equal to the receipt's ``account_key`` (``unattributed``
+    included). The fold excludes any record where the two disagree."""
+    return make_obs(
+        at=receipt["captured_at"], src=ANTIGRAVITY_RECEIPT_SRC,
+        provider="antigravity", account=receipt["account_key"],
+        payload={"kind": ANTIGRAVITY_RECEIPT_KIND, **receipt})
+
+
 def make_op(at: str, src: str, payload: dict, *,
             writer_generation: str | None = _WRITER_GENERATION,
             writer_revision=_REVISION_DEFAULT,
@@ -1838,6 +1857,64 @@ def _window_attribution_payload(
         "raw_resets_at_utc": witnesses,
         "canonical_resets_at_utc": canonical_resets_at_utc,
     }
+
+
+#: #973 C7: raw quota evidence and verified corrections.
+QUOTA_OCCURRENCE_KIND = "codex_quota_occurrence"
+QUOTA_OCCURRENCE_VERSION = 1
+_QUOTA_OCCURRENCE_KINDS = ("evidence", "transition")
+
+
+def make_codex_quota_occurrence(
+    *,
+    occurrence: str,
+    domain: str,
+    quota: dict,
+    account: "str | None",
+    certificate: dict,
+    predecessor: "dict | None" = None,
+) -> dict:
+    """Build a ``codex_quota_occurrence`` op (#973 spec 5.6, C7).
+
+    ``occurrence`` is ``evidence`` (a raw reading the walk retains while it
+    defers) or ``transition`` (a verified correction, which names its
+    ``predecessor`` class digest and record id). ``quota`` is the observation
+    payload without its ``kind``; ``account`` is the observation's stamp,
+    carried in the payload because an op has no account sibling. ``at`` is
+    the reading's capture time, so re-reading the same bytes rebuilds the same
+    record; the journal dedupes it on its semantic content id, never on this
+    record's id."""
+    if occurrence not in _QUOTA_OCCURRENCE_KINDS:
+        raise ValueError(f"unknown quota occurrence kind {occurrence!r}")
+    if occurrence == "transition" and not isinstance(predecessor, dict):
+        raise ValueError("a transition names its predecessor")
+    if occurrence == "evidence" and predecessor is not None:
+        raise ValueError("an evidence occurrence names no predecessor")
+    quota = {k: v for k, v in quota.items() if k != "kind"}
+    for name in ("source_root_key", "source_path", "line_offset",
+                 "logical_limit_key", "captured_at_utc"):
+        if quota.get(name) is None:
+            raise ValueError(f"a quota occurrence needs {name}")
+    payload = {
+        "kind": QUOTA_OCCURRENCE_KIND,
+        "version": QUOTA_OCCURRENCE_VERSION,
+        "occurrence": occurrence,
+        "domain": domain,
+        "source_root_key": quota["source_root_key"],
+        "source_path": quota["source_path"],
+        "line_offset": quota["line_offset"],
+        "logical_limit_key": quota["logical_limit_key"],
+        "quota": quota,
+        "account": account,
+        "certificate": {
+            "complete": bool(certificate.get("complete")),
+            "unique": bool(certificate.get("unique")),
+            "reason": certificate.get("reason"),
+            "fingerprint": certificate.get("fingerprint"),
+        },
+        "predecessor": predecessor,
+    }
+    return make_op(str(quota["captured_at_utc"]), "codex-quota", payload)
 
 
 def make_codex_window_attribution(

@@ -1016,7 +1016,11 @@ PRODUCER_SOURCE_EXCLUSIONS = (
 #: and #862 T14's process-memory kernel to 180, and #789's shared source
 #: discovery (its producer, FSEvents binding, source predicate and work
 #: counters) to 186 entries, and #1157's bulk child, its admission point,
-#: operations and predicate to 190 (counted on the tuple below).
+#: operations and predicate to 190, and #1144 S1's five Antigravity
+#: accounting modules to 195, and #1145 S2's four quota, setup and
+#: state-directory modules to 199, and #973's quota occurrence store
+#: and recovery kernel to 201, and #876's five-hour close kernel and glue
+#: to 203 (counted on the tuple below).
 #: The cost is
 #: independent of corpus scale. Roughly a quarter of recent commits
 #: touch one of these files, and each such change rebuilds any corpus root
@@ -1025,6 +1029,9 @@ PRODUCER_SOURCE_EXCLUSIONS = (
 PRODUCER_SOURCES = (
     "bin/_cctally_account.py",
     "bin/_cctally_alerts.py",
+    "bin/_cctally_antigravity.py",
+    "bin/_cctally_antigravity_ingest.py",
+    "bin/_cctally_antigravity_quota.py",
     "bin/_cctally_cache.py",
     "bin/_cctally_cache_report.py",
     "bin/_cctally_claude_attribution.py",
@@ -1045,6 +1052,7 @@ PRODUCER_SOURCES = (
     "bin/_cctally_diff.py",
     "bin/_cctally_doctor.py",
     "bin/_cctally_five_hour.py",
+    "bin/_cctally_five_hour_close.py",
     "bin/_cctally_forecast.py",
     "bin/_cctally_journal.py",
     "bin/_cctally_journal_repair.py",
@@ -1088,6 +1096,12 @@ PRODUCER_SOURCES = (
     "bin/_lib_alert_dispatch.py",
     "bin/_lib_alert_scope.py",
     "bin/_lib_alerts_payload.py",
+    "bin/_lib_antigravity_paths.py",
+    "bin/_lib_antigravity_quota.py",
+    "bin/_lib_antigravity_report.py",
+    "bin/_lib_antigravity_setup.py",
+    "bin/_lib_antigravity_snapshot.py",
+    "bin/_lib_antigravity_wire.py",
     "bin/_lib_artifact_retention.py",
     "bin/_lib_background_mcp.py",
     "bin/_lib_blocks.py",
@@ -1119,6 +1133,8 @@ PRODUCER_SOURCES = (
     "bin/_lib_codex_landmarks.py",
     "bin/_lib_codex_metadata.py",
     "bin/_lib_codex_pools.py",
+    "bin/_lib_codex_quota_recovery.py",
+    "bin/_lib_codex_quota_store.py",
     "bin/_lib_codex_reasoning_headings.py",
     "bin/_lib_codex_segments.py",
     "bin/_lib_codex_title_clean.py",
@@ -1147,6 +1163,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_doctor_scan_index.py",
     "bin/_lib_exact_sum.py",
     "bin/_lib_five_hour.py",
+    "bin/_lib_five_hour_close.py",
     "bin/_lib_fmt.py",
     "bin/_lib_forecast.py",
     "bin/_lib_fsevents.py",

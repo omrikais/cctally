@@ -3079,6 +3079,10 @@
   ],
   "rows_by_table": {
     "accounts": 2,
+    "antigravity_quota_frames": 0,
+    "antigravity_quota_intervals": 0,
+    "antigravity_quota_pairs": 0,
+    "antigravity_quota_readings": 0,
     "budget_milestones": 0,
     "five_hour_block_models": 13,
     "five_hour_block_projects": 13,
@@ -3124,6 +3128,10 @@
         "provider": "codex"
       }
     ],
+    "antigravity_quota_frames": [],
+    "antigravity_quota_intervals": [],
+    "antigravity_quota_pairs": [],
+    "antigravity_quota_readings": [],
     "budget_milestones": [],
     "five_hour_block_models": [
       {

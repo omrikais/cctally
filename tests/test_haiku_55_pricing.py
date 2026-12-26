@@ -1,14 +1,18 @@
-"""#929 S1: Claude Haiku 5.5 is priced by prompt length (whole-request tier).
+"""#929 S1, #930: Claude cards priced by prompt length (whole-request tier).
 
 A request whose prompt (input + FLAT cache creation + cache read) exceeds
 100,000 tokens bills EVERY class of that request — output included — at the
 ``*_above_100k_tokens`` card; at or under 100,000 it bills the base card. The
-1-hour cache write is always the SELECTED input rate x 2.0. Every expected
+1-hour cache write is always the SELECTED input rate x 2.0. The four Claude
+Sonnet 4/4.5 identifiers follow the same rule at 200,000 tokens and their
+``*_above_200k_tokens`` rates (#930). Every expected
 value here is independently written vendor arithmetic; none is computed by
 calling the kernel.
 
 Acceptance rows: A1, A2, A3, A5, A10, A11, A13, A14 of
-docs/superpowers/specs/2026-10-07-929-s1-haiku-55-pricing.md.
+docs/superpowers/specs/2026-10-07-929-s1-haiku-55-pricing.md, and A1, A2, A3,
+A6 and A8 of
+docs/superpowers/specs/2026-12-22-930-sonnet-200k-whole-request-design.md.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ _BIN = _ROOT / "bin"
 if str(_BIN) not in sys.path:
     sys.path.insert(0, str(_BIN))
 
+import _lib_cache_report as crk  # noqa: E402
 import _lib_pricing as pricing  # noqa: E402
 import _lib_pricing_check as pc  # noqa: E402
 
@@ -44,10 +49,12 @@ def vendor(card, *, inp=0, out=0, cc=0, h=0, cr=0):
             + h * (card["i"] * 2.0) + cr * card["r"])
 
 
-def cost(**kw):
+def cost(model=HAIKU, prompt_tokens_for_tier=None, **kw):
     usage = pricing.claude_usage_dict(
         cache_1h_tokens=kw.pop("h", None), speed=kw.pop("speed", None), **kw)
-    return pricing._calculate_entry_cost(HAIKU, usage, mode="calculate")
+    return pricing._calculate_entry_cost(
+        model, usage, mode="calculate",
+        prompt_tokens_for_tier=prompt_tokens_for_tier)
 
 
 def _stored_card():
@@ -84,8 +91,11 @@ MALFORMED = [
      [f"missing {MARKER}"]),
     ("marker without tier rates", _drop_all_tiers,
      [f"missing {k}" for k in TIER_KEYS]),
+    # The marker names the other tier, so that tier's rates are the missing
+    # ones and the stored 100K rates are the mixed-in ones (#930).
     ("threshold 200_000", _set(MARKER, 200_000),
-     [_THRESHOLD_PROBLEM.format(200_000)]),
+     [f"missing {k.replace('100k', '200k')}" for k in TIER_KEYS]
+     + ["mixes whole-request tiers: " + ", ".join(sorted(TIER_KEYS))]),
     ("threshold True", _set(MARKER, True), [_THRESHOLD_PROBLEM.format(True)]),
     ("threshold 100000.0", _set(MARKER, 100000.0),
      [_THRESHOLD_PROBLEM.format(100000.0)]),
@@ -99,12 +109,12 @@ MALFORMED = [
      [f"{READ_TIER} not a finite positive number (inf)"]),
     ("tier rate True", _set(READ_TIER, True),
      [f"{READ_TIER} not a finite positive number (True)"]),
-    ("mixed with a 200K marginal tier",
+    ("mixed with a 200K tier rate",
      _set("input_cost_per_token_above_200k_tokens", 6e-07),
-     ["mixes whole-request and marginal tiers: "
+     ["mixes whole-request tiers: "
       "input_cost_per_token_above_200k_tokens"]),
     ("unrecognised 100K field", _set(STRAY, 1e-06),
-     [f"unrecognised _above_100k_tokens fields: {STRAY}"]),
+     [f"unrecognised tier fields: {STRAY}"]),
 ]
 
 # Problems `check_table_shapes`' generic field check adds BEFORE the
@@ -194,7 +204,8 @@ def test_each_class_and_output_only():
 
 # --- A5 ---------------------------------------------------------------------
 
-def test_recorded_cost_bypasses_selection(monkeypatch):
+@pytest.mark.parametrize("model", [HAIKU, "claude-sonnet-4-5"])
+def test_recorded_cost_bypasses_selection(monkeypatch, model):
     def boom(*_a, **_k):
         raise AssertionError("selection must not run for a recorded cost")
 
@@ -204,14 +215,14 @@ def test_recorded_cost_bypasses_selection(monkeypatch):
                         raising=False)
     monkeypatch.setattr(pricing, "_resolve_model_pricing", boom)
     long_usage = pricing.claude_usage_dict(
-        cache_1h_tokens=20_000, speed=None, input_tokens=140_001,
+        cache_1h_tokens=20_000, speed=None, input_tokens=240_001,
         cache_creation_tokens=40_000, cache_read_tokens=20_000,
         output_tokens=1_000)
     calc = pricing._calculate_entry_cost
-    assert calc(HAIKU, long_usage, mode="auto", cost_usd=1.25) == 1.25
-    assert calc(HAIKU, long_usage, mode="auto", cost_usd=0.0) == 0.0
-    assert calc(HAIKU, long_usage, mode="display", cost_usd=0.75) == 0.75
-    assert calc(HAIKU, long_usage, mode="display") == 0.0
+    assert calc(model, long_usage, mode="auto", cost_usd=1.25) == 1.25
+    assert calc(model, long_usage, mode="auto", cost_usd=0.0) == 0.0
+    assert calc(model, long_usage, mode="display", cost_usd=0.75) == 0.75
+    assert calc(model, long_usage, mode="display") == 0.0
 
 
 # --- A13 --------------------------------------------------------------------
@@ -330,4 +341,147 @@ def test_shape_check_refuses_a_100k_field_on_a_card_without_the_marker():
     assert problems == (
         [f"{legacy}: missing {MARKER}"]
         + [f"{legacy}: missing {k}" for k in TIER_KEYS]
-        + [f"{legacy}: unrecognised _above_100k_tokens fields: {STRAY}"])
+        + [f"{legacy}: unrecognised tier fields: {STRAY}"])
+
+
+# --- #930: Claude Sonnet 4/4.5, whole request over 200,000 prompt tokens -----
+
+SONNETS = ("claude-sonnet-4-20250514", "claude-4-sonnet-20250514",
+           "claude-sonnet-4-5", "claude-sonnet-4-5-20250929")
+SONNET = "claude-sonnet-4-5"
+SONNET_BASE = dict(i=3e-06, o=1.5e-05, w5=3.75e-06, r=3e-07)
+SONNET_HIGH = dict(i=6e-06, o=2.25e-05, w5=7.5e-06, r=6e-07)
+# The vendor card in stored form, written out so that no malformed row below
+# depends on the card under test.
+SONNET_FLAT = {
+    "input_cost_per_token": 3e-06,
+    "output_cost_per_token": 1.5e-05,
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_read_input_token_cost": 3e-07,
+}
+SONNET_TIER = {
+    "input_cost_per_token_above_200k_tokens": 6e-06,
+    "output_cost_per_token_above_200k_tokens": 2.25e-05,
+    "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+    "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+}
+SONNET_CARD = {**SONNET_FLAT, **SONNET_TIER, MARKER: 200_000}
+
+
+@pytest.mark.parametrize("model", SONNETS)
+def test_sonnet_bills_the_whole_request_from_its_prompt(model):
+    """Detects the retired per-class split, which billed every row below at
+    base because no single token class passes 200,000 (#930 A1, A2)."""
+    for inp, card, usd in ((99_999, SONNET_BASE, 0.596997),
+                           (100_000, SONNET_BASE, 0.597),
+                           (100_001, SONNET_HIGH, 1.186506)):
+        got = cost(model, input_tokens=inp, cache_creation_tokens=60_000,
+                   h=20_000, cache_read_tokens=40_000, output_tokens=1_000)
+        assert abs(got - usd) < 1e-12, inp
+        assert abs(got - vendor(card, inp=inp, out=1_000, cc=60_000, h=20_000,
+                                cr=40_000)) < 1e-12, inp
+    # The operator's decided example: $0.63 before the correction.
+    assert abs(cost(model, input_tokens=150_000, cache_read_tokens=100_000,
+                    output_tokens=10_000) - 1.185) < 1e-12
+    stored = pricing.CLAUDE_MODEL_PRICING[model]
+    assert stored == SONNET_CARD
+    assert type(stored[MARKER]) is int
+
+
+def test_sonnet_output_never_reaches_the_premium_card_alone():
+    """Detects output over 200,000 taking the premium rate while the prompt is
+    under the threshold, as the per-class split did (#930 A3)."""
+    got = cost(SONNET, input_tokens=150_000, output_tokens=250_000)
+    assert abs(got - 4.20) < 1e-12
+    assert abs(got - vendor(SONNET_BASE, inp=150_000, out=250_000)) < 1e-12
+
+
+def test_sonnet_selector_contract():
+    """Detects a selection that writes the shared card, leaves a tier field on
+    the card it returns, or prices a synthetic subset at the subset's own size
+    instead of its source request's."""
+    stored = pricing.CLAUDE_MODEL_PRICING[SONNET]
+    before = copy.deepcopy(stored)
+    sel = pricing._select_claude_request_card
+    at = dict(input_tokens=100_000, cache_creation_tokens=60_000,
+              cache_read_tokens=40_000)
+    assert sel(stored, **at) is stored
+    high = sel(stored, **{**at, "input_tokens": 100_001})
+    assert high == {base: SONNET_TIER[f"{base}_above_200k_tokens"]
+                    for base in SONNET_FLAT}
+    assert stored == before
+
+    subset = cost(SONNET, cache_read_tokens=10_000,
+                  prompt_tokens_for_tier=200_001)
+    assert abs(subset - vendor(SONNET_HIGH, cr=10_000)) < 1e-12
+    subset = cost(SONNET, input_tokens=250_000,
+                  prompt_tokens_for_tier=200_000)
+    assert abs(subset - vendor(SONNET_BASE, inp=250_000)) < 1e-12
+
+
+def _without(card, *keys):
+    return {k: v for k, v in card.items() if k not in keys}
+
+
+READ_200K = "cache_read_input_token_cost_above_200k_tokens"
+STRAY_200K = "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
+
+# (label, card, the fields its problems must name)
+SONNET_MALFORMED = [
+    ("complete rates without the marker", _without(SONNET_CARD, MARKER),
+     [MARKER]),
+    ("one orphan rate", {**SONNET_FLAT, READ_200K: 6e-07},
+     [MARKER, *_without(SONNET_TIER, READ_200K)]),
+    ("three of four rates", _without(SONNET_CARD, READ_200K), [READ_200K]),
+    ("mixed with a 100K rate", {**SONNET_CARD, READ_TIER: 6e-07},
+     [READ_TIER]),
+    ("marker of the other tier", {**SONNET_CARD, MARKER: 100_000},
+     [*TIER_KEYS, *SONNET_TIER]),
+    ("marker True", {**SONNET_CARD, MARKER: True}, [MARKER]),
+    ("marker 200000.0", {**SONNET_CARD, MARKER: 200000.0}, [MARKER]),
+    ("marker of no tier", {**SONNET_FLAT, MARKER: 300_000}, [MARKER]),
+    ("missing base rate", _without(SONNET_CARD, "output_cost_per_token"),
+     ["output_cost_per_token"]),
+    ("only an unrecognised 200K field", {**SONNET_FLAT, STRAY_200K: 6e-06},
+     [MARKER, *SONNET_TIER, STRAY_200K]),
+    ("only a field of no tier",
+     {**SONNET_FLAT, "input_cost_per_token_above_300k_tokens": 6e-06},
+     [MARKER, "input_cost_per_token_above_300k_tokens"]),
+]
+
+
+@pytest.mark.parametrize("card, named", [row[1:] for row in SONNET_MALFORMED],
+                         ids=[row[0] for row in SONNET_MALFORMED])
+def test_malformed_sonnet_declaration_is_refused_everywhere(
+        monkeypatch, card, named):
+    """Detects a half-declared 200K tier that prices silently at its base card
+    in the cost kernel or the cache report, or that the shape check lets into
+    the table (#930 A6). The request is short, so nothing but the declaration
+    can refuse it."""
+    problems = pricing.claude_whole_request_declaration_problems(card)
+    words = set(" ".join(problems).replace(",", " ").split())
+    assert not set(named) - words, problems
+    assert set(problems) <= {
+        p.partition(": ")[2]
+        for p in pc.check_table_shapes({SONNET: card}, {}, set())}
+
+    with pytest.raises(ValueError, match="malformed whole-request"):
+        pricing._select_claude_request_card(
+            card, input_tokens=1, cache_creation_tokens=0,
+            cache_read_tokens=0)
+    monkeypatch.setitem(pricing.CLAUDE_MODEL_PRICING, SONNET, card)
+    with pytest.raises(ValueError, match="malformed whole-request"):
+        cost(SONNET, input_tokens=1)
+    with pytest.raises(ValueError, match="malformed whole-request"):
+        crk._compute_entry_cache_dollars(
+            SONNET, 0, 1, input_tokens=1, pricing={SONNET: card})
+
+
+def test_zero_base_rate_is_not_a_declaration_problem():
+    """Detects a zero base rate refused as malformed, which would crash the
+    pricing of every request on the card; provenance judges it per entry."""
+    card = {**SONNET_CARD, "cache_read_input_token_cost": 0.0}
+    assert pricing.claude_whole_request_declaration_problems(card) == []
+    # Without a tier, a missing base rate is the shape check's, not this one's.
+    assert pricing.claude_whole_request_declaration_problems(
+        _without(SONNET_FLAT, "output_cost_per_token")) == []

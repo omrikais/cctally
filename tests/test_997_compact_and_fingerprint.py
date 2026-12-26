@@ -602,7 +602,31 @@ _FILE_COLUMNS = ("path", "session_id", "project_path")
 _CODEX_COLUMNS = (
     "source_path", "line_offset", "timestamp_utc", "session_id", "model",
     "input_tokens", "cached_input_tokens", "output_tokens",
-    "reasoning_output_tokens", "account_key")
+    "reasoning_output_tokens", "account_key", "service_tier")
+
+
+def test_the_fingerprint_covers_request_identity_only_when_asked():
+    """Detects a reviewed plan applied after a request's identity changed
+    under a close that names its requests (#876), and a plan hash that moves
+    for a journal without one, which orphans a batch an older release
+    retries."""
+    rederive = importlib.import_module("_cctally_rederive")
+    digests = {}
+    for request in ("req-1", "req-2"):
+        conn = _cache(*_rows())
+        try:
+            conn.execute("ALTER TABLE session_entries ADD COLUMN msg_id")
+            conn.execute("ALTER TABLE session_entries ADD COLUMN req_id")
+            conn.execute("UPDATE session_entries SET msg_id = 'msg', "
+                         "req_id = ?", (request,))
+            digests[request] = [
+                rederive._cache_fingerprint(conn, include_requests=flag)
+                for flag in (False, True)]
+        finally:
+            conn.close()
+    plain, asked = zip(*digests.values())
+    assert len(set(plain)) == 1
+    assert len(set(asked)) == 2
 
 
 def _cache(rows=(), files=(), codex=()):
@@ -615,7 +639,7 @@ def _cache(rows=(), files=(), codex=()):
         f"INSERT INTO session_entries VALUES ({','.join('?' * 12)})", rows)
     conn.executemany("INSERT INTO session_files VALUES (?,?,?)", files)
     conn.executemany(
-        f"INSERT INTO codex_session_entries VALUES ({','.join('?' * 10)})",
+        f"INSERT INTO codex_session_entries VALUES ({','.join('?' * len(_CODEX_COLUMNS))})",
         codex)
     conn.commit()
     return conn
@@ -652,9 +676,9 @@ def _rows():
     ]
     files = [("/p/a.jsonl", "s-1", "/repo"), ("/p/é-ü.jsonl", None, None)]
     codex = [("/c/r.jsonl", 3, "2026-01-01T00:00:00Z", "sid", "gpt-5",
-              1, 2, 3, 4, None),
+              1, 2, 3, 4, None, "fast"),
              ("/c/r.jsonl", 1, "2026-01-01T00:00:00Z", None, "gpt-5",
-              0, 0, 0, 0, "acct")]
+              0, 0, 0, 0, "acct", None)]
     return entries, files, codex
 
 
@@ -764,9 +788,34 @@ def _published_index_digest(dump) -> str:
 #: eligibility (spec 5.1); the population and every other table are
 #: unchanged. Both passes publish the same digest. (The previous pin was
 #: `sha256:baab738b026377fc333e9e5892feedc7549f391ff2fcfa7e91af92aed295f7b1`.)
+#: Re-pinned for #1145 S2 (epoch 1025): the index gains the five empty
+#: Antigravity quota tables `antigravity_quota_readings`,
+#: `antigravity_quota_frames`, `antigravity_quota_pairs`,
+#: `antigravity_quota_intervals` and `antigravity_quota_fold_diagnostics`
+#: (this fixture journals no Antigravity receipt). A per-table dump of both
+#: passes against `bf1441fdb`, whose index still published the previous pin,
+#: showed no other change: every other table holds the same rows. The
+#: `vendor = 'claude'` budget digest is an index, which `_index_dump` does not
+#: read. Both passes publish the same digest. (The previous pin was
+#: `sha256:5a63a993019f2e9431c16a1e63567aefe19ab2b16bf600030944e64d7e379f09`.)
+#: Re-pinned for #973 (C16): every projection writer projects the configured
+#: roots plus the roots holding counted quota rows, so this fixture's quota
+#: root, which no configured root names, now publishes its projection: one
+#: `quota_window_blocks`, one `quota_projection_state` and one
+#: `quota_projection_ledger_state` row, whose per-publication generation and
+#: wall-clock stamps `_index_dump` masks. A per-table dump of both passes
+#: against the merge base `a139f64c5`, which still published the previous pin,
+#: showed no other change. Both passes publish the same digest. (The previous
+#: pin was
+#: `sha256:dd5363da4e9b2ca9e11598f52b9efc4ed53d7bdf2bcc9babd8f4ca3dfabbf697`.)
+#: Re-pinned for #876 (epoch 1026): the index gains the empty
+#: `five_hour_close_rule` and `five_hour_block_members` tables (this fixture
+#: journals no marked observation). With both left out of the dump, each pass
+#: still published the previous pin, so no other table changed. (The previous
+#: pin was `sha256:6183710d5f0637b868c730803225a6072ce0975bad9a363aac47e4275d66f27b`.)
 RELEASE_FIXTURE_INDEX_DIGESTS = (
-    "sha256:5a63a993019f2e9431c16a1e63567aefe19ab2b16bf600030944e64d7e379f09",
-    "sha256:5a63a993019f2e9431c16a1e63567aefe19ab2b16bf600030944e64d7e379f09",
+    "sha256:000c86d19e48c450565a20865409b96842bd7c6a323dffa23fc06b4c4bed9d67",
+    "sha256:000c86d19e48c450565a20865409b96842bd7c6a323dffa23fc06b4c4bed9d67",
 )
 
 #: The pricing snapshot date the digests above were recorded under (#1065).

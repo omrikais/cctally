@@ -76,6 +76,8 @@ def _cctally():
 # the transcript id does not record, so a bare id of theirs is historically
 # ambiguous and deliberately left at 200K.
 CLAUDE_MODEL_CONTEXT_WINDOWS = {
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "claude-haiku-5-5": 1_000_000,
@@ -548,10 +550,14 @@ class _SelectedStateLock:
             # #825/#832 spec 4.3 revision 2: a completed OAuth authority
             # reconciliation resumes deferred statusline work once the
             # selected state is released, and a wake this context recorded
-            # under the lock is dispatched now.
-            if _OAUTH_RECONCILED.get():
-                _OAUTH_RECONCILED.set(False)
-                post_wake("oauth")
+            # under the lock is dispatched now. #1232 spec 3.3: an event whose
+            # eligibility could not be read under the lock is posted once
+            # here; the reconciliation's own event absorbs it.
+            reconciled, owed = _OAUTH_RECONCILED.get(), _WAKE_OWED.get()
+            _OAUTH_RECONCILED.set(False)
+            _WAKE_OWED.set(False)
+            if reconciled or owed:
+                post_wake("oauth" if reconciled else "holder:ingest")
             _flush_owed_dispatch()
         return False
 
@@ -1386,9 +1392,11 @@ class _StaleInputs:
 #: can need a sample after, whether it holds receipts, and its drop-proof
 #: work (#1019 spec 4.4, `_DropWork`, None outside a detached pass). A
 #: refusal is then possible, so an uncovered sample projection makes
-#: classification unavailable, never "no proof needed".
+#: classification unavailable, never "no proof needed". It holds a callable
+#: that computes the scope at its first use (#1232 spec 3.4), so a pass whose
+#: index is not covered never reads its backlog for one.
 _STALE_SCOPE = contextvars.ContextVar("statusline_stale_scope",
-                                      default=(None, False, None))
+                                      default=lambda: (None, False, None))
 
 
 def _stale_index_identity(conn) -> str:
@@ -1594,7 +1602,7 @@ def _read_stale_inputs(conn, account_key: str, *, groups, selected, projection,
     identity = _stale_index_identity(conn)
     if not groups and five_window is None:
         return _StaleInputs(None, None, (), (), None, True, identity, frozenset())
-    after, receipts_held, drop_work = _STALE_SCOPE.get()
+    after, receipts_held, drop_work = _STALE_SCOPE.get()()
     covered = _cctally_oauth_samples.projection_covered(conn, account_key=account_key)
     if not covered and (receipts_held or (
             drop_work is not None and (
@@ -2583,7 +2591,17 @@ def _intake_tail_sequence(account_key: str) -> "int | None":
 
 def _intake_evaluations(account_key: str, *, after: int, through: "int | None" = None):
     """The logged evaluations with ``after < sequence <= through``, in
-    order, read one line at a time (memory stays bounded by one record)."""
+    order, read one line at a time (memory stays bounded by one record). The
+    line after ``through`` is never parsed, so a damaged one cannot fail its
+    healthy predecessor (#1232 spec 3.5)."""
+    for evaluation, _size in _sized_intake_evaluations(
+            account_key, after=after, through=through):
+        yield evaluation
+
+
+def _sized_intake_evaluations(account_key: str, *, after: int,
+                              through: "int | None" = None):
+    """`_intake_evaluations`, each with the byte length of its line."""
     segments = _intake_segments(account_key)
     previous = None
     for index, (_first, path) in enumerate(segments):
@@ -2598,7 +2616,110 @@ def _intake_evaluations(account_key: str, *, after: int, through: "int | None" =
                 continue
             if through is not None and evaluation.sequence > through:
                 return
-            yield evaluation
+            yield evaluation, len(line)
+            if evaluation.sequence == through:
+                return
+
+
+#: One slice of a logical drain (#1232 spec 3.5): at most this many
+#: evaluations and this many bytes of their lines, and at least one.
+_DRAIN_SLICE_EVALUATIONS = 1024
+_DRAIN_SLICE_BYTES = 8 * 1024 * 1024
+#: The reduction time of one worker pass, which is one hold of
+#: `selected.lock`, shared by the accounts of the pass.
+_DRAIN_HOLD_SECONDS = 2.0
+#: Slept between two passes of one drain with no lock but the reducer
+#: reservation, so a refresh blocked on `selected.lock` gets it.
+_DRAIN_YIELD_SECONDS = 0.25
+
+
+class _DrainSlice:
+    """What one pass reads of one account's captured intake prefix (#1232
+    spec 3.4 and 3.5): the next evaluations with ``after < sequence <=
+    through``, up to the slice limits, parsed once, at the first use, and
+    kept. A damaged line ends it: the evaluations before it stay usable and
+    ``error`` holds the failure.
+
+    ``seconds`` is the reduction time this account may use of the pass's
+    hold, or None. It runs from the account's first covered classification
+    (`start_clock`), because a slow one would otherwise leave each hold a
+    single evaluation."""
+
+    def __init__(self, account_key: str, after: int, through: "int | None",
+                 seconds: "float | None" = None):
+        self.account_key = account_key
+        self._after = after
+        self._through = through
+        self._seconds = seconds
+        self._started: "float | None" = None
+        self._evaluations: "tuple | None" = None
+        self._error: "Exception | None" = None
+
+    def start_clock(self) -> None:
+        if self._started is None:
+            self._started = time.monotonic()
+
+    @property
+    def used(self) -> float:
+        return 0.0 if self._started is None else time.monotonic() - self._started
+
+    @property
+    def out_of_time(self) -> bool:
+        return self._seconds is not None and self.used >= self._seconds
+
+    def _read(self) -> tuple:
+        if self._evaluations is None:
+            found = []
+            total = 0
+            try:
+                if self._through is not None:
+                    for evaluation, size in _sized_intake_evaluations(
+                            self.account_key, after=self._after,
+                            through=self._through):
+                        total += size
+                        if found and total > _DRAIN_SLICE_BYTES:
+                            break
+                        found.append(evaluation)
+                        if len(found) >= _DRAIN_SLICE_EVALUATIONS:
+                            break
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self._error = exc
+            self._evaluations = tuple(found)
+        return self._evaluations
+
+    @property
+    def evaluations(self) -> tuple:
+        return self._read()
+
+    @property
+    def error(self) -> "Exception | None":
+        self._read()
+        return self._error
+
+    @property
+    def complete(self) -> bool:
+        """Whether it was read without an error and nothing is logged past
+        it NOW: only then is every retained instant known."""
+        evaluations = self._read()
+        if self._error is not None:
+            return False
+        last = evaluations[-1].sequence if evaluations else self._after
+        try:
+            tail = _intake_tail_sequence(self.account_key)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        return tail is None or tail <= last
+
+    def held(self, account_key: str, sequence: int) -> "_Evaluation | None":
+        """An evaluation this slice has already read; never reads it."""
+        if account_key != self.account_key:
+            return None
+        return next((e for e in self._evaluations or ()
+                     if e.sequence == sequence), None)
+
+
+#: The slice the partition being reduced works on (#1232 spec 3.5).
+_DRAIN_SLICE = contextvars.ContextVar("statusline_drain_slice", default=None)
 
 
 def _intake_backlog(account_key: str, acknowledged: int) -> bool:
@@ -2972,6 +3093,11 @@ class AccountResult:
     #: alone can establish, the instant it does (the wait's non-sliding
     #: retry deadline); else None.
     retry_at: "int | None" = None
+    #: #1232 spec 3.5: True when the pass acknowledged at least one
+    #: evaluation of the account's captured prefix, stopped at a slice or
+    #: time limit, and part of that prefix is left for the next pass of the
+    #: same logical drain.
+    more: bool = False
 
 
 def _empty_control(projection: "_candidates.DbProjection") -> "_candidates.ControlState":
@@ -4038,6 +4164,7 @@ def _bound_publication_plan(decision, projection, candidates, binding, *,
     when every member of that value is drop-refused the drop came from the
     retained low and its provenance says so."""
     import _cctally_journal
+    import _lib_five_hour_close
 
     refused = refused or {}
     drop_refused = drop_refused or {}
@@ -4092,6 +4219,11 @@ def _bound_publication_plan(decision, projection, candidates, binding, *,
                 # published from, frozen inside the publication identity.
                 "supports": _retained_supports(decision, axis),
             }
+    # #876 spec 4.1: the close policy, frozen inside the identity. It sits in
+    # the weekly provenance because the previous release's strict validator
+    # refuses an unknown top-level plan key.
+    provenance["sevenDay"][_lib_five_hour_close.PLAN_CLOSE_POLICY_KEY] = (
+        _lib_five_hour_close.CLOSE_POLICY)
     plan = {
         "capturedAt": now_epoch,
         "binding": binding.document(),
@@ -4731,10 +4863,11 @@ def _render_drop_work(transition: _Transition, members) -> bool:
     return False
 
 
-def _stale_scope(account_key: str, candidates, transition) -> tuple:
+def _stale_scope(account_key: str, candidates, transition, evaluations) -> tuple:
     """``(samples_after, receipts_held, drop_work)`` for one partition's
-    detached work (`_STALE_SCOPE`): the earliest instant any member of its
-    logged and current evaluations, any receipt it holds, any retained
+    detached work (`_STALE_SCOPE`): the earliest instant any member of the
+    ``evaluations`` its pass reduces (#1232 spec 3.5: the pass's slice) and of
+    its current candidates, any receipt it holds, any retained
     supporter of its pending drops or any dependency of its frozen plan
     needs a sample after (#1019 spec 4.4: a member's drop bound, its σ or
     its ``received_at``), and the drop-proof work it may meet (`_DropWork`)."""
@@ -4742,12 +4875,7 @@ def _stale_scope(account_key: str, candidates, transition) -> tuple:
 
     instants = [r.sigma.activity_at_utc
                 for r in (() if transition is None else transition.receipts)]
-    sets = [candidates]
-    try:
-        sets.extend(e.members for e in _intake_evaluations(
-            account_key, after=_acknowledged_through(transition)))
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
+    sets = [candidates, *(e.members for e in evaluations)]
     readings = set()
     for members in sets:
         instants.extend(m.sigma.activity_at_utc for m in _all_members(members))
@@ -4791,18 +4919,27 @@ def _stale_scope(account_key: str, candidates, transition) -> tuple:
             _DropWork(frozenset(readings), retained, plan))
 
 
+def _plan_evaluation(account_key: str, plan: dict) -> "_Evaluation | None":
+    """A frozen plan's own intake evaluation: from the pass's slice when that
+    already holds it, else read back. None when it is not logged; raises when
+    the intake cannot be read."""
+    sequence = int(plan["intakeSequence"])
+    drain = _DRAIN_SLICE.get()
+    held = None if drain is None else drain.held(account_key, sequence)
+    if held is not None:
+        return held
+    return next(_intake_evaluations(
+        account_key, after=sequence - 1, through=sequence), None)
+
+
 def _plan_members(account_key: str, plan: dict) -> tuple:
     """The members of a frozen plan's own intake evaluation, or () when it
     cannot be read back (nothing is then earned from it)."""
-    sequence = int(plan["intakeSequence"])
     try:
-        evaluations = list(_intake_evaluations(
-            account_key, after=sequence - 1, through=sequence))
+        evaluation = _plan_evaluation(account_key, plan)
     except (OSError, _candidates.StateValidationError, ValueError, TypeError, KeyError):
         return ()
-    if len(evaluations) != 1 or evaluations[0].sequence != sequence:
-        return ()
-    return tuple(evaluations[0].members)
+    return () if evaluation is None else tuple(evaluation.members)
 
 
 def _plan_winner_refused(plan: dict, member_facts) -> bool:
@@ -4999,7 +5136,9 @@ def _publication_appended(plan: dict) -> bool:
     CD2-001): a write interrupted after them but before the record's newline
     leaves a torn final line that ingest never yields and the next append's
     torn-tail repair truncates. Such a plan is not appended; it is recovered
-    from the saved plan, which rebuilds the same observation. The scan starts
+    from the saved plan, which rebuilds the same observation. The scan reads
+    one line at a time (#1232 spec 3.4: an old plan has weeks of journal after
+    its high water) and starts
     at the beginning of the line holding the high water, so an observation
     that a torn-tail repair moved below it is still found.
 
@@ -5026,17 +5165,15 @@ def _publication_appended(plan: dict) -> bool:
         try:
             with open(_cctally_core.JOURNAL_DIR / segment, "rb") as handle:
                 handle.seek(_line_start_at_or_before(handle, offset))
-                data = handle.read()
+                for line in handle:
+                    if (needle in line and line.endswith(b"\n")
+                            and _is_plan_observation(
+                                _lib_journal.decode_line(line), plan)):
+                        return True
         except FileNotFoundError:
             continue
         except OSError as exc:
             raise _PublicationScanUnavailable(str(exc)) from exc
-        if needle not in data:
-            continue
-        for line in data[:data.rfind(b"\n") + 1].splitlines():
-            if needle in line and _is_plan_observation(
-                    _lib_journal.decode_line(line), plan):
-                return True
     return False
 
 
@@ -5630,16 +5767,14 @@ def _plan_axis_receipts(account_key: str, plan: dict, *,
     ``refused`` (axis to tokens, #797 spec 4.4) on an axis is excluded from
     that axis's post-floor set, exactly as `CLASS_FLOOR` excludes it."""
     refused = refused or {}
-    sequence = int(plan["intakeSequence"])
     try:
-        evaluations = list(_intake_evaluations(
-            account_key, after=sequence - 1, through=sequence))
+        evaluation = _plan_evaluation(account_key, plan)
     except (OSError, _candidates.StateValidationError):
         return None
-    if len(evaluations) != 1 or evaluations[0].sequence != sequence:
+    if evaluation is None:
         return None
     receipts: dict = {axis: [] for axis in _candidates.AXES}
-    for member in evaluations[0].members:
+    for member in evaluation.members:
         for axis in _candidates.AXES:
             value = _candidates._candidate_axis(member, axis)
             if value is not None and member.token not in refused.get(axis, ()):
@@ -6021,17 +6156,67 @@ def _earlier_segment_growth(boundary, current: tuple) -> bool:
     return False
 
 
+def _index_side_covered(cursor_row, summary, proof, extents) -> "tuple[str, int] | None":
+    """The index side of the coverage predicate (#1232 spec 3.1): the applied
+    cursor when this index's own evidence covers it, else None. Its public
+    and applied cursors agree, its derivation proof certifies them, its
+    admission summary has its boundary and cutover and is complete and
+    scanned there, and no segment before the cutover's own grew. Whether that
+    cursor reaches the journal's end is the journal side, which only
+    `_covered_drop_status` asks."""
+    import _cctally_journal
+    import _lib_account_protocol
+
+    if cursor_row is None or any(value is None for value in cursor_row):
+        return None
+    cursor = (str(cursor_row[2]), int(cursor_row[3]))
+    if (str(cursor_row[0]), int(cursor_row[1])) != cursor:
+        return None
+    if not _cctally_journal.derivation_complete_through(proof, cursor):
+        return None
+    if (summary is None or summary.boundary is None
+            or summary.cutover_id != _lib_account_protocol.CUTOVER_OP_ID
+            or summary.complete_through != cursor
+            or summary.scanned_high_water != cursor):
+        return None
+    if _earlier_segment_growth(summary.boundary, extents):
+        return None
+    return cursor
+
+
+def _coverage_token(conn, extents) -> str:
+    """What a head waiting on ``coverage`` waits for (#1232 spec 3.1), from
+    the caller's read snapshot of ``conn``: the index identity, whether the
+    index side is covered, and only when it is, the journal cursor. While the
+    index side is not covered, no cursor move can help, and whatever does
+    help flips the answer or replaces the index. The one digest both the
+    judged snapshot and every later comparison compute, so they never differ
+    by construction."""
+    import _cctally_journal
+
+    cursor_row = conn.execute(
+        "SELECT segment, offset, applied_segment, applied_offset "
+        "FROM journal_cursor WHERE id = 1").fetchone()
+    cursor = _index_side_covered(
+        cursor_row, _cctally_journal._read_admission_summary(conn),
+        _cctally_journal.read_derivation_proof(conn), extents)
+    return _token_digest({
+        "index": _index_identity(conn), "covered": cursor is not None,
+        "cursor": None if cursor is None else list(cursor)})
+
+
 def _covered_drop_status(account_key: str, frontier: _PublicationFrontier):
     """``(status, high_water, extents)`` from ONE validated stats snapshot
     (epoch and protocol identity) whose applied cursor, admission summary and
     outcome quarantine state cover the whole journal through ``frontier``; or
     `_UNCOVERED`. ``high_water`` is the checked coordinate the publication's
     append is then bound to, and ``extents`` every segment and its size that
-    the snapshot was proven to cover. Raises on an unreadable index."""
+    the snapshot was proven to cover. Raises on an unreadable index. The
+    snapshot's coverage token is recorded for the wait a negative answer may
+    install (`_CLASSIFIED_COVERAGE`, #1232 spec 3.2)."""
     import _cctally_journal
     import _cctally_quarantine
     import _cctally_store
-    import _lib_account_protocol
 
     # #787 / #861 AD21: one `query(command)` read unit.
     _session, _phase = _store_access.open_command_session("stats")
@@ -6048,21 +6233,11 @@ def _covered_drop_status(account_key: str, frontier: _PublicationFrontier):
             # end equal to the snapshot's cursor proves nothing landed
             # between the two reads.
             extents = _journal_extents()
+            _CLASSIFIED_COVERAGE[account_key] = _coverage_token(conn, extents)
     finally:
         _phase.close()
-    if cursor_row is None or any(value is None for value in cursor_row):
-        return _UNCOVERED
-    cursor = (str(cursor_row[2]), int(cursor_row[3]))
-    if (str(cursor_row[0]), int(cursor_row[1])) != cursor:
-        return _UNCOVERED
-    if not _cctally_journal.derivation_complete_through(proof, cursor):
-        return _UNCOVERED
-    if (summary is None or summary.boundary is None
-            or summary.cutover_id != _lib_account_protocol.CUTOVER_OP_ID
-            or summary.complete_through != cursor
-            or summary.scanned_high_water != cursor):
-        return _UNCOVERED
-    if not extents:
+    cursor = _index_side_covered(cursor_row, summary, proof, extents)
+    if cursor is None or not extents:
         return _UNCOVERED
     # The index covers decoded records, so coverage holds once the cursor
     # reaches the last COMPLETE line. A newline-less tail read under the leaf
@@ -6076,8 +6251,6 @@ def _covered_drop_status(account_key: str, frontier: _PublicationFrontier):
     if cursor[0] != last_segment or not complete <= cursor[1] <= last_size:
         return _UNCOVERED
     if not _extents_extend(frontier.extents, extents):
-        return _UNCOVERED
-    if _earlier_segment_growth(summary.boundary, extents):
         return _UNCOVERED
     return status, extents[-1], extents
 
@@ -6214,6 +6387,10 @@ def _classify(account_key: str, frontier: "_PublicationFrontier | None", *,
     # uncovered while every ingest RAN was not refused by any lock.
     blocks = set()
     for _attempt in range(_DROP_GATE_INGEST_ATTEMPTS):
+        # Only a snapshot judged uncovered leaves its token for the wait
+        # (#1232 spec 3.2): a covered one that another process outran lacks
+        # nothing, so `_settle_wait` compares the fingerprint and reruns it.
+        _CLASSIFIED_COVERAGE.pop(account_key, None)
         try:
             _heal_torn_journal_tail()
             result = _cctally_journal.run_stats_ingest(mode="opportunistic")
@@ -6227,10 +6404,14 @@ def _classify(account_key: str, frontier: "_PublicationFrontier | None", *,
             # (K11R-8): only the file fingerprint; the dependency tokens
             # are read only if a wait is installed (`_settle_wait`).
             _CLASSIFIED_FINGERPRINTS[account_key] = before
-            stale: list = []
-            projection, valid, render_valid = _read_db_projection_at(
-                account_key=account_key, at=at, stale=stale)
+            # #1232 spec 3.4: coverage first, so an uncovered attempt costs
+            # one snapshot. Equal fingerprints around both reads make the
+            # order irrelevant to a covered one.
             checked = _covered_drop_status(account_key, frontier)
+            if checked is not _UNCOVERED:
+                stale: list = []
+                projection, valid, render_valid = _read_db_projection_at(
+                    account_key=account_key, at=at, stale=stale)
             after = _db_file_fingerprint()
         except _cctally().StatsRebuildDeferred:
             raise _rebuild_unclassifiable() from None
@@ -6243,9 +6424,15 @@ def _classify(account_key: str, frontier: "_PublicationFrontier | None", *,
             if block is not None:
                 raise _Unclassifiable("busy", blocks | {block}) from None
             raise _Unclassifiable("unreadable", blocks) from None
-        if checked is _UNCOVERED or before != after or after["main"] is None:
+        if checked is _UNCOVERED:
+            continue
+        if before != after or after["main"] is None:
+            _CLASSIFIED_COVERAGE.pop(account_key, None)
             continue
         status, high_water, extents = checked
+        drain = _DRAIN_SLICE.get()
+        if drain is not None:
+            drain.start_clock()
         return _Classified(dataclasses.replace(projection, db_files=after),
                            status, high_water, int(at), valid,
                            extents=tuple(extents), render_valid=render_valid,
@@ -6599,53 +6786,47 @@ def _reduce_evaluation(account_key, evaluation: _Evaluation, transition, *,
                          refreshed_control=refreshed, decision=decision)
 
 
-def _oldest_retained_instant(account_key, transition, acknowledged, *,
-                             now_epoch: int) -> int:
-    """The earliest instant any of this partition's retained work — a frozen
-    plan, every unacknowledged evaluation — is still to be reduced at, or
-    ``now_epoch`` when there is none. Streamed, one record at a time. An
-    intake that cannot be read proves no instant safe, so nothing is pruned
-    (0) and the drain below reports the failure."""
-    oldest = now_epoch
+def _prune_fences(account_key: str, transition, drain: _DrainSlice, *,
+                  now_epoch: int) -> None:
+    """Prune the account's closed fences on the wall clock, but never beneath
+    retained work (Codex fix-round-4 Q2): an evaluation or a frozen plan
+    reduced at its original instant still needs every fence live at that
+    instant. ``transition`` is the one the pass started from. Unless the
+    slice is `complete`, some retained instant is unknown and nothing is
+    pruned (#1232 spec 3.5)."""
+    if not drain.complete:
+        return
+    oldest = min([now_epoch, *(e.at for e in drain.evaluations)])
     if transition is not None and transition.publication is not None:
         oldest = min(oldest, int(transition.publication["capturedAt"]))
-    try:
-        for evaluation in _intake_evaluations(account_key, after=acknowledged):
-            oldest = min(oldest, evaluation.at)
-    except (OSError, ValueError, TypeError, KeyError):
-        return 0
-    return oldest
+    _expire_account_tombstones(account_key, now_epoch=oldest)
+
+
+def _partition_scope(account_key: str, candidates, transition,
+                     drain: _DrainSlice):
+    """The `_STALE_SCOPE` callable of one partition's pass, which computes
+    `_stale_scope` over its slice once."""
+    @functools.lru_cache(maxsize=None)
+    def scope() -> tuple:
+        try:
+            return _stale_scope(account_key, candidates, transition,
+                                drain.evaluations)
+        except (OSError, ValueError, TypeError, KeyError):
+            # Unknown scope: every sample is read and every kind of drop-proof
+            # work is assumed (#1019 spec 4.4), never "no proof needed".
+            return (_EVERY_SAMPLE,
+                    bool(transition is not None and transition.receipts),
+                    _ALL_DROP_WORK)
+    return scope
 
 
 def _reduce_and_publish_partition(account_key, candidates, transition, *,
                                   now_epoch: int, nudge_sink,
                                   frontier: "_PublicationFrontier | None" = None,
                                   drained: "dict | None" = None,
+                                  resume: "int | None" = None,
+                                  hold: "_HoldBudget | None" = None,
                                   ) -> AccountResult:
-    """`_reduce_and_publish_partition_work` under this partition's #797
-    stale scope (`_STALE_SCOPE`): which provider samples its
-    classifications read for the refusal facts and receipts."""
-    try:
-        scope = _stale_scope(account_key, candidates, transition)
-    except (OSError, ValueError, TypeError, KeyError):
-        # Unknown scope: every sample is read and every kind of drop-proof
-        # work is assumed (#1019 spec 4.4), never "no proof needed".
-        scope = (_EVERY_SAMPLE, bool(transition is not None and transition.receipts),
-                 _ALL_DROP_WORK)
-    token = _STALE_SCOPE.set(scope)
-    try:
-        return _reduce_and_publish_partition_work(
-            account_key, candidates, transition, now_epoch=now_epoch,
-            nudge_sink=nudge_sink, frontier=frontier, drained=drained)
-    finally:
-        _STALE_SCOPE.reset(token)
-
-
-def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
-                                       now_epoch: int, nudge_sink,
-                                       frontier: "_PublicationFrontier | None" = None,
-                                       drained: "dict | None" = None,
-                                       ) -> AccountResult:
     """One partition's ordered work (#825/#832 spec 4.3 revision 2, Codex
     design-fix-round-3 Q3):
 
@@ -6669,7 +6850,16 @@ def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
 
     ``drained`` receives the last sequence number this drain covers, the
     prefix captured when it started: an arrival logged after it is new work
-    the holder's final release check must answer (revision 3, Q4)."""
+    the holder's final release check must answer (revision 3, Q4).
+
+    ``resume`` (#1232 spec 3.5) is that prefix when this pass continues a
+    logical drain. It then enrolls nothing, so a yield is never a new
+    evaluation, instant or deadline decision, and takes no newer arrival.
+    ``hold`` is the pass's remaining reduction time.
+
+    Steps 2 to 5 are `_drain_partition`, under this partition's slice
+    (`_DRAIN_SLICE`) and #797 stale scope (`_STALE_SCOPE`): which provider
+    samples its classifications read for the refusal facts and receipts."""
     acknowledged = _acknowledged_through(transition)
     backlog = _intake_backlog(account_key, acknowledged)
     frozen = transition is not None and transition.publication is not None
@@ -6681,14 +6871,12 @@ def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
     # retained evidence.
     if not candidates and not backlog and not frozen and not pending:
         return AccountResult(account_key, "noop", None)
-    # Fences are pruned on the wall clock, but never beneath retained work:
-    # an evaluation reduced at its original instant still needs every fence
-    # live at that instant (Codex fix-round-4 Q2).
-    _expire_account_tombstones(account_key, now_epoch=_oldest_retained_instant(
-        account_key, transition, acknowledged, now_epoch=now_epoch))
-    enrolled = _intake_enroll(account_key, acknowledged=acknowledged,
-                              require_members=transition is None)
-    through = _intake_tail_sequence(account_key)
+    if resume is None:
+        enrolled = _intake_enroll(account_key, acknowledged=acknowledged,
+                                  require_members=transition is None)
+        through = _intake_tail_sequence(account_key)
+    else:
+        enrolled, through = None, resume
     if enrolled is not None or frozen or (
             through is not None and through > acknowledged):
         # Pending before anything can defer it, so a crash after enrollment
@@ -6703,10 +6891,35 @@ def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
             _crash_point("after-intake")
     if drained is not None and through is not None:
         drained[account_key] = through
+    # It starts at the checkpoint before a frozen plan's resolution, so the
+    # scope holds the plan's own evaluation and its members (#1232 spec 3.5).
+    drain = _DrainSlice(account_key, acknowledged, through,
+                        None if hold is None else hold.share())
+    slice_token = _DRAIN_SLICE.set(drain)
+    scope_token = _STALE_SCOPE.set(
+        _partition_scope(account_key, candidates, transition, drain))
+    try:
+        return _drain_partition(
+            account_key, transition, drain, through=through, now_epoch=now_epoch,
+            nudge_sink=nudge_sink, frontier=frontier)
+    finally:
+        _STALE_SCOPE.reset(scope_token)
+        _DRAIN_SLICE.reset(slice_token)
+        if hold is not None:
+            hold.spend(drain.used)
+
+
+def _drain_partition(account_key, transition, drain: _DrainSlice, *,
+                     through: "int | None", now_epoch: int, nudge_sink,
+                     frontier) -> AccountResult:
+    """Steps 2 to 5 of `_reduce_and_publish_partition`. The slice is read only
+    once a covered classification needs it (#1232 spec 3.4): a blocked pass
+    reads the head evaluation's instant and nothing else of the backlog."""
+    initial = transition
     status = None
     classified = None
     decision = None
-    if frozen:
+    if transition is not None and transition.publication is not None:
         resolution = _resolve_frozen_publication(
             transition, now_epoch=now_epoch, nudge_sink=nudge_sink, frontier=frontier)
         if resolution.stop is not None:
@@ -6720,8 +6933,20 @@ def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
     # kept nor an axis-less one stands in for an index that is rebuilding or
     # has not folded the journal prefix: either could turn a drop into an
     # apparent rise or a first reading.
-    for evaluation in _intake_evaluations(
-            account_key, after=_acknowledged_through(transition), through=through):
+    if classified is None:
+        head = None if through is None else next(_intake_evaluations(
+            account_key, after=_acknowledged_through(transition),
+            through=through), None)
+        if head is not None:
+            try:
+                classified = _classify(account_key, frontier, at=head.at)
+            except _Unclassifiable as exc:
+                return _blocked(account_key, "deferred" if status == "deferred"
+                                else "retained", exc)
+    _prune_fences(account_key, initial, drain, now_epoch=now_epoch)
+    for evaluation in drain.evaluations:
+        if evaluation.sequence <= _acknowledged_through(transition):
+            continue  # the frozen plan's resolution acknowledged it
         if classified is None or not classified.serves(evaluation.at):
             try:
                 classified = _classify(account_key, frontier, at=evaluation.at)
@@ -6737,13 +6962,40 @@ def _reduce_and_publish_partition_work(account_key, candidates, transition, *,
         decision = resolution.decision
         if resolution.status != "noop" or status is None:
             status = resolution.status
+        if drain.out_of_time:
+            break
+    else:
+        if drain.error is not None:
+            raise drain.error
+    acknowledged = _acknowledged_through(transition)
     if transition is not None:
-        _intake_compact(account_key, _acknowledged_through(transition))
-    return AccountResult(account_key, status or "noop", decision)
+        _intake_compact(account_key, acknowledged)
+    more = (through is not None
+            and _acknowledged_through(initial) < acknowledged < through)
+    return AccountResult(account_key, status or "noop", decision, more=more)
+
+
+class _HoldBudget:
+    """The reduction time of one pass (#1232 spec 3.5): each account gets the
+    remaining time divided by the accounts still to run."""
+
+    def __init__(self, seconds: float, accounts: int):
+        self._remaining = seconds
+        self._accounts = accounts
+
+    def share(self) -> float:
+        return self._remaining / max(1, self._accounts)
+
+    def spend(self, used: float) -> None:
+        self._remaining = max(0.0, self._remaining - used)
+        self._accounts -= 1
 
 
 def _statusline_reduce_and_publish(*, nudge_sink=None,
-                                   drained: "dict | None" = None) -> tuple:
+                                   drained: "dict | None" = None,
+                                   resume: "dict | None" = None,
+                                   prior: tuple = (),
+                                   hold_seconds: "float | None" = None) -> tuple:
     """Reduce every account partition and publish each one's plans.
 
     The detached reducer (spec 4.3) establishes the account-bound cutover
@@ -6768,10 +7020,20 @@ def _statusline_reduce_and_publish(*, nudge_sink=None,
     releases are its own work, never continuation wakes.
 
     ``drained`` (spec 4.3 revision 3) receives each partition's drained
-    intake prefix, for the holder's final release check."""
+    intake prefix, for the holder's final release check.
+
+    One pass works at most one slice per account (#1232 spec 3.5), within
+    ``hold_seconds`` of reduction time when given; `AccountResult.more` says
+    that part of an account's captured prefix is left. ``resume`` maps those
+    accounts to that prefix and makes this pass the drain's continuation: it
+    considers no other account and enrolls nothing. ``prior`` holds the
+    results of the accounts that finished earlier in the same drain, only so
+    that recording this pass's outcome keeps their blockers."""
     token = _WAKES_SUPPRESSED.set(True)
     try:
-        return _statusline_reduce_and_publish_pass(nudge_sink, drained)
+        return _statusline_reduce_and_publish_pass(
+            nudge_sink, drained, resume=resume, prior=prior,
+            hold_seconds=hold_seconds)
     finally:
         _WAKES_SUPPRESSED.reset(token)
 
@@ -6805,22 +7067,41 @@ def _settle_wait(account_key: str, result: "AccountResult", *, observed: dict,
     Fix round K12 (K11R-8): ``observed`` is the index file fingerprint at
     that observation. Every dependency token is read from the index, so an
     unchanged fingerprint proves unchanged tokens; the tokens themselves
-    are read only here, when a wait is actually installed."""
+    are read only here, when a wait is actually installed.
+
+    #1232 spec 3.2: a ``coverage`` wait installs the token of the snapshot
+    `_covered_drop_status` judged, never a later one, so any change after it
+    leaves the descriptor unequal. A fresh token that was read and differs
+    reruns the head (its changer may have died before its wake); one that
+    could not be read is no change, so an unreadable index backs off. The
+    fingerprint is not compared, because concurrent ingests rewrite the file
+    without touching coverage."""
     wait = _wait_class(result)
     try:
         transition = _read_transition(account_key, now_epoch=now_epoch)
     except (OSError, ValueError, TypeError, KeyError):
         return result
     if wait is None:
-        if result.status not in ("deferred", "retained"):
+        # A frontier conflict's event is journal growth, which a descriptor
+        # would hide from the file-only checks (#1232 spec 3.3).
+        if (result.status not in ("deferred", "retained")
+                or "frontier" in (result.blockers or ())):
             _clear_wait(account_key)
         return result
     _crash_point("before-wait-install")
-    if _db_file_fingerprint() != observed:
-        return dataclasses.replace(result, rerun=True)
-    current = _wait_tokens(account_key, reason=wait["reason"])
-    if _db_file_fingerprint() != observed:
-        return dataclasses.replace(result, rerun=True)
+    recorded = (_CLASSIFIED_COVERAGE.get(account_key)
+                if wait["reason"] == "coverage" else None)
+    if recorded is not None:
+        if _wait_tokens(account_key, reason=wait["reason"]) not in (
+                recorded, _TOKENS_UNAVAILABLE):
+            return dataclasses.replace(result, rerun=True)
+        current = recorded
+    else:
+        if _db_file_fingerprint() != observed:
+            return dataclasses.replace(result, rerun=True)
+        current = _wait_tokens(account_key, reason=wait["reason"])
+        if _db_file_fingerprint() != observed:
+            return dataclasses.replace(result, rerun=True)
     try:
         _install_wait(account_key, transition, wait, tokens=current,
                       now_epoch=now_epoch)
@@ -6829,7 +7110,26 @@ def _settle_wait(account_key: str, result: "AccountResult", *, observed: dict,
     return result
 
 
-def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
+def _rerun_changed_waits(results) -> list:
+    """At the end of a pass that ran something (#1232 spec 3.2): the wakes of
+    its own ingests are suppressed, and one of them can restore the evidence
+    another account waits on. Every head that still waits has its tokens
+    compared once more; tokens that were read and differ mark its result for
+    another pass."""
+    checked = []
+    for result in results:
+        if result.status == "waiting" or _wait_class(result) is not None:
+            doc = _read_wait(result.account_key)
+            if doc is not None and _wait_tokens(
+                    result.account_key, reason=doc["reason"]) not in (
+                        doc["tokens"], _TOKENS_UNAVAILABLE):
+                result = dataclasses.replace(result, rerun=True)
+        checked.append(result)
+    return checked
+
+
+def _statusline_reduce_and_publish_pass(nudge_sink, drained=None, *, resume=None,
+                                        prior=(), hold_seconds=None) -> tuple:
     now_epoch = int(time.time())
     candidates = _load_candidate_spool(now_epoch=now_epoch)
     failures: dict = {}
@@ -6840,6 +7140,8 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
     keys = sorted(set(partitions) | set(transitions) | set(failures)
                   | set(_account_keys_on_disk()),
                   key=lambda key: key.encode("utf-8"))
+    if resume is not None:
+        keys = [key for key in keys if key in resume]
     # Spec 4.3 revision 5 (*Waiting heads*, design-fix-round-5 Q3):
     # eligibility is decided BEFORE the cutover, the legacy spool digest and
     # any ingest. A waiting head whose descriptor is unchanged, whose
@@ -6849,6 +7151,7 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
     observed: dict = {}
     waiting: set = set()
     _CLASSIFIED_FINGERPRINTS.clear()
+    _CLASSIFIED_COVERAGE.clear()
     pass_fingerprint = _db_file_fingerprint()
     for account_key in keys:
         if account_key in failures:
@@ -6906,7 +7209,7 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
                     account_key, result, observed=observed[account_key],
                     now_epoch=now_epoch)
             results.append(result)
-        _record_pass_outcome(results)
+        _record_pass_outcome((*prior, *results))
         return tuple(results)
 
     try:
@@ -6930,6 +7233,8 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
         # without it. Every head waits for a due retry of the inventory.
         return every_head_waits(_LEGACY_INVENTORY_REASON)
     frontier = _capture_publication_frontier(local_activity=local_activity)
+    hold = (None if hold_seconds is None
+            else _HoldBudget(hold_seconds, len(runnable)))
     results = []
     for account_key in keys:
         if account_key in failures:
@@ -6946,10 +7251,15 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
             result = _reduce_and_publish_partition(
                 account_key, tuple(partitions.get(account_key, ())),
                 transitions.get(account_key), now_epoch=now_epoch,
-                nudge_sink=nudge_sink, frontier=frontier, drained=drained)
+                nudge_sink=nudge_sink, frontier=frontier, drained=drained,
+                resume=None if resume is None else resume[account_key],
+                hold=hold if account_key in runnable else None)
         except Exception as exc:
             result = AccountResult(account_key, "record_failed", None, str(exc))
-        if account_key in observed or _wait_path(account_key).exists():
+        # A head this pass's own enrolment created may already wait too
+        # (#1232 spec 3.2).
+        if (account_key in observed or _wait_class(result) is not None
+                or _wait_path(account_key).exists()):
             seen = _CLASSIFIED_FINGERPRINTS.pop(account_key, None)
             if seen is None:
                 seen = before_partition
@@ -6958,7 +7268,9 @@ def _statusline_reduce_and_publish_pass(nudge_sink, drained=None) -> tuple:
         if (result.status != "noop" or result.decision is not None
                 or account_key in partitions or account_key in transitions):
             results.append(result)
-    _record_pass_outcome(results)
+    if _db_file_fingerprint() != pass_fingerprint:
+        results = _rerun_changed_waits(results)
+    _record_pass_outcome((*prior, *results))
     return tuple(results)
 
 
@@ -7167,6 +7479,9 @@ _DISPATCH_OWED = contextvars.ContextVar("statusline_dispatch_owed", default=Fals
 #: A bound OAuth publication reconciled under the selected-state lock: its
 #: wake is posted once that lock is released.
 _OAUTH_RECONCILED = contextvars.ContextVar("statusline_oauth_reconciled", default=False)
+#: An index-reading event found every head waiting while this context held the
+#: selected-state lock: its outermost release posts it (#1232 spec 3.3).
+_WAKE_OWED = contextvars.ContextVar("statusline_wake_owed", default=False)
 
 
 # ---------------------------------------------------------------------------
@@ -7207,6 +7522,9 @@ _TOKENS_UNAVAILABLE = "unavailable"
 #: installed only when the index still reads the same (fix round K12,
 #: K11R-8: the tokens themselves are read only then).
 _CLASSIFIED_FINGERPRINTS: dict = {}
+#: The coverage token of the snapshot each account's latest classification in
+#: this pass judged uncovered (`_covered_drop_status`, #1232 spec 3.2).
+_CLASSIFIED_COVERAGE: dict = {}
 
 
 def _wait_path(account_key: str) -> pathlib.Path:
@@ -7268,9 +7586,9 @@ def _wait_tokens(account_key: str, reason: "str | None" = None) -> str:
     reducer's own writes for other accounts leave it unchanged. A failed
     read is `_TOKENS_UNAVAILABLE`.
 
-    Fix round K12 (K11R-9): a wait whose ``reason`` is coverage also
-    depends on the index's coverage high-water (its journal cursor), so
-    coverage advancement makes it runnable before its retry is due."""
+    A wait whose ``reason`` is coverage depends on `_coverage_token` alone
+    (#1232 spec 3.1): neither the account's rows nor a cursor move that
+    cannot restore coverage makes it runnable before its retry is due."""
     try:
         # #787 / #861 AD21: per-statement read units; `_tokens_from`'s
         # BEGIN ... close bracket is one session.
@@ -7311,6 +7629,25 @@ def _wait_tokens_without_waiting(account_key: str, reason: "str | None" = None) 
     return _tokens_from(conn, account_key, reason)
 
 
+def _token_digest(document: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        document, sort_keys=True, separators=(",", ":"), default=str,
+    ).encode("utf-8")).hexdigest()
+
+
+def _index_identity(conn) -> list:
+    """The index ``conn`` reads: its epoch and publication stamp, so an index
+    replacement changes it."""
+    index = [int(conn.execute("PRAGMA user_version").fetchone()[0])]
+    try:
+        index.append([list(row) for row in conn.execute(
+            "SELECT record_path, started_at_utc, stamped_at_utc "
+            "FROM stats_publication_stamp ORDER BY rowid")])
+    except sqlite3.Error:
+        index.append(None)
+    return index
+
+
 def _tokens_from(conn, account_key: str, reason: "str | None") -> str:
     """The dependency tokens `_wait_tokens` documents, read in one snapshot
     of the open index ``conn``, which this closes."""
@@ -7318,13 +7655,9 @@ def _tokens_from(conn, account_key: str, reason: "str | None") -> str:
 
     try:
         conn.execute("BEGIN")
-        index = [int(conn.execute("PRAGMA user_version").fetchone()[0])]
-        try:
-            index.append([list(row) for row in conn.execute(
-                "SELECT record_path, started_at_utc, stamped_at_utc "
-                "FROM stats_publication_stamp ORDER BY rowid")])
-        except sqlite3.Error:
-            index.append(None)
+        if reason == "coverage":
+            return _coverage_token(conn, _journal_extents_unlocked())
+        index = _index_identity(conn)
         rows = {}
         for table in ("weekly_usage_snapshots", "five_hour_reset_events",
                       "week_reset_events", "weekly_credit_floors",
@@ -7338,8 +7671,8 @@ def _tokens_from(conn, account_key: str, reason: "str | None") -> str:
                     "quarantine": {k: status[k] for k in sorted(status)}}
         # #1019 review finding P2: a frozen plan's missing drop evidence is
         # most often unprojected provider samples, so it waits on the
-        # journal cursor too.
-        if reason in ("coverage", _DROP_EVIDENCE_REASON):
+        # journal cursor.
+        if reason == _DROP_EVIDENCE_REASON:
             try:
                 cursor = conn.execute(
                     "SELECT segment, offset, applied_segment, applied_offset "
@@ -7347,9 +7680,7 @@ def _tokens_from(conn, account_key: str, reason: "str | None") -> str:
             except sqlite3.Error:
                 cursor = None
             document["coverage"] = None if cursor is None else list(cursor)
-        return hashlib.sha256(json.dumps(
-            document, sort_keys=True, separators=(",", ":"), default=str,
-        ).encode("utf-8")).hexdigest()
+        return _token_digest(document)
     except (Exception, _cctally().StatsRebuildDeferred):
         return _TOKENS_UNAVAILABLE
     finally:
@@ -7440,7 +7771,8 @@ def _head_waiting(account_key: str, transition, *, now_epoch: int, state: dict,
                   head=...) -> bool:
     """Whether ``account_key``'s head is a waiting head that is NOT runnable
     now (spec 4.3 *Waiting heads*): its descriptor is present and valid and
-    still describes the head and its control generation, no I/O retry is
+    still describes the head and its control generation (which a coverage
+    wait does not depend on, #1232 spec 3.1), no I/O retry is
     due, every blocking-lock obligation it waits on is still outstanding
     (and, with ``probe``, still held), and its dependency tokens are
     unchanged (when the caller can read them: the reducer, never the
@@ -7456,7 +7788,7 @@ def _head_waiting(account_key: str, transition, *, now_epoch: int, state: dict,
         head = _wait_head(account_key, transition)
     if head is None or list(head) != doc["head"]:
         return False
-    if doc["control"] != _control_token(transition):
+    if doc["reason"] != "coverage" and doc["control"] != _control_token(transition):
         return False
     retry = doc["retry"]
     if retry is not None and now_epoch >= retry["deadline"]:
@@ -7924,8 +8256,8 @@ def _pass_blocked(results) -> bool:
     """Whether every partition of a pass stayed blocked: skipped as a
     waiting head, or deferred into a wait whose descriptor it installed."""
     return bool(results) and all(
-        result.status == "waiting"
-        or (not result.rerun and _wait_class(result) is not None)
+        not result.rerun and not result.more and (result.status == "waiting"
+                              or _wait_class(result) is not None)
         for result in results)
 
 
@@ -8057,9 +8389,12 @@ def _wake_runnable(reason: str, state: dict) -> bool:
     such as the account's own publication, coverage advancement, an index
     replacement or a quarantine change makes its head runnable at once. A
     render capture never reads the index: intake behind a waiting head is
-    retained, not runnable. Any other event, and any doubt, answers True —
-    the behaviour before this check."""
-    if reason not in _INDEX_READING_WAKES and reason != "intake":
+    retained, not runnable. Nor does a journal append: a frontier conflict has
+    no descriptor, and a head with one does not wait for journal growth.
+    Under the selected-state lock the event is owed to its outermost release,
+    where the tokens can be read (#1232 spec 3.3). Any other event, and any
+    doubt, answers True — the behaviour before this check."""
+    if reason not in _INDEX_READING_WAKES and reason not in ("intake", "append"):
         return True
     try:
         if _residual_derivation_owed():
@@ -8083,9 +8418,12 @@ def _wake_runnable(reason: str, state: dict) -> bool:
         if not waiting:
             # Pending with no head at all: the worker reconciles it.
             return True
-        if reason == "intake":
+        if reason in ("intake", "append"):
             return False
         if _holds_accounting_locks():
+            if _SELECTED_DEPTH.get() > 0:
+                _WAKE_OWED.set(True)
+                return False
             return True
         for account_key in waiting:
             doc = _read_wait(account_key)
@@ -8361,14 +8699,17 @@ def _dependency_wait(name: str, reservation_fd: int) -> None:
             _release_reservation(reservation_fd)
 
 
-def _run_reducer_pass(drained: "dict | None" = None) -> tuple:
+def _run_reducer_pass(drained: "dict | None" = None, *,
+                      resume: "dict | None" = None, prior: tuple = ()) -> tuple:
     """One reducer pass under the selected-state lock, its own wakes
-    suppressed; the dashboard nudge fires after the lock is released."""
+    suppressed, within the reduction time of one hold (#1232 spec 3.5); the
+    dashboard nudge fires after the lock is released."""
     nudges = []
     try:
         with _selected_state_lock():
             results = _statusline_reduce_and_publish(
-                nudge_sink=lambda: nudges.append(1), drained=drained)
+                nudge_sink=lambda: nudges.append(1), drained=drained,
+                resume=resume, prior=prior, hold_seconds=_DRAIN_HOLD_SECONDS)
     except _cctally().StatsRebuildDeferred as exc:
         deferral = _rebuild_unclassifiable()
         results = (AccountResult("", "deferred", None, str(exc),
@@ -8421,6 +8762,21 @@ def _run_inline_rebuild() -> None:
         pass
 
 
+def _resume_after_inline_rebuild() -> None:
+    """The final check of a worker that released its reservation for an inline
+    rebuild (#1232 spec 3.6): a rebuild another process finished meanwhile
+    posted its wake while the reservation was held. While one is still
+    pending nothing is posted, so a failing rebuild cannot loop."""
+    import _cctally_store
+
+    try:
+        if _cctally_store.stats_epoch_rebuild_pending():
+            return
+    except Exception:
+        return
+    post_wake("resume")
+
+
 def _run_owed_residual_derivation() -> None:
     """The ONE post-unlock ingest a derivation completion owes for the
     inputs its published prefix stopped before (#825/#832 fix round J4),
@@ -8463,7 +8819,13 @@ def _continuation_worker(reservation_fd: int) -> None:
     pass answers an event: the one that spawned this worker, or a wake
     recorded while the previous pass ran. A residual ingest a derivation
     completion owes runs first, so the pass classifies against an index
-    that has derived it."""
+    that has derived it.
+
+    A pass is one hold of `selected.lock`; the prefix it captured is worked
+    off by one logical drain (#1232 spec 3.5) of as many passes as it takes,
+    with a yield between them. The wake generation, the intake tails, the
+    captured prefixes and any ``rerun`` belong to the drain, so an event that
+    arrives during a yield is answered by its one final check."""
     released = False
     try:
         while True:
@@ -8471,19 +8833,38 @@ def _continuation_worker(reservation_fd: int) -> None:
             _run_owed_residual_derivation()
             start = _intake_tails()
             drained: dict = {}
-            results = _run_reducer_pass(drained)
-            follow_up = _after_reducer_pass(results, worker=True)
-            if follow_up == "inline-rebuild":
-                # Ownership is released BEFORE the worker runs, so the
-                # finisher's completion wake can dispatch a fresh worker.
-                _release_reservation(reservation_fd)
-                released = True
-                _run_inline_rebuild()
-                return
-            # A head whose dependency changed before its wait could be
-            # installed is still runnable (spec 4.3 revision 5): another
-            # pass, without another event.
-            rerun = any(getattr(result, "rerun", False) for result in results)
+            finished: dict = {}
+            resume = None
+            rerun = False
+            while True:
+                results = _run_reducer_pass(drained, resume=resume,
+                                            prior=tuple(finished.values()))
+                follow_up = _after_reducer_pass(results, worker=True)
+                if follow_up == "inline-rebuild":
+                    # Ownership is released BEFORE the worker runs, so the
+                    # finisher's completion wake can dispatch a fresh worker.
+                    _release_reservation(reservation_fd)
+                    released = True
+                    _run_inline_rebuild()
+                    _resume_after_inline_rebuild()
+                    return
+                # A head whose dependency changed before its wait could be
+                # installed is still runnable (spec 4.3 revision 5): another
+                # pass, without another event.
+                rerun = rerun or any(result.rerun for result in results)
+                waited = tuple(finished.values())
+                finished.update((result.account_key, result)
+                                for result in results if not result.more)
+                resume = {result.account_key: drained[result.account_key]
+                          for result in results if result.more}
+                if not resume:
+                    break
+                _crash_point("between-slices")
+                time.sleep(_DRAIN_YIELD_SECONDS)
+            # A continuation's own ingest, whose wake it suppresses, can
+            # change what a head of an earlier pass waits for (spec 3.2).
+            rerun = rerun or any(
+                result.rerun for result in _rerun_changed_waits(waited))
             _crash_point("before-final-release")
             with _ContinuationStateLock():
                 state = _read_continuation_state()

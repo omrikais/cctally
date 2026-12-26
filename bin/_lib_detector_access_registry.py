@@ -126,6 +126,16 @@ BLOCKS = (
     'is read by exact key (period-keyed).'
 )
 
+CLOSE_RULE = (
+    'Which five-hour close rule applies and which readings count for a block '
+    'that is open past its reset (#876): one row, written once from the '
+    "journal's first marked observation and read alike by live ingest and "
+    'every replay, and the exact window of one account. It changes how a '
+    'block is totalled and how a stored five-hour percent is clamped; the '
+    'detectors read raw evidence, so no automatic credit, moved-end '
+    'transition or drop-consensus decision depends on it.'
+)
+
 CODEX = (
     'Codex quota family: provider-codex rows only; nothing it reads feeds a '
     'Claude automatic credit, moved-end transition or drop-consensus '
@@ -228,7 +238,413 @@ READ_MODEL_FEED = (
     'transition or drop-consensus decision reads it.'
 )
 
+ANTIGRAVITY = (
+    'Antigravity quota fold (#1145 S2): one frame and four readings per '
+    'journaled receipt, keyed by receipt id, plus per-kind fold diagnostics '
+    'and the derived pair and interval summaries it maintains in the same '
+    'transaction (amendment A1); '
+    'provider-antigravity rows only, so no Claude automatic credit, moved-end '
+    'transition or drop-consensus decision reads any of it.'
+)
+
 REGISTRY: "tuple[AccessContract, ...]" = (
+    # #1145 S2 T2 (spec 6.5, 6.6): the Antigravity quota fold. The epoch-1025
+    # schema (three tables, three indexes) is MAINT; the fold's frame,
+    # reading and diagnostic writes are the ANTIGRAVITY family; the
+    # recovery shortcut's frame check is MAINT validation; and the
+    # `account_observe` applier, now also reached through the fold's
+    # registry upsert (never through a journaled op), is ACCOUNTS.
+    # #1145 S2 amendment A1 (spec Appendix D): the derived quota cache.
+    # Its schema (the pair and interval tables, the partial reading
+    # indexes on `reset_ms`, the frame coordinate index) is MAINT; the
+    # fold's summary maintenance is the ANTIGRAVITY family; the recovery
+    # shortcut's two-way comparison against its file-backed TEMP relation
+    # and SQL re-derivation is MAINT validation; and the rebuild's ordered
+    # spill of outcome-quarantine trigger rows is QUARANTINE state.
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE INDEX IF NOT EXISTS idx_antigravity_quota_frames_coordinate ON antigravity_quota_frames (journal_segment, journal_offset)',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE INDEX IF NOT EXISTS idx_antigravity_quota_intervals_end ON antigravity_quota_intervals (profile_key, account_key, bucket_id, hi_reset_ms)',
+        table='antigravity_quota_intervals',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint="CREATE INDEX IF NOT EXISTS idx_antigravity_quota_readings_latest ON antigravity_quota_readings (profile_key, account_key, bucket_id, captured_at_utc, receipt_id) WHERE state = 'usable'",
+        table='antigravity_quota_readings',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint="CREATE INDEX IF NOT EXISTS idx_antigravity_quota_readings_reset ON antigravity_quota_readings (profile_key, account_key, bucket_id, reset_ms, captured_at_utc) WHERE state = 'usable'",
+        table='antigravity_quota_readings',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_intervals (profile_key TEXT NOT NULL, account_key TEXT NOT NULL, bucket_id TEXT NOT NULL, lo_reset_ms INTEGER NOT NULL, hi_reset_ms INTEGER NOT NULL, anchor_reset_ms INTEGER NOT NULL, first_captured_at_utc TEXT NOT NULL, first_receipt_id TEXT NOT NULL, first_used_percent REAL NOT NULL, last_captured_at_utc TEXT NOT NULL, last_receipt_id TEXT NOT NULL, last_used_percent REAL NOT NULL, max_used_percent REAL NOT NULL, diff_captured_at_utc TEXT, diff_receipt_id TEXT, PRIMARY KEY (profile_key, account_key, bucket_id, lo_reset_ms))',
+        table='antigravity_quota_intervals',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_pairs (profile_key TEXT NOT NULL, account_key TEXT NOT NULL, first_captured_at_utc TEXT NOT NULL, last_captured_at_utc TEXT NOT NULL, PRIMARY KEY (profile_key, account_key))',
+        table='antigravity_quota_pairs',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_readings (receipt_id TEXT NOT NULL, bucket_id TEXT NOT NULL, profile_key TEXT NOT NULL, account_key TEXT NOT NULL, pool_id TEXT NOT NULL, window_minutes INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT, used_percent REAL, reset_raw TEXT, resets_at_utc TEXT, captured_at_utc TEXT NOT NULL, reset_ms INTEGER, PRIMARY KEY (receipt_id, bucket_id))',
+        table='antigravity_quota_readings',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_frames EXCEPT SELECT * FROM temp.agx_frames) LIMIT 1',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_intervals EXCEPT SELECT * FROM temp.agx_intervals) LIMIT 1',
+        table='antigravity_quota_intervals',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_pairs EXCEPT SELECT * FROM temp.agx_pairs) LIMIT 1',
+        table='antigravity_quota_pairs',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_readings EXCEPT SELECT * FROM temp.agx_readings) LIMIT 1',
+        table='antigravity_quota_readings',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_frames EXCEPT SELECT * FROM main.antigravity_quota_frames) LIMIT 1',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_intervals EXCEPT SELECT * FROM main.antigravity_quota_intervals) LIMIT 1',
+        table='antigravity_quota_intervals',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_pairs EXCEPT SELECT * FROM main.antigravity_quota_pairs) LIMIT 1',
+        table='antigravity_quota_pairs',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_readings EXCEPT SELECT * FROM main.antigravity_quota_readings) LIMIT 1',
+        table='antigravity_quota_readings',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_fold_antigravity_summaries',
+        sql_fingerprint='DELETE FROM antigravity_quota_intervals WHERE profile_key = ? AND account_key = ? AND bucket_id = ? AND lo_reset_ms = ?',
+        table='antigravity_quota_intervals',
+        keys=('profile_key', 'account_key', 'bucket_id', 'lo_reset_ms'),
+        predicate='profile_key = ? AND account_key = ? AND bucket_id = ? AND lo_reset_ms = ?',
+        ordering='',
+        selected=(),
+        effects='delete',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:_fold_antigravity_summaries',
+        sql_fingerprint='INSERT INTO antigravity_quota_intervals (profile_key, account_key, bucket_id, lo_reset_ms, hi_reset_ms, anchor_reset_ms, first_captured_at_utc, first_receipt_id, first_used_percent, last_captured_at_utc, last_receipt_id, last_used_percent, max_used_percent, diff_captured_at_utc, diff_receipt_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        table='antigravity_quota_intervals',
+        keys=('profile_key', 'account_key', 'bucket_id', 'lo_reset_ms'),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:_fold_antigravity_summaries',
+        sql_fingerprint='INSERT INTO antigravity_quota_pairs (profile_key, account_key, first_captured_at_utc, last_captured_at_utc) VALUES (?, ?, ?, ?) ON CONFLICT (profile_key, account_key) DO UPDATE SET first_captured_at_utc = min(first_captured_at_utc, excluded.first_captured_at_utc), last_captured_at_utc = max(last_captured_at_utc, excluded.last_captured_at_utc)',
+        table='antigravity_quota_pairs',
+        keys=('profile_key', 'account_key'),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='upsert',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:_fold_antigravity_summaries',
+        sql_fingerprint='SELECT lo_reset_ms, hi_reset_ms, anchor_reset_ms, first_captured_at_utc, first_receipt_id, first_used_percent, last_captured_at_utc, last_receipt_id, last_used_percent, max_used_percent, diff_captured_at_utc, diff_receipt_id FROM antigravity_quota_intervals WHERE profile_key = ? AND account_key = ? AND bucket_id = ? AND hi_reset_ms >= ? ORDER BY hi_reset_ms',
+        table='antigravity_quota_intervals',
+        keys=('profile_key', 'account_key', 'bucket_id'),
+        predicate='profile_key = ? AND account_key = ? AND bucket_id = ? AND hi_reset_ms >= ?',
+        ordering='hi_reset_ms',
+        selected=('lo_reset_ms', 'hi_reset_ms', 'anchor_reset_ms', 'first_captured_at_utc', 'first_receipt_id', 'first_used_percent', 'last_captured_at_utc', 'last_receipt_id', 'last_used_percent', 'max_used_percent', 'diff_captured_at_utc', 'diff_receipt_id'),
+        effects='read',
+        classes=('range-keyed',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:fold_antigravity_receipt',
+        sql_fingerprint='INSERT INTO antigravity_quota_readings (receipt_id, bucket_id, profile_key, account_key, pool_id, window_minutes, state, reason, used_percent, reset_raw, resets_at_utc, captured_at_utc, reset_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        table='antigravity_quota_readings',
+        keys=('receipt_id', 'bucket_id'),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_quarantine:_write_new_triggers',
+        sql_fingerprint='INSERT INTO outcome_quarantine_triggers (seq, segment, byte_offset, kind, reason, at) VALUES (?, ?, ?, ?, ?, ?)',
+        table='outcome_quarantine_triggers',
+        keys=('seq',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=QUARANTINE,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE INDEX IF NOT EXISTS idx_antigravity_quota_frames_identity ON antigravity_quota_frames (profile_key, account_key, captured_at_utc)',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_fold_diagnostics (kind TEXT PRIMARY KEY, count INTEGER NOT NULL, last_at_utc TEXT)',
+        table='antigravity_quota_fold_diagnostics',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_frames (receipt_id TEXT PRIMARY KEY, journal_segment TEXT NOT NULL, journal_offset INTEGER NOT NULL, captured_at_utc TEXT NOT NULL, profile_key TEXT NOT NULL, account_key TEXT NOT NULL, plan TEXT NOT NULL, alert_gates TEXT NOT NULL, alert_rules TEXT, agy_version TEXT, frame_state TEXT NOT NULL)',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint="INSERT OR IGNORE INTO accounts (account_key, provider, label_source, first_seen_utc, last_seen_utc) VALUES (?, ?, 'auto', ?, ?)",
+        table='accounts',
+        keys=('account_key',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint='SELECT label_source FROM accounts WHERE account_key = ?',
+        table='accounts',
+        keys=('account_key',),
+        predicate='account_key = ?',
+        ordering='',
+        selected=('label_source',),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint='UPDATE accounts SET first_seen_utc = ? WHERE account_key = ? AND (first_seen_utc IS NULL OR ? < first_seen_utc)',
+        table='accounts',
+        keys=('account_key',),
+        predicate='account_key = ? AND (first_seen_utc IS NULL OR ? < first_seen_utc)',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton', 'range-keyed'),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint='UPDATE accounts SET label = ?, label_source = ? WHERE account_key = ?',
+        table='accounts',
+        keys=('account_key',),
+        predicate='account_key = ?',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint='UPDATE accounts SET last_seen_utc = ? WHERE account_key = ? AND (last_seen_utc IS NULL OR ? > last_seen_utc)',
+        table='accounts',
+        keys=('account_key',),
+        predicate='account_key = ? AND (last_seen_utc IS NULL OR ? > last_seen_utc)',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton', 'range-keyed'),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_op_account_observe',
+        sql_fingerprint='UPDATE accounts SET provider = COALESCE(?, provider), natural_id = COALESCE(?, natural_id), email = COALESCE(?, email), plan_type = COALESCE(?, plan_type) WHERE account_key = ?',
+        table='accounts',
+        keys=('account_key',),
+        predicate='account_key = ?',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ACCOUNTS,
+    ),
+    AccessContract(
+        function='_cctally_journal:_bump_antigravity_diagnostic',
+        sql_fingerprint='INSERT INTO antigravity_quota_fold_diagnostics (kind, count, last_at_utc) VALUES (?, ?, ?) ON CONFLICT(kind) DO UPDATE SET count = count + excluded.count, last_at_utc = CASE WHEN excluded.last_at_utc IS NOT NULL AND (last_at_utc IS NULL OR excluded.last_at_utc > last_at_utc) THEN excluded.last_at_utc ELSE last_at_utc END',
+        table='antigravity_quota_fold_diagnostics',
+        keys=('kind',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='upsert',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:fold_antigravity_receipt',
+        sql_fingerprint='INSERT OR IGNORE INTO antigravity_quota_frames (receipt_id, journal_segment, journal_offset, captured_at_utc, profile_key, account_key, plan, alert_gates, alert_rules, agy_version, frame_state) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        table='antigravity_quota_frames',
+        keys=('receipt_id',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
     AccessContract(
         function='_cctally_account:account_label',
         sql_fingerprint='SELECT label, email FROM accounts WHERE account_key = ?',
@@ -347,10 +763,18 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=MAINT,
     ),
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_core:_apply_stats_read_indexes#1.
+    # Changed: only the binding `_STATS_READ_INDEX_DDL`, whose
+    # `idx_budget_milestones_alert_digest` partial predicate becomes
+    # `vendor = 'claude'` (was `vendor <> 'codex'`), so an Antigravity
+    # budget latch is not indexed as Claude alert content. The site still
+    # executes each read-index DDL once at open; its table selection, keys,
+    # ordering, selected columns, execution condition and write effect are
+    # unchanged, so the contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_core:_apply_stats_read_indexes',
         sql_fingerprint='dynamic:_cctally_core:_apply_stats_read_indexes#1',
-        sql_shape='sha256:b2b8c8f0aa057c00',
+        sql_shape='sha256:35bb1626b8e53782',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1341,10 +1765,51 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # predicate, ordering, selected column, parameter, execution condition for
     # an owner caller or effect of this site changed, so the contract and its
     # MAINT inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for _cctally_core:open_db#1.
+    # Changed: only the producer `_cctally_core._init_paths_from_env`, which now
+    # also assigns `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it
+    # already assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed
+    # exactly as before, so only the assigning function's body changed. No SQL,
+    # table selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_core:open_db#1.
+    # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6) and the producer
+    # `open_db` itself, whose epoch-1025 schema block creates
+    # `antigravity_quota_frames`, `antigravity_quota_readings`,
+    # `antigravity_quota_fold_diagnostics` and their three indexes; those are
+    # literal statements, registered as their own MAINT contracts. No SQL,
+    # table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6), for _cctally_core:open_db#1.
+    # Changed: only the producer `open_db`, whose epoch-1025 schema block now
+    # adds `reset_ms` to `antigravity_quota_readings`, makes its two reading
+    # indexes partial on usable readings, and creates the frame coordinate
+    # index, `antigravity_quota_pairs`, `antigravity_quota_intervals` and
+    # `idx_antigravity_quota_intervals_end`; each is a literal statement
+    # registered as its own MAINT contract. No SQL, table selection,
+    # predicate, ordering, selected column, parameter construction, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1199 T3, base 69dfbc7eb), for _cctally_core:open_db#1.
+    # Changed: only the producer `open_db`, which now raises `StatsDbBusyError`
+    # when SQLite reports the store locked at the corruption probe, at the
+    # probe after a heal, or at the live epoch read and reconciliation, in
+    # place of the heal hook and the corruption guidance. It issues the same
+    # statements on the same connection; only the exception a locked store
+    # ends in differs. No SQL, table selection, predicate, ordering, selected
+    # column, parameter construction or effect of this site changed, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1199 T5; 15e336ebbf1d32c9 -> 6ca09d6f4ebff43b).
+    # Changed: only the producer `open_db`, whose recheck of the epoch under
+    # the open-time guard now raises `StatsDbBusyError` too for a locked store.
+    # The same statements run on the same connection in the same order, so the
+    # contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_core:open_db',
         sql_fingerprint='dynamic:_cctally_core:open_db#1',
-        sql_shape='sha256:f4eff39cb8707c8d',
+        sql_shape='sha256:b7e0806667713218',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1411,10 +1876,51 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # predicate, ordering, selected column, parameter, execution condition for
     # an owner caller or effect of this site changed, so the contract and its
     # MAINT inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for _cctally_core:open_db#2.
+    # Changed: only the producer `_cctally_core._init_paths_from_env`, which now
+    # also assigns `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it
+    # already assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed
+    # exactly as before, so only the assigning function's body changed. No SQL,
+    # table selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_core:open_db#2.
+    # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6) and the producer
+    # `open_db` itself, whose epoch-1025 schema block creates
+    # `antigravity_quota_frames`, `antigravity_quota_readings`,
+    # `antigravity_quota_fold_diagnostics` and their three indexes; those are
+    # literal statements, registered as their own MAINT contracts. No SQL,
+    # table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6), for _cctally_core:open_db#2.
+    # Changed: only the producer `open_db`, whose epoch-1025 schema block now
+    # adds `reset_ms` to `antigravity_quota_readings`, makes its two reading
+    # indexes partial on usable readings, and creates the frame coordinate
+    # index, `antigravity_quota_pairs`, `antigravity_quota_intervals` and
+    # `idx_antigravity_quota_intervals_end`; each is a literal statement
+    # registered as its own MAINT contract. No SQL, table selection,
+    # predicate, ordering, selected column, parameter construction, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1199 T3, base 69dfbc7eb), for _cctally_core:open_db#2.
+    # Changed: only the producer `open_db`, which now raises `StatsDbBusyError`
+    # when SQLite reports the store locked at the corruption probe, at the
+    # probe after a heal, or at the live epoch read and reconciliation, in
+    # place of the heal hook and the corruption guidance. It issues the same
+    # statements on the same connection; only the exception a locked store
+    # ends in differs. No SQL, table selection, predicate, ordering, selected
+    # column, parameter construction or effect of this site changed, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1199 T5; afc0fbecb5b9fbbc -> 222229a697c79485).
+    # Changed: only the producer `open_db`, whose recheck of the epoch under
+    # the open-time guard now raises `StatsDbBusyError` too for a locked store.
+    # The same statements run on the same connection in the same order, so the
+    # contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_core:open_db',
         sql_fingerprint='dynamic:_cctally_core:open_db#2',
-        sql_shape='sha256:a1e04208590b6816',
+        sql_shape='sha256:7d8ef9fe55f53993',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1481,10 +1987,51 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # predicate, ordering, selected column, parameter, execution condition for
     # an owner caller or effect of this site changed, so the contract and its
     # MAINT inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for _cctally_core:open_db#3.
+    # Changed: only the producer `_cctally_core._init_paths_from_env`, which now
+    # also assigns `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it
+    # already assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed
+    # exactly as before, so only the assigning function's body changed. No SQL,
+    # table selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_core:open_db#3.
+    # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6) and the producer
+    # `open_db` itself, whose epoch-1025 schema block creates
+    # `antigravity_quota_frames`, `antigravity_quota_readings`,
+    # `antigravity_quota_fold_diagnostics` and their three indexes; those are
+    # literal statements, registered as their own MAINT contracts. No SQL,
+    # table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6), for _cctally_core:open_db#3.
+    # Changed: only the producer `open_db`, whose epoch-1025 schema block now
+    # adds `reset_ms` to `antigravity_quota_readings`, makes its two reading
+    # indexes partial on usable readings, and creates the frame coordinate
+    # index, `antigravity_quota_pairs`, `antigravity_quota_intervals` and
+    # `idx_antigravity_quota_intervals_end`; each is a literal statement
+    # registered as its own MAINT contract. No SQL, table selection,
+    # predicate, ordering, selected column, parameter construction, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
+    # Reviewed re-pin (#1199 T3, base 69dfbc7eb), for _cctally_core:open_db#3.
+    # Changed: only the producer `open_db`, which now raises `StatsDbBusyError`
+    # when SQLite reports the store locked at the corruption probe, at the
+    # probe after a heal, or at the live epoch read and reconciliation, in
+    # place of the heal hook and the corruption guidance. It issues the same
+    # statements on the same connection; only the exception a locked store
+    # ends in differs. No SQL, table selection, predicate, ordering, selected
+    # column, parameter construction or effect of this site changed, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1199 T5; 0522dc0e5dd28d03 -> 05943b35a3061deb).
+    # Changed: only the producer `open_db`, whose recheck of the epoch under
+    # the open-time guard now raises `StatsDbBusyError` too for a locked store.
+    # The same statements run on the same connection in the same order, so the
+    # contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_core:open_db',
         sql_fingerprint='dynamic:_cctally_core:open_db#3',
-        sql_shape='sha256:21d79d16a4cb14cd',
+        sql_shape='sha256:77ce9693e3a9eecd',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1629,10 +2176,37 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # predicate, ordering, selected columns, parameter construction,
     # execution conditions and effects, so the contract and its inert rule
     # stand.
+    # Reviewed re-pin (#973 T2, base 15c040680), for #1 and #2. Changed
+    # (`~ producer`): `_apply_quota_records` gains an optional `coordinates=`
+    # argument and an early branch. When cache migration 062 is applied
+    # (`_cctally_db.codex_quota_placement_active`, two exact-name marker
+    # reads registered below) it returns `_apply_placed_quota_records`
+    # instead, which places the batch through `_lib_codex_quota_store`
+    # (cache.db `codex_quota_occurrences` and `quota_window_snapshots` on the
+    # same connection and transaction; its one dynamic read is registered
+    # below). Otherwise it drops any `codex_quota_occurrence` record from the
+    # batch and runs exactly the previous body: the conflict comparison now
+    # reads the stamp through `_normalized_quota_stamp` (the `unattributed`
+    # sentinel compares as None, spec 5.12), which only suppresses a stderr
+    # line. The natural-key read and the INSERT/UPSERT this pin covers keep
+    # their table selection, predicate, ordering, selected columns, parameter
+    # construction, execution conditions and effects, and every access stays
+    # provider-codex quota state, so the contract and its inert rule stand.
+    # Reviewed re-pin (#973 A3-2, base c1cdc9876; #1 28b2f5329c12269f ->
+    # 75b8f9b6d0dd7206, #2 c4c07479898c228f -> 053380a965aee41e). Changed:
+    # only the producer's body. `_apply_quota_records` gains an optional
+    # `budget` (the outer transaction's C8 `TransactionBudget`) that it passes
+    # to `_apply_placed_quota_records` and `_place_decided_domains`, so a
+    # placement that does not fit is owed in the cache instead of arming the
+    # recovery obligation. No added or removed dependency; both statements'
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution conditions and read-only effect are unchanged,
+    # and every access stays provider-codex quota state, so the contracts and
+    # their CODEX inert rule stand.
     AccessContract(
         function='_cctally_journal:_apply_quota_records',
         sql_fingerprint='dynamic:_cctally_journal:_apply_quota_records#1',
-        sql_shape='sha256:6163599100a812de',
+        sql_shape='sha256:75b8f9b6d0dd7206',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1645,7 +2219,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_journal:_apply_quota_records',
         sql_fingerprint='dynamic:_cctally_journal:_apply_quota_records#2',
-        sql_shape='sha256:c04f34a3783ade13',
+        sql_shape='sha256:053380a965aee41e',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1654,6 +2228,33 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         effects='read',
         classes=('cross-period',),
         inert_rule=CODEX,
+    ),
+    # #973 T2: the placement gate. Two exact-name reads of the cache.db
+    # migration markers decide whether quota records place through the
+    # occurrence store; neither is a Claude input.
+    AccessContract(
+        function='_cctally_db:codex_quota_placement_active',
+        sql_fingerprint='SELECT 1 FROM schema_migrations WHERE name = ?',
+        table='schema_migrations',
+        keys=('name',),
+        predicate='name = ?',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_db:codex_quota_placement_active',
+        sql_fingerprint='SELECT 1 FROM schema_migrations_skipped WHERE name = ?',
+        table='schema_migrations_skipped',
+        keys=('name',),
+        predicate='name = ?',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=MAINT,
     ),
     # #1015 T7 contract review: the evidence backfill also fills the
     # nullable `fit_lineage` column (spec 5.6) with COALESCE, so a lineage
@@ -1675,7 +2276,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_journal:_build_harvest_evt',
         sql_fingerprint='dynamic:_cctally_journal:_build_harvest_evt#1',
-        sql_shape='sha256:be6d8235005bc42f',
+        sql_shape='sha256:3fbdfb012d609e28',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1787,10 +2388,27 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # spec's table. No SQL, table selection, predicate, ordering, selected
     # column, execution condition or effect of this site changed, so the
     # contract and its inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for
+    # _cctally_journal:_converge_row_from_effective#1. Changed: only the
+    # producer `_cctally_core._init_paths_from_env`, which now also assigns
+    # `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it already
+    # assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed exactly as
+    # before, so only the assigning function's body changed. No SQL, table
+    # selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
     AccessContract(
         function='_cctally_journal:_converge_row_from_effective',
         sql_fingerprint='dynamic:_cctally_journal:_converge_row_from_effective#1',
-        sql_shape='sha256:b92199c9a76d4a20',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the only changed
+        # dependency is the computed-by `_apply_quota_threshold_event`, which now
+        # inserts an `antigravity`-sourced terminal event with the same `INSERT OR
+        # IGNORE` statement and returns before the Codex conflict handling (the
+        # first committed decision of a natural key stands, spec 6.12). A Codex or
+        # legacy event takes exactly the previous path. This site's SQL, table
+        # selection, predicate, ordering, selected columns, execution condition and
+        # effect are unchanged, so the contract and its inert rule stand.
+        sql_shape='sha256:cbc970039d5efdc8',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1831,10 +2449,27 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # spec's table. No SQL, table selection, predicate, ordering, selected
     # column, execution condition or effect of this site changed, so the
     # contract and its inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for
+    # _cctally_journal:_converge_row_from_effective#2. Changed: only the
+    # producer `_cctally_core._init_paths_from_env`, which now also assigns
+    # `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it already
+    # assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed exactly as
+    # before, so only the assigning function's body changed. No SQL, table
+    # selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
     AccessContract(
         function='_cctally_journal:_converge_row_from_effective',
         sql_fingerprint='dynamic:_cctally_journal:_converge_row_from_effective#2',
-        sql_shape='sha256:a43354e85f72febd',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the only changed
+        # dependency is the computed-by `_apply_quota_threshold_event`, which now
+        # inserts an `antigravity`-sourced terminal event with the same `INSERT OR
+        # IGNORE` statement and returns before the Codex conflict handling (the
+        # first committed decision of a natural key stands, spec 6.12). A Codex or
+        # legacy event takes exactly the previous path. This site's SQL, table
+        # selection, predicate, ordering, selected columns, execution condition and
+        # effect are unchanged, so the contract and its inert rule stand.
+        sql_shape='sha256:dd18bb2ab633e885',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1904,7 +2539,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_journal:_emit_harvest_row',
         sql_fingerprint='dynamic:_cctally_journal:_emit_harvest_row#1',
-        sql_shape='sha256:aca33abe5dcc2e43',
+        sql_shape='sha256:7840aa1cdeb8e4b2',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1917,7 +2552,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_journal:_emit_harvest_row',
         sql_fingerprint='dynamic:_cctally_journal:_emit_harvest_row#2',
-        sql_shape='sha256:aca33abe5dcc2e43',
+        sql_shape='sha256:7840aa1cdeb8e4b2',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -1942,7 +2577,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         # a journal family's own (`_HARVEST_SPECS`/`_EVT_SPECS`).
         function='_cctally_journal:_delete_scratch_row',
         sql_fingerprint='dynamic:_cctally_journal:_delete_scratch_row#1',
-        sql_shape='sha256:24df60c360ccd098',
+        sql_shape='sha256:d67f66066510121b',
         table='dynamic',
         keys=('id',),
         predicate='id = ? on a scratch projection (a journal family table)',
@@ -2226,10 +2861,15 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_publish_generation_in_place#1.
+    # Changed: only the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6). No
+    # SQL, table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
     AccessContract(
         function='_cctally_journal:_publish_generation_in_place',
         sql_fingerprint='dynamic:_cctally_journal:_publish_generation_in_place#1',
-        sql_shape='sha256:dc539be3e0b79518',
+        sql_shape='sha256:c01b2b06419c3e4d',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -2253,10 +2893,15 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_publish_generation_in_place#2.
+    # Changed: only the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6). No
+    # SQL, table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
     AccessContract(
         function='_cctally_journal:_publish_generation_in_place',
         sql_fingerprint='dynamic:_cctally_journal:_publish_generation_in_place#2',
-        sql_shape='sha256:a997bd74615a0821',
+        sql_shape='sha256:2968570fd7142be0',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -2280,10 +2925,15 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_publish_generation_in_place#3.
+    # Changed: only the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6). No
+    # SQL, table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
     AccessContract(
         function='_cctally_journal:_publish_generation_in_place',
         sql_fingerprint='dynamic:_cctally_journal:_publish_generation_in_place#3',
-        sql_shape='sha256:a997bd74615a0821',
+        sql_shape='sha256:2968570fd7142be0',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -2307,10 +2957,15 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_publish_generation_in_place#4.
+    # Changed: only the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6). No
+    # SQL, table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
     AccessContract(
         function='_cctally_journal:_publish_generation_in_place',
         sql_fingerprint='dynamic:_cctally_journal:_publish_generation_in_place#4',
-        sql_shape='sha256:e2a4af53267f96f7',
+        sql_shape='sha256:8239e30eed916de0',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -2334,10 +2989,15 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_publish_generation_in_place#5.
+    # Changed: only the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6). No
+    # SQL, table selection, predicate, ordering, selected column, execution
+    # condition or effect of this site changed, so the contract and its MAINT
+    # inert rule stand.
     AccessContract(
         function='_cctally_journal:_publish_generation_in_place',
         sql_fingerprint='dynamic:_cctally_journal:_publish_generation_in_place#5',
-        sql_shape='sha256:a997bd74615a0821',
+        sql_shape='sha256:2968570fd7142be0',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -3504,10 +4164,499 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, keys, predicate, ordering, selected column,
     # parameters, execution condition and read-only effect stand, and the
     # contract and its MAINT inert rule hold.
+    # Reviewed re-pin (#1176 S2, base 7379c34db). The closure reaches the
+    # cache.db end-of-sync shrink through `_maybe_truncate_wal` and the W9
+    # policy through its timer and finalizer. Added: computed-by
+    # `_cctally_cache._auto_wal_shrink` (the shrink helper `_maybe_truncate_wal`
+    # now delegates to: a PASSIVE then one TRUNCATE on its own short-lived
+    # cache.db/conversations.db connection), `AutoShrinkResult` (its result
+    # tuple), `_wal_file_size_state` (an `os.stat` of the `-wal` sidecar), the
+    # binding `_AUTO_SHRINK_FAILURES` (the outcomes that set the shrink
+    # cooldown), and `_lib_wal_checkpoint.connect_for_checkpoint`,
+    # `close_checkpoint_connection`, `AttemptToken` and the binding
+    # `ATTEMPT_KINDS` (the checkpoint connection and W9's token admission).
+    # Removed: the binding `CHECKPOINT_AUTO_BUSY_TIMEOUT_MS` (the caller's
+    # connection no longer gets a 100 ms timeout) and computed-by
+    # `_cache_wal_truncate_due` (the helper probes the size itself; the
+    # budgeted hook still calls the gate, outside this closure). Changed:
+    # `_maybe_truncate_wal` (now a thin wrapper), `_run_wal_truncate` (its
+    # pragma qualified to `main.`), `WalCheckpointPolicy` (begin/finish/
+    # release admission, `checkpoint_completed` removed), and
+    # `_keeper_attempt_locked`, `_timer_round`, `after_commit`,
+    # `at_boundary`, `finalize`, `_finalize_unkept_locked` (each names its
+    # admission kind). All of it is WAL checkpoint housekeeping on cache.db
+    # and conversations.db: a checkpoint moves no row and none of it issues
+    # a statement against the stats tables. `_cctally_journal` is unchanged,
+    # so this site's `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`, its
+    # table selection, keys, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged,
+    # and the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1176 S2 review fix round, base 7379c34db; the same
+    # dependency set as the re-pin above, 5431241a8f3bdf3b -> 2d31b5635bdf3b13).
+    # Changed bodies only: `connect_for_checkpoint` now closes its connection
+    # and re-raises on a BaseException in the close-control step;
+    # `WalCheckpointPolicy.attempt` and `_auto_wal_shrink` take the W9 grant
+    # inside the try that releases it. No statement, table or effect changed:
+    # this site's SQL, keys, predicate, ordering, column, parameters,
+    # execution condition and read-only effect stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for
+    # _cctally_journal:_rebuild_stats_index_locked#1. Changed: only the producer
+    # `_cctally_core._init_paths_from_env`, which now also assigns
+    # `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it already
+    # assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed exactly as
+    # before, so only the assigning function's body changed; `PricingSnapshot`
+    # gains four Antigravity slots defaulting to the live `ANTIGRAVITY_*` tables
+    # (I5, spec §6.9.1), which adds those tables, their card helpers and
+    # `AntigravityCard` to the closure while no fold applier reads them (they
+    # read the Claude and Codex fields only); and
+    # `_cctally_cache._recover_corrupt_cache`'s startup message gains the U8(c)
+    # re-derivable suffix (I4, spec §6.6.4), output text only. No SQL, table
+    # selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1144 S1 I9, base 66416ea4c; 8ffec5f1fdf8da5f ->
+    # d82839e674cdea83). Changed beyond the I4 set above: only the hook's
+    # waiting helper `_cctally_cache._wait_behind_drain_unit` (reached through
+    # `sync_cache`), which now also probes `CACHE_LOCK_ANTIGRAVITY_PATH` and,
+    # when it is busy, registers the #1055 Claude waiter and polls on the new
+    # `_lib_codex_drain_admission.CLAUDE_HOOK_ANTIGRAVITY_POLL_SECONDS`
+    # binding (the §11.3 F15 fix: the hook waits out an Antigravity write
+    # transaction instead of skipping its ingest); `sync_cache`'s change is
+    # its docstring only. Both are flock and waiter-file work outside every
+    # SQLite statement: this site's `SELECT COUNT(*)` over
+    # `_REBUILD_COUNT_TABLES`, its table selection, keys, predicate,
+    # ordering, selected column, parameters, execution condition and
+    # read-only effect are unchanged, so its contract and inert rule stand.
+    # Reviewed re-pin (#1136, base 4c062367b; d82839e674cdea83 ->
+    # 1601a84288c9bfbb). Changed: only the W9 frame counter reached through
+    # the keeper fence. `_lib_wal_checkpoint.take_frames` now delegates its
+    # one `sqlite3_db_status(SQLITE_DBSTATUS_CACHE_WRITE)` call to the new
+    # `_status_call` (+), which resolves the handle through the new
+    # `_handle_of` (+), the same `_connection_handle` with the same
+    # ValueError/OverflowError -> None mapping; `take_frames` returns the same
+    # count or None on the same conditions (rc != 0, a negative count, no
+    # status function, no handle). Both helpers are ctypes calls on the
+    # connection handle and issue no SQL statement. This site's `SELECT
+    # COUNT(*)` over `_REBUILD_COUNT_TABLES`, its table selection, keys,
+    # predicate, ordering, selected column, parameters, execution condition
+    # and read-only effect are unchanged, so its contract and inert rule stand.
+    # Reviewed re-pin (#1172 T5, base a12d5b185; 1601a84288c9bfbb ->
+    # ba28122465c01bd5). The closure reaches `_cctally_cache.sync_cache`.
+    # Added: the bindings `SESSION_ENTRY_UPSERT_SQL_BAND`,
+    # `SESSION_ENTRY_UPSERT_SQL_BAND_LINKED` and `_SESSION_ENTRY_BAND_PHYSICAL`
+    # (the session_entries UPSERT with a physical `DO NOTHING` clause, chosen
+    # per file for an append into rows at or beyond the cursor),
+    # `_CLAUDE_PLAN_CHUNK`, `_CLAUDE_SLOT_COLUMNS`, `_CLAUDE_SLOT_UPDATE` and
+    # `_CLAUDE_SLOT_INSERT` (the displacement's keyed reads, in-place UPDATE by
+    # id and relocation INSERT on session_entries), and `computed-by`
+    # `_ClaudeDisplacementPlan`, `_plan_claude_displacements`,
+    # `_apply_claude_displacements` (the planned read's displacement plan and
+    # its application inside the file's savepoint), `_DigestingReader` (the
+    # walk's own prefix digest) and `_rotate_claude_accounting_generation`
+    # (the one cache_meta write of the accounting generation, factored out of
+    # `_delete_claude_session_entries`). Changed: `sync_cache` (the
+    # per-file walk plans and applies displacements, selects the band
+    # statement and binds a planned read's digest and fstat),
+    # `_delete_claude_session_entries` (its rotation now calls the helper; the
+    # same key and value), and `assigned _LAST_WARNED_ORPHAN_SET`, whose
+    # assigning body is sync_cache; the warning throttle itself is unchanged.
+    # All of it is cache.db state, never a stats.db statement:
+    # `_cctally_journal` is unchanged, so this site's `SELECT COUNT(*)` over
+    # `_REBUILD_COUNT_TABLES`, its table selection, keys, predicate, ordering,
+    # selected column, parameters, execution condition and read-only effect
+    # are unchanged, and its contract and MAINT inert rule stand.
+    # Reviewed re-pin (#1172 review fix round, base a12d5b185; the same
+    # dependency set as the T5 re-pin above, ba28122465c01bd5 ->
+    # 3ec0ae6e35044dda). Changed bodies only: `_ClaudeDisplacementPlan`
+    # loses its unread `retired_ids` field and `_plan_claude_displacements`
+    # no longer computes it (F3); `sync_cache` snapshots the parse-health
+    # counters (`lines_seen`, `lines_malformed`, `assistant_lines_skipped`,
+    # `skip_reasons`) before a planned read and restores them when the
+    # post-walk fstat check skips the file (F6), in-memory IngestStats
+    # fields only. No statement, table or effect changed: this site's
+    # `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`, its table selection,
+    # keys, predicate, ordering, selected column, parameters, execution
+    # condition and read-only effect stand, and its contract and MAINT inert
+    # rule hold.
+    # Reviewed re-pin (#1106, base 713df8b92; 3ec0ae6e35044dda ->
+    # f4a1390c202e34a3). No dependency added or removed; changed (`~`) only
+    # two cache.db helpers the closure reaches through `sync_cache`'s shared
+    # parse-health stage: `_cctally_cache._open_codex_finalization_step`
+    # opens its finalization transaction with `BEGIN IMMEDIATE` instead of
+    # `BEGIN` (spec 6.1: the write lock is taken first, so the step waits
+    # under the busy timeout instead of failing a read-then-write upgrade),
+    # and `_cctally_cache._update_parse_health_meta`'s finalization-stage arm
+    # re-raises an `SQLITE_BUSY`-coded error instead of swallowing it (spec
+    # 6.5.6), every other `DatabaseError` still swallowed; the
+    # `commit=True` (Claude) arm is unchanged. Both act on the cache.db
+    # connection's transaction and exception flow only, never on a stats.db
+    # statement: `_cctally_journal` is unchanged, so this site's `SELECT
+    # COUNT(*)` over `_REBUILD_COUNT_TABLES`, its table selection, keys,
+    # predicate, ordering, selected column, parameters, execution condition
+    # and read-only effect are unchanged, and its contract and MAINT inert
+    # rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_rebuild_stats_index_locked#1.
+    # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6); the binding
+    # `_STATS_READ_INDEX_DDL` (the Claude budget digest index predicate becomes
+    # `vendor = 'claude'`); the binding `_REBUILD_COUNT_TABLES`, which gains
+    # `antigravity_quota_frames` and `antigravity_quota_readings`, so this
+    # site's read-only `SELECT COUNT(*) FROM {tbl}` also counts those two
+    # journal-derived tables for the rebuild record; the binding
+    # `_lib_stats_content_revision.TRACKED_TABLES` (the `budget_milestones`
+    # owner predicate becomes `vendor = 'claude'`); the helper `open_db`
+    # (its new schema, above); and the producer itself, whose pass now gives
+    # a semantically contradictory record a `None` slot and folds Antigravity
+    # receipts in bounded batches (`_AntigravityRebuildFold`, whose
+    # statements are their own ANTIGRAVITY contracts). The site remains a
+    # read-only row count over the registered tables at rebuild, never inside
+    # a live decision: its predicate, ordering, selected columns, parameters
+    # and effect are unchanged and the added tables carry no Claude detector
+    # input, so the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6). Changed: the
+    # binding `_REBUILD_COUNT_TABLES`, which now also lists
+    # `antigravity_quota_pairs` and `antigravity_quota_intervals` (this
+    # site's read-only `SELECT COUNT(*) FROM {tbl}` counts them for the
+    # rebuild record); the helper `open_db` (the A1 schema above); and the
+    # producer itself, which folds Antigravity receipts in batches of 512
+    # with contradictions kept as a count and a maximum timestamp, and spills
+    # stamp-excluded trigger rows through `spill_triggers` (its INSERT is its
+    # own QUARANTINE contract). The site remains a read-only row count over
+    # the registered tables at rebuild, never inside a live decision: its
+    # predicate, ordering, selected columns, parameters and effect are
+    # unchanged and the added tables carry no Claude detector input, so the
+    # contract and its MAINT inert rule stand.
+    # Reviewed re-pin (GPT-6.3 Astra pricing sync 2026-12-12, base 9979140e4;
+    # f4a1390c202e34a3 -> 6260fd5039511b56). Changed: only two data bindings,
+    # `_lib_pricing.CODEX_MODEL_PRICING` (the gpt-6.3-astra card added) and
+    # `_lib_pricing.PRICING_SNAPSHOT_DATE` (2026-11-17 -> 2026-12-12, forward
+    # only, as the ordered-write rule requires); nothing added or removed, no
+    # function in `_lib_pricing.py` changed, and `_cctally_journal.py` is not
+    # in the diff. The tables feed cost values the fold computes and the date
+    # takes part in write authorization, so the SQL, table selection, keys,
+    # predicate, ordering, selected columns, parameters, execution condition
+    # and read-only effect stand, and the contract and MAINT inert rule stay
+    # valid.
+    # Reviewed re-pin (#1145 S2 merge of origin/main a7fad3f26). The two
+    # re-pins above changed disjoint bindings of this one site: S2's epoch,
+    # index DDL, count tables and rebuild fold, and main's pricing data and
+    # snapshot date. The merged closure carries both changes and nothing
+    # else (callgraph delta against the branch head 5371ccb78: only
+    # `_lib_pricing.CODEX_MODEL_PRICING` and `PRICING_SNAPSHOT_DATE`), so
+    # the SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # #1201, base 0267bd309. The two changed computed dependencies are
+    # the cctally._codex_home_roots docstring and QueryService.codex_entries
+    # passing the selector to cache reads. The schema-qualified checks read
+    # only cache metadata. The rebuild's statement, parameters, execution
+    # conditions and read-only effect are unchanged. MAINT still applies.
+    # Reviewed re-pin (#1145 S2 merge of origin/main bf1441fdb). S2's
+    # bindings (above) and #1201's computed dependencies (the
+    # `_codex_home_roots` docstring and `QueryService.codex_entries`) are
+    # disjoint; the merged closure carries both and nothing else, so the
+    # statement, parameters, execution conditions and read-only effect stand
+    # and the contract and its MAINT inert rule stay valid (callgraph delta
+    # against the branch head 72a1305e7: only `computed-by
+    # _cctally_store_access.QueryService` and `cctally._codex_home_roots`).
+    # Reviewed re-pin (#1195, base 0272d81a4; 99de6c5bac43e169 ->
+    # e8c81f3393929e54). The closure reaches `sync_cache`, which now types an
+    # exhausted cache.db busy as `ClaudeCacheBusy` at its owner boundary. Added
+    # dependencies: the binding `_cctally_db.CLAUDE_BUSY_SCOPE` and the helpers
+    # `ClaudeCacheBusy`, `_raise_claude_cache_busy`, `_claude_busy_cleanup`,
+    # `_zero_busy_timeout`, `_withdraw_claude_verdicts_returning`,
+    # `_claude_verdict_keys`, `_append_interrupted_rescan`,
+    # `_cctally_db._claude_busy_propagates` and `_is_sqlite_busy_error`. They
+    # classify and re-raise a busy, run the busy exit's cleanup at a zero
+    # timeout, and append a ledger record to the discovery file. Changed
+    # dependencies (`sync_cache`, `discovery_sync`/`_plan`/`_complete`,
+    # `_withdraw_cache_meta_marker`, the pricing latch, generation, title-FTS,
+    # backfill-flag, source-evidence and `accounting_feed_armed` probes) only
+    # re-raise a classified busy inside the Claude sync instead of degrading
+    # it. None of them reads stats.db or runs inside this rebuild's statement,
+    # so its SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1195 review corrections; e8c81f3393929e54 ->
+    # 812d8751835e82a1). Three closure functions changed, and none of them
+    # runs SQL against stats.db. `sync_cache`'s `finally` now exits a
+    # manually entered perf phase only while it is still on its stack.
+    # `_withdraw_claude_verdicts_returning` now logs, instead of raising, a
+    # non-`OSError` failure of the ledger append. `_discovery_engaged` changed
+    # only in its docstring. The rebuild's statement and contract stand as
+    # stated above.
+    # Reviewed re-pin (#1130, base 9f6d2d629; 812d8751835e82a1 ->
+    # 486bf08018440570). The closure reaches the AD19 header probe through
+    # the stats precheck. Changed (`~ computed-by`), nothing added or
+    # removed: `_run_header_probe`, whose launch, communication and cleanup
+    # now run inside one try/finally that reads `time.monotonic()` once at
+    # exit and, when that read is past the probe's deadline, appends
+    # ("stats_header_probe", read - deadline) to the admission's overrun
+    # context list; `_reap_header_probe`, which no longer appends that
+    # record itself; and `_record_admission_overrun`, its docstring only.
+    # The deadline, the refusal, the child's argv and `Popen` arguments and
+    # both computed timeouts are unchanged, and the overrun list is Python
+    # state that never reaches SQL. So this site's SQL, table selection,
+    # keys, predicate, ordering, selected columns, parameters, execution
+    # condition and read-only effect stand, and the contract and its MAINT
+    # inert rule stay valid (spec
+    # docs/superpowers/specs/2026-12-15-1130-probe-deadline-load-design.md
+    # §5.1).
+    # Reviewed re-pin (#1193, base cb49f0dbc; 486bf08018440570 ->
+    # b135d24d2038cc2b). The closure reaches `sync_cache`, which now defers
+    # a torn first read of an in-place-rewritten Claude transcript behind a
+    # `session_files.deferred_incarnation` marker (cache migration 061) and
+    # classifies marked files in a pre-pass. Added (`+`): the bindings
+    # `_CLAUDE_COMMITTED_COLUMNS` (the eight committed cursor columns a
+    # marker is fenced by) and `_CLAUDE_MARKER_OBSERVED` (the five stat
+    # fields of its observed stat), and the helpers `ClaudeDeferredClass`,
+    # `_classify_claude_deferred`, `_claude_torn_refresh`,
+    # `_claude_pread_exact`, `_claude_read_consistent`,
+    # `_claude_deferred_column_present`, `_cache_store_incarnation`,
+    # `_claude_committed_tuple`, `_claude_deferred_rows`,
+    # `_encode_claude_deferred_marker`, `_decode_claude_deferred_marker` and
+    # `_claude_marker_valid`: they probe and read the marker column and
+    # `cache_meta.cache_incarnation_id` on the cache.db connection, encode
+    # and decode the marker JSON, and read the source file through
+    # `os.pread`. Changed (`~`): `sync_cache` (the pre-pass, the marker-only
+    # write and its batch settlement, the marker clearing in the cursor
+    # upsert and the truncation reset, the deferral decision and the
+    # settlement of a raced read), `_resolve_claude_incarnation` (it also
+    # returns its proof class), `_DigestingReader` (it remembers its last
+    # line), `IngestStats` (the diagnostic `files_deferred_incomplete`) and
+    # the `_LAST_WARNED_ORPHAN_SET` assignment, which lives in the changed
+    # `sync_cache` body. Nothing was removed. None of them reads or writes
+    # stats.db or runs inside this rebuild's statement, so its SQL, table
+    # selection, keys, predicate, ordering, selected columns, parameters,
+    # execution condition and read-only effect stand, and the contract and
+    # its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1196, base 00656471b; b135d24d2038cc2b ->
+    # 96e138954e0cf88f). The closure reaches `sync_cache`, whose walk now
+    # sets the diagnostic `IngestStats.walk_aborted` when a failed restore
+    # stops it or its closing batch commit is lost; the dashboard refresh
+    # reads that field as a failed walk. Changed (`~`): `IngestStats` (the
+    # new boolean field), `sync_cache` (the two assignments of that field)
+    # and the `_LAST_WARNED_ORPHAN_SET` assignment, which lives in the
+    # changed `sync_cache` body. Nothing was added or removed. The field is
+    # Python state that never reaches SQL and runs nothing against stats.db
+    # or inside this rebuild's statement, so its SQL, table selection, keys,
+    # predicate, ordering, selected columns, parameters, execution condition
+    # and read-only effect stand, and the contract and its MAINT inert rule
+    # stay valid.
+    # Reviewed re-pin (#973 T3, base b262766dc; 96e138954e0cf88f ->
+    # c62c32cdf845f6f6). Changed (`~`): the producer
+    # `_rebuild_stats_index_locked` alone. A cache-skipping rebuild
+    # (`update_quota_cache=False`) now reads the replaced generation's Codex
+    # quota projection gate before publication, through the separately
+    # registered literal read `_read_quota_projection_state_at`, and passes
+    # it, with a read-only probe of the cache.db recovery obligation, to
+    # `_write_quota_projection_state` (C10: both obligations carried
+    # forward). Nothing was added to or removed from the closure. Neither
+    # value reaches this site's statement: its `SELECT COUNT(*) FROM {tbl}`
+    # over the unchanged `_REBUILD_COUNT_TABLES`, table selection, keys,
+    # predicate, ordering, selected columns, parameters, execution condition
+    # and read-only effect stand, and the contract and its MAINT inert rule
+    # stay valid.
+    # Reviewed re-pin (#1216 T1, base 2e93a490d; 96e138954e0cf88f ->
+    # b6fd80d69e5e784d). The closure reaches the query-session layer
+    # (`_cctally_store_access`), which now lends a doctor gather's kept
+    # cache.db and stats.db connections to its diagnostic units (spec §5.6).
+    # Added (`+`): the bindings `DIAGNOSTIC_CACHE_KEEP`, `_COMPOSED_CURSORS`,
+    # the six `_CURSOR_*` base-method aliases, `_NO_ATTRIBUTE`, and
+    # `_READ_PRAGMAS` / `_READ_TABLE_PRAGMAS` (moved from `StatementReader`
+    # to module level, gaining the argument-free `temp_store` read), and the
+    # helpers `_OpenerState`, `_QueryCursor`, `_close_unit_cursors`,
+    # `_query_cursor_class` and `pragma_reads_only`. Changed (`~`):
+    # `QueryService` (the reader borrows the published cache keep),
+    # `_AuthorizerState` (a unit's body, taint, failure and cursors),
+    # `_QueryConnection` (its shortcuts run on a tracked cursor; connection
+    # changes taint the unit), `_build_session`, `_cleanup_build`,
+    # `_teardown` and `_session` (record the unit, close its cursors at
+    # every exit, admit the published cache keep), `_connect_ro` (records
+    # the opener's settings) and `_make_authorizer` (a TEMP write or a
+    # non-read PRAGMA in a unit's body taints it; its denials are
+    # unchanged). The authorizer still denies every write outside TEMP, and
+    # none of these runs SQL against stats.db inside this rebuild's
+    # statement, so its SQL, table selection, keys, predicate, ordering,
+    # selected columns, parameters, execution condition and read-only effect
+    # stand, and the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1216 T6, base 33a2b8f3f; b6fd80d69e5e784d ->
+    # 087874a899007a60). The closure reaches `_cctally_core.ensure_dirs`,
+    # which now creates and hardens nothing when one following `os.stat`
+    # shows both the data and log directories private (a directory, mode
+    # exactly 0700, owned by the effective user), and then only retires a
+    # stale `data-dir-access.json` (spec §5.8). Added (`+`): the helpers
+    # `_is_private_owned_dir` (that stat) and
+    # `_retire_data_dir_access_record` (the record unlink, moved out of
+    # `_record_data_dir_access`). Changed (`~`): `ensure_dirs` (the fast
+    # path) and `_record_data_dir_access` (it calls the moved unlink).
+    # Nothing was removed. They are file-system Python state that never
+    # reaches SQL and run nothing against stats.db or inside this rebuild's
+    # statement, so its SQL, table selection, keys, predicate, ordering,
+    # selected columns, parameters, execution condition and read-only effect
+    # stand, and the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1216 review fixes, base 3f6c7f533; 087874a899007a60
+    # -> adc41288c2e6176b). Changed (`~`): `_QueryConnection`, whose
+    # `cursor` now taints the unit when its factory is not a cursor class,
+    # so a connection that served such a cursor is never kept (review
+    # finding 5). Nothing was added or removed. The taint is Python state
+    # that never reaches SQL and runs nothing against stats.db or inside this
+    # rebuild's statement, so its SQL, table selection, keys, predicate,
+    # ordering, selected columns, parameters, execution condition and
+    # read-only effect stand, and the contract and its MAINT inert rule stay
+    # valid.
+    # Reviewed re-pin (#973 merge of main 4b91b1dd6; c62c32cdf845f6f6 and
+    # adc41288c2e6176b -> b0fe1f3fd399ef6d). The merged closure is the union of
+    # the two reviewed changes above: #973 T3's `_rebuild_stats_index_locked`
+    # projection-gate carry-forward and #1216's query-session, `ensure_dirs`
+    # and `_QueryConnection` changes. They touch disjoint helpers, and nothing
+    # else was added, changed or removed by the merge, so this site's SQL,
+    # table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#973 A2-2/A2-3, base 494db5584; b0fe1f3fd399ef6d ->
+    # ea0f0449183f2bba). Changed: only the producer's body, where the quota
+    # cache leg call is now wrapped in the recovery admission
+    # (`_quota_recovery_prologue`, then `_quota_recovery_settle`) and, for
+    # adoptable progress, `_resume_quota_recovery` runs in its place. All of
+    # that is cache.db work under the cache flocks, before any stats
+    # transaction; no added, removed or changed dependency reaches this
+    # site's statement. Its `SELECT COUNT(*)` over `_REBUILD_COUNT_TABLES`,
+    # table selection, keys, predicate, ordering, selected column,
+    # parameters, execution condition and read-only effect are unchanged, so
+    # the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1053, base 83b622e76990ceb604aed7f1b3b0d8c7756236f8;
+    # adc41288c2e6176b -> a843baf7425e29d5). Added (`+`):
+    # `_cctally_store_access._evidence_identity`, which `lstat`s a stats
+    # repair marker's owner-record file or the pending quarantine record and
+    # returns `(st_dev, st_ino, st_mtime_ns)` or None; it spawns nothing and
+    # executes no SQL. Changed (`~`): `_cctally_store_access._admit`, which
+    # now remembers whether any attempt met a holder (`BlockingIOError`) and,
+    # for stats, sets `maintenance_source`/`maintenance_identity` attributes
+    # on the same `StoreUnavailable(reason="maintenance")` it already raised
+    # (retry, deadline and OSError handling unchanged); and
+    # `_cctally_store_access._precheck`, which evaluates `marker.exists()`
+    # once into `marker_present` (the same predicate) and, for stats, sets
+    # the same two attributes from the marker's owner-record file (via the
+    # already-reachable `_owner_record_file`, an `lstat`) or the pending
+    # record before raising the same refusal. Nothing was removed. The
+    # attributes are Python state on an exception that never reaches SQL and
+    # run nothing against stats.db or inside this rebuild's statement, so its
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (Claude Opus 5.6 / Sonnet 5.6 pricing sync 2026-12-21,
+    # base 3d98c9799; a843baf7425e29d5 -> cd2bbd901b5a8da0). Changed: only
+    # three data bindings, `_lib_pricing.CLAUDE_MODEL_PRICING` (two flat cards
+    # added), `_lib_pricing.CLAUDE_FAST_MULTIPLIER_OVERRIDES` (Opus 5.6 at
+    # 2.0) and `_lib_pricing.PRICING_SNAPSHOT_DATE` (2026-12-12 -> 2026-12-21,
+    # forward only, as the ordered-write rule requires); nothing added or
+    # removed, no function in `_lib_pricing.py` changed, and
+    # `_cctally_journal.py` is not in the diff. The tables feed cost values
+    # the fold computes and the date takes part in write authorization, so the
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#973 FR1 merge of main 51f120fb4; ea0f0449183f2bba and
+    # a843baf7425e29d5 -> e346e8d525932b9f). Against the branch parent the
+    # delta is exactly #1053's reviewed change above (`+`
+    # `_cctally_store_access._evidence_identity`, `~` `_admit` and
+    # `_precheck`); against main it is exactly #973 A2-2/A2-3's reviewed
+    # producer-body change (`~ producer`). The two touch disjoint code, and
+    # nothing else was added, changed or removed by the merge, so this
+    # site's SQL, table selection, keys, predicate, ordering, selected
+    # columns, parameters, execution condition and read-only effect stand,
+    # and the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (5.6 pricing-sync merge of main cbb3861f7;
+    # cd2bbd901b5a8da0 and e346e8d525932b9f -> f1468e9583b78cb9). Against
+    # the branch parent the delta at this site is exactly #973's reviewed
+    # producer-body change (`~ producer`); against main it is exactly the
+    # three pricing data bindings reviewed above. The two touch disjoint
+    # code, and nothing else was added, changed or removed at this site by
+    # the merge, so its SQL, table selection, keys, predicate, ordering,
+    # selected columns, parameters, execution condition and read-only effect
+    # stand, and the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1199 T1, base 69dfbc7eb; f1468e9583b78cb9 ->
+    # cf00baf065ceb18f). The closure reaches the query-session admission,
+    # which now lets a dashboard build or request read stats.db beside a live
+    # writer. Added (`+`): `_cctally_core.StatsReadInterrupted` (the signal a
+    # refused build read raises) and, in `_cctally_store_access`, the scope
+    # variable `_BESIDE_WRITER` with its reader `_beside_writer`, the retry
+    # helpers `_admit_beside_writer_once_more`, `_admit_within_allowance`,
+    # `_ends_the_build`, `_tighter_limit_s` and `_writer_contention`, and
+    # `_admit_once` (one admission with its binding retry, moved out of
+    # `_build_admitted` unchanged). Changed (`~`): `_build_admitted` (repeats
+    # a contended admission inside a scope), `_stats_journal_cleared` (no
+    # existence wait inside one), `_busy_timeout_seconds` (clipped by a
+    # build's allowance), `_precheck` and `_build_session` (mark an unread
+    # header and a hot journal on the refusal) and
+    # `_cctally_core.StoreUnavailable` (`rollback_required`). Nothing was
+    # removed. All of it decides when an admission waits and what a refusal
+    # carries, on `mode=ro` connections opened under the unchanged
+    # authorizer; no scope is open around a rebuild, whose reads therefore
+    # admit as before, and no statement changed, so this site's SQL, table
+    # selection, keys, predicate, ordering, selected columns, parameters,
+    # execution condition and read-only effect stand, and the contract and
+    # its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1199 T3; cf00baf065ceb18f -> c6bc36f1c7fb5e33). Added:
+    # `_cctally_db.StatsDbBusyError`. Changed: the helper `open_db`, which
+    # raises it for a locked store where it reported corruption, as reviewed
+    # at its own three sites. Nothing was removed and no statement changed, so
+    # the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1199 T5; c6bc36f1c7fb5e33 -> 956ae91dee2648f1).
+    # Changed: only the helper `open_db`, as reviewed at its own three sites;
+    # the contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1199 review; 956ae91dee2648f1 -> 8b6cb3a195323cdf).
+    # Changed: only `_cctally_store_access._build_session`, which names the
+    # attached store, not the primary, on the refusal of a lock met on that
+    # store, and which reads one row of stats.db's `sqlite_master` before its
+    # first ATTACH, so that a stats.db lock is met there and not inside the
+    # ATTACH. Both concern a query session's open; this site's SQL, table
+    # selection, keys, predicate, ordering, selected columns, parameters,
+    # execution condition and read-only effect stand, and the contract and
+    # its MAINT inert rule stay valid.
+    # Reviewed re-pin (#930, base 12c0c722f; 8b6cb3a195323cdf ->
+    # 8834c823fc8082f4). Every changed dependency is in `_lib_pricing.py`,
+    # which holds no SQL. Changed data: `CLAUDE_MODEL_PRICING` (four Sonnet
+    # 4/4.5 cards gain the 200,000 whole-request marker; no rate moves) and
+    # `PRICING_SNAPSHOT_DATE` (2026-12-21 -> 2026-12-22, forward only, as the
+    # ordered-write rule requires). Changed functions: the declaration check
+    # and selector (`_is_whole_request_card`,
+    # `_unrecognised_whole_request_fields`,
+    # `claude_whole_request_declaration_problems`,
+    # `_select_claude_request_card`) accept two tiers instead of one, and
+    # `_calculate_entry_cost` and `_cache_create_cost` price every class at the
+    # selected card instead of splitting it at 200,000
+    # (`_whole_request_cache_create_cost`: docstring only). Added: the tier
+    # map, its field sets and its direct-form threshold
+    # (`CLAUDE_WHOLE_REQUEST_TIERS`, `CLAUDE_FLAT_CARD_FIELDS`,
+    # `_CLAUDE_BASE_RATE_FIELDS`, `_CLAUDE_PREMIUM_RATE_FIELDS`,
+    # `_CLAUDE_TIER_FIELD_MARK`, `_CLAUDE_DIRECT_BASE_CREATION_THRESHOLD`) and
+    # three pure helpers of the declaration check
+    # (`_whole_request_marker_tier`, `_declared_whole_request_tier`,
+    # `_mixed_whole_request_fields`). Removed: the single-tier constants they
+    # replace. All of it computes a cost value from token counts the fold has
+    # already read, and the date takes part in write authorization, so the
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (#1207, base 9056df996; ee7158f44b4bc1d7 ->
+    # a847a28c2b28bc2c). Changed: only `_cctally_cache.open_cache_db`, which
+    # reads cache.db's large upgrade b-trees before it takes its flocks when
+    # that store is behind. It reads no stats.db table, writes nothing and
+    # returns the same connection to the same upgraded store, so this site's
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters, execution condition and read-only effect stand, and the
+    # contract and its MAINT inert rule stay valid.
+    # Reviewed re-pin (2026-12-26 pricing sync, base 66c036013). Only
+    # CODEX_MODEL_PRICING (costs computed from retained tokens) and
+    # PRICING_SNAPSHOT_DATE (rollup write authorization) changed. This
+    # stats read has the same SQL, table, keys, predicates, ordering,
+    # columns, parameters and execution conditions. Its read-only effect
+    # and MAINT rule still hold.
     AccessContract(
         function='_cctally_journal:_rebuild_stats_index_locked',
         sql_fingerprint='dynamic:_cctally_journal:_rebuild_stats_index_locked#1',
-        sql_shape='sha256:a67da03782246465',
+        sql_shape='sha256:ec4687cf824fc17a',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -3612,10 +4761,10 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_rederive:_joined_entries',
         sql_fingerprint='dynamic:_cctally_rederive:_joined_entries#1',
-        sql_shape='sha256:019898f4526da0c8',
+        sql_shape='sha256:38883e63cfe6f19c',
         table='dynamic',
         keys=(),
-        predicate='dynamic SQL over cache.db session entries only (the scratch derivation cost read); never stats.db',
+        predicate='dynamic SQL over cache.db session entries only (the scratch derivation cost read), with request identities and an optional account filter (#876); never stats.db',
         ordering='',
         selected=(),
         effects='read',
@@ -3792,14 +4941,14 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     ),
     AccessContract(
         function='_cctally_journal:_first_post_floor_unchanged',
-        sql_fingerprint='SELECT five_hour_percent, five_hour_window_key, five_hour_resets_at, captured_at_utc FROM weekly_usage_snapshots WHERE week_start_date = ? AND account_key = ? ORDER BY captured_at_utc DESC, id DESC LIMIT 1',
+        sql_fingerprint='SELECT five_hour_percent, five_hour_window_key, five_hour_resets_at, captured_at_utc FROM weekly_usage_snapshots WHERE week_start_date = ? AND account_key = ? AND (? IS NULL OR unixepoch(captured_at_utc) < ?) ORDER BY captured_at_utc DESC, id DESC LIMIT 1',
         table='weekly_usage_snapshots',
         keys=('week_start_date', 'account_key'),
-        predicate='week_start_date = ? AND account_key = ?',
+        predicate='week_start_date = ? AND account_key = ? AND (? IS NULL OR unixepoch(captured_at_utc) < ?)',
         ordering='captured_at_utc DESC, id DESC',
         selected=('five_hour_percent', 'five_hour_window_key', 'five_hour_resets_at', 'captured_at_utc'),
         effects='read',
-        classes=('period-keyed',),
+        classes=('period-keyed', 'range-keyed'),
         inert_rule=JOURNAL,
     ),
     AccessContract(
@@ -3816,10 +4965,10 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     ),
     AccessContract(
         function='_cctally_journal:_usage_snapshot_fold_decision',
-        sql_fingerprint='SELECT MAX(five_hour_percent) FROM weekly_usage_snapshots WHERE five_hour_window_key = ? AND account_key = ? AND unixepoch(captured_at_utc) >= unixepoch(?)',
+        sql_fingerprint='SELECT MAX(five_hour_percent) FROM weekly_usage_snapshots WHERE five_hour_window_key = ? AND account_key = ? AND unixepoch(captured_at_utc) >= unixepoch(?) AND (? IS NULL OR unixepoch(captured_at_utc) < ?)',
         table='weekly_usage_snapshots',
         keys=('five_hour_window_key', 'account_key'),
-        predicate='five_hour_window_key = ? AND account_key = ? AND unixepoch(captured_at_utc) >= unixepoch(?)',
+        predicate='five_hour_window_key = ? AND account_key = ? AND unixepoch(captured_at_utc) >= unixepoch(?) AND (? IS NULL OR unixepoch(captured_at_utc) < ?)',
         ordering='',
         selected=('MAX(five_hour_percent)',),
         effects='read',
@@ -3931,6 +5080,23 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         ordering='',
         selected=(),
         effects='upsert',
+        classes=('singleton',),
+        inert_rule=CODEX,
+    ),
+    # #973 C10: a cache-skipping rebuild (`db rederive`, `db journal-repair`)
+    # reads the Codex quota projection gate of the generation it replaces, so
+    # it carries an outstanding flag and its target forward unchanged. Codex
+    # quota projection state only, read from the index being replaced; never
+    # a Claude detector input.
+    AccessContract(
+        function='_cctally_journal:_read_quota_projection_state_at',
+        sql_fingerprint='SELECT incomplete, target_version, recovery_target_json FROM stats_quota_projection_state WHERE id = 1',
+        table='stats_quota_projection_state',
+        keys=(),
+        predicate='id = 1',
+        ordering='',
+        selected=('incomplete', 'target_version', 'recovery_target_json'),
+        effects='read',
         classes=('singleton',),
         inert_rule=CODEX,
     ),
@@ -4123,7 +5289,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_journal:emit_model_a',
         sql_fingerprint='dynamic:_cctally_journal:emit_model_a#1',
-        sql_shape='sha256:5babe769cb993e34',
+        sql_shape='sha256:144ccdaf67cc34bb',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4288,10 +5454,52 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # table selection, predicate, ordering, selected column, execution
     # condition or effect of this site changed, so the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for
+    # _cctally_journal:stats_index_matches_journal_prefix#1. Changed: only the
+    # producer `_cctally_core._init_paths_from_env`, which now also assigns
+    # `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it already
+    # assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed exactly as
+    # before, so only the assigning function's body changed. No SQL, table
+    # selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:stats_index_matches_journal_prefix#1.
+    # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6) and the producer
+    # itself, which now also excludes a contradictory record
+    # (`_is_effective_input`), collects each admitted receipt's id and refuses
+    # an index whose Antigravity frames or readings differ
+    # (`_antigravity_frames_match`, its statements registered as MAINT
+    # contracts). This site's SQL, table selection, predicate, ordering,
+    # selected columns, execution condition and read effect are unchanged, so
+    # the contract and its MAINT inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6), for _cctally_journal:stats_index_matches_journal_prefix#1.
+    # Changed: only the producer `stats_index_matches_journal_prefix`, whose
+    # Antigravity check now queues each admitted receipt's expected frame
+    # and readings into file-backed TEMP relations (`_ag_expected_offer`)
+    # instead of a receipt-ID set, and compares them and an SQL re-derivation
+    # of the derived summaries with the index both ways
+    # (`_ag_expected_matches`, whose statements are their own MAINT
+    # contracts). This site's SQL, table selection, predicate, ordering,
+    # selected columns, parameter construction, execution condition and
+    # effect are unchanged, so the contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_journal:stats_index_matches_journal_prefix',
         sql_fingerprint='dynamic:_cctally_journal:stats_index_matches_journal_prefix#1',
-        sql_shape='sha256:ee1cf10e54836826',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the only changed
+        # dependency is the computed-by `_apply_quota_threshold_event`, which now
+        # inserts an `antigravity`-sourced terminal event with the same `INSERT OR
+        # IGNORE` statement and returns before the Codex conflict handling (the
+        # first committed decision of a natural key stands, spec 6.12). A Codex or
+        # legacy event takes exactly the previous path. This site's SQL, table
+        # selection, predicate, ordering, selected columns, execution condition and
+        # effect are unchanged, so the contract and its inert rule stand.
+        # Reviewed re-pin (#973 T2, base 15c040680): the only changed
+        # dependency is the binding `_lib_cache_coverage.INTERPRETATION_VERSION`
+        # 1 -> 2 (C16: quota rows are now placement's counted readings). This
+        # site's SQL, table selection, predicate, ordering, selected columns,
+        # execution condition and effect are unchanged, so the contract and
+        # its inert rule stand.
+        sql_shape='sha256:d59d8f5492ffd312',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4330,10 +5538,43 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # name with the same statement shape. No SQL, table selection,
     # predicate, ordering, selected column, execution condition or effect of
     # this site changed, so the contract and its inert rule stand.
+    # Reviewed re-pin (#1144 S1 I4, base 66416ea4c), for
+    # _cctally_journal:stats_index_matches_journal_prefix#2. Changed: only the
+    # producer `_cctally_core._init_paths_from_env`, which now also assigns
+    # `CACHE_LOCK_ANTIGRAVITY_PATH` (I3, spec §6.7); every path it already
+    # assigned (`APP_DIR`, `DB_PATH`, `LOG_DIR`, ...) is computed exactly as
+    # before, so only the assigning function's body changed. No SQL, table
+    # selection, key, predicate, ordering, selected column, parameter
+    # construction, execution condition or write effect of this site changed, so
+    # its contract and inert rule stand.
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:stats_index_matches_journal_prefix#2.
+    # Changed: only the producer itself, as for #1 (the
+    # contradictory-record exclusion and the Antigravity frame check). This
+    # site's SQL, table selection, predicate, ordering, selected columns,
+    # execution condition and read effect are unchanged, so the contract and
+    # its MAINT inert rule stand.
+    # Reviewed re-pin (#1145 S2 amendment A1, base 2fc0581d6), for _cctally_journal:stats_index_matches_journal_prefix#2.
+    # Changed: only the producer `stats_index_matches_journal_prefix`, whose
+    # Antigravity check now queues each admitted receipt's expected frame
+    # and readings into file-backed TEMP relations (`_ag_expected_offer`)
+    # instead of a receipt-ID set, and compares them and an SQL re-derivation
+    # of the derived summaries with the index both ways
+    # (`_ag_expected_matches`, whose statements are their own MAINT
+    # contracts). This site's SQL, table selection, predicate, ordering,
+    # selected columns, parameter construction, execution condition and
+    # effect are unchanged, so the contract and its MAINT inert rule stand.
     AccessContract(
         function='_cctally_journal:stats_index_matches_journal_prefix',
         sql_fingerprint='dynamic:_cctally_journal:stats_index_matches_journal_prefix#2',
-        sql_shape='sha256:0cb254b5c3b1d634',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the only changed
+        # dependency is the computed-by `_apply_quota_threshold_event`, which now
+        # inserts an `antigravity`-sourced terminal event with the same `INSERT OR
+        # IGNORE` statement and returns before the Codex conflict handling (the
+        # first committed decision of a natural key stands, spec 6.12). A Codex or
+        # legacy event takes exactly the previous path. This site's SQL, table
+        # selection, predicate, ordering, selected columns, execution condition and
+        # effect are unchanged, so the contract and its inert rule stand.
+        sql_shape='sha256:f00cb088397dd4ba',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4674,7 +5915,14 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         # #1069 fix round: the effect is the DELETE it executes (it was
         # recorded as a read); dynamic effects are not derived from the SQL,
         # so only this metadata changes.
-        sql_shape='sha256:299ba696aea78665',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the only changed
+        # dependency is the helper `_historic_root_keys`, whose three
+        # source-bearing reads (`quota_window_blocks`, `quota_percent_milestones`,
+        # `quota_threshold_events`) now select `source = 'codex'` only, so an
+        # Antigravity profile key never enters the Codex historic-root set. This
+        # site's own statement, table, key, predicate, parameter construction and
+        # effect are unchanged, so CODEX still holds.
+        sql_shape='sha256:76fd1a0d9ed46923',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4805,10 +6053,33 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=CODEX,
     ),
+    # #1241. The just-published overlapping Codex blocks date the end of
+    # alert eligibility. Their timestamps cannot affect Claude decisions.
+    AccessContract(
+        function='_cctally_quota:_quota_superseded_at',
+        sql_fingerprint='SELECT nominal_start_at_utc, first_observed_at_utc FROM quota_window_blocks WHERE source=? AND source_root_key=? AND account_key=? AND orphaned_at IS NULL AND logical_limit_key=? AND observed_slot=? AND window_minutes=? AND resets_at_utc>? AND resets_at_utc<?',
+        table='quota_window_blocks',
+        keys=('source', 'source_root_key', 'account_key', 'logical_limit_key',
+              'observed_slot', 'window_minutes', 'resets_at_utc'),
+        predicate='source=? AND source_root_key=? AND account_key=? AND orphaned_at IS NULL AND logical_limit_key=? AND observed_slot=? AND window_minutes=? AND resets_at_utc>? AND resets_at_utc<?',
+        ordering='',
+        selected=('nominal_start_at_utc', 'first_observed_at_utc'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=CODEX,
+    ),
     AccessContract(
         function='_cctally_quota:_historic_root_keys',
         sql_fingerprint='dynamic:_cctally_quota:_historic_root_keys#1',
-        sql_shape='sha256:7034d91472e41a27',
+        # #1145 S2 T9 reviewed re-pin (base 511d11dd0): the producer's SQL gains
+        # `WHERE source = 'codex'` on its `quota_window_blocks`,
+        # `quota_percent_milestones` and `quota_threshold_events` branches (spec
+        # 6.12 read boundaries: those tables now also hold Antigravity rows); the
+        # `quota_projection_state` branch has no source column and is unchanged.
+        # Contract review: still an unordered cross-period read of root keys from
+        # the same tables, now restricted to the Codex rows it always meant (every
+        # row was Codex before S2), so the dynamic contract and CODEX stand.
+        sql_shape='sha256:96b7ccda47223d87',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -5071,10 +6342,104 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # Every admitted row's capture lies in that span, so the rows, their
     # order and the read-only effect are unchanged; the contract and its
     # inert rule stand.
+    # Reviewed re-pin (#973 A2-4, base 494db5584; 6a38bf7643388181 ->
+    # 76596bdd25066f86). Changed: only the producer's body. It gains the
+    # `withhold_during_recovery` parameter: an independent read brackets its
+    # statements in one read unit (`BEGIN`), and while the cache holds the
+    # Codex quota recovery obligation (`codex_quota_recovery_withheld`, a
+    # `cache_meta` read) it returns no observation before executing the
+    # dynamic statement; its own recursive call passes False. The statement's
+    # SQL, table selection, keys, predicate, ordering, selected columns,
+    # parameters and read-only effect are unchanged. Its execution condition
+    # narrows only under a held Codex recovery obligation and only for
+    # provider-codex rows, which feed no Claude decision, so the contract and
+    # its CODEX inert rule stand.
+    # Reviewed re-pin (#973 A3-3, base 362928189; 76596bdd25066f86 ->
+    # 073063ee757b5ac9). Changed: only the producer's body. The withheld
+    # gate now asks `codex_quota_withheld_reason` (the same `cache_meta`
+    # obligation and placement predicate `codex_quota_recovery_withheld`
+    # read, which now delegates to it) and, when the read is withheld,
+    # appends that reason to the new optional `withheld_reason_out` list
+    # before returning no observation. No added or removed dependency; the
+    # statement's SQL, table selection, keys, predicate, ordering, selected
+    # columns, parameters, execution condition and read-only effect are
+    # unchanged, so the contract and its CODEX inert rule stand.
+    # Reviewed re-pin (#973 A3-2, base c1cdc9876; 073063ee757b5ac9 ->
+    # c10fb0e4b9a544f3). Changed: only the producer's body. The withheld
+    # gate passes the read's materialized root set (`source_root_keys`) to
+    # `codex_quota_withheld_reason`, which scopes `quotaPlacementPending` to
+    # owed domains under those roots. No added or removed dependency; the
+    # statement's SQL, table selection, keys, predicate, ordering, selected
+    # columns, parameters and read-only effect are unchanged, and its
+    # execution condition differs only for provider-codex rows while a Codex
+    # quota placement is owed, so the contract and its CODEX inert rule
+    # stand.
+    # Reviewed re-pin (#888 S2, base 60e956dd7): the only changed dependency
+    # is the producer itself (`~ producer`). With an optional
+    # `selection_deadline` accumulator, the producer appends two computed
+    # columns, `unixepoch(resets_at_utc)` and `unixepoch(captured_at_utc)`,
+    # read from the same rows the query already selects, and reads
+    # `unixepoch(?)` of its own two parameters through table-less scalar
+    # SELECTs that also resolve fractional boundaries. Without an accumulator
+    # the SQL text is unchanged. The table, root and reset predicates, the
+    # ORDER BY, the LIMIT, the parameter construction, the admitted rows and
+    # their order, and the read-only effect are all unchanged, so the
+    # contract and its inert rule stand.
+    # Reviewed re-pin (#973 FR1 merge of main 51f120fb4; c10fb0e4b9a544f3 and
+    # 0ddbf3963037b11f -> 18ddff968e3fe630). Changed (`~ producer`) only: the
+    # merged body is the union of #888 S2's optional `selection_deadline`
+    # accumulator (its two computed columns and scalar `unixepoch(?)` reads,
+    # SQL text unchanged without an accumulator) and #973's withheld gate
+    # (`withhold_during_recovery`, `withheld_reason_out` and the root-scoped
+    # `codex_quota_withheld_reason`), each reviewed above. A withheld read
+    # returns before the statement runs, so it never consults the deadline.
+    # Table, root and reset predicates, ORDER BY, LIMIT, parameter
+    # construction, admitted rows and their order, and the read-only effect
+    # are unchanged, so the contract and its CODEX inert rule stand.
+    # Reviewed re-pin (#1222, base 9077b1dfa; 18ddff968e3fe630 ->
+    # 7d7f6d6c6900f2ee). `~ producer`: the row interpretation and the
+    # selection-deadline folding moved into `_interpret_codex_quota_row` and
+    # `_QuotaSelectionExits`, and a saturated dashboard read (a capture bound,
+    # `active_at` and `max_rows` together, with none of the other selectors)
+    # adds up to three read-only cache.db statements in
+    # `_codex_quota_witnesses`: the newest second of each recent partition of
+    # `codex_quota_partition_latest`, and per-partition seeks below and above
+    # it over the same `source='codex'` rows. They run through
+    # `_iter_shard_rows`, whose own contract already covers any shard
+    # statement. `- binding _lib_accounts.UNATTRIBUTED`: read only by the
+    # moved interpretation, whose fallback is unchanged. The main statement's
+    # table, predicates, ORDER BY, LIMIT and parameters are unchanged; its two
+    # epoch columns are now also selected when a supplement is possible. No
+    # Claude path makes the dashboard's call shape, so the contract and its
+    # CODEX inert rule stand.
     AccessContract(
         function='_cctally_quota:load_codex_quota_observations',
         sql_fingerprint='dynamic:_cctally_quota:load_codex_quota_observations#1',
-        sql_shape='sha256:6a38bf7643388181',
+        # #1241, base 66c036013. Only the loader producer changed. Its
+        # deadline now considers starts of windows already in the folded
+        # dashboard rows. The read still runs under the same conditions
+        # with the same tables, keys, columns, predicates, parameters,
+        # ordering and limits. No additional SQL or Claude dependency.
+        sql_shape='sha256:162dd6a42c390408',
+        table='dynamic',
+        keys=(),
+        predicate='dynamic SQL',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=CODEX,
+    ),
+    # #973 A3-2 (base c1cdc9876, new site): `quotaPlacementPending`'s scope.
+    # A read-only cache.db probe for an owed Codex quota domain
+    # (`codex_quota_dirty_domains`) with an identity under one of the read's
+    # roots (`codex_quota_identities.source_root_key IN (...)`, one bound
+    # parameter per root). It decides only whether a provider-codex quota
+    # read is withheld, so no Claude decision depends on it.
+    AccessContract(
+        function='_cctally_quota:_placement_pending_for',
+        sql_fingerprint='dynamic:_cctally_quota:_placement_pending_for#1',
+        sql_shape='sha256:8abca49e12f5cbe1',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6050,7 +7415,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # account-scoped read or write of the five-hour block rollup (BLOCKS), or
     # an exact journal-id lookup (JOURNAL).
     AccessContract(
-        function='_cctally_five_hour:project_open_block_end',
+        function='_cctally_five_hour:store_open_block_accounting',
         sql_fingerprint='DELETE FROM five_hour_block_models WHERE five_hour_window_key = ? AND account_key = ?',
         table='five_hour_block_models',
         keys=('five_hour_window_key', 'account_key'),
@@ -6062,7 +7427,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         inert_rule=BLOCKS,
     ),
     AccessContract(
-        function='_cctally_five_hour:project_open_block_end',
+        function='_cctally_five_hour:store_open_block_accounting',
         sql_fingerprint='DELETE FROM five_hour_block_projects WHERE five_hour_window_key = ? AND account_key = ?',
         table='five_hour_block_projects',
         keys=('five_hour_window_key', 'account_key'),
@@ -6074,7 +7439,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         inert_rule=BLOCKS,
     ),
     AccessContract(
-        function='_cctally_five_hour:project_open_block_end',
+        function='_cctally_five_hour:store_open_block_accounting',
         sql_fingerprint='INSERT INTO five_hour_block_models ( block_id, five_hour_window_key, model, input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, cost_usd, entry_count, account_key ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         table='five_hour_block_models',
         keys=(),
@@ -6086,7 +7451,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         inert_rule=BLOCKS,
     ),
     AccessContract(
-        function='_cctally_five_hour:project_open_block_end',
+        function='_cctally_five_hour:store_open_block_accounting',
         sql_fingerprint='INSERT INTO five_hour_block_projects ( block_id, five_hour_window_key, project_path, input_tokens, output_tokens, cache_create_tokens, cache_read_tokens, cost_usd, entry_count, account_key ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         table='five_hour_block_projects',
         keys=(),
@@ -6123,7 +7488,7 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     ),
     AccessContract(
         function='_cctally_five_hour:project_open_block_end',
-        sql_fingerprint='UPDATE five_hour_blocks SET last_observed_at_utc = ?, final_five_hour_percent = ?, seven_day_pct_at_block_end = ?, total_input_tokens = ?, total_output_tokens = ?, total_cache_create_tokens = ?, total_cache_read_tokens = ?, total_cost_usd = ?, pricing_provenance_json = ?, crossed_seven_day_reset = ?, last_updated_at_utc = ? WHERE id = ? AND is_closed = 0',
+        sql_fingerprint='UPDATE five_hour_blocks SET last_observed_at_utc = ?, final_five_hour_percent = ?, seven_day_pct_at_block_end = ?, crossed_seven_day_reset = ?, last_updated_at_utc = ? WHERE id = ? AND is_closed = 0',
         table='five_hour_blocks',
         keys=('id',),
         predicate='id = ? AND is_closed = 0',
@@ -6231,26 +7596,14 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     ),
     AccessContract(
         function='_cctally_record:maybe_update_five_hour_block',
-        sql_fingerprint='UPDATE five_hour_blocks SET is_closed = 1, last_updated_at_utc = ? WHERE is_closed = 0 AND account_key = ? AND five_hour_window_key < ?',
+        sql_fingerprint='UPDATE five_hour_blocks SET is_closed = 1, last_updated_at_utc = ? WHERE id = ? AND is_closed = 0',
         table='five_hour_blocks',
-        keys=('account_key',),
-        predicate='is_closed = 0 AND account_key = ? AND five_hour_window_key < ?',
+        keys=('id',),
+        predicate='id = ? AND is_closed = 0',
         ordering='',
         selected=(),
         effects='write',
-        classes=('singleton', 'range-keyed'),
-        inert_rule=BLOCKS,
-    ),
-    AccessContract(
-        function='_cctally_record:maybe_update_five_hour_block',
-        sql_fingerprint='UPDATE five_hour_blocks SET is_closed = 1, last_updated_at_utc = ? WHERE is_closed = 0 AND account_key = ? AND unixepoch(five_hour_resets_at) < unixepoch(?)',
-        table='five_hour_blocks',
-        keys=('account_key',),
-        predicate='is_closed = 0 AND account_key = ? AND unixepoch(five_hour_resets_at) < unixepoch(?)',
-        ordering='',
-        selected=(),
-        effects='write',
-        classes=('singleton', 'range-keyed'),
+        classes=('period-keyed',),
         inert_rule=BLOCKS,
     ),
     AccessContract(
@@ -6292,8 +7645,23 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('period-keyed',),
         inert_rule=None,
     ),
+    # #1232 (spec 3.1): the coverage wait's own token and the index identity
+    # every token starts with, both split out of `_tokens_from` with their SQL
+    # unchanged.
     AccessContract(
-        function='_cctally_statusline:_tokens_from',
+        function='_cctally_statusline:_coverage_token',
+        sql_fingerprint='SELECT segment, offset, applied_segment, applied_offset FROM journal_cursor WHERE id = 1',
+        table='journal_cursor',
+        keys=(),
+        predicate='id = 1',
+        ordering='',
+        selected=('segment', 'offset', 'applied_segment', 'applied_offset'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=WAIT,
+    ),
+    AccessContract(
+        function='_cctally_statusline:_index_identity',
         sql_fingerprint='SELECT record_path, started_at_utc, stamped_at_utc FROM stats_publication_stamp ORDER BY rowid',
         table='stats_publication_stamp',
         keys=(),
@@ -6319,7 +7687,11 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_statusline:_tokens_from',
         sql_fingerprint='dynamic:_cctally_statusline:_tokens_from#1',
-        sql_shape='sha256:3792420114949f41',
+        # #1232 re-pin, reviewed: only the producer's own body changed. The
+        # index identity and the digest moved to helpers and a coverage wait
+        # returns before this site, so it now runs for fewer reasons; its
+        # tables, predicate, columns and parameter are unchanged.
+        sql_shape='sha256:407ce9ba344d9643',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6699,10 +8071,19 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('singleton',),
         inert_rule=MAINT,
     ),
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _lib_stats_content_revision:_install#1.
+    # Changed: only the binding `TRACKED_TABLES`, whose
+    # `budget_milestones` owner predicate becomes `vendor = 'claude'` (was
+    # `vendor <> 'codex'`), so the installed triggers stop treating an
+    # Antigravity budget latch as Claude content. The site installs the same
+    # kernel objects for the same tables at open, never inside a live
+    # decision; its table selection, keys, ordering, selected columns,
+    # execution condition and write effect are unchanged, so the contract and
+    # its MAINT inert rule stand.
     AccessContract(
         function='_lib_stats_content_revision:_install',
         sql_fingerprint='dynamic:_lib_stats_content_revision:_install#1',
-        sql_shape='sha256:15b28df089bc0407',
+        sql_shape='sha256:d7dc41e3f427e86c',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6712,10 +8093,19 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=MAINT,
     ),
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _lib_stats_content_revision:_install#2.
+    # Changed: only the binding `TRACKED_TABLES`, whose
+    # `budget_milestones` owner predicate becomes `vendor = 'claude'` (was
+    # `vendor <> 'codex'`), so the installed triggers stop treating an
+    # Antigravity budget latch as Claude content. The site installs the same
+    # kernel objects for the same tables at open, never inside a live
+    # decision; its table selection, keys, ordering, selected columns,
+    # execution condition and write effect are unchanged, so the contract and
+    # its MAINT inert rule stand.
     AccessContract(
         function='_lib_stats_content_revision:_install',
         sql_fingerprint='dynamic:_lib_stats_content_revision:_install#2',
-        sql_shape='sha256:96968b8250f530b2',
+        sql_shape='sha256:d835e4f18fdea17c',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6725,10 +8115,19 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=MAINT,
     ),
+    # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _lib_stats_content_revision:_install#3.
+    # Changed: only the binding `TRACKED_TABLES`, whose
+    # `budget_milestones` owner predicate becomes `vendor = 'claude'` (was
+    # `vendor <> 'codex'`), so the installed triggers stop treating an
+    # Antigravity budget latch as Claude content. The site installs the same
+    # kernel objects for the same tables at open, never inside a live
+    # decision; its table selection, keys, ordering, selected columns,
+    # execution condition and write effect are unchanged, so the contract and
+    # its MAINT inert rule stand.
     AccessContract(
         function='_lib_stats_content_revision:_install',
         sql_fingerprint='dynamic:_lib_stats_content_revision:_install#3',
-        sql_shape='sha256:2e1fd5db25812db9',
+        sql_shape='sha256:9d56eaba25d36e79',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -6794,10 +8193,18 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # the cache.db connection the writer holds; it is dynamic only because
     # the statement is built from that constant. It reads two singleton
     # existence facts and never stats.db.
+    # Reviewed re-pin (#1195, base 0272d81a4; ee1ea5f76476f3f0 ->
+    # 3ee918551edcb318). Only the producer changed: its
+    # `sqlite3.OperationalError` handler now re-raises a classified busy while
+    # `_cctally_db.CLAUDE_BUSY_SCOPE` is set, because inside the Claude sync a
+    # busy store is not a disarmed one. The handler still returns False for
+    # every other error and outside the sync. The statement, its two existence
+    # facts, the connection, the parameters and the read-only effect are
+    # unchanged.
     AccessContract(
         function='_cctally_db:accounting_feed_armed',
         sql_fingerprint='dynamic:_cctally_db:accounting_feed_armed#1',
-        sql_shape='sha256:ee1ea5f76476f3f0',
+        sql_shape='sha256:3ee918551edcb318',
         table='dynamic',
         keys=(),
         predicate=('dynamic SQL: `SELECT EXISTS (SELECT 1 FROM '
@@ -6810,6 +8217,203 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         effects='read',
         classes=('singleton',),
         inert_rule=READ_MODEL_FEED,
+    ),
+    # #876: the five-hour window-end close. Its reads are account-scoped or
+    # exact-key reads of the block rollup, its openings and the two new
+    # tables; none of them reaches a detector (CLOSE_RULE, BLOCKS).
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS five_hour_close_rule ( id INTEGER PRIMARY KEY CHECK (id = 1), observation_id TEXT NOT NULL )',
+        table='five_hour_close_rule',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS five_hour_block_members ( block_id INTEGER PRIMARY KEY, width INTEGER NOT NULL, count INTEGER NOT NULL, fingerprint BLOB NOT NULL, requests BLOB NOT NULL )',
+        table='five_hour_block_members',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:project_close_rule',
+        sql_fingerprint='INSERT OR IGNORE INTO five_hour_close_rule (id, observation_id) VALUES (1, ?)',
+        table='five_hour_close_rule',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=CLOSE_RULE,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:close_rule_active',
+        sql_fingerprint='SELECT 1 FROM five_hour_close_rule',
+        table='five_hour_close_rule',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=CLOSE_RULE,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:reading_boundary',
+        sql_fingerprint='SELECT unixepoch(five_hour_resets_at) FROM five_hour_blocks WHERE account_key = ? AND five_hour_window_key = ?',
+        table='five_hour_blocks',
+        keys=('account_key', 'five_hour_window_key'),
+        predicate='account_key = ? AND five_hour_window_key = ?',
+        ordering='',
+        selected=('unixepoch(five_hour_resets_at)',),
+        effects='read',
+        classes=('period-keyed',),
+        inert_rule=CLOSE_RULE,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:reading_boundary',
+        sql_fingerprint='SELECT MIN(unixepoch(first_observed_at_utc)) FROM five_hour_block_openings WHERE account_key = ? AND five_hour_window_key > ?',
+        table='five_hour_block_openings',
+        keys=('account_key',),
+        predicate='account_key = ? AND five_hour_window_key > ?',
+        ordering='',
+        selected=('MIN(unixepoch(first_observed_at_utc))',),
+        effects='read',
+        classes=('range-keyed',),
+        inert_rule=CLOSE_RULE,
+    ),
+    AccessContract(
+        function='_cctally_journal:_usage_snapshot_fold_decision',
+        sql_fingerprint='SELECT five_hour_percent FROM weekly_usage_snapshots WHERE week_start_date = ? AND account_key = ? AND unixepoch(captured_at_utc) < ? ORDER BY captured_at_utc DESC, id DESC LIMIT 1',
+        table='weekly_usage_snapshots',
+        keys=('week_start_date', 'account_key'),
+        predicate='week_start_date = ? AND account_key = ? AND unixepoch(captured_at_utc) < ?',
+        ordering='captured_at_utc DESC, id DESC',
+        selected=('five_hour_percent',),
+        effects='read',
+        classes=('period-keyed', 'range-keyed'),
+        inert_rule=JOURNAL,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:held_requests',
+        sql_fingerprint='SELECT b.id, b.five_hour_window_key, m.width, m.fingerprint, CASE WHEN m.block_id IS NULL THEN b.pricing_provenance_json END FROM five_hour_blocks b LEFT JOIN five_hour_block_members m ON m.block_id = b.id WHERE b.account_key = ? AND b.is_closed = 1 AND b.five_hour_window_key != ? AND b.five_hour_window_key >= ? AND (? IS NULL OR unixepoch(b.five_hour_resets_at) >= ?) AND (m.block_id IS NOT NULL OR instr(b.pricing_provenance_json, ?) > 0)',
+        table='five_hour_blocks',
+        keys=('account_key',),
+        predicate='b.account_key = ? AND b.is_closed = 1 AND b.five_hour_window_key != ? AND b.five_hour_window_key >= ? AND (? IS NULL OR unixepoch(b.five_hour_resets_at) >= ?) AND (m.block_id IS NOT NULL OR instr(b.pricing_provenance_json, ?) > 0)',
+        ordering='',
+        selected=('b.id', 'b.five_hour_window_key', 'm.width', 'm.fingerprint', 'CASE WHEN m.block_id IS NULL THEN b.pricing_provenance_json END'),
+        effects='read',
+        classes=('range-keyed', 'cross-period'),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:held_requests',
+        sql_fingerprint='SELECT requests FROM five_hour_block_members WHERE block_id = ?',
+        table='five_hour_block_members',
+        keys=('block_id',),
+        predicate='block_id = ?',
+        ordering='',
+        selected=('requests',),
+        effects='read',
+        classes=('period-keyed',),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:replace_block_members',
+        sql_fingerprint='DELETE FROM five_hour_block_members WHERE block_id = ?',
+        table='five_hour_block_members',
+        keys=('block_id',),
+        predicate='block_id = ?',
+        ordering='',
+        selected=(),
+        effects='delete',
+        classes=('period-keyed',),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:replace_block_members',
+        sql_fingerprint='INSERT INTO five_hour_block_members (block_id, width, count, fingerprint, requests) VALUES (?, ?, ?, ?, ?) ON CONFLICT(block_id) DO UPDATE SET width = excluded.width, count = excluded.count, fingerprint = excluded.fingerprint, requests = excluded.requests',
+        table='five_hour_block_members',
+        keys=('block_id',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='upsert',
+        classes=('period-keyed',),
+        inert_rule=BLOCKS,
+    ),
+    # #876 T5: a retained window-end close landing in a rederive's or a
+    # completion's private scratch, on the one block its record names.
+    AccessContract(
+        function='_cctally_five_hour_close:apply_retained_close',
+        sql_fingerprint='SELECT id FROM five_hour_blocks WHERE account_key = ? AND five_hour_window_key = ? AND is_closed = 0',
+        table='five_hour_blocks',
+        keys=('account_key', 'five_hour_window_key'),
+        predicate='account_key = ? AND five_hour_window_key = ? AND is_closed = 0',
+        ordering='',
+        selected=('id',),
+        effects='read',
+        classes=('period-keyed',),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:apply_retained_close',
+        sql_fingerprint='UPDATE five_hour_blocks SET is_closed = 1, last_updated_at_utc = ?, total_input_tokens = ?, total_output_tokens = ?, total_cache_create_tokens = ?, total_cache_read_tokens = ?, total_cost_usd = ?, pricing_provenance_json = ? WHERE id = ?',
+        table='five_hour_blocks',
+        keys=('id',),
+        predicate='id = ?',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('period-keyed',),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour_close:_close_owed_through',
+        sql_fingerprint='SELECT DISTINCT account_key FROM five_hour_blocks WHERE is_closed = 0 AND unixepoch(five_hour_resets_at) + ? <= ?',
+        table='five_hour_blocks',
+        keys=(),
+        predicate='is_closed = 0 AND unixepoch(five_hour_resets_at) + ? <= ?',
+        ordering='',
+        selected=('DISTINCT account_key',),
+        effects='read',
+        classes=('range-keyed', 'cross-period'),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_record:maybe_update_five_hour_block',
+        sql_fingerprint='SELECT id, five_hour_window_key FROM five_hour_blocks WHERE is_closed = 0 AND account_key = ? AND five_hour_window_key < ? AND NOT EXISTS ( SELECT 1 FROM five_hour_block_openings AS o WHERE o.account_key = five_hour_blocks.account_key AND o.five_hour_window_key = five_hour_blocks.five_hour_window_key)',
+        table='five_hour_blocks',
+        keys=('account_key',),
+        predicate='is_closed = 0 AND account_key = ? AND five_hour_window_key < ? AND NOT EXISTS ( SELECT 1 FROM five_hour_block_openings AS o WHERE o.account_key = five_hour_blocks.account_key AND o.five_hour_window_key = five_hour_blocks.five_hour_window_key)',
+        ordering='',
+        selected=('id', 'five_hour_window_key'),
+        effects='read',
+        classes=('range-keyed', 'cross-period'),
+        inert_rule=BLOCKS,
+    ),
+    AccessContract(
+        function='_cctally_five_hour:store_open_block_accounting',
+        sql_fingerprint='UPDATE five_hour_blocks SET total_input_tokens = ?, total_output_tokens = ?, total_cache_create_tokens = ?, total_cache_read_tokens = ?, total_cost_usd = ?, pricing_provenance_json = ? WHERE id = ? AND is_closed = 0',
+        table='five_hour_blocks',
+        keys=('id',),
+        predicate='id = ? AND is_closed = 0',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=BLOCKS,
     ),
 )
 

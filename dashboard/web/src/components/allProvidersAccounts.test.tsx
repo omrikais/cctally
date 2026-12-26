@@ -26,7 +26,9 @@ import {
   ACCOUNT_B,
   ACCOUNT_EMPTY,
   makeAllSourceEntry,
+  makeClaudeCurrentWeeks,
   makeClaudeSourceEntry,
+  makeClaudeWeek,
   makeCodexSourceEntry,
   makeDecoratedClaudeSourceData,
   makeDecoratedCodexSourceData,
@@ -34,7 +36,7 @@ import {
   CLAUDE_ACCOUNT_ALT,
   CLAUDE_ACCOUNT_MAIN,
 } from '../test-utils/sourceEnvelope';
-import type { CodexSourceData, Envelope, SourcesMap } from '../types/envelope';
+import type { ClaudeAccountWeekEnvelope, CodexSourceData, Envelope, SourcesMap } from '../types/envelope';
 
 // The representative account's weekly window in the shared fixture: 61.0% and a
 // 2026-04-30 reset. Pinned "now" puts that reset 5d 10h out, so the undecorated
@@ -250,10 +252,12 @@ describe('All providers — an undecorated Codex provider is unchanged (R8)', ()
 // panel filters its rows, and operator decision 7 says All matches the tab on
 // the corrected facts. What a Claude focus CANNOT do is scope the panels,
 // because Claude publishes no `account_scopes`, and that is exactly what the
-// row's `hero and alerts only` qualifier states.
+// row's `cycle and alerts only` qualifier states.
 describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', () => {
-  function decoratedClaudeEnv(claudeData = makeDecoratedClaudeSourceData()): Envelope {
-    const claude = makeClaudeSourceEntry({ data: claudeData });
+  function decoratedClaudeEnv(
+    weeks?: Record<string, ClaudeAccountWeekEnvelope>,
+  ): Envelope {
+    const claude = makeClaudeSourceEntry({ data: makeDecoratedClaudeSourceData() });
     const codex = makeCodexSourceEntry();
     const sources = {
       claude, codex, all: makeAllSourceEntry(claude, codex),
@@ -264,23 +268,19 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
         dollar_per_pct: 1.2, forecast_pct: 60, forecast_verdict: 'ok',
         vs_last_week_delta: null,
       },
-      current_week: null,
+      current_week: makeClaudeWeek({
+        account_key: CLAUDE_ACCOUNT_MAIN, account_label: 'claude-main',
+      }).current_week,
+      claude_current_weeks: makeClaudeCurrentWeeks(weeks),
       ...makeSourceEnvelope({ sources }),
     } as unknown as Envelope;
   }
 
-  // The state the round-2 browser gate found in production: every Claude
-  // account publishes `weeklyPercent: null`, because Claude's per-account
-  // quota evidence is far sparser than its per-account accounting.
-  function claudeEnvWithoutPerAccountQuota(): Envelope {
-    const base = makeDecoratedClaudeSourceData();
-    return decoratedClaudeEnv({
-      ...base,
-      accounts: (base.accounts ?? []).map((card) => ({
-        ...card, weeklyPercent: null, fiveHourPercent: null, resetsAt: null,
-      })),
-    });
-  }
+  // An account whose last cycle ended: its roster card still carries the ended
+  // cycle's cost, and the server says it has no current reading.
+  const ENDED = (account_label: string): ClaudeAccountWeekEnvelope => ({
+    state: 'no_current_reading', account_label, week_label: null, current_week: null,
+  });
 
   it('blanks the Claude percent under All accounts, as Codex already did', () => {
     updateSnapshot(decoratedClaudeEnv());
@@ -299,11 +299,12 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
     render(<HeroStrip />);
     const usage = screen.getByTestId('shared-hero-usage');
-    // The ALT account is at 22%; MAIN is at 64% and the merged header at 17.4%.
-    // Reading either of the other two would be a different account's number
-    // printed under this one's chip.
-    expect(usage.textContent).toContain('22.0%');
-    expect(usage.textContent).not.toContain('64.0%');
+    // The ALT account's live cycle is at 23%; the owner (MAIN) is at 51% and
+    // the merged header at 17.4%. Reading either of the other two would be a
+    // different account's number printed under this one's chip.
+    expect(usage.textContent).toContain('23.0%');
+    expect(usage.textContent).toContain('Claude resets in 4d 10h');
+    expect(usage.textContent).not.toContain('51.0%');
     expect(usage.textContent).not.toContain('17.4%');
   });
 
@@ -315,8 +316,8 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
   // different accounts printed the identical number. This is the headline layer
   // of the rule `accountScope.ts` already states for the panels: never fall back
   // to the parent under focus.
-  it('withholds the headline when the focused account publishes no weekly percent', () => {
-    updateSnapshot(claudeEnvWithoutPerAccountQuota());
+  it('withholds the headline and the leg when the focused account has no current cycle', () => {
+    updateSnapshot(decoratedClaudeEnv({ [CLAUDE_ACCOUNT_ALT]: ENDED('claude-alt') }));
     dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account: CLAUDE_ACCOUNT_ALT });
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
     render(<HeroStrip />);
@@ -328,12 +329,17 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
     // Dimmed, so the blank reads as a deliberate absence rather than a pending
     // load (the #416 QA P3-C vocabulary the per-account blank already uses).
     expect(num.className).toContain('is-blank');
+    expect(screen.getByTestId('hero-claude-reset').textContent).toBe('no current reading');
+    // #960 — an absent focused figure must not fall through to the aggregate
+    // leg, which would print both accounts' $107.60 under this account's chip.
+    expect(screen.getByTestId('hero-leg-claude').textContent).toBe('—');
+    expect(screen.getByText('Claude · this cycle, live')).toBeInTheDocument();
   });
 
   it.each([
-    [CLAUDE_ACCOUNT_MAIN, '$88.20'],
-    [CLAUDE_ACCOUNT_ALT, '$19.40'],
-  ])('reads the focused Claude account spend in the week leg for %s', (account, spend) => {
+    [CLAUDE_ACCOUNT_MAIN, '$90.50'],
+    [CLAUDE_ACCOUNT_ALT, '$21.25'],
+  ])('reads the focused Claude account live spend in its leg for %s', (account, spend) => {
     updateSnapshot(decoratedClaudeEnv());
     dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account });
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
@@ -343,17 +349,19 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
       .find((card) => card.className.includes('is-focused'));
     expect(focusedCard).toHaveTextContent(spend);
     expect(screen.getByTestId('hero-leg-claude').textContent).toBe(spend);
+    // The combined figure adds retained cycle costs, so a live leg is not one
+    // of its addends; both say which they are.
+    expect(screen.getByText('Claude · this cycle, live')).toBeInTheDocument();
+    expect(screen.getByTestId('shared-hero-spent').getAttribute('title'))
+      .toBe("Adds up each account's last recorded cycle cost.");
   });
 
-  it('renders a resolved zero from the focused Claude card as $0.00', () => {
-    const data = makeDecoratedClaudeSourceData();
-    const zeroData = {
-      ...data,
-      accounts: (data.accounts ?? []).map((card) => (
-        card.accountKey === CLAUDE_ACCOUNT_ALT ? { ...card, spendUsd: 0 } : card
-      )),
-    };
-    updateSnapshot(decoratedClaudeEnv(zeroData));
+  it('renders a resolved zero from the focused Claude cycle as $0.00', () => {
+    updateSnapshot(decoratedClaudeEnv({
+      [CLAUDE_ACCOUNT_ALT]: makeClaudeWeek({
+        account_key: CLAUDE_ACCOUNT_ALT, account_label: 'claude-alt', spent_usd: 0,
+      }),
+    }));
     dispatch({
       type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account: CLAUDE_ACCOUNT_ALT,
     });
@@ -364,26 +372,6 @@ describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', 
       .find((card) => card.className.includes('is-focused'));
     expect(focusedCard).toHaveTextContent('$0.00');
     expect(screen.getByTestId('hero-leg-claude').textContent).toBe('$0.00');
-  });
-
-  it('does not print one figure for two different focused accounts', () => {
-    updateSnapshot(claudeEnvWithoutPerAccountQuota());
-    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
-    dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account: CLAUDE_ACCOUNT_MAIN });
-    const first = render(<HeroStrip />);
-    const mainPct = screen
-      .getByTestId('shared-hero-usage')
-      .querySelector('[data-provider-block="claude"] .hu-num')!.textContent;
-    first.unmount();
-    dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account: CLAUDE_ACCOUNT_ALT });
-    render(<HeroStrip />);
-    const altPct = screen
-      .getByTestId('shared-hero-usage')
-      .querySelector('[data-provider-block="claude"] .hu-num')!.textContent;
-    // Identical is correct ONLY because both are the withheld blank; the
-    // assertion above pins which value that is, so this cannot pass on a
-    // shared borrowed percentage.
-    expect([mainPct, altPct]).toEqual(['—', '—']);
   });
 
   it('keeps every Claude card visible and highlights only the focused one', () => {

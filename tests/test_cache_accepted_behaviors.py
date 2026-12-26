@@ -3,10 +3,11 @@ change can't silently alter them (no behavior change here; these PIN current
 behavior with specific counter assertions).
 
 1. A same-byte-length in-place rewrite whose record lands at an offset a
-   stored row already occupies keeps the stored row until `cache-sync
-   --rebuild`. Since #789 D7 the rewrite is no longer invisible (the incarnation
-   rule re-reads it from zero), but the record at the occupied offset is not
-   admitted (#789 spec 5.6 and 12), exactly as size-only detection left it.
+   stored row already occupies replaces that row at once. Since #789 D7 the
+   rewrite is no longer invisible (the incarnation rule re-reads it from zero),
+   and since #1172 a complete, consistent re-read rewrites the displaced row in
+   place with the new record, so the stale record stops counting before any
+   `cache-sync --rebuild`, which agrees.
 2. Targeted (only_paths) ingest silently drops a requested path that has
    vanished (session rotated/deleted mid-live-tail) — flagging it a failure
    would wedge the watch loop's targeted_clean advance forever.
@@ -104,8 +105,11 @@ def _assistant_line(msg_id, req_id, out_tokens):
     })
 
 
-def test_same_size_rewrite_at_an_occupied_offset_waits_for_rebuild(
+def test_same_size_rewrite_at_an_occupied_offset_admits_the_new_record(
         tmp_path, monkeypatch):
+    """Detects (#1172 T6): the size-equal discovery boundary reaching the
+    incarnation resolver but not the replacement, so the stale record keeps
+    counting until a rebuild."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     sync_cache = ns["sync_cache"]
@@ -128,7 +132,7 @@ def test_same_size_rewrite_at_an_occupied_offset_waits_for_rebuild(
         ).fetchall() == [("m1", 100)]
 
         # Same-byte-length in-place rewrite: the incarnation rule re-reads it,
-        # and the new key at the occupied offset 0 is not admitted.
+        # and the new key at the occupied offset 0 replaces the stale row.
         f.write_text(rewrite + "\n")
         stats = sync_cache(conn)
         assert stats.files_skipped_unchanged == 0, (
@@ -136,10 +140,10 @@ def test_same_size_rewrite_at_an_occupied_offset_waits_for_rebuild(
         )
         assert conn.execute(
             "SELECT msg_id, output_tokens FROM session_entries"
-        ).fetchall() == [("m1", 100)], (
-            "a record at an occupied offset is not admitted (#789 spec 12)")
+        ).fetchall() == [("m2", 200)], (
+            "a record at an occupied offset is admitted in place (#1172)")
 
-        # --rebuild re-reads from offset 0 and picks up the new content.
+        # --rebuild re-reads from offset 0 and agrees.
         sync_cache(conn, rebuild=True)
         assert conn.execute(
             "SELECT msg_id, output_tokens FROM session_entries"

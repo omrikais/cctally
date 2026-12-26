@@ -23,6 +23,9 @@ import { AXIS_CHIP_LABEL, alertSeverity } from './alertAxis';
 
 export type AlertSeverity = ThresholdSeverity;
 
+// The three lists the toast pipeline reads, each with a read of its own.
+export type AlertFeed = SourceName | 'rate-changes';
+
 export interface AlertAccount {
   key: string;
   label: string;

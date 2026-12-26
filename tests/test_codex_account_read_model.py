@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 import sys
 from collections.abc import Mapping
+from types import SimpleNamespace
 
 import pytest
 
@@ -218,7 +220,10 @@ def test_the_merged_quota_subtree_only_gains_account_keys(codex_env):
     assert len(after["summary"]["active"]) == 4, (
         "precondition: all four windows are live, so every active row is "
         "stamped — an empty active set would make the added-keys claim vacuous")
-    assert removed == []
+    # #1222: a view of several accounts has no single cycle, so it stops
+    # naming one weekly window. Those keys are the only ones that go.
+    assert {path.rsplit(".", 1)[-1] for path in removed} == {
+        "current_weekly_key", "current_weekly"}, removed
     assert changed == []
 
 
@@ -380,7 +385,8 @@ def test_a_child_weekly_row_keeps_its_own_non_additive_percent(codex_env):
 # alerts outright.
 # --------------------------------------------------------------------------
 
-def _seed_5h_block(stats, *, root, account_key, limit_key, start_at, resets_at):
+def _seed_5h_block(stats, *, root, account_key, limit_key, start_at, resets_at,
+                   percent=9.0):
     stats.execute(
         "INSERT INTO quota_window_blocks (source, source_root_key, "
         "logical_limit_key, observed_slot, window_minutes, limit_id, "
@@ -388,9 +394,9 @@ def _seed_5h_block(stats, *, root, account_key, limit_key, start_at, resets_at):
         "first_observed_at_utc, last_observed_at_utc, first_percent, "
         "current_percent, last_source_path, last_line_offset, generation, "
         "account_key) VALUES ('codex',?,?, 'primary', 300, 'codex', "
-        "'5h limit', ?, ?, ?, ?, 1.0, 9.0, '/x.jsonl', 1, 'g1', ?)",
+        "'5h limit', ?, ?, ?, ?, 1.0, ?, '/x.jsonl', 1, 'g1', ?)",
         (root, limit_key, resets_at.isoformat(), start_at.isoformat(),
-         start_at.isoformat(), resets_at.isoformat(), account_key),
+         start_at.isoformat(), resets_at.isoformat(), percent, account_key),
     )
     stats.commit()
 
@@ -456,6 +462,156 @@ def test_the_merged_block_wire_keeps_both_accounts_windows(codex_env):
                    start_at=start_at, resets_at=resets_at)
     blocks = _build(source_module, cache, stats, version="v1").data["quota"]["blocks"]
     assert {block["account_key"] for block in blocks} == {_ACCT_A, _ACCT_B}
+
+
+#: Canonical-JSON order: the model pool's key sorts before the account's own.
+_POOL_KEY = '{"limitId":"codex","modelPool":"gpt-5.3-codex-spark"}'
+_ACCOUNT_KEY = '{"limitId":"codex","observedSlot":"primary"}'
+
+
+def _clone_entry(cache, *, when, account_key, offset):
+    """One more priced row on the qualified read path."""
+    cache.execute(
+        "INSERT INTO codex_session_entries (source_path, line_offset, "
+        "timestamp_utc, session_id, model, input_tokens, cached_input_tokens, "
+        "output_tokens, reasoning_output_tokens, total_tokens, "
+        "source_root_key, conversation_key, account_key) "
+        "SELECT ?, ?, ?, ?, model, input_tokens, cached_input_tokens, "
+        "output_tokens, reasoning_output_tokens, total_tokens, "
+        "source_root_key, conversation_key, ? "
+        "FROM codex_session_entries ORDER BY id LIMIT 1",
+        (f"/cached/1074-{offset}.jsonl", offset, when.isoformat(),
+         f"1074-{offset}", account_key))
+    cache.commit()
+
+
+def _spend_inside(source_module, cache, stats, account_key, rows):
+    """An independent read of ``account_key``'s dollars inside ``rows``."""
+    spans = [(dt.datetime.fromisoformat(row["start_at"]),
+              dt.datetime.fromisoformat(row["end_at"])) for row in rows]
+    return sum(
+        entry.cost_usd
+        for entry in source_module.load_cached_rooted_codex_accounting_entries(
+            START, NOW + dt.timedelta(hours=1),
+            speed=_context(cache, stats).speed, cache_conn=cache)
+        if entry.account_key == account_key
+        and any(start <= entry.timestamp < end for start, end in spans))
+
+
+@pytest.mark.parametrize("order", (1, -1), ids=("a_first", "b_first"))
+def test_1074_two_accounts_on_one_window_keep_their_own_pools_and_cost(
+    codex_env, order,
+):
+    """#1074. Detects one account's row borrowing the other's percentage,
+    model pool or dollars, or the two folded into one row, when both sit on
+    one physical window under one block key."""
+    _ns, cache, stats, source_module, root = codex_env
+    _decorate(stats)
+    start_at, resets_at = NOW - dt.timedelta(hours=4), NOW + dt.timedelta(hours=1)
+    expected = {_ACCT_A: (9.0, 36.0), _ACCT_B: (17.0, 50.0)}
+    for account in list(expected)[::order]:
+        for limit_key, percent in zip(
+                (_ACCOUNT_KEY, _POOL_KEY), expected[account]):
+            _seed_5h_block(
+                stats, root=root, account_key=account, limit_key=limit_key,
+                start_at=start_at, resets_at=resets_at, percent=percent)
+    data = _build(source_module, cache, stats, version="v1").data
+    merged = {row["account_key"]: row for row in data["quota"]["blocks"]}
+    assert len(data["quota"]["blocks"]) == 2
+    assert len({row["key"] for row in merged.values()}) == 1, (
+        "precondition: both accounts publish one block key")
+    costs = set()
+    for account, (percent, pool_percent) in expected.items():
+        (child,) = data["account_scopes"][account]["quota"]["blocks"]
+        assert child == merged[account]
+        assert "model_scoped" not in child
+        assert child["current_percent"] == percent
+        assert [dict(pool) for pool in child["model_pools"]] == [{
+            "model_pool": "gpt-5.3-codex-spark",
+            "current_percent": pool_percent}]
+        assert child["cost_usd"] == pytest.approx(_spend_inside(
+            source_module, cache, stats, account, [child]), abs=1e-9)
+        costs.add(child["cost_usd"])
+    assert len(costs) == 2 and all(costs), "non-vacuity: distinct spend"
+
+
+def test_1074_a_parent_only_window_costs_only_what_no_child_counted(codex_env):
+    """#1074. The "All accounts" list adds windows that fall in the
+    representative account's week but not in their own account's. Detects one
+    priced with another account's spend, one that counts again what its
+    account's own rows already hold, and one that a click cannot open."""
+    _ns, cache, stats, source_module, root = codex_env
+    _decorate(stats)
+    # A's week starts five days ago and bounds the merged read; B's starts four.
+    week_b = NOW - dt.timedelta(days=4)
+    hour = dt.timedelta(hours=1)
+    child_window = (week_b - 4 * hour, week_b + hour)
+    parent_only = (week_b - 6 * hour, week_b - hour)
+    for (start_at, resets_at), percent in (
+            (child_window, 9.0), (parent_only, 31.0)):
+        _seed_5h_block(stats, root=root, account_key=_ACCT_B,
+                       limit_key=_ACCOUNT_KEY, start_at=start_at,
+                       resets_at=resets_at, percent=percent)
+    for offset, (when, account) in enumerate((
+            (week_b - 2 * hour, _ACCT_B), (week_b - 3 * hour, _ACCT_B),
+            (week_b - 5 * hour, _ACCT_B), (week_b - 5 * hour, _ACCT_A))):
+        _clone_entry(cache, when=when, account_key=account,
+                     offset=74_000 + offset)
+    one_entry = _spend_inside(source_module, cache, stats, _ACCT_A, [{
+        "start_at": parent_only[0].isoformat(),
+        "end_at": parent_only[1].isoformat()}])
+    assert one_entry > 0
+
+    data = _build(source_module, cache, stats, version="v1").data
+    rows = {row["start_at"]: row for row in data["quota"]["blocks"]}
+    child = data["account_scopes"][_ACCT_B]["quota"]["blocks"]
+    assert [row["start_at"] for row in child] == [child_window[0].isoformat()], (
+        "precondition: only the merged read lists the other window")
+    assert rows[child_window[0].isoformat()] == child[0]
+    assert child[0]["cost_usd"] == pytest.approx(2 * one_entry, abs=1e-9)
+    assert rows[parent_only[0].isoformat()]["cost_usd"] == pytest.approx(
+        one_entry, abs=1e-9)
+    row = rows[parent_only[0].isoformat()]
+    detail = sys.modules["_cctally_dashboard"]._build_codex_block_detail(
+        _context(cache, stats), key=row["key"], row=row)
+    assert (detail["key"], detail["current_percent"], detail["resets_at"]) == (
+        row["key"], row["current_percent"], parent_only[1].isoformat())
+    assert sum(row["cost_usd"] for row in rows.values()) == pytest.approx(
+        _spend_inside(source_module, cache, stats, _ACCT_B, rows.values()),
+        abs=1e-9)
+
+
+@pytest.mark.parametrize("late", ("account_member", "unattributed"))
+def test_1074_a_late_five_hour_row_reaches_a_reused_child(codex_env, late):
+    """#1074: a focused account's scope is reused while its signature holds.
+    Detects a scope that keeps the model pool's row after its account member
+    was projected, or a Current Cycle index that never counts a block stored
+    before its account was known."""
+    _ns, cache, stats, source_module, root = codex_env
+    _decorate(stats)
+    _1179_seed(cache, stats, root)
+    start_at = NOW - dt.timedelta(days=1, hours=4)
+    _clone_entry(cache, when=start_at + dt.timedelta(hours=1),
+                 account_key=_ACCT_A, offset=74_100)
+    window = dict(root=root, start_at=start_at,
+                  resets_at=start_at + dt.timedelta(hours=5))
+    _seed_5h_block(stats, account_key=_ACCT_A, limit_key=_POOL_KEY,
+                   percent=36.0, **window)
+
+    def child_quota():
+        return _build(source_module, cache, stats, version="v1").data[
+            "account_scopes"][_ACCT_A]["quota"]
+
+    first = child_quota()
+    _seed_5h_block(
+        stats, limit_key=_ACCOUNT_KEY,
+        account_key=_ACCT_A if late == "account_member" else UNATTRIBUTED,
+        **window)
+    warm = child_quota()
+    source_module.reset_codex_account_scope_cache()
+    cold = child_quota()
+    assert _flatten(cold) != _flatten(first), "precondition: a visible change"
+    assert _flatten(warm) == _flatten(cold)
 
 
 def test_alerts_carry_the_account_and_vendor_wide_stays_visible(codex_env):
@@ -790,6 +946,14 @@ def test_a_focused_milestone_correlates_only_its_own_five_hour_window(
     _seed_weekly_breakdown_evidence(
         cache, stats, root=root, account_key=_ACCT_A, resets_at=a_reset,
         threshold=41, tag="aaaa")
+    # The fixture's loader is a stub, and the correlation asks the store
+    # whether a five-hour partition exists before it reads (#1222).
+    _seed_quota_snapshot(
+        cache, root=root, account_key=_ACCT_A,
+        resets_at=NOW + dt.timedelta(hours=4),
+        captured_at=NOW - dt.timedelta(minutes=10),
+        source_path="/private/a-5h.jsonl", line_offset=2, window_minutes=300,
+        used_percent=12.0)
     scopes = _build(source_module, cache, stats, version="v1").data["account_scopes"]
     rows = [row for row in scopes[_ACCT_A]["quota"]["milestones"]
             if row["percent"] == 41]
@@ -1069,8 +1233,10 @@ def test_a_block_only_account_key_still_gets_a_scope(codex_env):
     ).fetchall(), "precondition: the key exists on NO other axis"
 
     data = _build(source_module, cache, stats, version="v1").data
-    assert ghost in {block["account_key"] for block in data["quota"]["blocks"]}, (
-        "precondition: the merged parent lists the block")
+    (listed,) = [block for block in data["quota"]["blocks"]
+                 if block["account_key"] == ghost]
+    # #1074: the row stays, and is not priced with the other accounts' spend.
+    assert listed["cost_usd"] == 0.0
     assert ghost in data["account_scopes"], (
         "a durable block's account key resolved to no scope at all, so its "
         "bucket is unreachable from every child")
@@ -1628,3 +1794,316 @@ def test_child_budget_reclock_uses_its_own_events_not_the_parent_tuple(codex_env
     assert parent["recent_24h_usd"] != child["recent_24h_usd"], (
         "the child's trailing-24h spend must come from its OWN events")
     assert child["recent_24h_usd"] < parent["recent_24h_usd"]
+
+
+@pytest.mark.parametrize("path", ["capture", "direct"])
+def test_973_a_withheld_quota_read_tells_the_hero_why(codex_env, path):
+    """#973 FR1 (I11 b). Detects (accuracy): a dashboard quota read the
+    recovery obligation or owed placement withheld being published as an
+    `ok` Codex source with no quota and no word why, so the hero showed an
+    empty quota as if the account had used none. Expected: the withheld
+    read publishes a hero-targeted `codex_quota_withheld` warning carrying
+    the withheld sentence and `partial` availability, on both quota-load
+    paths (the capture the live builder uses and the direct build); with
+    nothing withheld the published state is unchanged."""
+    _ns, cache, stats, source_module, _root = codex_env
+    quota = sys.modules["_cctally_quota"]
+    loaded = source_module.load_codex_quota_observations
+
+    def build(version):
+        context = _context(cache, stats)
+        if path == "capture":
+            return source_module.build_codex_source_state(
+                context, data_version=version)
+        with source_module.codex_path_scope() as path_scope:
+            return source_module._build_codex_source_state(
+                context, data_version=version, path_scope=path_scope)
+
+    def shape(state):
+        return json.dumps(
+            [state.availability,
+             [(w.code, w.message, w.domain) for w in state.warnings],
+             state.data], sort_keys=True, default=str)
+
+    available = build("v1")
+    assert not [w for w in available.warnings
+                if w.code == "codex_quota_withheld"]
+
+    def withheld(**kwargs):
+        out = kwargs.get("withheld_reason_out")
+        if out is not None:
+            out.append(quota.QUOTA_PLACEMENT_PENDING)
+        return ()
+
+    source_module.load_codex_quota_observations = withheld
+    try:
+        state = build("v2")
+    finally:
+        source_module.load_codex_quota_observations = loaded
+    assert state.availability == "partial"
+    # The client shows the hero's first warning.
+    hero = [w for w in state.warnings if w.domain == "hero"]
+    assert hero and (hero[0].code, hero[0].message) == (
+        "codex_quota_withheld",
+        quota._WITHHELD_SENTENCES[quota.QUOTA_PLACEMENT_PENDING])
+    assert shape(build("v1")) == shape(available)
+
+
+def test_973_the_memoized_quota_read_reports_why_it_is_withheld(
+        codex_env, monkeypatch):
+    """#973 FR1 browser-acceptance finding. Detects (accuracy): the memoized
+    dashboard quota read (`_cached_codex_quota_observations` without a
+    selection deadline) answering a withheld read with no rows and no
+    reason, so a caller that relies on `withheld_reason_out` would publish
+    an empty Codex quota as if the account had used none. Expected: the
+    memo path reports the same reason the direct read does, and an
+    available read still reports none."""
+    _ns, cache, _stats, source_module, _root = codex_env
+    quota = sys.modules["_cctally_quota"]
+    out: list = []
+    assert source_module._cached_codex_quota_observations(
+        cache_conn=cache, withheld_reason_out=out) != ()
+    assert out == []
+    monkeypatch.setattr(
+        quota, "codex_quota_withheld_reason",
+        lambda conn, **_kw: quota.QUOTA_RECOVERY_PENDING)
+    assert source_module._cached_codex_quota_observations(
+        cache_conn=cache, withheld_reason_out=out) == ()
+    assert out == [quota.QUOTA_RECOVERY_PENDING]
+
+
+# --------------------------------------------------------------------------
+# #1179 — a caught Codex read names the panel it emptied, where it was made.
+# --------------------------------------------------------------------------
+
+class _FaultyStats:
+    """The stats handle, with the statements ``fails(sql, params)`` names
+    raising where SQLite would: every builder here catches its own error, so
+    a fault placed any higher would not reach the code under test."""
+
+    def __init__(self, conn, fails=lambda sql, params: False):
+        self._conn = conn
+        self.fails = fails
+        self.failed = 0
+
+    def execute(self, sql, params=()):
+        if self.fails(sql, params):
+            self.failed += 1
+            raise sqlite3.OperationalError("1179 fault")
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _weekly_read(sql, _params):
+    return ("FROM quota_window_blocks" in sql
+            and "ORDER BY nominal_start_at_utc DESC" in sql)
+
+
+def _blocks_read(sql, _params):
+    return "FROM quota_window_blocks" in sql and "ORDER BY resets_at_utc" in sql
+
+
+def _block_signature_read(sql, _params):
+    return ("FROM quota_window_blocks" in sql and "ORDER BY" not in sql
+            and "limit_id" in sql and "first_observed_at_utc" in sql)
+
+
+def _milestone_read(sql, _params):
+    return "SELECT percent_threshold" in sql \
+        and "FROM quota_percent_milestones" in sql
+
+
+def _cycle_index_read(sql, _params):
+    return ("FROM quota_window_blocks" in sql
+            and "ORDER BY unixepoch(resets_at_utc) DESC" in sql)
+
+
+def _alert_read(sql, _params):
+    return "FROM quota_threshold_events" in sql
+
+
+def _block_accounts_read(sql, _params):
+    return "SELECT DISTINCT account_key FROM quota_window_blocks" in sql
+
+
+def _of(account_key, read):
+    """``read`` only where it is bound to ``account_key``; None = unscoped."""
+    if account_key is None:
+        return lambda sql, params: read(sql, params) and not (
+            {_ACCT_A, _ACCT_B, UNATTRIBUTED} & set(map(str, params)))
+    return lambda sql, params: read(sql, params) and account_key in params
+
+
+def _1179_seed(cache, stats, root):
+    """Rows behind every read above, for both accounts: a past and a live
+    week, a live five-hour block, a live crossing and an alert each."""
+    for offset, (key, days) in enumerate(((_ACCT_A, 2), (_ACCT_B, 3))):
+        live_reset = NOW + dt.timedelta(days=days)
+        for reset, percent in ((live_reset, 40.0),
+                               (live_reset - dt.timedelta(days=7), 70.0)):
+            _seed_weekly_block(
+                stats, root=root, account_key=key,
+                start_at=reset - dt.timedelta(minutes=_WEEK_MINUTES),
+                resets_at=reset, current_percent=percent)
+        # A priced row inside the past week, on the qualified read path.
+        cache.execute(
+            "INSERT INTO codex_session_entries (source_path, line_offset, "
+            "timestamp_utc, session_id, model, input_tokens, "
+            "cached_input_tokens, output_tokens, reasoning_output_tokens, "
+            "total_tokens, source_root_key, conversation_key, account_key) "
+            "SELECT ?, 1, ?, ?, model, input_tokens, cached_input_tokens, "
+            "output_tokens, reasoning_output_tokens, total_tokens, "
+            "source_root_key, conversation_key, ? "
+            "FROM codex_session_entries ORDER BY id LIMIT 1",
+            (f"/cached/past-{offset}.jsonl",
+             (live_reset - dt.timedelta(days=9)).isoformat(),
+             f"past-{offset}", key))
+        _seed_5h_block(
+            stats, root=root, account_key=key, limit_key=f"five-{offset}",
+            start_at=NOW - dt.timedelta(hours=2, minutes=offset),
+            resets_at=NOW + dt.timedelta(hours=3, minutes=-offset))
+        _seed_weekly_breakdown_evidence(
+            cache, stats, root=root, account_key=key, resets_at=live_reset,
+            threshold=30 + offset, tag=f"1179-{offset}")
+        _seed_quota_alert(stats, root=root, account_key=key,
+                          threshold=90 + offset,
+                          created_at=f"2026-07-18T0{offset}:00:00+00:00")
+    cache.commit()
+
+
+def _1179_rows(data):
+    """Each flaggable read's published rows in one payload."""
+    return {
+        "weekly": data["periods"]["weekly"]["rows"],
+        "blocks": data["quota"]["blocks"],
+        "milestones": data["quota"]["milestones"],
+        "week-index": data["quota"]["cycle_index"],
+        "alerts": data["alerts"]["rows"],
+    }
+
+
+#: (fault, provider IDs, account IDs). A crossing's rows are read by its own
+#: account in the merged pass too, so one bad ladder fails both readers.
+_1179_SITES = {
+    "parent-weekly": (_of(None, _weekly_read), ("weekly",), ()),
+    "child-weekly": (_of(_ACCT_A, _weekly_read), (), (("weekly",),)),
+    "parent-blocks": (_of(None, _blocks_read), ("blocks",), ()),
+    "child-blocks": (_of(_ACCT_A, _blocks_read), (), (("blocks",),)),
+    "child-block-signature": (
+        _of(_ACCT_A, _block_signature_read), (), (("blocks",),)),
+    "block-accounts": (_block_accounts_read, ("blocks",), ()),
+    "milestones": (
+        _of(_ACCT_A, _milestone_read), ("milestones",), (("milestones",),)),
+    "child-week-index": (
+        _of(_ACCT_A, _cycle_index_read), (), (("week-index",),)),
+    "alerts": (_alert_read, ("alerts",), ()),
+}
+
+
+@pytest.mark.parametrize("site", sorted(_1179_SITES))
+def test_1179_a_failed_read_is_named_where_it_was_made(codex_env, site):
+    """Detects an unreadable Codex table published as "nothing happened": the
+    parent's failure blamed on a healthy account, one account's on its
+    sibling, or a recovered store still served the failed build's rows."""
+    fails, provider, account = _1179_SITES[site]
+    accounts = tuple((_ACCT_A, ids) for ids in account)
+    _ns, cache, conn, source_module, root = codex_env
+    _decorate(conn)
+    _1179_seed(cache, conn, root)
+    stats = _FaultyStats(conn)
+
+    healthy = _build(source_module, cache, stats, version="v1")
+    assert healthy.panel_read_failures == ((), ())
+    scopes = healthy.data["account_scopes"]
+    for payload in (healthy.data, scopes[_ACCT_A], scopes[_ACCT_B]):
+        for name, rows in _1179_rows(payload).items():
+            # A decorated parent has no cycle history of its own.
+            assert rows or (payload is healthy.data and name == "week-index")
+
+    stats.fails = fails
+    # An unchanged child is served from its memo without any read.
+    source_module.reset_codex_source_caches()
+    broken = _build(source_module, cache, stats, version="v1")
+    assert stats.failed, "precondition: the injected read ran and failed"
+    assert broken.panel_read_failures == (provider, accounts)
+    assert broken.availability == healthy.availability
+    wire = sys.modules["_cctally_dashboard_envelope"]._panel_read_failures(
+        SimpleNamespace(source_bundle=SimpleNamespace(
+            sources={"codex": broken})))
+    assert wire == {"codex": {
+        "retrying": False,
+        **({"source": list(provider)} if provider else {}),
+        **({"accounts": {key: list(ids) for key, ids in accounts}}
+           if accounts else {}),
+    }}
+
+    # Only the named rows moved, and only where they were named.
+    from _lib_dashboard_sources import source_read_failures
+    named = {None: set(provider), _ACCT_A: set(), _ACCT_B: set()}
+    named.update({key: set(ids) for key, ids in accounts})
+    if "alerts" in provider:
+        # The one read the children share.
+        named = {key: ids | {"alerts"} for key, ids in named.items()}
+    if named[_ACCT_A]:
+        # The merged Blocks list is the union of the children's.
+        named[None] |= named[_ACCT_A] & {"blocks"}
+    for key, ids in named.items():
+        before, after = (
+            state.data if key is None else state.data["account_scopes"][key]
+            for state in (healthy, broken))
+        before, after = _1179_rows(before), _1179_rows(after)
+        assert {name for name in before if after[name] != before[name]} <= ids
+        focus = source_read_failures(broken, key)
+        assert focus == ids
+
+    stats.fails = lambda sql, params: False
+    recovered = _build(source_module, cache, stats, version="v1")
+    assert recovered.panel_read_failures == ((), ())
+    assert _flatten(recovered.data) == _flatten(healthy.data)
+
+
+def test_1179_a_failed_child_construction_flags_the_merged_blocks(codex_env):
+    """Detects a merged Blocks list that lost every account's rows and still
+    reads as the whole list, when the per-account build failed."""
+    _ns, cache, stats, source_module, root = codex_env
+    _decorate(stats)
+    _1179_seed(cache, stats, root)
+    assert _build(source_module, cache, stats, version="v1").data[
+        "account_scopes"]
+    real = source_module._codex_cache_report_wire
+    failed = []
+
+    def failing(*args, **kwargs):
+        if kwargs.get("cache_key") == ("account", _ACCT_B):
+            failed.append(True)
+            raise sqlite3.OperationalError("1179 fault")
+        return real(*args, **kwargs)
+
+    source_module._codex_cache_report_wire = failing
+    try:
+        source_module.reset_codex_source_caches()
+        broken = _build(source_module, cache, stats, version="v1")
+    finally:
+        source_module._codex_cache_report_wire = real
+    assert failed and not broken.data["account_scopes"]
+    assert broken.panel_read_failures == (("blocks",), ())
+
+
+def test_1179_an_undecorated_cycle_index_failure_is_the_providers(codex_env):
+    """Detects a one-account store whose milestone history vanished without
+    a word: below two real accounts the parent reads the index itself."""
+    _ns, cache, conn, source_module, root = codex_env
+    _1179_seed(cache, conn, root)
+    stats = _FaultyStats(conn)
+    healthy = _build(source_module, cache, stats, version="v1")
+    assert healthy.data["quota"]["cycle_index"]
+    stats.fails = _cycle_index_read
+    broken = _build(source_module, cache, stats, version="v1")
+    assert stats.failed
+    assert broken.panel_read_failures == (("week-index",), ())
+    assert not broken.data["quota"]["cycle_index"]
+    stats.fails = lambda sql, params: False
+    recovered = _build(source_module, cache, stats, version="v1")
+    assert _flatten(recovered.data) == _flatten(healthy.data)

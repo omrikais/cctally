@@ -19,6 +19,9 @@ cctally codex percent-breakdown
     [--json]
 ```
 
+If tier history is pending after an upgrade, run
+`cctally cache-sync --source codex` or use `--sync` before reading costs.
+
 ## Cycle selection
 
 Without `--reset-at`, the command selects the active native seven-day cycle at
@@ -37,8 +40,9 @@ prints the available root/limit candidates.
 The command reads the same durable `quota_percent_milestones` projection used
 by the dashboard hero modal. Token and cost totals are correlated to the
 selected source root and physical observation tuple, then repriced at query
-time. `--speed` selects the standard or fast Codex pricing tier; `auto` uses
-the configured service tier.
+time. `--speed auto` uses the tier recorded for each request in that session,
+with Standard as the fallback. `--speed standard` and `--speed fast` apply a
+single tier to all requests in the breakdown.
 
 The `5h at crossing` column uses the latest matching native five-hour
 observation for the same source root, observed slot, and provider limit at the

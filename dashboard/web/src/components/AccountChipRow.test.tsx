@@ -81,7 +81,7 @@ describe('AccountChipRow (Q6 Option A)', () => {
     render(<AccountChipRow />);
     // Finding B5 in this epic was a state word reachable only by tooltip.
     expect(screen.getByTestId('account-chip-qualifier-claude').textContent)
-      .toBe('hero and alerts only');
+      .toBe('cycle and alerts only');
     expect(screen.getByTestId('account-chip-qualifier-codex').textContent)
       .toBe('filters every panel');
   });
@@ -90,7 +90,7 @@ describe('AccountChipRow (Q6 Option A)', () => {
     updateSnapshot(decoratedBothEnv());
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
     render(<AccountChipRow />);
-    expect(screen.getByRole('radiogroup', { name: 'Claude accounts hero and alerts only' }))
+    expect(screen.getByRole('radiogroup', { name: 'Claude accounts cycle and alerts only' }))
       .toBeTruthy();
     expect(screen.getByRole('radiogroup', { name: 'Codex accounts filters every panel' }))
       .toBeTruthy();

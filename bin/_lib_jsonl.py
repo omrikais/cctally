@@ -27,7 +27,7 @@ import pathlib
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from _lib_codex_pools import codex_model_scoped_quota_pool
 from _lib_source_identity import canonical_identity_from_root_key
@@ -90,6 +90,7 @@ class CodexEntry:
     cache_entry_id: int = field(default=0, compare=False, repr=False)
     source_root_key: str = field(default="", compare=False, repr=False)
     conversation_key: str = field(default="", compare=False, repr=False)
+    service_tier: str | None = None
 
 
 def _entry_token_total(entry: "UsageEntry") -> int:
@@ -415,7 +416,29 @@ class _CodexIterState:
     lines_malformed: int = 0
     token_events_skipped: int = 0
     skip_reasons: dict = field(default_factory=dict)
+    # #973 spec 5.5 (L3): every quota candidate the parser rejected, as
+    # `QuotaCandidateRejected`, so the walk's raw certificate can refuse
+    # completeness instead of the candidate vanishing silently.
+    quota_rejected: list = field(default_factory=list)
     thread: "CodexThreadMetadata | None" = None
+    service_tier: str | None = None
+
+
+_warned_codex_service_tier = False
+
+
+def _codex_service_tier(settings: object) -> str | None:
+    """A bound settings record replaces the prior snapshot, even on a clear."""
+    global _warned_codex_service_tier
+    value = settings.get("service_tier") if isinstance(settings, dict) else None
+    if value in ("priority", "fast"):
+        return "fast"
+    if value in ("default", "standard"):
+        return "standard"
+    if _codex_string(value) and not _warned_codex_service_tier:
+        _warned_codex_service_tier = True
+        _eprint("[codex] Unsupported service_tier. Estimating at Standard.")
+    return None
 
 
 @dataclass(frozen=True)
@@ -433,6 +456,14 @@ class CodexThreadMetadata:
     thread_source_json: str | None
     model_provider: str | None
     context_window: int | None
+
+
+class QuotaCandidateRejected(NamedTuple):
+    """A quota candidate the parser could not turn into an observation (#973
+    spec 5.5, L3): a line whose rate-limit envelope is present but incomplete.
+    A read that met one is not a complete generation."""
+    offset: int
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -481,6 +512,7 @@ class CodexFusedEmission:
     accounting: CodexEntry | None
     quotas: tuple[CodexQuotaObservation, ...]
     thread: CodexThreadMetadata | None
+    generation_transition: bool
 
 
 def _codex_skip(state: "_CodexIterState", reason: str) -> None:
@@ -681,6 +713,20 @@ def _first_valid_window_minutes(
     return None
 
 
+def _zero_minute_window(
+    direct: dict[str, Any], fallback: dict[str, Any],
+) -> bool:
+    """Whether every window that states a length states zero minutes (#973
+    F2). Codex writes such a window for a slot it does not meter; main's
+    parser never read one as quota (`_positive_whole_number`), so it is not
+    a candidate the parser rejects, and it never makes a generation
+    incomplete. A missing or malformed length stays a rejection."""
+    stated = [window.get("window_minutes") for window in (direct, fallback)
+              if "window_minutes" in window]
+    return bool(stated) and all(
+        _finite_number(value) == 0 for value in stated)
+
+
 def _first_valid_reset_at(
     direct: dict[str, Any], fallback: dict[str, Any],
 ) -> str | None:
@@ -829,16 +875,23 @@ def snap_window_minutes(logical_limit_key: str) -> str:
 def _codex_quota_observations(
     obj: dict[str, Any], payload: dict[str, Any], path_str: str, line_offset: int,
     source_root_key: str | None, model: str | None,
+    rejected: "list | None" = None,
 ) -> tuple[CodexQuotaObservation, ...]:
-    captured_at = _parse_codex_timestamp(obj.get("timestamp"))
-    if captured_at is None:
-        return ()
+    """The valid quota windows of one record. ``rejected`` (optional) receives
+    a `QuotaCandidateRejected` for each candidate dropped because its present
+    rate-limit envelope is incomplete (#973 spec 5.5); the observations
+    returned are the same either way."""
     direct = payload.get("rate_limits")
     info = payload.get("info")
     fallback = info.get("rate_limits") if isinstance(info, dict) else None
     direct = direct if isinstance(direct, dict) else {}
     fallback = fallback if isinstance(fallback, dict) else {}
     if not direct and not fallback:
+        return ()
+    captured_at = _parse_codex_timestamp(obj.get("timestamp"))
+    if captured_at is None:
+        if rejected is not None:
+            rejected.append(QuotaCandidateRejected(line_offset, "timestamp"))
         return ()
 
     slots = sorted({
@@ -857,6 +910,14 @@ def _codex_quota_observations(
         window_minutes = _first_valid_window_minutes(direct_window, fallback_window)
         resets_at_utc = _first_valid_reset_at(direct_window, fallback_window)
         if used_percent is None or window_minutes is None or resets_at_utc is None:
+            if window_minutes is None and _zero_minute_window(
+                    direct_window, fallback_window):
+                continue  # no quota window at all, never a lost reading
+            if rejected is not None:
+                rejected.append(QuotaCandidateRejected(line_offset, (
+                    "used_percent" if used_percent is None
+                    else "window_minutes" if window_minutes is None
+                    else "resets_at")))
             continue
         limit_id = _first_valid_string(
             direct.get("limit_id"), fallback.get("limit_id")
@@ -892,6 +953,12 @@ def _codex_quota_observations(
 
 def _reject_nonfinite_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _codex_generation_transition(obj, payload) -> bool:
+    """Only canonical lifecycle envelopes can authorize a lower watermark."""
+    return obj.get("type") == "turn_context" or (
+        obj.get("type") == "event_msg" and payload.get("type") == "task_started")
 
 
 def _codex_generation_transition_between(
@@ -934,10 +1001,7 @@ def _codex_generation_transition_between(
                     if isinstance(obj.get("payload"), dict)
                     else {}
                 )
-                if obj.get("type") == "turn_context" or (
-                    obj.get("type") == "event_msg"
-                    and payload.get("type") == "task_started"
-                ):
+                if _codex_generation_transition(obj, payload):
                     return True
                 if fh.tell() <= line_offset:  # defensive progress invariant
                     return False
@@ -1078,6 +1142,7 @@ def _accounting_from_record(
         output_tokens=token_count("output_tokens"),
         reasoning_output_tokens=token_count("reasoning_output_tokens"),
         total_tokens=token_count("total_tokens"),
+        service_tier=state.service_tier,
         source_path=path_str,
     )
     if cumulative is not None:
@@ -1171,6 +1236,8 @@ def _iter_codex_fused_records_with_offsets(
         if obj.get("type") == "session_meta":
             session_id = _codex_string(payload.get("id"))
             if session_id is not None:
+                if state.session_id != session_id:
+                    state.service_tier = None
                 state.session_id = session_id
             session_model = _codex_string(payload.get("model"))
             if session_model is not None:
@@ -1179,12 +1246,17 @@ def _iter_codex_fused_records_with_offsets(
                 payload, path_str, source_root_key
             )
             state.thread = thread_update
+        elif (obj.get("type") == "event_msg"
+              and payload.get("type") == "thread_settings_applied"
+              and state.session_id is not None
+              and _codex_string(payload.get("thread_id")) == state.session_id):
+            state.service_tier = _codex_service_tier(payload.get("thread_settings"))
         elif obj.get("type") == "turn_context":
             model = _codex_string(payload.get("model"))
             if model is not None:
                 state.model = model.strip()
-            state.generation_transition_pending = True
-        elif obj.get("type") == "event_msg" and payload.get("type") == "task_started":
+        transition = _codex_generation_transition(obj, payload)
+        if transition:
             state.generation_transition_pending = True
 
         event = _event_from_record(
@@ -1195,7 +1267,8 @@ def _iter_codex_fused_records_with_offsets(
             filename_session_id_warned,
         )
         quotas = _codex_quota_observations(
-            obj, payload, path_str, line_offset, source_root_key, state.model
+            obj, payload, path_str, line_offset, source_root_key, state.model,
+            rejected=state.quota_rejected,
         )
         yield CodexFusedEmission(
             line_offset=line_offset,
@@ -1203,6 +1276,7 @@ def _iter_codex_fused_records_with_offsets(
             accounting=accounting,
             quotas=quotas,
             thread=thread_update,
+            generation_transition=transition,
         )
 
 

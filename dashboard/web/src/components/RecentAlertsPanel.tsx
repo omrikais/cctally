@@ -18,6 +18,7 @@ import {
   type SourceName,
 } from '../types/envelope';
 import { resolveSourceView } from '../store/sourceView';
+import { selectClaudeWeek } from '../store/claudeWeek';
 import { resolveViewAccountFocus, shortAccountLabel } from '../store/accountFocus';
 import { scopeProviderFor, useAccountScope } from '../hooks/useScopedSnapshot';
 import { cardRegionClick } from '../lib/cardRegion';
@@ -25,6 +26,9 @@ import { PANEL_REGISTRY } from '../lib/panelRegistry';
 import { PanelGrip } from './PanelGrip';
 import { ExpandButton } from './ExpandButton';
 import { AlertsEmptyGauge } from './AlertsEmptyGauge';
+import { PanelReadFailures } from './PanelReadFailure';
+import { PanelSkeleton } from './PanelSkeleton';
+import { failedSources, panelReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
 
 // Recent alerts panel — compact, last-10, severity color, collapsible.
@@ -77,8 +81,9 @@ export function RecentAlertsPanel(): JSX.Element {
   // filter is per provider. On a provider tab exactly one leg can be non-null,
   // which reproduces the pre-S5 single-key behaviour exactly.
   const focusState = useSyncExternalStore(subscribeStore, () => getState().accountFocus);
+  const claudeWeek = selectClaudeWeek(env, activeSource, focusState);
   const alertFocus: AlertAccountFocus = {
-    claude: resolveViewAccountFocus(env, activeSource, 'claude', focusState),
+    claude: claudeWeek.focused ? claudeWeek.accountKey : null,
     codex: resolveViewAccountFocus(env, activeSource, 'codex', focusState),
   };
   const rowsCarryAccounts = allRows.some((row) => alertAccount(row) != null);
@@ -143,8 +148,12 @@ export function RecentAlertsPanel(): JSX.Element {
   // Under "All accounts" the gauge abstains (the canonical anatomy already
   // renders an em dash with the fill at zero); focus a chip and the account's
   // own percentage returns.
+  // #960 — a focused Claude account has its own percent; the header's belongs
+  // to whichever account reported last.
   const usedPct = activeSource === 'claude'
-    ? env?.header?.used_pct ?? null
+    ? (claudeWeek.focused
+      ? claudeWeek.currentWeek?.used_pct ?? null
+      : env?.header?.used_pct ?? null)
     : activeSource === 'codex'
       ? (scope.scopesSupported && scope.accountKey == null
         ? null
@@ -162,6 +171,9 @@ export function RecentAlertsPanel(): JSX.Element {
   // truncation — the footer's `total` continues to reflect the full count.
   const alerts = focusedRows.slice(0, 10);
   const total = focusedRows.length;
+  // #1179 — "no alerts" is a claim about both the read and the list, so the
+  // gauge and its check mark wait for a read that succeeded.
+  const reads = panelReadState(env, activeSource, 'alerts', scope.accountKey);
 
   // Open-modal handler routes through panelRegistry.alerts.openAction
   // so the keyboard ('9' in T13) and click paths share one source of
@@ -258,7 +270,9 @@ export function RecentAlertsPanel(): JSX.Element {
         <div className="panel-range-note">Both providers, newest first</div>
       )}
       <div className="panel-body" id="panel-alerts-body">
-        {alerts.length === 0 ? (
+        <PanelReadFailures reads={reads} noun="alerts" rows={allRows} />
+        {alerts.length === 0 ? failedSources(reads).length > 0 ? null
+          : reads.some((read) => read.status === 'loading') ? <PanelSkeleton /> : (
           <AlertsEmptyGauge
             source={activeSource}
             usedPct={usedPct}

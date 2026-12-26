@@ -672,11 +672,12 @@ def test_drill_grid_is_built_from_the_panels_own_anchor(conn, monkeypatch):
     seen: list[dt.datetime] = []
     real_grid = _cctally_dashboard._projects_week_grid
 
-    def _spy(conn_, *, anchor_utc, weeks_back, account_key=None):
+    def _spy(conn_, *, anchor_utc, weeks_back, account_key=None,
+             anchor_rows=None):
         seen.append(anchor_utc.astimezone(dt.timezone.utc))
         return real_grid(
             conn_, anchor_utc=anchor_utc, weeks_back=weeks_back,
-            account_key=account_key,
+            account_key=account_key, anchor_rows=anchor_rows,
         )
 
     monkeypatch.setattr(_cctally_dashboard, "_projects_week_grid", _spy)

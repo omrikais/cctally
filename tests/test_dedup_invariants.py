@@ -575,6 +575,65 @@ def test_live_r_dedup3_refuses_a_closed_time_eligible_block(scratch_corpus):
     ), result.skips
 
 
+def open_block_beside(case, monkeypatch, home):
+    """A healthy production store whose open block leaves out usage of its
+    own window (#876 spec 4.7), under a HOME-shaped root. Returns the root and
+    the block's last reading."""
+    import test_five_hour_backfill_rebuild as blocks
+
+    work = home / "work"
+    work.mkdir(parents=True)
+    app, r, key = blocks._start(
+        blocks.load_script(), monkeypatch, work, offsets=())
+    at = 0
+    if case == "held-request":
+        blocks._spend(app, key, ("moves", -10, 5000))
+        r.bound("last", 0, 40, 30, blocks._CLOSE)
+        r.bound("close", blocks._SETTLED, 41, 5, blocks._SUCCESSOR)
+        at = blocks._SETTLED + 60
+        blocks._spend(app, key, ("moves", blocks._END + 60, 8000),
+                      ("own", blocks._END + 90, 10))
+        r.bound("now", at, 41, 6, blocks._SUCCESSOR)
+    else:
+        other = (None if case == "no-account"
+                 else blocks.m19._identity("A"))
+        blocks.m19._identity("B")
+        blocks._spend(app, other, ("other", -10, 5000))
+        blocks._spend(app, key, ("own", -10, 10))
+        r.bound("now", 0, 40, 30, blocks._CLOSE)
+    share = home / ".local/share/cctally"
+    share.mkdir(parents=True)
+    core = app._cctally_core
+    for source, name in ((core.DB_PATH, "stats.db"),
+                         (core.CACHE_DB_PATH, "cache.db")):
+        live, copy = sqlite3.connect(source), sqlite3.connect(share / name)
+        with live, copy:
+            live.backup(copy)
+        live.close()
+        copy.close()
+    return home, blocks.m19._iso(blocks._NOW + at)
+
+
+@pytest.mark.parametrize("case", [
+    "second-account", "no-account", "held-request"])
+def test_live_r_dedup3_recomputes_what_an_open_block_counts(
+        case, monkeypatch, tmp_path):
+    """Detects the audit reporting a healthy store as corrupt: since #876 an open block counts only its own account's usage, without a request
+    a closed block of the account already counted. A stored total that is
+    really wrong still fails, by that same recomputation."""
+    root, as_of = open_block_beside(case, monkeypatch, tmp_path)
+
+    result = dedup.check(root, as_of=as_of, strict=False)
+    assert [f for f in result.failures if f.startswith("R-DEDUP3")] == []
+    assert (result.checked["R-DEDUP3"], result.source_counts["R-DEDUP3"]) == (
+        1, 1), "non-vacuity: the block's one own request was priced"
+
+    _mutate_r_dedup3(root)
+    result = dedup.check(root, as_of=as_of, strict=False)
+    assert any(f.startswith("R-DEDUP3: active block")
+               for f in result.failures), result.failures
+
+
 def test_strict_mode_fails_on_an_unapplied_migration(scratch_corpus):
     conn = _stats(scratch_corpus)
     try:

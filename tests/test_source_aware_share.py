@@ -466,7 +466,7 @@ def test_codex_reports_render_empty_share_before_legacy_no_data_sentinel(
     monkeypatch.setitem(ns, "load_config", lambda *_args: {})
     monkeypatch.setitem(ns, "resolve_display_tz", lambda *_args: None)
     monkeypatch.setitem(ns, "_parse_cli_date_range", lambda *_args, **_kwargs: (start, end))
-    monkeypatch.setitem(ns, "get_codex_entries", lambda *_args: [])
+    monkeypatch.setitem(ns, "get_codex_entries", lambda *_args, **_kwargs: [])
     monkeypatch.setitem(ns, view_name, lambda *_args, **_kwargs: empty_view)
     monkeypatch.setitem(ns, "get_week_start_name", lambda *_args: "monday")
     monkeypatch.setitem(ns, "_share_render_and_emit", lambda snap, _args: emitted.append(snap))

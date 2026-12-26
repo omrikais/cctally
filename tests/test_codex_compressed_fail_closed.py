@@ -252,6 +252,77 @@ def test_a_contended_read_exits_3_instead_of_plain_only_totals(estate, capsys):
     assert DIRECT in capsys.readouterr().err
 
 
+TOTALS_BUSY = "Codex totals are unavailable because cache.db stayed busy; try again."
+QUOTA_BUSY = "Codex quota is unavailable because cache.db stayed busy; try again."
+
+
+@pytest.fixture
+def plain_estate(tmp_path, monkeypatch):
+    """#1106: a plain-only Codex population (no compressed rollout), ingested
+    once, with one retained quota observation on its configured root."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    day = tmp_path / "codex" / "sessions" / "2026" / "07" / "20"
+    day.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(day.parents[3]))
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-21T12:00:00Z")
+    first, second = day / _name(1), day / _name(2)
+    records = token_records(2, session_id="plain-a")
+    records.append({"timestamp": "2026-07-20T10:50:00.000Z", "type": "event_msg",
+                    "payload": {"type": "token_count", "info": {"rate_limits": {
+                        "limit_id": "codex", "limit_name": "codex",
+                        "primary": {"used_percent": 42, "window_minutes": 10080,
+                                    "resets_at": 1785150000}}}}})
+    write_rollout(first, records)
+    write_rollout(second, token_records(2, session_id="plain-b"))
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+    finally:
+        conn.close()
+    return ns, first, second
+
+
+def test_1106_t10_a_held_codex_writer_flock_keeps_complete_direct_totals(
+        plain_estate, capsys):
+    """#1106 T10 (A6, D-OP2). Detects: contention on the Codex writer flock
+    stops producing complete direct-JSONL-parse totals (an unread append
+    dropped, a nonzero exit, or the new busy sentence printed), once the busy
+    outcome exists beside the contention fallback."""
+    ns, first, _second = plain_estate
+    argv = ["codex-daily", "--since", "20260701", "--json"]
+    assert ns["main"](argv) == 0
+    before = capsys.readouterr().out
+    _append_token_events(first)
+    lock = open(sys.modules["_cctally_core"].CACHE_LOCK_CODEX_PATH, "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        code = ns["main"](argv)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    contended = capsys.readouterr()
+    assert code == 0, contended.err
+    assert TOTALS_BUSY not in contended.err and QUOTA_BUSY not in contended.err
+    assert ns["main"](argv) == 0
+    synced = capsys.readouterr().out
+    # The direct parse read the append the cache had not ingested yet, and
+    # equals what the cache serves once it has (costs to 1e-9 USD: the two
+    # paths sum in a different order).
+    def rounded(value):
+        if isinstance(value, float):
+            return round(value, 9)
+        if isinstance(value, dict):
+            return {k: rounded(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [rounded(v) for v in value]
+        return value
+
+    direct, cached = (rounded(json.loads(out)) for out in (contended.out, synced))
+    assert direct == cached
+    assert direct != rounded(json.loads(before))
+
+
 def _assert_everything_kept(ns, retained, before_events, marker_key=None,
                             store="cache"):
     assert _entries(ns, retained) == 3
@@ -1070,7 +1141,7 @@ def test_retained_contract_refusal_clears_only_after_complete_guarded_sync(tmp_p
 @pytest.mark.parametrize("source", ["codex", "all"])
 @pytest.mark.parametrize("route", ["range-cost", "diff", "diff-projects", "cache-report", "report", "report-sync"])
 def test_review_t6_typed_fallback_reaches_command_boundary(
-        estate, monkeypatch, capsys, source, route):
+        estate, tmp_path, monkeypatch, capsys, source, route):
     import datetime as dt
     from _lib_quota import QuotaObservation, QuotaWindowIdentity
 
@@ -1101,6 +1172,14 @@ def test_review_t6_typed_fallback_reaches_command_boundary(
                         lambda args, command: adapter.SourceResult("claude", "empty", {}))
     monkeypatch.setitem(ns, "reconcile_codex_quota_projection", lambda **kwargs: None)
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-21T12:00:00Z")
+    # #1144 S1: a deterministic Antigravity selection, one root with no
+    # `conversations` directory (inventory outcome `absent`), so an `all`
+    # run's Antigravity leg is the certified absent and the legacy
+    # fail-closed bytes stay pinned even though the held lock keeps its
+    # inline sync from ever writing a receipt.
+    no_antigravity = tmp_path / "antigravity-root-without-conversations"
+    no_antigravity.mkdir()
+    monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(no_antigravity))
     commands = {
         "range-cost": ["range-cost", "--start", "2026-07-20T00:00:00Z",
                        "--end", "2026-07-21T00:00:00Z"],
@@ -1121,6 +1200,144 @@ def test_review_t6_typed_fallback_reaches_command_boundary(
     assert code == 3
     assert captured.err.splitlines().count(DIRECT) == 1
     assert captured.out == ""
+
+
+_1106_ANALYTICS = {
+    "project": ["project", "--since", "2026-07-01", "--until", "2026-07-31"],
+    "diff": ["diff", "--a", "last-7d", "--b", "prev-7d", "--sync"],
+    "range-cost": ["range-cost", "--start", "2026-07-20T00:00:00Z",
+                   "--end", "2026-07-21T00:00:00Z"],
+    "range-cost-project": ["range-cost", "--start", "2026-07-20T00:00:00Z",
+                           "--end", "2026-07-21T00:00:00Z", "--project", "any"],
+    "cache-report": ["cache-report", "--since", "2026-07-20", "--until", "2026-07-21"],
+    "report": ["report"],
+    "report-sync": ["report", "--sync-current"],
+}
+_1106_ROWS = [
+    ("codex-daily", ["codex-daily", "--since", "20260701"], TOTALS_BUSY),
+    ("codex-monthly", ["codex-monthly", "--since", "20260701"], TOTALS_BUSY),
+    ("codex-weekly", ["codex-weekly", "--since", "20260701"], TOTALS_BUSY),
+    ("codex-session", ["codex-session", "--since", "20260701"], TOTALS_BUSY),
+    ("current-window", ["codex", "weekly", "--current-window"], TOTALS_BUSY),
+    ("budget", ["budget"], TOTALS_BUSY),
+    *[(f"{name}-{source}", [*argv, "--source", source], TOTALS_BUSY)
+      for name, argv in _1106_ANALYTICS.items() for source in ("codex", "all")],
+    ("diff-nested", ["diff", "--a", "last-7d", "--b", "prev-7d", "--sync",
+                     "--source", "codex"], TOTALS_BUSY),
+    ("cache-report-nested", [*_1106_ANALYTICS["cache-report"],
+                             "--source", "codex"], TOTALS_BUSY),
+    ("range-cost-all-antigravity", [*_1106_ANALYTICS["range-cost"],
+                                    "--source", "all"], TOTALS_BUSY),
+    ("quota-history", ["codex", "quota", "history"], QUOTA_BUSY),
+    ("percent-breakdown", ["codex", "percent-breakdown", "--sync"], QUOTA_BUSY),
+]
+
+
+def _busy_error() -> sqlite3.OperationalError:
+    """A busy-coded error carrying SQLite's code, as SQLite raises it."""
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    exc.sqlite_errorname = "SQLITE_BUSY"
+    return exc
+
+
+@pytest.mark.parametrize(("row", "argv", "sentence"), _1106_ROWS,
+                         ids=[row[0] for row in _1106_ROWS])
+def test_1106_t6_a_busy_codex_ingest_exits_3_on_every_surface(
+        plain_estate, tmp_path, monkeypatch, capsys, row, argv, sentence):
+    """#1106 T6 (A4, A5). Detects: a Codex totals or quota surface whose
+    ingest exhausted its wait for cache.db's write lock exits 1 untyped
+    (`Error: database is locked`), or swallows the busy into an
+    "unavailable" render or an empty report at exit 0, or waits a second
+    time in a qualified loader's unqualified retry, instead of exiting 3 with
+    its approved sentence and printing nothing on stdout."""
+    import datetime as dt
+    import _cctally_cache as cache
+    from _lib_quota import QuotaObservation, QuotaWindowIdentity
+
+    ns, *_ = plain_estate
+    adapter = ns["_cctally_source_analytics"]
+    utc = dt.timezone.utc
+    attempts, reached, qualified_failures, legs = [], [], [], []
+    real_locked = cache._sync_codex_cache_locked
+    real_markers = cache._codex_accounting_rebuild_markers
+
+    depth = []
+
+    def locked(*args, **kwargs):
+        attempts.append(1)
+        depth.append(1)
+        try:
+            return real_locked(*args, **kwargs)
+        finally:
+            depth.pop()
+
+    def markers(conn):
+        # Inside the owner's try, after its flocks: below the typing boundary.
+        if depth:
+            reached.append(1)
+            raise _busy_error()
+        return real_markers(conn)
+
+    monkeypatch.setattr(cache, "_sync_codex_cache_locked", locked)
+    monkeypatch.setattr(cache, "_codex_accounting_rebuild_markers", markers)
+    # Isolate the unrelated Claude leg of an `all` run.
+    monkeypatch.setattr(adapter, "_run_claude_json_adapter",
+                        lambda args, command: adapter.SourceResult("claude", "empty", {}))
+    conn = ns["open_cache_db"]()
+    try:
+        root_key = conn.execute(
+            "SELECT source_root_key FROM codex_session_files "
+            "WHERE source_root_key IS NOT NULL LIMIT 1").fetchone()[0]
+    finally:
+        conn.close()
+    # `report` reads its accounting only over a retained quota block.
+    observation = QuotaObservation(
+        identity=QuotaWindowIdentity(
+            source="codex", source_root_key=root_key, logical_limit_key="primary",
+            observed_slot="primary", window_minutes=7 * 24 * 60),
+        captured_at=dt.datetime(2026, 7, 20, 11, tzinfo=utc),
+        used_percent=10.0, resets_at=dt.datetime(2026, 7, 25, tzinfo=utc),
+        source_path="/synthetic/quota.jsonl", line_offset=1)
+    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: (observation,))
+    if row == "range-cost-all-antigravity":
+        from test_source_aware_cli import _ag_stage
+        _ag_stage(tmp_path, monkeypatch, ["app"])
+        real_attach = adapter._attach_antigravity_leg
+
+        def attach(args, *rest):
+            real_attach(args, *rest)
+            legs.append(adapter._antigravity_leg_state(adapter._antigravity_leg(args)))
+
+        monkeypatch.setattr(adapter, "_attach_antigravity_leg", attach)
+    else:
+        absent = tmp_path / "antigravity-root-without-conversations"
+        absent.mkdir()
+        monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(absent))
+    if row.endswith("-nested"):
+        # A non-busy qualified failure sends the command into its
+        # unqualified retry, whose own ingest then meets the busy.
+        def unavailable(*_args, **_kwargs):
+            qualified_failures.append(1)
+            raise adapter.QualifiedMetadataUnavailable("forced")
+
+        monkeypatch.setattr(adapter, "load_qualified_codex_entries", unavailable)
+    if row == "budget":
+        assert ns["main"](["budget", "set", "50", "--vendor", "codex",
+                           "--period", "calendar-week"]) == 0
+    capsys.readouterr()
+    code = ns["main"](argv)
+    captured = capsys.readouterr()
+    assert reached, "the busy was never raised inside the Codex ingest"
+    assert len(attempts) == 1, (
+        f"{len(attempts)} Codex ingest attempts: a loader retried after the "
+        f"busy (rc {code}, stderr {captured.err!r})")
+    assert (code, captured.err.splitlines()[-1:], captured.out) == (
+        3, [sentence], ""), captured.err
+    if row.endswith("-nested"):
+        assert qualified_failures == [1]
+    if row == "range-cost-all-antigravity":
+        assert legs and legs[0] not in (None, "absent"), legs
 
 
 @pytest.fixture

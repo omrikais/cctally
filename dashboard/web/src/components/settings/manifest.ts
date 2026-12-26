@@ -280,6 +280,55 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
       'Account references are resolved to immutable account keys at write time, which a browser cannot do.',
     defaultText: '{}',
   },
+  // #1145 S2 §6.11: the vendor-wide Antigravity budget. The dashboard does not
+  // mirror it, so POST /api/settings rejects every one of these leaves.
+  {
+    key: 'budget.antigravity',
+    label: 'Antigravity budget block',
+    section: 'alerts',
+    disposition: 'cliOnly',
+    command: 'cctally budget set 50 --vendor antigravity',
+    reason:
+      'The whole Antigravity budget object. Amounts are never invented from a browser.',
+    defaultText: 'null',
+  },
+  {
+    key: 'budget.antigravity.amount_usd',
+    label: 'Antigravity budget amount',
+    section: 'alerts',
+    disposition: 'cliOnly',
+    command: 'cctally budget set 50 --vendor antigravity',
+    reason: 'Amounts stay CLI-only, and the dashboard does not mirror the Antigravity budget.',
+    defaultText: 'null',
+  },
+  {
+    key: 'budget.antigravity.period',
+    label: 'Antigravity budget period',
+    section: 'alerts',
+    disposition: 'cliOnly',
+    command: 'cctally config set budget.antigravity.period calendar-week',
+    reason: 'The dashboard does not mirror the Antigravity budget.',
+    defaultText: 'calendar-month',
+  },
+  {
+    key: 'budget.antigravity.alerts_enabled',
+    label: 'Antigravity budget alerts',
+    section: 'alerts',
+    disposition: 'cliOnly',
+    command: 'cctally config set budget.antigravity.alerts_enabled false',
+    reason:
+      'The dashboard does not mirror the Antigravity budget. Its alerts fire only while the Antigravity status line is installed.',
+    defaultText: 'true',
+  },
+  {
+    key: 'budget.antigravity.alert_thresholds',
+    label: 'Antigravity budget alert thresholds',
+    section: 'alerts',
+    disposition: 'cliOnly',
+    command: 'cctally config set budget.antigravity.alert_thresholds 90,100',
+    reason: 'The dashboard does not mirror the Antigravity budget.',
+    defaultText: '90,100',
+  },
   // --- Conversation viewer -------------------------------------------------
   {
     key: 'dashboard.cache_failure_markers',

@@ -123,6 +123,7 @@ import _lib_accounts
 import _lib_journal
 import _lib_journal_router
 import _lib_rebuild_progress
+import _lib_record
 import _lib_rederive
 
 #: The correction-batch family this step (and the live collision check)
@@ -823,7 +824,7 @@ def _complete(context, trusted, target, boundary):
         for round_index in range(MAX_ROUNDS):
             appended = _complete_window(
                 base, pathlib.Path(tmp), start, target, boundary, round_index,
-                owed=owed)
+                owed=owed, from_origin=trusted is None)
             if not appended:
                 return _certify(target, entry, boundary, trusted), target
             after = _journal.journal_safe_high_water()
@@ -950,9 +951,12 @@ class _Prefix:
         self.cutover_claude = _journal._CUTOVER_UNSEEN
         # Admitted decision ids before the window (the predecessor holds
         # them), and ids whose admitted revision-0 event a previous release
-        # wrote (fix round E).
+        # wrote (fix round E), each with that event's `at`.
         self.before_ids: set = set()
-        self.legacy_origin_ids: set = set()
+        self.legacy_origins: dict = {}
+        #: #1238 D3: the admitted weekly resets, as first journaled when they
+        #: name no origin observation (an older release's spelling of one).
+        self.resets: list = []
 
 
 def _bump(table: dict, record) -> None:
@@ -1024,6 +1028,13 @@ def _read_prefix(start, target, boundary) -> _Prefix:
                     segment, offset, len(raw))
             prior["hw"] = end
             continue
+        if not _journal.antigravity_semantic_ok(record):
+            # #1145 S2 spec 6.5: admitted, but contradictory — one `None`
+            # slot, as ingest and the rebuild give it; not an excluded
+            # revision and never a window input.
+            out.slots.append_retained(None, segment, offset, len(raw))
+            prior["hw"] = end
+            continue
         if t == "op":
             _journal._capture_protocol_prefix_evidence(
                 record, prior["hw"], out.evidence, hasher=hasher)
@@ -1035,7 +1046,12 @@ def _read_prefix(start, target, boundary) -> _Prefix:
                 out.before_ids.add(record["id"])
             if (t == "evt" and record.get("rev", 0) == 0
                     and not _lib_account_protocol.is_stamped(record)):
-                out.legacy_origin_ids.add(record["id"])
+                out.legacy_origins.setdefault(record["id"], record.get("at"))
+            body = record.get("payload") or {}
+            if body.get("kind") == "week_reset" and (
+                    body.get("origin_observation_id")
+                    or (t == "evt" and record.get("rev", 0) == 0)):
+                out.resets.append(record)
         if t == "correction_batch" and record.get("phase") == "begin":
             out.begin_at.setdefault(record.get("id"), record.get("at"))
             out.begins.setdefault(record.get("id"), []).append(record)
@@ -1093,9 +1109,10 @@ def _install_window_normalizer(prefix: _Prefix, cutover_claude) -> None:
     prefix.window.set_normalizer(normalize)
 
 
-def _held_observation_ids(slots) -> frozenset:
-    """The observations a retained reviewed weekly decision holds (latest
-    decision per observation wins, as the rederive planner reads them)."""
+def _reviewed_dispositions(slots) -> dict:
+    """The effective reviewed weekly disposition per observation (latest
+    decision per observation wins, as the rederive planner reads them), from
+    every reviewed operation and in both payload spellings."""
     import _cctally_rederive
     effective: dict = {}
     for record in slots:
@@ -1111,8 +1128,7 @@ def _held_observation_ids(slots) -> frozenset:
             if isinstance(item, dict) and isinstance(
                     item.get("observationId"), str):
                 effective[item["observationId"]] = item.get("disposition")
-    return frozenset(obs for obs, disposition in effective.items()
-                     if disposition == "hold")
+    return effective
 
 
 @contextlib.contextmanager
@@ -1189,11 +1205,13 @@ def _retained_window_ids(window) -> "frozenset | None":
 
 
 def _replay(base, tmp, name, prefix, held_ids, cache_conn, *, retention,
-            skip=frozenset()):
+            effective, skip=frozenset()):
     """One scratch replay of the window from the predecessor state, the
     projection kept on the retained decisions by ``retention``. Returns
     ``(events, by_input)``: every derived candidate, and per raw input index
-    its own candidates."""
+    its own candidates. The window-end closes among ``effective`` land from
+    their own records (#876 spec 4.2)."""
+    import _cctally_five_hour_close
     import _cctally_quarantine
     import _cctally_rederive
     copy_path = tmp / name
@@ -1219,7 +1237,9 @@ def _replay(base, tmp, name, prefix, held_ids, cache_conn, *, retention,
                 index, list(derived)),
             read_adapters=(None if cache_conn is not None
                            else _no_cache_read_adapters()),
-            retention=retention)
+            retention=retention,
+            retained_closes=_cctally_five_hour_close.RetainedCloses(
+                effective.values()))
     finally:
         conn.close()
     return events, by_input
@@ -1242,9 +1262,10 @@ def _effective_records(selection) -> dict:
             if item.status in ("active", "tombstone")}
 
 
-def _retention(effective, prefix, owed, *, legacy, reference=None):
+def _retention(effective, prefix, owed, *, legacy, reference=None,
+               origin=None):
     retention = _journal.ScratchRetention(
-        effective, reference=reference, retained_only=legacy)
+        effective, reference=reference, retained_only=legacy, origin=origin)
     retention.seed(prefix.before_ids)
     retention.seed(owed)
     return retention
@@ -1262,7 +1283,8 @@ def _is_legacy_input(record) -> bool:
             and not _lib_account_protocol.is_stamped(record))
 
 
-def _legacy_decided_inputs(prefix, by_input=None) -> frozenset:
+def _legacy_decided_inputs(prefix, by_input=None, *,
+                           by_instant=False) -> frozenset:
     """The window inputs a previous release decided (fix round E): a LEGACY
     input (`_is_legacy_input`) one of whose decisions is an admitted
     UNSTAMPED revision-0 event. Its history is exactly what that release
@@ -1277,22 +1299,388 @@ def _legacy_decided_inputs(prefix, by_input=None) -> frozenset:
     candidates collides with a retained legacy event identity: a same-second
     current reading re-emits the retained closure of a five-hour block a
     previous-release reading closed at that second, and treating that retry
-    as the reading's own history left the reading's decision unjournaled."""
-    legacy = prefix.legacy_origin_ids
+    as the reading's own history left the reading's decision unjournaled.
+
+    ``by_instant`` (#1238 D5, only for a completion from the origin): a
+    derived id makes an input history only when that input OWNS the retained
+    event, because an undecided earlier reading can now derive a crossing or
+    a close that a later reading's record names. A previous release stamped
+    the event with the capture instant of the reading that decided it, so its
+    candidates are the account's legacy readings of that instant; the one
+    that alone has its own snapshot record owns it, otherwise each does. With
+    no candidate the decider is unknown and the id still exempts."""
+    legacy = prefix.legacy_origins
+    retained = _retained_window_ids(prefix.window) if by_instant else None
+    legacy_inputs: set = set()
+    out: set = set()
+    # The previous release's ids each input derives, besides the snapshot that
+    # is an input's own. Few inputs derive one, and only what those need is
+    # kept of the window's hundreds of thousands of readings.
+    shared = {index: ids for index, ids in (
+        (index, [event["id"] for event in derived
+                 if event["id"] in legacy
+                 and not event["id"].startswith(_SNAPSHOT_ID_PREFIX)
+                 and _lib_rederive._is_owned_event(event)])
+        for index, derived in (by_input or {}).items()) if ids}
+    instants = {_instant(legacy[event_id])
+                for ids in shared.values() for event_id in ids}
+    captured: dict = {}        # index -> (account, capture instant)
+    candidates: dict = {}      # (account, capture instant) -> indexes
     # One pass (#1004 D4: each access decodes a streamed record, so the
     # legacy inputs are found once rather than by a lookup per input).
-    legacy_inputs = {index: record.get("id")
-                     for index, record in enumerate(prefix.window)
-                     if _is_legacy_input(record)}
-    out = {index for index, record_id in legacy_inputs.items()
-           if _SNAPSHOT_ID_PREFIX + str(record_id) in legacy}
-    for index, derived in (by_input or {}).items():
-        if index not in legacy_inputs:
+    for index, record in enumerate(prefix.window):
+        if not _is_legacy_input(record):
             continue
-        if any(event["id"] in legacy for event in derived
-               if _lib_rederive._is_owned_event(event)):
+        legacy_inputs.add(index)
+        if _SNAPSHOT_ID_PREFIX + str(record.get("id")) in legacy:
+            out.add(index)
+        reading = (_window_reading(prefix, record, retained)
+                   if by_instant else None)
+        if reading is None:
+            continue
+        if index in shared:
+            captured[index] = (reading.account, reading.at)
+        if reading.at in instants:
+            candidates.setdefault(
+                (reading.account, reading.at), set()).add(index)
+    with_snapshot = frozenset(out)
+
+    def owns(index, event_id) -> bool:
+        if index not in captured:
+            return True
+        owners = candidates.get(
+            (captured[index][0], _instant(legacy[event_id])))
+        if owners is None:
+            return True
+        recorded = owners & with_snapshot
+        return index in (recorded if len(recorded) == 1 else owners)
+
+    for index, ids in shared.items():
+        if index in legacy_inputs and index not in out and any(
+                owns(index, event_id) for event_id in ids):
             out.add(index)
     return frozenset(out)
+
+
+# --------------------------------------------------------------------------
+# the origin plan (#1238)
+# --------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class _Drop:
+    """One weekly drop of an account-week that has a retained reset, or the
+    readings before the week's first one (#1238 D3)."""
+
+    first: str             # the observation it starts at
+    peak: "float | None"   # the highest value since the previous drop
+    #: The active retained reset that stands for it and names no reading.
+    reset: "str | None"
+    decided: bool          # whether any retained reset stands for it
+
+
+@dataclasses.dataclass(frozen=True)
+class _OriginPlan:
+    """What a completion from the journal's origin knows before its replays
+    (#1238, `docs/superpowers/specs/
+    2026-12-26-1238-completion-stale-replay-resets.md`). Every replay of the
+    round reads the same plan, through `ScratchRetention`. It is a function
+    of raw observations and retained decisions only, so a repeated completion
+    builds it again."""
+
+    holds: dict            # observation id -> WeeklyHoldBasis
+    overlays: dict         # "sa:<observation id>" -> its held record
+    overlay_weeks: dict    # "sa:<observation id>" -> (account, week end epoch)
+    drops: dict            # observation id -> the _Drop it belongs to
+    named_resets: dict     # observation id -> the active reset that names it
+    #: observation id -> the active resets of `named_resets` detected at it.
+    due_resets: dict
+    #: account -> {five-hour window key: raw reset epochs it was named by},
+    #: the windows history already names (D6).
+    window_keys: dict
+    #: Active snapshot ids an older release wrote. Never replaced by a fresh
+    #: candidate, in any replay or in the plan (D5).
+    recorded: frozenset
+    #: Every id an older release journaled.
+    history: frozenset
+
+
+def _instant(text) -> "float | None":
+    """An ISO instant as epoch seconds, or None when it is not one."""
+    try:
+        return _cctally_core.parse_iso_datetime(
+            text, "completion instant").timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _WindowReading:
+    """One Claude weekly reading of the window, under the account and week
+    the replay derives it for."""
+
+    observation_id: str
+    account: str
+    week: int                  # normalized week end, epoch seconds
+    at: float                  # capture instant, epoch seconds
+    payload: dict
+    legacy: bool
+
+
+def _window_reading(prefix, record, retained) -> "_WindowReading | None":
+    """``record`` as `_pipeline_claude_usage` reads it, or None for a window
+    record that is not a Claude weekly reading at a known instant.
+    ``retained`` is `_retained_window_ids` of the window."""
+    import _cctally_rederive
+    if (not isinstance(record, dict) or record.get("t") != "obs"
+            or not _cctally_rederive._is_rederivable_raw(record)):
+        return None
+    payload = record.get("payload") or {}
+    at = _instant(payload.get("captured_at") or record.get("at"))
+    if (at is None or "resets_at" not in payload
+            or "weekly_percent" not in payload):
+        return None
+    record = _normalized_copy(
+        record, prefix.cutover_claude,
+        fresh=retained is not None and id(record) not in retained)
+    week = _cctally_core._normalize_week_boundary_dt(
+        dt.datetime.fromtimestamp(
+            int(payload["resets_at"]), tz=dt.timezone.utc))
+    return _WindowReading(
+        observation_id=record["id"],
+        account=record.get("account") or _lib_accounts.UNATTRIBUTED,
+        week=int(week.timestamp()),
+        at=at, payload=payload, legacy=_is_legacy_input(record))
+
+
+def _window_readings(prefix):
+    """The window's Claude weekly readings in journal order, streamed: a
+    coordinate-backed window (#1004) is never materialized."""
+    retained = _retained_window_ids(prefix.window)
+    for record in prefix.window:
+        reading = _window_reading(prefix, record, retained)
+        if reading is not None:
+            yield reading
+
+
+def _detector_thresholds() -> dict:
+    """The weekly detector's own drop constants."""
+    import sys
+    cctally = sys.modules["cctally"]
+    return {
+        "drop_threshold": cctally._RESET_PCT_DROP_THRESHOLD,
+        "zero_floor_pct": cctally._RESET_ZERO_FLOOR_PCT,
+        "zero_min_drop_pct": cctally._RESET_ZERO_MIN_DROP_PCT,
+    }
+
+
+def _held_record(record, basis):
+    """``record``, a retained snapshot of a stale replay, as the held write
+    of `_cctally_record._pipeline_claude_usage` stores it at ``basis``.
+
+    A held write that carries another value takes the basis and keeps its raw
+    fields. A held row without the payload marker is a suppression-retired
+    one (#836) and is returned as it is."""
+    body = record["payload"]
+    try:
+        raw = json.loads(body.get("payload_json") or "{}")
+    except ValueError:
+        raw = {}
+    raw = dict(raw) if isinstance(raw, dict) else {}
+    if body.get("weekly_observation_held") == 1:
+        if (raw.get("weeklyObservationHeld") is not True
+                or body.get("weekly_percent") == basis.weekly_pct):
+            return record
+    else:
+        raw.update({
+            "weeklyObservationHeld": True,
+            "rawWeeklyPercent": body.get("weekly_percent"),
+            "rawWeekStartDate": body.get("week_start_date"),
+            "rawWeekEndDate": body.get("week_end_date"),
+            "rawWeekStartAt": body.get("week_start_at"),
+            "rawWeekEndAt": body.get("week_end_at"),
+        })
+    raw["weeklyPercent"] = basis.weekly_pct
+    return {**record, "payload": {
+        **body, "weekly_percent": basis.weekly_pct,
+        "weekly_observation_held": 1,
+        "payload_json": json.dumps(raw, separators=(",", ":"))}}
+
+
+def _retained_window_keys(effective) -> dict:
+    """``{account: {five-hour window key: raw reset epochs}}`` over the active
+    snapshots, block openings and block closes (#1238 D6)."""
+    out: dict = {}
+    for record in effective.values():
+        body = (record or {}).get("payload") or {}
+        if body.get("kind") not in (
+                "snapshot_accept", "five_hour_block_open",
+                "five_hour_block_close"):
+            continue
+        key = body.get("five_hour_window_key")
+        reset = _instant(body.get("five_hour_resets_at"))
+        if key is not None and reset is not None:
+            out.setdefault(
+                body.get("account_key") or _lib_accounts.UNATTRIBUTED, {}
+            ).setdefault(int(key), set()).add(int(reset))
+    return out
+
+
+def _retained_resets(prefix, effective):
+    """The retained in-place weekly resets (#1238 D3), as ``(unlinked,
+    origins)``, each by ``(account, week end epoch)``.
+
+    ``unlinked`` lists the ones without an origin observation. ``origins``
+    maps the reading a reset names as its origin to the reset's id. A
+    boundary-shift reset, whose old week end is not its effective instant,
+    stands for no drop."""
+    unlinked: dict = {}
+    origins: dict = {}
+    for record in prefix.resets:
+        if record["id"] not in effective:
+            continue
+        event = _normalized_copy(record, prefix.cutover_claude)
+        body = event["payload"]
+        week = _instant(body.get("new_week_end_at"))
+        moment = _instant(body.get("effective_reset_at_utc"))
+        if (week is None or moment is None
+                or _instant(body.get("old_week_end_at")) != moment):
+            continue
+        key = (body.get("account_key") or _lib_accounts.UNATTRIBUTED,
+               int(week))
+        if body.get("origin_observation_id"):
+            origins.setdefault(key, {})[
+                body["origin_observation_id"]] = event["id"]
+        elif (_instant(body.get("detected_at_utc")) is not None
+                and body.get("observed_pre_credit_pct") is not None):
+            unlinked.setdefault(key, []).append(event)
+    return unlinked, origins
+
+
+def _week_drops(readings, unlinked, origins, effective, thresholds):
+    """The `_OriginPlan` ``drops``, ``named_resets`` and ``due_resets`` of one
+    account-week (#1238 D3).
+
+    ``readings`` are the week's non-stale readings as ``(id, instant,
+    percent)`` in journal order; ``unlinked`` and ``origins`` are the week's
+    entries of `_retained_resets`. A drop lasts until the next one starts,
+    whatever is used in between: the detector may still compare with a row
+    from before the drop, and any reading of the drop then looks like a new
+    fall."""
+    readings = sorted(readings, key=lambda item: item[1])
+    starts = _lib_record.weekly_drop_starts(
+        [item[2] for item in readings], **thresholds)
+    bounds = [0, *starts, len(readings)]
+    parts = [readings[a:b] for a, b in zip(bounds, bounds[1:])]
+    linked: dict = {}          # part number -> reset ids without an origin
+    for event in unlinked:
+        body = event["payload"]
+        detected = _instant(body["detected_at_utc"])
+        hour = _instant(body["effective_reset_at_utc"])
+        pre = float(body["observed_pre_credit_pct"])
+        # The drop the latest reading at the reset's detection belongs to.
+        last = sum(1 for item in readings if item[1] <= detected) - 1
+        number = sum(1 for start in starts if start <= last)
+        if (number > 0
+                and any(abs(item[2] - pre) <= 1.0 + _lib_record.PCT_EPSILON
+                        for item in parts[number - 1])
+                and any(item[1] <= detected and item[1] // 3600 * 3600 == hour
+                        for item in parts[number])):
+            linked.setdefault(number, []).append(event["id"])
+    drops: dict = {}
+    for number, part in enumerate(parts):
+        if not part:
+            continue
+        stands = [*linked.get(number, ()),
+                  *(origins[item[0]] for item in part if item[0] in origins)]
+        drop = _Drop(
+            first=part[0][0],
+            peak=(max(item[2] for item in parts[number - 1])
+                  if number else None),
+            reset=next((event_id for event_id in linked.get(number, ())
+                        if effective[event_id] is not None), None),
+            decided=bool(stands))
+        drops.update((item[0], drop) for item in part)
+    named: dict = {}
+    due: dict = {}
+    for index, item in enumerate(readings):
+        record = effective.get(origins.get(item[0]))
+        if record is None:
+            continue
+        named[item[0]] = record["id"]
+        detected = _instant(record["payload"].get("detected_at_utc"))
+        at = next((later[0] for later in readings[index:]
+                   if detected is not None and later[1] >= detected), item[0])
+        due.setdefault(at, []).append(record["id"])
+    return drops, named, due
+
+
+def _origin_plan(prefix, effective, reviewed) -> _OriginPlan:
+    """The plan of one round that starts from the journal's origin.
+    ``reviewed`` is `_reviewed_dispositions`: an observation it names is never
+    classified, and one it holds is no weekly evidence either, as in the
+    replay (a retraction is journaled as a hold)."""
+    thresholds = _detector_thresholds()
+    unlinked, origins = _retained_resets(prefix, effective)
+    window_keys = _retained_window_keys(effective)
+    # The weeks some retained reset belongs to: [(id, instant, percent)].
+    tracks: dict = {key: [] for key in (*unlinked, *origins)}
+    folds: dict = {}
+    for reading in _window_readings(prefix):
+        payload = reading.payload
+        reset = _instant(payload.get("five_hour_resets_at"))
+        planned = payload.get("five_hour_window_key")
+        if not reading.legacy and reset is not None and type(planned) is int:
+            # Known from the start, so the choice does not change once this
+            # reading's own snapshot is journaled.
+            window_keys.setdefault(reading.account, {}).setdefault(
+                planned, set()).add(int(reset))
+        disposition = reviewed.get(reading.observation_id)
+        if disposition == "hold":
+            continue
+        key = (reading.account, reading.week)
+        fold = folds.get(key)
+        if fold is None:
+            fold = folds[key] = _lib_record.StaleWeeklyReplayFold(**thresholds)
+        five_hour = payload.get("five_hour_percent")
+        fold.offer(_lib_record.WeeklyReading(
+            observation_id=reading.observation_id, at=reading.at,
+            provider=payload.get("source") == "api",
+            weekly_pct=float(payload["weekly_percent"]),
+            five_hour_pct=None if five_hour is None else float(five_hour),
+            five_hour_reset=None if reset is None else int(reset),
+            holdable=reading.legacy and disposition is None))
+        if key in tracks:
+            tracks[key].append((reading.observation_id, reading.at,
+                                float(payload["weekly_percent"])))
+    holds: dict = {}
+    overlays: dict = {}
+    overlay_weeks: dict = {}
+    for key, fold in folds.items():
+        for observation_id, basis in fold.finish().items():
+            holds[observation_id] = basis
+            event_id = _SNAPSHOT_ID_PREFIX + observation_id
+            record = effective.get(event_id)
+            if record is not None:
+                overlays[event_id] = _held_record(record, basis)
+                overlay_weeks[event_id] = key
+    drops: dict = {}
+    named: dict = {}
+    due: dict = {}
+    for key, readings in tracks.items():
+        for whole, week in zip((drops, named, due), _week_drops(
+                [item for item in readings if item[0] not in holds],
+                unlinked.get(key, ()), origins.get(key, {}), effective,
+                thresholds)):
+            whole.update(week)
+    return _OriginPlan(
+        holds=holds, overlays=overlays, overlay_weeks=overlay_weeks,
+        drops=drops, named_resets=named, due_resets=due,
+        window_keys=window_keys,
+        recorded=frozenset(
+            event_id for event_id in prefix.legacy_origins
+            if event_id.startswith(_SNAPSHOT_ID_PREFIX)
+            and effective.get(event_id) is not None),
+        history=frozenset(prefix.legacy_origins))
 
 
 def _gap_inputs(by_input, selection, legacy) -> frozenset:
@@ -1309,7 +1697,7 @@ def _gap_inputs(by_input, selection, legacy) -> frozenset:
 
 
 def _complete_window(base, tmp, start, target, boundary, round_index, *,
-                     owed=frozenset()) -> bool:
+                     owed=frozenset(), from_origin=False) -> bool:
     """Plan and journal one round. Returns whether anything was appended.
 
     Three replays from the predecessor, each keeping the projection on the
@@ -1317,7 +1705,10 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
     finds the gap; one without the gap is the reference; one with the gap
     holds the fresh candidate only where it differs from the reference, so a
     gap's effect reaches its descendants while every unaffected decision
-    stays the retained one. Their difference is the causal suffix."""
+    stays the retained one. Their difference is the causal suffix.
+
+    ``from_origin`` (#1238): no trusted frontier exists, so the window is the
+    whole retained journal and the replays follow one `_OriginPlan`."""
     _lib_rebuild_progress.phase("completion:read", round=round_index)
     prefix = _read_prefix(start, target, boundary)
     if prefix.cutover_claude is _journal._CUTOVER_UNSEEN:
@@ -1344,8 +1735,12 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
                 and record.get("batch") not in selection.completed_batches
                 and prefix.batch_family.get(record.get("batch")) != FAMILY):
             _bump(prefix.inert_revisions, record)
-    held_ids = _held_observation_ids(prefix.slots)
+    reviewed = _reviewed_dispositions(prefix.slots)
+    held_ids = frozenset(observation_id for observation_id, disposition
+                         in reviewed.items() if disposition == "hold")
     effective = _effective_records(selection)
+    origin = (_origin_plan(prefix, effective, reviewed)
+              if from_origin else None)
 
     legacy = _legacy_decided_inputs(prefix)
 
@@ -1353,8 +1748,29 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
         _lib_rebuild_progress.phase("completion:replay-all", round=round_index)
         _events, by_input = _replay(
             base, tmp, f"all-{round_index}.db", prefix, held_ids, cache_conn,
-            retention=_retention(effective, prefix, owed, legacy=legacy))
-        legacy = _legacy_decided_inputs(prefix, by_input)
+            effective=effective,
+            retention=_retention(effective, prefix, owed, legacy=legacy,
+                                 origin=origin))
+        decided = _legacy_decided_inputs(
+            prefix, by_input, by_instant=from_origin)
+        while from_origin and any(
+                (event.get("payload") or {}).get("kind") == "week_reset"
+                and event["id"] not in selection.by_id
+                for index in decided - legacy
+                for event in by_input[index]):
+            # #1238 D4: this replay applied a reset the later ones withhold,
+            # because its input turned out to be history, and it keyed every
+            # crossing after it to that reset. Replay again with the larger
+            # set, which only grows.
+            legacy = decided
+            _events, by_input = _replay(
+                base, tmp, f"all-{round_index}-{len(legacy)}.db", prefix,
+                held_ids, cache_conn, effective=effective,
+                retention=_retention(effective, prefix, owed, legacy=legacy,
+                                     origin=origin))
+            decided = legacy | _legacy_decided_inputs(
+                prefix, by_input, by_instant=True)
+        legacy = decided
         gap = _gap_inputs(by_input, selection, legacy)
         if not gap:
             return False
@@ -1365,20 +1781,37 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
         # inputs, measured by T11's residual census).
         events_a = _replay(
             base, tmp, f"without-{round_index}.db", prefix, held_ids,
-            cache_conn, skip=gap,
-            retention=_retention(effective, prefix, owed, legacy=legacy))[0]
+            cache_conn, skip=gap, effective=effective,
+            retention=_retention(effective, prefix, owed, legacy=legacy,
+                                 origin=origin))[0]
         reference: dict = {}
         for event in events_a:
             reference.setdefault(
                 event["id"], _lib_journal.event_content_hash(event))
         _lib_rebuild_progress.phase(
             "completion:replay-with", round=round_index)
-        events_b = _replay(
+        events_b, by_input = _replay(
             base, tmp, f"with-{round_index}.db", prefix, held_ids, cache_conn,
+            effective=effective,
             retention=_retention(effective, prefix, owed, legacy=legacy,
-                                 reference=reference))[0]
+                                 reference=reference, origin=origin))
+        # #1238 D5: what a completion journaled and an input an older release
+        # decided derives again. No replay takes that candidate, so it
+        # replaces nothing either.
+        settled = frozenset() if not from_origin else frozenset(
+            event["id"] for index in legacy
+            for event in by_input.get(index, ())
+            if event["id"] not in prefix.legacy_origins)
+        del by_input
     with_gap = _owned_by_id(events_b)
     without_gap = _owned_by_id(events_a)
+    if from_origin:
+        # #1238 D5: an id an earlier completion or a reviewed correction
+        # retired is never planned again, as no replay materialized it.
+        for event_id, record in effective.items():
+            if record is None:
+                with_gap.pop(event_id, None)
+                without_gap.pop(event_id, None)
 
     def physical_of(event_id):
         selected = selection.by_id.get(event_id)
@@ -1398,8 +1831,21 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
         if not (event_id in with_gap and event_id in without_gap
                 and _lib_rederive._semantic_event(with_gap[event_id])
                 == _lib_rederive._semantic_event(without_gap[event_id])))
+    # #1238 D5: a completion from the origin exposes more inputs as gaps, and
+    # for that it retires nothing an older release journaled, and no reset,
+    # snapshot or weekly cost whoever journaled it. A gap whose decision both
+    # replays derive alike repeats on every rebuild, and would otherwise
+    # remove some of what the rebuild before it added.
+    kept = frozenset() if not from_origin else frozenset(
+        prefix.legacy_origins).union(
+            event_id for event_id, item in selection.by_id.items()
+            if item.status == "active"
+            and (item.record.get("payload") or {}).get("kind") in (
+                "week_reset", "snapshot_accept", "weekly_cost_snapshot"))
     retirements = []
     for event_id in sorted(acted):
+        if event_id in kept:
+            continue
         current = current_of(event_id)
         if (event_id not in with_gap and current is not None
                 and (current.get("payload") or {}).get("kind")
@@ -1444,8 +1890,23 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
                         "at": str(desired["at"]),
                         "payload": dict(desired.get("payload") or {})})
 
+    overlays = {} if origin is None else origin.overlays
+    if overlays:
+        # #1238 D2: a stale replay's snapshot becomes a held one, only in an
+        # account-week the gap touches.
+        retained = _retained_window_ids(prefix.window)
+        touched = {(reading.account, reading.week) for reading in (
+            _window_reading(prefix, prefix.window[index], retained)
+            for index in gap) if reading is not None}
+        for event_id in sorted(overlays):
+            if origin.overlay_weeks[event_id] in touched:
+                append_desired(event_id, overlays[event_id])
+
     for event_id in sorted(set(with_gap) | set(without_gap)
                            | set(plan.targets)):
+        if origin is not None and (
+                event_id in overlays or event_id in origin.recorded):
+            continue
         if event_id in plan.targets:
             append_desired(event_id, plan.targets[event_id])
             continue
@@ -1459,12 +1920,14 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
             continue
         current = current_of(event_id)
         if desired is None:
-            if current is not None:
+            if current is not None and event_id not in kept:
                 actions.append({"action": "tombstone", "id": event_id,
                                 "rev": max(physical_of(event_id)) + 1,
                                 "at": str(current["at"]), "payload": None})
             continue
         if current is not None:
+            if event_id in settled:
+                continue
             desired = _lib_rederive._preserve_non_derivable_state(
                 current, desired)
         append_desired(event_id, desired)

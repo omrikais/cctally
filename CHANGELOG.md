@@ -5,6 +5,257 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.128.0] - 2026-12-26
+
+### Added
+- `cctally antigravity daily`, `weekly`, `monthly` and `session` report Google Antigravity usage from the conversation stores its clients keep locally; totals are a lower bound and Cost is a dated API-equivalent list price.
+- `project`, `diff`, `range-cost`, `cache-report`, `explain` and `cache-sync` accept `--source antigravity`, and `cctally antigravity project`, `diff`, `range-cost` and `cache-report` pin it.
+- `cctally setup --antigravity` registers cctally as the `agy` CLI's status line to record Antigravity quota; `--status`, `--dry-run` and `--uninstall` inspect it or restore your previous status line, keeping `agy`'s own later edits.
+- `cctally antigravity quota history`, `statusline`, `forecast`, `blocks` and `breakdown` show the recorded Gemini and third-party 5-hour and weekly quota, per profile and account.
+- `report --source antigravity` lists Antigravity quota cycles; `$ / 1%` is withheld with its reasons, and Antigravity spend is shown once at its real scope.
+- `budget --vendor antigravity` and `budget set <amount> --vendor antigravity` add a vendor-wide Antigravity budget with its own alerts, configured through the new `budget.antigravity` keys, which the dashboard's settings list as CLI-only.
+- Antigravity quota alerts (`Antigravity Gemini weekly quota 90%`) follow the `alerts.quota` rules, and `alerts test --axis antigravity-quota` or `--axis antigravity-budget` rehearses them.
+- Codex cost reports use published rates for `gpt-6.3-astra`, `gpt-6.3-astra-law`, `gpt-6.2-cyber` and seven GPT-6 Healthcare models, including usage recorded before you upgrade.
+- Claude cost reports price `claude-opus-5-6` and `claude-sonnet-5-6` at Anthropic's published rates instead of $0, including usage recorded before you upgrade, and `statusline` uses their 1M context window.
+- `cctally quota` recognises `claude-opus-5-6` and `claude-sonnet-5-6` as drawing on the general weekly limit, instead of withholding every day that uses them; it refits your saved calibration on the first run.
+- `codex quota history --json` adds `conflictCount` to a window whose Codex quota reading is contradicted by a rollout, and `doctor` adds `conflicting_reading_count`; the disputed reading is kept but never counted.
+- `doctor` adds `unqualified_rollout_count` to its Codex quota check when a rollout's quota lines cannot be read whole; cctally reads such a rollout again only after it changes, instead of on every sync.
+- `cctally db unblock --db stats` clears the leftover file of an interrupted `stats.db` repair or recovery that keeps every command out. It deletes nothing, leaves a `stats.db` with data as it is and rebuilds a missing one from the journal.
+
+### Changed
+- Codex cost reports recalculate `gpt-6-rosalind` usage at OpenAI’s lower promotional rates for both short and long requests.
+- `doctor` no longer fails or warns on Claude checks on a machine without Claude Code, and adds three Antigravity checks; a healthy Codex-only or Antigravity-only install now exits 0.
+- `report --source all` adds an Antigravity section when Antigravity quota or stores exist, and `account list` shows Antigravity accounts.
+- Plain `cctally setup` prints a one-line hint when the `agy` CLI is installed and its status line is not yet registered.
+- `cctally codex quota breakdown --json` now uses `schemaVersion: 2`. Its `speed` field reports the requested mode, including `auto` for a breakdown that can contain both Standard and Fast requests.
+- `--source all` on `project`, `diff`, `range-cost`, `cache-report` and `explain` adds an Antigravity section and a third JSON `sources[]` entry; with no Antigravity store the section is a one-line notice.
+- `range-cost --source all --total-only` is refused when Antigravity data exists, because a single total cannot show its coverage.
+- `explain --source all` without a subscription week now uses calendar weeks for every provider when Antigravity data exists, instead of exiting 2.
+- `pricing-check --json` always includes an `antigravity` object, and the terminal output adds an Antigravity section when it has a finding.
+- `cache-sync` prints Antigravity summary lines when an Antigravity store exists, and Antigravity history is never pruned; `cache.db` is re-derivable except for Antigravity calls whose source was deleted.
+- The first Codex sync after upgrading indexes your existing Codex quota history once, in short steps, so later corrections and rebuilds can tell repeated readings apart.
+- Codex quota views say when quota history is withheld while it recovers (`withheldReason` in `--json`; `codex quota breakdown` exits 3), and `doctor` shows a recovery that paused or waits behind a program holding `cache.db` open.
+- While Codex quota history is withheld, the dashboard's `Hero unavailable` chip and the Codex hero's tooltip give that as the reason, instead of an unavailable reset cycle.
+- Transcript retention on large stores catches up much faster: most deletions are now charged to the disk-write budget by what they measurably wrote, not a worst-case estimate. A 5,900-conversation backlog cleared in 15 days, not 117.
+- `cctally dashboard` uses less CPU while idle: its health check, refresh loops and Codex session discovery skip redundant database and file work, with the same results and refresh timing.
+- `cctally dashboard` has lower CPU peaks on a large Codex history: while Codex is in use it keeps its two full passes over the sessions apart, and each pass does less work.
+
+### Fixed
+- After an early Codex reset, `cctally codex quota`, `codex weekly --current-window` and the dashboard keep showing the new window. Late reports for the previous window no longer trigger quota alerts.
+- A 5-hour block now closes about ten minutes after its reset with all usage through the reset, each request counted once. `five-hour-blocks`, `five-hour-breakdown` and the dashboard mark older costs that stop at the last reading.
+- Codex quota views no longer count a reading twice when its rollout is moved or reread. A rollout's current value replaces the recorded reading only when both are reliably the same; otherwise the recorded value is kept and both are flagged.
+- A `stats.db` rebuild or the prune of a removed Codex home no longer deletes that home's Codex quota history, which the next rebuild had to add back.
+- Recovering Codex quota when `cache.db` opens now also restores which account each Codex quota window belongs to.
+- `doctor` and the dashboard's Doctor report a running stats.db rebuild, repair or pending recovery as a warning that says to wait or retry, instead of failing with restore-or-purge advice and exit code 2.
+- `doctor` and the dashboard's Doctor report cache.db maintenance in progress as a warning, with checks that read cache.db marked unavailable, instead of failing with rebuild advice and exit code 2.
+- When an interrupted repair or recovery blocks `stats.db`, `doctor`, the dashboard's Doctor and other commands name `cctally db unblock --db stats`, not restore-or-purge advice, `fresh install` or a wait for a repair that no longer runs.
+- `doctor` and the dashboard's Doctor check `stats.db` as usual while another process keeps `cache.db` busy, instead of reporting it as unavailable.
+- `cctally db rebuild --db stats` no longer replaces a `stats.db` from before the journal, whose history the journal may not hold; it exits 3 and says to run `cctally report` first.
+- Switching Codex Fast mode no longer changes earlier costs or prices other sessions at Fast rates. `--speed auto` uses each request’s recorded session tier and falls back to Standard when the tier is unknown.
+- Large cache syncs no longer hold the cache's write lock while they shrink its write-ahead log, so Claude Code hooks and the dashboard stop pausing behind them.
+- Claude reports now count a record that an edited transcript puts in place of an earlier one, also when it was read while its last line was still being written, instead of keeping the replaced record's usage until `cache-sync --rebuild`.
+- Codex reports wait while another process writes to `cache.db`; if it stays busy they print `Codex totals are unavailable because cache.db stayed busy; try again.` and exit 3, instead of `Error: database is locked` or stale totals.
+- Claude reports print `Claude totals are unavailable because cache.db stayed busy; try again.` and exit 3 when another process keeps `cache.db` locked, instead of `Error: database is locked` or totals missing a file.
+- `cctally pricing-check` no longer exits 1 reporting GPT-5.6 Sol's ended promotional pricing as expired suppressions; Sol stays priced at the standard rate OpenAI lists again.
+- `doctor` now names why a Codex replay is blocked (rollouts that could not be read or stored, or a torn `auth.json`), and `cache-sync` reports a held-back Codex transcript step as deferred, with its reason, instead of `done: 0 processed`.
+- After an upgrade, the dashboard's Codex catch-up settles accounts in short transactions and, on a large backlog, checks finished quota work without holding `cache.db`'s write lock, so other commands wait seconds at most, not half a minute.
+- The dashboard's Codex catch-up checks known quota records before taking `cache.db`'s write lock and no longer flushes to disk while holding it, so hooks stop pausing up to 0.1 s behind each quota commit.
+- When a dashboard refresh fails partway through reading Claude or Codex usage, the dashboard keeps that provider's last complete totals, marked `Source ingest failed.`, instead of a partial count; `Sync now` and opened details report it.
+- Dashboard panels whose data could not be read now say so, naming the provider and whether a retry is automatic, instead of showing empty lists or zero counts; sharing such a panel is refused.
+- The dashboard's Codex `Blocks` list shows account usage when a model-specific limit such as GPT-5.3-Codex-Spark shares the 5-hour window, lists that limit separately in the block detail, and counts overlapping cost once.
+- `cctally dashboard` no longer rebuilds Codex data on every refresh when a Codex session lacks metadata or after it frees memory on a large store, and no longer keeps showing Claude data from before a failed refresh.
+- `cctally dashboard` updates the Codex weekly cycle when time alone changes which recent quota readings it reads, instead of waiting for new Codex activity, and logs one warning when it cannot confirm Codex quota data is current.
+- In `cctally dashboard`, focusing a Claude account now shows that account's own current cycle in the hero, the Current Week modal, its share and the empty alerts gauge, instead of figures from whichever account reported last.
+- In `cctally dashboard`, a Current Week share taken with `All accounts` selected covers the one account its modal shows and names it (`Account A`), instead of listing every account's days and projects under that account's spend.
+- In `cctally dashboard`, the Blocks panel's number key opens a Codex block for that row's own account, as a click does, instead of another account's block when two accounts share it.
+- In `cctally dashboard`, shortcut keys (the panel numbers, `a`, `v`, `r`, `f`, `/`, `s`, `S`, `B` and the rest) no longer act behind an open Codex or All detail; they work again once it closes.
+- `cctally dashboard` keeps its panels while another cctally process writes to `stats.db`, and no longer reports `stats index rebuilding` when no rebuild runs; it says what holds the refresh up, such as `stats database busy`.
+- In `cctally dashboard`, opening a block or the weekly milestones while another cctally process writes to `stats.db` now waits briefly, or can be retried, instead of answering not found or showing an error.
+- A `stats.db` that another process keeps locked is reported as `stats.db is busy: another process kept it locked; try again` with exit code 3, instead of as corrupt with advice to rebuild or repair it.
+- `cctally tui` shows why it has no data when `stats.db` could not be read, instead of advising you to record usage.
+- The Doctor chip in `cctally dashboard` keeps warning that the dashboard is reachable from your network when you start it with `--host 0.0.0.0`, instead of dropping that warning seconds later.
+- After you switch Codex accounts, `cctally dashboard` files new transcript lines under the new account, instead of sometimes keeping the previous one. Lines already stored under the wrong account need `cctally cache-sync --rebuild`.
+- Claude cost reports and `cache-report` price a Claude Sonnet 4 or 4.5 request at Anthropic's long-context rates for the whole request once its prompt passes 200,000 tokens. Amounts already recorded are kept.
+- `dashboard`: with several Codex accounts, a live weekly cycle no longer disappears from an account's card, current-cycle view or cycle detail because another account recorded many more recent readings.
+- `dashboard`: on a phone, the condensed Codex readout in the header now shows the account you selected.
+- `dashboard`: when a Codex account has several live weekly windows, its hero, current-cycle view, forecast and shared current-week report now show the same window as its account card.
+- `dashboard`: a live Codex window's `$/1%` and daily budgets now use that window's own spend, instead of another week's, or of the last seven days for the `Unattributed` account.
+- `dashboard`: a shared Codex current-week, weekly or trend report now states the real start of its period.
+- `dashboard`: the Codex forecast no longer shows Claude's quota model, meter range or metering-rate notice.
+- `dashboard`: on a phone, the Codex current-cycle view no longer scrolls sideways when no percent has been crossed yet.
+- `dashboard`: the header's Doctor status no longer goes back to an older result for up to half a minute after you open or refresh the Doctor report.
+- The first command after an upgrade no longer blocks other cctally processes for several seconds while it updates a large `cache.db` from a recent version; the slow reading now happens before it takes the locks.
+- When `stats.db` cannot be confirmed up to date, for example after a crash, `statusline`'s background recorder no longer rereads its whole backlog over and over, uses gigabytes of memory or holds up usage refreshes.
+- Rebuilding `stats.db` on a store with old usage history no longer turns stale status-line readings repeated after a weekly reset into hundreds of extra resets.
+- `cctally cache-sync --source codex` batches new quota readings to reduce disk writes when importing a long history. If the import stops, the next sync can recover readings saved before the interruption.
+
+## [1.127.0] - 2026-12-26
+
+### Added
+- `cctally antigravity daily`, `weekly`, `monthly` and `session` report Google Antigravity usage from the conversation stores its clients keep locally; totals are a lower bound and Cost is a dated API-equivalent list price.
+- `project`, `diff`, `range-cost`, `cache-report`, `explain` and `cache-sync` accept `--source antigravity`, and `cctally antigravity project`, `diff`, `range-cost` and `cache-report` pin it.
+- `cctally setup --antigravity` registers cctally as the `agy` CLI's status line to record Antigravity quota; `--status`, `--dry-run` and `--uninstall` inspect it or restore your previous status line, keeping `agy`'s own later edits.
+- `cctally antigravity quota history`, `statusline`, `forecast`, `blocks` and `breakdown` show the recorded Gemini and third-party 5-hour and weekly quota, per profile and account.
+- `report --source antigravity` lists Antigravity quota cycles; `$ / 1%` is withheld with its reasons, and Antigravity spend is shown once at its real scope.
+- `budget --vendor antigravity` and `budget set <amount> --vendor antigravity` add a vendor-wide Antigravity budget with its own alerts, configured through the new `budget.antigravity` keys, which the dashboard's settings list as CLI-only.
+- Antigravity quota alerts (`Antigravity Gemini weekly quota 90%`) follow the `alerts.quota` rules, and `alerts test --axis antigravity-quota` or `--axis antigravity-budget` rehearses them.
+- Codex cost reports use published rates for `gpt-6.3-astra`, `gpt-6.3-astra-law`, `gpt-6.2-cyber` and seven GPT-6 Healthcare models, including usage recorded before you upgrade.
+- Claude cost reports price `claude-opus-5-6` and `claude-sonnet-5-6` at Anthropic's published rates instead of $0, including usage recorded before you upgrade, and `statusline` uses their 1M context window.
+- `cctally quota` recognises `claude-opus-5-6` and `claude-sonnet-5-6` as drawing on the general weekly limit, instead of withholding every day that uses them; it refits your saved calibration on the first run.
+- `codex quota history --json` adds `conflictCount` to a window whose Codex quota reading is contradicted by a rollout, and `doctor` adds `conflicting_reading_count`; the disputed reading is kept but never counted.
+- `doctor` adds `unqualified_rollout_count` to its Codex quota check when a rollout's quota lines cannot be read whole; cctally reads such a rollout again only after it changes, instead of on every sync.
+- `cctally db unblock --db stats` clears the leftover file of an interrupted `stats.db` repair or recovery that keeps every command out. It deletes nothing, leaves a `stats.db` with data as it is and rebuilds a missing one from the journal.
+
+### Changed
+- Codex cost reports recalculate `gpt-6-rosalind` usage at OpenAI’s lower promotional rates for both short and long requests.
+- `doctor` no longer fails or warns on Claude checks on a machine without Claude Code, and adds three Antigravity checks; a healthy Codex-only or Antigravity-only install now exits 0.
+- `report --source all` adds an Antigravity section when Antigravity quota or stores exist, and `account list` shows Antigravity accounts.
+- Plain `cctally setup` prints a one-line hint when the `agy` CLI is installed and its status line is not yet registered.
+- `cctally codex quota breakdown --json` now uses `schemaVersion: 2`. Its `speed` field reports the requested mode, including `auto` for a breakdown that can contain both Standard and Fast requests.
+- `--source all` on `project`, `diff`, `range-cost`, `cache-report` and `explain` adds an Antigravity section and a third JSON `sources[]` entry; with no Antigravity store the section is a one-line notice.
+- `range-cost --source all --total-only` is refused when Antigravity data exists, because a single total cannot show its coverage.
+- `explain --source all` without a subscription week now uses calendar weeks for every provider when Antigravity data exists, instead of exiting 2.
+- `pricing-check --json` always includes an `antigravity` object, and the terminal output adds an Antigravity section when it has a finding.
+- `cache-sync` prints Antigravity summary lines when an Antigravity store exists, and Antigravity history is never pruned; `cache.db` is re-derivable except for Antigravity calls whose source was deleted.
+- The first Codex sync after upgrading indexes your existing Codex quota history once, in short steps, so later corrections and rebuilds can tell repeated readings apart.
+- Codex quota views say when quota history is withheld while it recovers (`withheldReason` in `--json`; `codex quota breakdown` exits 3), and `doctor` shows a recovery that paused or waits behind a program holding `cache.db` open.
+- While Codex quota history is withheld, the dashboard's `Hero unavailable` chip and the Codex hero's tooltip give that as the reason, instead of an unavailable reset cycle.
+- Transcript retention on large stores catches up much faster: most deletions are now charged to the disk-write budget by what they measurably wrote, not a worst-case estimate. A 5,900-conversation backlog cleared in 15 days, not 117.
+- `cctally dashboard` uses less CPU while idle: its health check, refresh loops and Codex session discovery skip redundant database and file work, with the same results and refresh timing.
+- `cctally dashboard` has lower CPU peaks on a large Codex history: while Codex is in use it keeps its two full passes over the sessions apart, and each pass does less work.
+
+### Fixed
+- After an early Codex reset, `cctally codex quota`, `codex weekly --current-window` and the dashboard keep showing the new window. Late reports for the previous window no longer trigger quota alerts.
+- A 5-hour block now closes about ten minutes after its reset with all usage through the reset, each request counted once. `five-hour-blocks`, `five-hour-breakdown` and the dashboard mark older costs that stop at the last reading.
+- Codex quota views no longer count a reading twice when its rollout is moved or reread. A rollout's current value replaces the recorded reading only when both are reliably the same; otherwise the recorded value is kept and both are flagged.
+- A `stats.db` rebuild or the prune of a removed Codex home no longer deletes that home's Codex quota history, which the next rebuild had to add back.
+- Recovering Codex quota when `cache.db` opens now also restores which account each Codex quota window belongs to.
+- `doctor` and the dashboard's Doctor report a running stats.db rebuild, repair or pending recovery as a warning that says to wait or retry, instead of failing with restore-or-purge advice and exit code 2.
+- `doctor` and the dashboard's Doctor report cache.db maintenance in progress as a warning, with checks that read cache.db marked unavailable, instead of failing with rebuild advice and exit code 2.
+- When an interrupted repair or recovery blocks `stats.db`, `doctor`, the dashboard's Doctor and other commands name `cctally db unblock --db stats`, not restore-or-purge advice, `fresh install` or a wait for a repair that no longer runs.
+- `doctor` and the dashboard's Doctor check `stats.db` as usual while another process keeps `cache.db` busy, instead of reporting it as unavailable.
+- `cctally db rebuild --db stats` no longer replaces a `stats.db` from before the journal, whose history the journal may not hold; it exits 3 and says to run `cctally report` first.
+- Switching Codex Fast mode no longer changes earlier costs or prices other sessions at Fast rates. `--speed auto` uses each request’s recorded session tier and falls back to Standard when the tier is unknown.
+- Large cache syncs no longer hold the cache's write lock while they shrink its write-ahead log, so Claude Code hooks and the dashboard stop pausing behind them.
+- Claude reports now count a record that an edited transcript puts in place of an earlier one, also when it was read while its last line was still being written, instead of keeping the replaced record's usage until `cache-sync --rebuild`.
+- Codex reports wait while another process writes to `cache.db`; if it stays busy they print `Codex totals are unavailable because cache.db stayed busy; try again.` and exit 3, instead of `Error: database is locked` or stale totals.
+- Claude reports print `Claude totals are unavailable because cache.db stayed busy; try again.` and exit 3 when another process keeps `cache.db` locked, instead of `Error: database is locked` or totals missing a file.
+- `cctally pricing-check` no longer exits 1 reporting GPT-5.6 Sol's ended promotional pricing as expired suppressions; Sol stays priced at the standard rate OpenAI lists again.
+- `doctor` now names why a Codex replay is blocked (rollouts that could not be read or stored, or a torn `auth.json`), and `cache-sync` reports a held-back Codex transcript step as deferred, with its reason, instead of `done: 0 processed`.
+- After an upgrade, the dashboard's Codex catch-up settles accounts in short transactions and, on a large backlog, checks finished quota work without holding `cache.db`'s write lock, so other commands wait seconds at most, not half a minute.
+- The dashboard's Codex catch-up checks known quota records before taking `cache.db`'s write lock and no longer flushes to disk while holding it, so hooks stop pausing up to 0.1 s behind each quota commit.
+- When a dashboard refresh fails partway through reading Claude or Codex usage, the dashboard keeps that provider's last complete totals, marked `Source ingest failed.`, instead of a partial count; `Sync now` and opened details report it.
+- Dashboard panels whose data could not be read now say so, naming the provider and whether a retry is automatic, instead of showing empty lists or zero counts; sharing such a panel is refused.
+- The dashboard's Codex `Blocks` list shows account usage when a model-specific limit such as GPT-5.3-Codex-Spark shares the 5-hour window, lists that limit separately in the block detail, and counts overlapping cost once.
+- `cctally dashboard` no longer rebuilds Codex data on every refresh when a Codex session lacks metadata or after it frees memory on a large store, and no longer keeps showing Claude data from before a failed refresh.
+- `cctally dashboard` updates the Codex weekly cycle when time alone changes which recent quota readings it reads, instead of waiting for new Codex activity, and logs one warning when it cannot confirm Codex quota data is current.
+- In `cctally dashboard`, focusing a Claude account now shows that account's own current cycle in the hero, the Current Week modal, its share and the empty alerts gauge, instead of figures from whichever account reported last.
+- In `cctally dashboard`, a Current Week share taken with `All accounts` selected covers the one account its modal shows and names it (`Account A`), instead of listing every account's days and projects under that account's spend.
+- In `cctally dashboard`, the Blocks panel's number key opens a Codex block for that row's own account, as a click does, instead of another account's block when two accounts share it.
+- In `cctally dashboard`, shortcut keys (the panel numbers, `a`, `v`, `r`, `f`, `/`, `s`, `S`, `B` and the rest) no longer act behind an open Codex or All detail; they work again once it closes.
+- `cctally dashboard` keeps its panels while another cctally process writes to `stats.db`, and no longer reports `stats index rebuilding` when no rebuild runs; it says what holds the refresh up, such as `stats database busy`.
+- In `cctally dashboard`, opening a block or the weekly milestones while another cctally process writes to `stats.db` now waits briefly, or can be retried, instead of answering not found or showing an error.
+- A `stats.db` that another process keeps locked is reported as `stats.db is busy: another process kept it locked; try again` with exit code 3, instead of as corrupt with advice to rebuild or repair it.
+- `cctally tui` shows why it has no data when `stats.db` could not be read, instead of advising you to record usage.
+- The Doctor chip in `cctally dashboard` keeps warning that the dashboard is reachable from your network when you start it with `--host 0.0.0.0`, instead of dropping that warning seconds later.
+- After you switch Codex accounts, `cctally dashboard` files new transcript lines under the new account, instead of sometimes keeping the previous one. Lines already stored under the wrong account need `cctally cache-sync --rebuild`.
+- Claude cost reports and `cache-report` price a Claude Sonnet 4 or 4.5 request at Anthropic's long-context rates for the whole request once its prompt passes 200,000 tokens. Amounts already recorded are kept.
+- `dashboard`: with several Codex accounts, a live weekly cycle no longer disappears from an account's card, current-cycle view or cycle detail because another account recorded many more recent readings.
+- `dashboard`: on a phone, the condensed Codex readout in the header now shows the account you selected.
+- `dashboard`: when a Codex account has several live weekly windows, its hero, current-cycle view, forecast and shared current-week report now show the same window as its account card.
+- `dashboard`: a live Codex window's `$/1%` and daily budgets now use that window's own spend, instead of another week's, or of the last seven days for the `Unattributed` account.
+- `dashboard`: a shared Codex current-week, weekly or trend report now states the real start of its period.
+- `dashboard`: the Codex forecast no longer shows Claude's quota model, meter range or metering-rate notice.
+- `dashboard`: on a phone, the Codex current-cycle view no longer scrolls sideways when no percent has been crossed yet.
+- `dashboard`: the header's Doctor status no longer goes back to an older result for up to half a minute after you open or refresh the Doctor report.
+- The first command after an upgrade no longer blocks other cctally processes for several seconds while it updates a large `cache.db` from a recent version; the slow reading now happens before it takes the locks.
+- When `stats.db` cannot be confirmed up to date, for example after a crash, `statusline`'s background recorder no longer rereads its whole backlog over and over, uses gigabytes of memory or holds up usage refreshes.
+- Rebuilding `stats.db` on a store with old usage history no longer turns stale status-line readings repeated after a weekly reset into hundreds of extra resets.
+- `cctally cache-sync --source codex` batches new quota readings to reduce disk writes when importing a long history. If the import stops, the next sync can recover readings saved before the interruption.
+
+## [1.126.0] - 2026-12-26
+
+### Added
+- `cctally antigravity daily`, `weekly`, `monthly` and `session` report Google Antigravity usage from the conversation stores its clients keep locally; totals are a lower bound and Cost is a dated API-equivalent list price.
+- `project`, `diff`, `range-cost`, `cache-report`, `explain` and `cache-sync` accept `--source antigravity`, and `cctally antigravity project`, `diff`, `range-cost` and `cache-report` pin it.
+- `cctally setup --antigravity` registers cctally as the `agy` CLI's status line to record Antigravity quota; `--status`, `--dry-run` and `--uninstall` inspect it or restore your previous status line, keeping `agy`'s own later edits.
+- `cctally antigravity quota history`, `statusline`, `forecast`, `blocks` and `breakdown` show the recorded Gemini and third-party 5-hour and weekly quota, per profile and account.
+- `report --source antigravity` lists Antigravity quota cycles; `$ / 1%` is withheld with its reasons, and Antigravity spend is shown once at its real scope.
+- `budget --vendor antigravity` and `budget set <amount> --vendor antigravity` add a vendor-wide Antigravity budget with its own alerts, configured through the new `budget.antigravity` keys, which the dashboard's settings list as CLI-only.
+- Antigravity quota alerts (`Antigravity Gemini weekly quota 90%`) follow the `alerts.quota` rules, and `alerts test --axis antigravity-quota` or `--axis antigravity-budget` rehearses them.
+- Codex cost reports use published rates for `gpt-6.3-astra`, `gpt-6.3-astra-law`, `gpt-6.2-cyber` and seven GPT-6 Healthcare models, including usage recorded before you upgrade.
+- Claude cost reports price `claude-opus-5-6` and `claude-sonnet-5-6` at Anthropic's published rates instead of $0, including usage recorded before you upgrade, and `statusline` uses their 1M context window.
+- `cctally quota` recognises `claude-opus-5-6` and `claude-sonnet-5-6` as drawing on the general weekly limit, instead of withholding every day that uses them; it refits your saved calibration on the first run.
+- `codex quota history --json` adds `conflictCount` to a window whose Codex quota reading is contradicted by a rollout, and `doctor` adds `conflicting_reading_count`; the disputed reading is kept but never counted.
+- `doctor` adds `unqualified_rollout_count` to its Codex quota check when a rollout's quota lines cannot be read whole; cctally reads such a rollout again only after it changes, instead of on every sync.
+- `cctally db unblock --db stats` clears the leftover file of an interrupted `stats.db` repair or recovery that keeps every command out. It deletes nothing, leaves a `stats.db` with data as it is and rebuilds a missing one from the journal.
+
+### Changed
+- Codex cost reports recalculate `gpt-6-rosalind` usage at OpenAI’s lower promotional rates for both short and long requests.
+- `doctor` no longer fails or warns on Claude checks on a machine without Claude Code, and adds three Antigravity checks; a healthy Codex-only or Antigravity-only install now exits 0.
+- `report --source all` adds an Antigravity section when Antigravity quota or stores exist, and `account list` shows Antigravity accounts.
+- Plain `cctally setup` prints a one-line hint when the `agy` CLI is installed and its status line is not yet registered.
+- `cctally codex quota breakdown --json` now uses `schemaVersion: 2`. Its `speed` field reports the requested mode, including `auto` for a breakdown that can contain both Standard and Fast requests.
+- `--source all` on `project`, `diff`, `range-cost`, `cache-report` and `explain` adds an Antigravity section and a third JSON `sources[]` entry; with no Antigravity store the section is a one-line notice.
+- `range-cost --source all --total-only` is refused when Antigravity data exists, because a single total cannot show its coverage.
+- `explain --source all` without a subscription week now uses calendar weeks for every provider when Antigravity data exists, instead of exiting 2.
+- `pricing-check --json` always includes an `antigravity` object, and the terminal output adds an Antigravity section when it has a finding.
+- `cache-sync` prints Antigravity summary lines when an Antigravity store exists, and Antigravity history is never pruned; `cache.db` is re-derivable except for Antigravity calls whose source was deleted.
+- The first Codex sync after upgrading indexes your existing Codex quota history once, in short steps, so later corrections and rebuilds can tell repeated readings apart.
+- Codex quota views say when quota history is withheld while it recovers (`withheldReason` in `--json`; `codex quota breakdown` exits 3), and `doctor` shows a recovery that paused or waits behind a program holding `cache.db` open.
+- While Codex quota history is withheld, the dashboard's `Hero unavailable` chip and the Codex hero's tooltip give that as the reason, instead of an unavailable reset cycle.
+- Transcript retention on large stores catches up much faster: most deletions are now charged to the disk-write budget by what they measurably wrote, not a worst-case estimate. A 5,900-conversation backlog cleared in 15 days, not 117.
+- `cctally dashboard` uses less CPU while idle: its health check, refresh loops and Codex session discovery skip redundant database and file work, with the same results and refresh timing.
+- `cctally dashboard` has lower CPU peaks on a large Codex history: while Codex is in use it keeps its two full passes over the sessions apart, and each pass does less work.
+
+### Fixed
+- After an early Codex reset, `cctally codex quota`, `codex weekly --current-window` and the dashboard keep showing the new window. Late reports for the previous window no longer trigger quota alerts.
+- A 5-hour block now closes about ten minutes after its reset with all usage through the reset, each request counted once. `five-hour-blocks`, `five-hour-breakdown` and the dashboard mark older costs that stop at the last reading.
+- Codex quota views no longer count a reading twice when its rollout is moved or reread. A rollout's current value replaces the recorded reading only when both are reliably the same; otherwise the recorded value is kept and both are flagged.
+- A `stats.db` rebuild or the prune of a removed Codex home no longer deletes that home's Codex quota history, which the next rebuild had to add back.
+- Recovering Codex quota when `cache.db` opens now also restores which account each Codex quota window belongs to.
+- `doctor` and the dashboard's Doctor report a running stats.db rebuild, repair or pending recovery as a warning that says to wait or retry, instead of failing with restore-or-purge advice and exit code 2.
+- `doctor` and the dashboard's Doctor report cache.db maintenance in progress as a warning, with checks that read cache.db marked unavailable, instead of failing with rebuild advice and exit code 2.
+- When an interrupted repair or recovery blocks `stats.db`, `doctor`, the dashboard's Doctor and other commands name `cctally db unblock --db stats`, not restore-or-purge advice, `fresh install` or a wait for a repair that no longer runs.
+- `doctor` and the dashboard's Doctor check `stats.db` as usual while another process keeps `cache.db` busy, instead of reporting it as unavailable.
+- `cctally db rebuild --db stats` no longer replaces a `stats.db` from before the journal, whose history the journal may not hold; it exits 3 and says to run `cctally report` first.
+- Switching Codex Fast mode no longer changes earlier costs or prices other sessions at Fast rates. `--speed auto` uses each request’s recorded session tier and falls back to Standard when the tier is unknown.
+- Large cache syncs no longer hold the cache's write lock while they shrink its write-ahead log, so Claude Code hooks and the dashboard stop pausing behind them.
+- Claude reports now count a record that an edited transcript puts in place of an earlier one, also when it was read while its last line was still being written, instead of keeping the replaced record's usage until `cache-sync --rebuild`.
+- Codex reports wait while another process writes to `cache.db`; if it stays busy they print `Codex totals are unavailable because cache.db stayed busy; try again.` and exit 3, instead of `Error: database is locked` or stale totals.
+- Claude reports print `Claude totals are unavailable because cache.db stayed busy; try again.` and exit 3 when another process keeps `cache.db` locked, instead of `Error: database is locked` or totals missing a file.
+- `cctally pricing-check` no longer exits 1 reporting GPT-5.6 Sol's ended promotional pricing as expired suppressions; Sol stays priced at the standard rate OpenAI lists again.
+- `doctor` now names why a Codex replay is blocked (rollouts that could not be read or stored, or a torn `auth.json`), and `cache-sync` reports a held-back Codex transcript step as deferred, with its reason, instead of `done: 0 processed`.
+- After an upgrade, the dashboard's Codex catch-up settles accounts in short transactions and, on a large backlog, checks finished quota work without holding `cache.db`'s write lock, so other commands wait seconds at most, not half a minute.
+- The dashboard's Codex catch-up checks known quota records before taking `cache.db`'s write lock and no longer flushes to disk while holding it, so hooks stop pausing up to 0.1 s behind each quota commit.
+- When a dashboard refresh fails partway through reading Claude or Codex usage, the dashboard keeps that provider's last complete totals, marked `Source ingest failed.`, instead of a partial count; `Sync now` and opened details report it.
+- Dashboard panels whose data could not be read now say so, naming the provider and whether a retry is automatic, instead of showing empty lists or zero counts; sharing such a panel is refused.
+- The dashboard's Codex `Blocks` list shows account usage when a model-specific limit such as GPT-5.3-Codex-Spark shares the 5-hour window, lists that limit separately in the block detail, and counts overlapping cost once.
+- `cctally dashboard` no longer rebuilds Codex data on every refresh when a Codex session lacks metadata or after it frees memory on a large store, and no longer keeps showing Claude data from before a failed refresh.
+- `cctally dashboard` updates the Codex weekly cycle when time alone changes which recent quota readings it reads, instead of waiting for new Codex activity, and logs one warning when it cannot confirm Codex quota data is current.
+- In `cctally dashboard`, focusing a Claude account now shows that account's own current cycle in the hero, the Current Week modal, its share and the empty alerts gauge, instead of figures from whichever account reported last.
+- In `cctally dashboard`, a Current Week share taken with `All accounts` selected covers the one account its modal shows and names it (`Account A`), instead of listing every account's days and projects under that account's spend.
+- In `cctally dashboard`, the Blocks panel's number key opens a Codex block for that row's own account, as a click does, instead of another account's block when two accounts share it.
+- In `cctally dashboard`, shortcut keys (the panel numbers, `a`, `v`, `r`, `f`, `/`, `s`, `S`, `B` and the rest) no longer act behind an open Codex or All detail; they work again once it closes.
+- `cctally dashboard` keeps its panels while another cctally process writes to `stats.db`, and no longer reports `stats index rebuilding` when no rebuild runs; it says what holds the refresh up, such as `stats database busy`.
+- In `cctally dashboard`, opening a block or the weekly milestones while another cctally process writes to `stats.db` now waits briefly, or can be retried, instead of answering not found or showing an error.
+- A `stats.db` that another process keeps locked is reported as `stats.db is busy: another process kept it locked; try again` with exit code 3, instead of as corrupt with advice to rebuild or repair it.
+- `cctally tui` shows why it has no data when `stats.db` could not be read, instead of advising you to record usage.
+- The Doctor chip in `cctally dashboard` keeps warning that the dashboard is reachable from your network when you start it with `--host 0.0.0.0`, instead of dropping that warning seconds later.
+- After you switch Codex accounts, `cctally dashboard` files new transcript lines under the new account, instead of sometimes keeping the previous one. Lines already stored under the wrong account need `cctally cache-sync --rebuild`.
+- Claude cost reports and `cache-report` price a Claude Sonnet 4 or 4.5 request at Anthropic's long-context rates for the whole request once its prompt passes 200,000 tokens. Amounts already recorded are kept.
+- `dashboard`: with several Codex accounts, a live weekly cycle no longer disappears from an account's card, current-cycle view or cycle detail because another account recorded many more recent readings.
+- `dashboard`: on a phone, the condensed Codex readout in the header now shows the account you selected.
+- `dashboard`: when a Codex account has several live weekly windows, its hero, current-cycle view, forecast and shared current-week report now show the same window as its account card.
+- `dashboard`: a live Codex window's `$/1%` and daily budgets now use that window's own spend, instead of another week's, or of the last seven days for the `Unattributed` account.
+- `dashboard`: a shared Codex current-week, weekly or trend report now states the real start of its period.
+- `dashboard`: the Codex forecast no longer shows Claude's quota model, meter range or metering-rate notice.
+- `dashboard`: on a phone, the Codex current-cycle view no longer scrolls sideways when no percent has been crossed yet.
+- `dashboard`: the header's Doctor status no longer goes back to an older result for up to half a minute after you open or refresh the Doctor report.
+- The first command after an upgrade no longer blocks other cctally processes for several seconds while it updates a large `cache.db` from a recent version; the slow reading now happens before it takes the locks.
+- When `stats.db` cannot be confirmed up to date, for example after a crash, `statusline`'s background recorder no longer rereads its whole backlog over and over, uses gigabytes of memory or holds up usage refreshes.
+- Rebuilding `stats.db` on a store with old usage history no longer turns stale status-line readings repeated after a weekly reset into hundreds of extra resets.
+
 ## [1.125.1] - 2026-12-06
 
 ### Maintenance

@@ -373,15 +373,14 @@ def test_real_statusline_payload_executes_both_projection_axes(
     assert any("weekly_percent" in s.sql for s in statements)
     assert any("five_hour_percent" in s.sql for s in statements)
     assert {s.temp_store for s in statements} == {2}
-    # The closing-set read also returns each block's window key (#956 class
-    # 1: flush (c) projects the dirty blocks about to close).
-    closures = [s for s in recorder.statements
-                if "_cctally_record.maybe_update_five_hour_block" in s.call_sites
-                and s.sql.startswith(("SELECT id FROM five_hour_blocks",
-                                      "SELECT id, five_hour_window_key "
-                                      "FROM five_hour_blocks"))]
-    assert any("is_closed = 0" in s.sql for s in closures)
-    assert any("is_closed = 1" in s.sql for s in closures)
+    # Under the window-end rule (#876 spec 4.2, 4.5) the two block-history
+    # reads of a reading are the blocks a successor still closes and the
+    # closed blocks whose counted requests its totals leave out.
+    history = [s.sql for s in recorder.statements
+               if "_cctally_record.maybe_update_five_hour_block" in s.call_sites
+               and "FROM five_hour_blocks" in s.sql]
+    assert any("is_closed = 0" in sql for sql in history)
+    assert any("b.is_closed = 1" in sql for sql in history)
     findings = list(guard.temp_findings(statements))
     assert not findings, guard.format_findings(findings)
     _assert_recurring_plans(recorder)

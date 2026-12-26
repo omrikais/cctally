@@ -660,7 +660,7 @@ def _discovered(core, path_str):
     )
 
 
-def _batch(core, conn, path_str, *, reset_file):
+def _batch(core, conn, path_str, *, reset_file, incarnation=None):
     _cache()._write_codex_file_batch(
         conn, discovered=_discovered(core, path_str), path_str=path_str,
         size=10, mtime_ns=1, final_offset=10, last_session_id=None,
@@ -669,7 +669,17 @@ def _batch(core, conn, path_str, *, reset_file):
         last_conversation_key=None, last_turn_id=None, reset_file=reset_file,
         accounting_rows=[], quota_rows=[], thread_rows=[],
         active_root_keys={"root-a"}, prune_roots=False,
+        **({} if incarnation is None else {
+            "file_identity": "inode:1:2", "incarnation": incarnation}),
     )
+
+
+def _skip_placement(conn):
+    """Migration 062 skipped: the pre-placement (main) behaviour (C12)."""
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations_skipped "
+        "(name, skipped_at_utc, reason) VALUES "
+        "('062_codex_quota_occurrences', '2026-07-20T00:00:00Z', 'test')")
 
 
 def _clear(core, conn):
@@ -681,7 +691,16 @@ def _delete_file(core, conn):
 
 
 def _reset_file_batch(core, conn):
+    # The destructive reset: placement inactive, as on main.
+    _skip_placement(conn)
     _batch(core, conn, "/tmp/codex/x.jsonl", reset_file=True)
+
+
+def _reset_file_batch_new_incarnation(core, conn):
+    # #973 spec 5.9: placement active, so the reset keeps quota, but it
+    # records a new incarnation, a covered family the certificate promises.
+    assert _cache().codex_quota_placement_active(conn)
+    _batch(core, conn, "/tmp/codex/x.jsonl", reset_file=True, incarnation=2)
 
 
 @pytest.mark.parametrize("key,invoke", [
@@ -689,6 +708,8 @@ def _reset_file_batch(core, conn):
     ("_cctally_cache._delete_codex_file_derived_rows", _delete_file),
     ("_cctally_cache._write_codex_file_batch(reset_file=True)",
      _reset_file_batch),
+    ("_cctally_cache._write_codex_file_batch(reset_file=True)",
+     _reset_file_batch_new_incarnation),
 ])
 def test_a_path_labelled_invalidate_actually_invalidates(core, key, invoke):
     """The inventory guard checks the KEY SET, never the behaviour behind it.
@@ -718,9 +739,8 @@ def test_the_preserve_deviation_is_safe_because_of_the_sequence_bump(core):
     """`_write_codex_file_batch` deviates from spec §4.3 by preserving.
 
     The shipped comment claimed it was safe because its own appends grow a
-    segment, and that reason is FALSE: `_append_codex_quota_obs` is best-effort
-    and swallows every exception, so a batch can write cache rows while growing
-    no segment at all. The real reason is the UNCONDITIONAL
+    segment, but a natural-key dedupe can still write cache rows without
+    growing any segment. The real reason is the UNCONDITIONAL
     `_bump_codex_physical_mutation_seq` in the same transaction, which moves the
     sequence the certificate is bound to. `_cache_applier` already makes its own
     bump conditional, so a future change doing the same here would silently turn
@@ -760,6 +780,64 @@ def test_the_preserve_deviation_is_safe_because_of_the_sequence_bump(core):
         ok, why = kernel.certificate_is_valid(
             after, pinned_vector=_vector(), physical_seq=seq_after)
         assert (ok, why) == (False, kernel.REASON_PHYSICAL_SEQ)
+    finally:
+        conn.close()
+
+
+def test_a_quota_retaining_reset_keeps_quota_and_never_leaves_a_stale_valid_certificate(core):
+    """#973 C15 / spec 5.9. Detects two stored-data failures of the
+    quota-retaining reset: deleting a file's quota rows (its journal-only
+    history then disappears with the raw bytes), and leaving a certificate
+    VALID after the reset's batch changed the cache. The delete itself
+    touches no covered family and keeps the certificate as it is; the reset
+    batch preserves it and its sequence bump makes it stale."""
+    kernel = _kernel()
+    cache = _cache()
+    conn = _open_cache(core)
+    try:
+        assert cache.codex_quota_placement_active(conn)
+        conn.execute(
+            "INSERT INTO cache_meta(key, value) "
+            "VALUES ('codex_physical_mutation_seq', '7') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        conn.execute(
+            "INSERT INTO quota_window_snapshots (source, source_root_key, "
+            " source_path, line_offset, captured_at_utc, observed_slot, "
+            " logical_limit_key, limit_id, limit_name, window_minutes, "
+            " used_percent, resets_at_utc) VALUES "
+            "('codex','root-a','/tmp/codex/x.jsonl',0,'2026-07-20T10:00:00Z',"
+            " 'primary','codex','codex','codex',10080,13.0,"
+            " '2026-07-27T10:00:00Z')")
+        conn.commit()
+        before = _prime(core, conn)
+
+        def quota_rows():
+            return conn.execute(
+                "SELECT COUNT(*) FROM quota_window_snapshots "
+                "WHERE source_path='/tmp/codex/x.jsonl'").fetchone()[0]
+
+        conn.execute("BEGIN IMMEDIATE")
+        cache._delete_codex_file_derived_rows(
+            conn, "/tmp/codex/x.jsonl", retain_quota=True)
+        conn.commit()
+        assert quota_rows() == 1
+        assert cache.load_codex_journal_coverage_certificate(conn) == before
+        assert kernel.certificate_is_valid(
+            before, pinned_vector=_vector(), physical_seq=7) == (
+                True, kernel.REASON_OK)
+
+        conn.execute("BEGIN IMMEDIATE")
+        _batch(core, conn, "/tmp/codex/x.jsonl", reset_file=True)
+        conn.commit()
+        assert quota_rows() == 1, "the reset deleted retained quota history"
+        after = cache.load_codex_journal_coverage_certificate(conn)
+        assert after == before
+        assert kernel.certificate_is_valid(
+            after, pinned_vector=_vector(), physical_seq=8) == (
+                False, kernel.REASON_PHYSICAL_SEQ)
+        assert int(conn.execute(
+            "SELECT value FROM cache_meta "
+            "WHERE key='codex_physical_mutation_seq'").fetchone()[0]) == 8
     finally:
         conn.close()
 
@@ -1279,7 +1357,8 @@ def _container_coverage_state(ns):
     for table, opener in (("codex_session_files", "open_cache_db"),
                           ("codex_conversation_source_files", "open_conversations_db"))
     for outcome in ("adopt", "unverified", "reconcile")
-] + [("codex_session_files", "open_cache_db", "reset")])
+] + [("codex_session_files", "open_cache_db", "reset"),
+       ("codex_session_files", "open_cache_db", "reset-main")])
 def test_container_cursor_writes_preserve_coverage_except_a_real_cache_reset(
         container_env, table, opener, outcome):
     """#968 computed DML is cursor-only; a reset's STATIC quota deletion is not.
@@ -1287,7 +1366,15 @@ def test_container_cursor_writes_preserve_coverage_except_a_real_cache_reset(
     A covered-row write, certificate invalidation during metadata-only work,
     or a missing invalidation at the real reset makes this fail. Both stores
     run the actual admission, verification and targeted-sync paths.
+
+    #973 C15: with placement active the reset keeps the identity's quota rows
+    (its journal-only history), and must still leave no VALID certificate
+    behind. ``reset-main`` runs the destructive reset placement-inactive
+    stores keep (062 skipped).
     """
+    main_path = outcome == "reset-main"
+    if main_path:
+        outcome = "reset"
     from _codex_zstd_fixtures import conversation_records, write_rollout, zstd_bytes
     from test_codex_bounded_ingest import _auth_json
     from test_codex_container_transitions import _sync_both
@@ -1317,7 +1404,10 @@ def test_container_cursor_writes_preserve_coverage_except_a_real_cache_reset(
             "raw_resets_at_utc,asserted_at_utc) VALUES "
             "('coverage-sentinel','unattributed','unrelated-root','codex',"
             "'secondary',10080,'2026-07-27T00:00:00Z','2026-07-20T00:00:00Z')")
+        if main_path:
+            _skip_placement(conn)
         conn.commit()
+        assert cache.codex_quota_placement_active(conn) is not main_path
         vector = _journal().coverage_pinned_vector()
         assert vector
         seq = int(conn.execute("SELECT value FROM cache_meta WHERE "
@@ -1332,7 +1422,14 @@ def test_container_cursor_writes_preserve_coverage_except_a_real_cache_reset(
     finally:
         conn.close()
     before = _container_coverage_state(ns)
-    assert all(before[0].values()), "every covered family needs retained rows"
+    # #973 A2-5: an owed domain exists only while the recovery obligation is
+    # held, and the file-identity mapping only for a journal-applied
+    # occurrence whose file has a durable identity; this walk-only fixture
+    # has neither, so those two families are compared but may be empty.
+    empty_here = {"codex_quota_dirty_domains", "codex_quota_file_identities"}
+    assert all(rows for family, rows in before[0].items()
+               if family not in empty_here), (
+        "every covered family needs retained rows")
     assert before[1] is not None and before[2]
     assert _kernel().certificate_is_valid(
         before[1], pinned_vector=vector, physical_seq=seq)[0]
@@ -1384,7 +1481,19 @@ def test_container_cursor_writes_preserve_coverage_except_a_real_cache_reset(
     assert counts[{"adopt": "adopted", "unverified": "unverified",
                    "reconcile": "ingested", "reset": "reset"}[outcome]] == 1
     after = _container_coverage_state(ns)
-    if outcome == "reset" and table == "codex_session_files":
+    if outcome == "reset" and not main_path:
+        # Quota history survives the reset, unchanged; no quota row is
+        # deleted, and the sequence moves so no certificate stays valid.
+        assert after[0]["quota_window_snapshots"] == (
+            before[0]["quota_window_snapshots"])
+        assert not any(s.sql.startswith("DELETE FROM quota_window_snapshots")
+                       for s in recorder.statements)
+        assert after[2] != before[2]
+        assert after[1] is None or not _kernel().certificate_is_valid(
+            after[1], pinned_vector=_journal().coverage_pinned_vector(),
+            physical_seq=int(after[2][0][0]))[0], (
+                "a reset left a stale-VALID certificate")
+    elif outcome == "reset" and table == "codex_session_files":
         assert after[0]["quota_window_snapshots"] == []
         assert after[1] is None, "the static quota delete must invalidate coverage"
         assert after[2] != before[2]
@@ -1454,6 +1563,8 @@ def test_the_non_leaf_keys_are_exactly_the_unscannable_ones(core):
     cache = _cache()
     assert cache.COVERAGE_NON_LEAF_ACTIONS == frozenset({
         "_cctally_cache._write_codex_file_batch(reset_file=True)",
+        "_cctally_cache._write_codex_file_batch(retain_quota=True)",
+        "_cctally_cache._delete_codex_file_derived_rows(retain_quota=True)",
         "_cctally_journal._cache_applier",
         "_cctally_journal._rebuild_quota_cache_leg_raw",
     })
@@ -1473,6 +1584,18 @@ def test_the_scan_reads_the_families_the_certificate_covers(core):
         "codex_file_accounts",
         "codex_file_incarnations",
         "codex_window_attributions",
+        # #973: an applied record materializes its occurrence before any row.
+        # Amendment A2-5 stores it compactly: its final placement, its
+        # domain's owed placement and its interned values are tables of
+        # their own, written by the same application.
+        "codex_quota_occurrences",
+        "codex_quota_placements",
+        "codex_quota_dirty_domains",
+        "codex_quota_domains",
+        "codex_quota_identities",
+        "codex_quota_limit_keys",
+        "codex_quota_segments",
+        "codex_quota_file_identities",
     }
 
 

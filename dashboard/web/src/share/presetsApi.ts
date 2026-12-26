@@ -182,6 +182,7 @@ export interface PanelHistoryRecord extends HistoryFields {
   // are DISTINCT (no dedup/collapse). Optional on read (legacy → claude).
   source?: DashboardSelection;
   account?: string;
+  claude_account?: string;
 }
 
 export interface ComposedHistorySection {
@@ -190,6 +191,7 @@ export interface ComposedHistorySection {
   options: ShareOptions;
   source?: DashboardSelection;
   account?: string;
+  claude_account?: string;
 }
 
 export interface ComposedHistoryRecord extends HistoryFields {
@@ -232,6 +234,7 @@ export interface AppendHistoryArgs {
   // #294 S5 §7 — the share flow's captured source (stamped explicitly).
   source?: DashboardSelection;
   account?: string | null;
+  claude_account?: string | null;
 }
 
 // POST body for a composed export (#503 S3 §3). One row per composed
@@ -255,11 +258,15 @@ export async function appendHistory(
   args: AppendHistoryArgs,
   init?: { signal?: AbortSignal },
 ): Promise<HistoryRecord> {
-  const { account, ...legacyArgs } = args;
+  const { account, claude_account, ...legacyArgs } = args;
   return jsonOrThrow<HistoryRecord>(await fetch('/api/share/history', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(account == null ? legacyArgs : { ...legacyArgs, account }),
+    body: JSON.stringify({
+      ...legacyArgs,
+      ...(account == null ? {} : { account }),
+      ...(claude_account == null ? {} : { claude_account }),
+    }),
     signal: init?.signal,
   }));
 }

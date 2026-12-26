@@ -2,7 +2,7 @@ import { Fragment, useSyncExternalStore } from 'react';
 import { Modal } from '../modals/Modal';
 import { getState, subscribeStore } from '../store/store';
 import { useDisplayTz } from '../hooks/useDisplayTz';
-import { useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { fmt } from '../lib/fmt';
 import {
   alertSeverity,
@@ -20,8 +20,12 @@ import {
 } from '../lib/alertIdentity';
 import { AlertFollowCell } from './AlertFollow';
 import { resolveSourceView } from '../store/sourceView';
+import { selectClaudeWeek } from '../store/claudeWeek';
 import { resolveViewAccountFocus } from '../store/accountFocus';
 import { AlertsEmptyGauge } from './AlertsEmptyGauge';
+import { PanelReadFailure, PanelReadFailures } from './PanelReadFailure';
+import { PanelSkeleton } from './PanelSkeleton';
+import { failedSources, panelReadState, type ProviderReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
 import { rateChangeSummary } from '../lib/quotaCopy';
 import { rateChangeWithheldCopy } from '../lib/withheldCopy';
@@ -247,16 +251,24 @@ function rateChangeEvidence(
 
 function RateChangeSection({
   rows,
+  read,
   ctx,
   showAccountColumn,
 }: {
   rows: MeterRateChangeEntry[];
+  read: ProviderReadState;
   ctx: { tz: string; offsetLabel: string };
   showAccountColumn: boolean;
 }): JSX.Element {
   return (
     <section className="alerts-rate-change" data-testid="alerts-rate-change">
       <h3 className="alerts-rate-change-heading">Metering rate changes</h3>
+      {read.status === 'failed' && (
+        <PanelReadFailure
+          source={null} noun="rate changes" retrying={read.retrying} hasRows={rows.length > 0}
+        />
+      )}
+      {rows.length > 0 && <>
       <p className="alerts-rate-change-note">
         The provider changed how much work one meter point buys. This is the
         provider&rsquo;s behaviour, not a cctally malfunction.
@@ -349,6 +361,7 @@ function RateChangeSection({
           })}
         </tbody>
       </table>
+      </>}
     </section>
   );
 }
@@ -357,6 +370,7 @@ export function RecentAlertsModal(): JSX.Element {
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().openModalSource ?? getState().activeSource);
   const env = useScopedSnapshot(activeSource);
   const scope = useAccountScope(activeSource);
+  const readAccount = useAccountScope(activeSource, scopeProviderFor(activeSource)).accountKey;
   const legacyAlerts = useSyncExternalStore(subscribeStore, () => getState().alerts);
   const hasBundle = env?.sources != null;
   const view = resolveSourceView(env ?? null, activeSource);
@@ -373,8 +387,9 @@ export function RecentAlertsModal(): JSX.Element {
   // #556 S5 §5.11 — the same provider-aware filter the panel calls, so the two
   // still cannot be changed apart.
   const focusState = useSyncExternalStore(subscribeStore, () => getState().accountFocus);
+  const claudeWeek = selectClaudeWeek(env, activeSource, focusState);
   const alertFocus: AlertAccountFocus = {
-    claude: resolveViewAccountFocus(env, activeSource, 'claude', focusState),
+    claude: claudeWeek.focused ? claudeWeek.accountKey : null,
     codex: resolveViewAccountFocus(env, activeSource, 'codex', focusState),
   };
   const focusedRows = filterAlertRowsForFocus(allRows, alertFocus);
@@ -392,8 +407,12 @@ export function RecentAlertsModal(): JSX.Element {
   // #416 QA sweep — see `RecentAlertsPanel`: `latest_percent` is the MAX across
   // accounts, so under "All accounts" it is one account's number printed as the
   // provider's. The gauge abstains rather than electing one.
+  // #960 — a focused Claude account has its own percent; the header's belongs
+  // to whichever account reported last.
   const usedPct = activeSource === 'claude'
-    ? env?.header?.used_pct ?? null
+    ? (claudeWeek.focused
+      ? claudeWeek.currentWeek?.used_pct ?? null
+      : env?.header?.used_pct ?? null)
     : activeSource === 'codex'
       ? (scope.scopesSupported && scope.accountKey == null
         ? null
@@ -418,28 +437,31 @@ export function RecentAlertsModal(): JSX.Element {
   // confusingly similar and both are live; this is the rate-change one.
   const showRateAccountColumn = rateChanges.some((r) => alertAccount(r) != null);
 
-  if (rows.length === 0 && rateChanges.length === 0) {
-    return (
-      <Modal title="Recent alerts" accentClass="accent-amber">
-        <AlertsEmptyGauge source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds} />
-      </Modal>
-    );
-  }
+  // #1179 — the same rule the panel applies: no gauge and no check mark over a
+  // list that could not be read, or has not been read yet.
+  const reads = panelReadState(env, activeSource, 'alerts', readAccount);
+  const failures = <PanelReadFailures reads={reads} noun="alerts" rows={allRows} />;
+  const [rateRead] = panelReadState(env, activeSource, 'meter-rate-changes');
+  const rateSection = rateChanges.length > 0 || rateRead.status === 'failed' ? (
+    <RateChangeSection
+      rows={rateChanges} read={rateRead} ctx={ctx}
+      showAccountColumn={showRateAccountColumn}
+    />
+  ) : null;
 
   if (rows.length === 0) {
+    const empty = failedSources(reads).length > 0
+      ? failures
+      : reads.some((read) => read.status === 'loading')
+        ? <PanelSkeleton />
+        : <AlertsEmptyGauge source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds} />;
     // A store with a recorded rate transition and no threshold crossing is a
     // real state, and the empty gauge would hide the one thing there IS to
     // report. The gauge still renders, because "no thresholds crossed" is
     // also true and is what it says.
     return (
       <Modal title="Recent alerts" accentClass="accent-amber">
-        <div className="alerts-modal-body">
-          <AlertsEmptyGauge source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds} />
-          <RateChangeSection
-            rows={rateChanges} ctx={ctx}
-            showAccountColumn={showRateAccountColumn}
-          />
-        </div>
+        {rateSection ? <div className="alerts-modal-body">{empty}{rateSection}</div> : empty}
       </Modal>
     );
   }
@@ -447,6 +469,7 @@ export function RecentAlertsModal(): JSX.Element {
   return (
     <Modal title="Recent alerts" accentClass="accent-amber">
       <div className="alerts-modal-body">
+        {failures}
         <table className="alerts-table">
           <thead>
             <tr>
@@ -521,12 +544,7 @@ export function RecentAlertsModal(): JSX.Element {
             Showing {ALERTS_MODAL_CAP} of {focusedRows.length} most recent
           </div>
         )}
-        {rateChanges.length > 0 && (
-          <RateChangeSection
-            rows={rateChanges} ctx={ctx}
-            showAccountColumn={showRateAccountColumn}
-          />
-        )}
+        {rateSection}
       </div>
     </Modal>
   );

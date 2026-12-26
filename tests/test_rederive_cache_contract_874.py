@@ -44,12 +44,14 @@ CLAUDE_ENTRY_CONTRACT = frozenset({
     "input_tokens", "output_tokens", "cache_create_tokens",
     "cache_read_tokens", "cache_create_1h_tokens", "cost_usd_raw", "speed",
     "account_key",
+    # #876 spec 4.9: a request a closed block counted is recognized by these.
+    "msg_id", "req_id",
 })
 CLAUDE_FILE_CONTRACT = frozenset({"path", "session_id", "project_path"})
 CODEX_ENTRY_CONTRACT = frozenset({
     "source_path", "line_offset", "timestamp_utc", "session_id", "model",
     "input_tokens", "cached_input_tokens", "output_tokens",
-    "reasoning_output_tokens", "total_tokens", "account_key",
+    "reasoning_output_tokens", "total_tokens", "account_key", "service_tier",
 })
 TABLES = ("session_entries", "session_files", "codex_session_entries")
 #: The payload fields that state the plan. An uncontracted column must leave
@@ -180,11 +182,11 @@ def _seed_codex_budget(mod, monkeypatch, *, fallback):
     finally:
         conn.close()
 
-    def retained_entries(start, end, *, skip_sync=False, account_key=None):
+    def retained_entries(start, end, *, skip_sync=False, account_key=None, speed="auto"):
         db = mod.open_cache_db()
         try:
             return cache.iter_codex_entries(db, start, end,
-                                            account_key=account_key)
+                                            account_key=account_key, speed=speed)
         finally:
             db.close()
 

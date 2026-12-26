@@ -36,6 +36,8 @@ ordered Claude/Codex sections.
 | `cache-report --sort reuse` | Rejected | Cached-input-percent descending | Codex leg only |
 | `report` | Subscription-week trend | Native logical-limit/reset series | Separate sections; no combined report |
 
+**Antigravity (#1144 S1).** `project`, `diff`, `range-cost`, `cache-report` and `explain` also accept `--source antigravity`, and their `--source all` legs are Claude, Codex and Antigravity, in that order (`explain` adds a third `results[]` entry). `report` takes `--source antigravity` since #1145 S2: one row per Antigravity quota cycle, with `$ / 1%` withheld and typed, and `report --source all` adds an Antigravity section only when Antigravity quota or stores exist, so its output on a machine without Antigravity keeps exactly the Claude and Codex legs ([`report`](commands/report.md#antigravity)). An absent Antigravity leg renders the line "No Antigravity data found (no Antigravity store on this machine)." and adds nothing to combined values; a present one joins combined USD and tokens with its own completeness (`costComplete`, `totalTokensComplete`). Antigravity uses calendar weeks like Codex, refuses `--speed` and `--mode` on a direct request, and keeps `range-cost --total-only` refused whenever its leg is not absent. Its product contract is [`antigravity-parity.md`](antigravity-parity.md).
+
 Codex project identity is root-qualified internally but exposes only an opaque
 `projectKey` and privacy-safe label. An exact opaque key wins; an exact label
 must be unique in the selected Codex set; ambiguous labels are usage errors.
@@ -233,14 +235,16 @@ blended transcript.
 
 Normative. This subsection is what the CLI, the dashboard wire, and the dashboard UI must all conform to; the two rows immediately above must be read with it.
 
-| Concept | Claude | Codex |
-|---|---|---|
-| Percent | cache hit rate — `cache_hit_percent` | cached input — `cached_input_percent`, labelled "Cached input" |
-| Saved | cache savings | reuse savings — a real measurement, kept |
-| Wasted | cache-write premium not recovered | not applicable — OpenAI charges no cache-write premium |
-| Net | saved − wasted | not applicable as a distinct concept; definitionally equals saved |
-| Efficiency | saved ÷ (saved + \|wasted\|) | not applicable |
-| Predicates | `{net_negative, cache_drop}` | `{cache_drop}`, worded "reuse drop" in user copy |
+| Concept | Claude | Codex | Antigravity |
+|---|---|---|---|
+| Percent | cache hit rate — `cache_hit_percent` | cached input — `cached_input_percent`, labelled "Cached input" | cache read share — `cacheReadPercent` = cache read ÷ (input + cache read) over verified calls, labelled "Cache read share" |
+| Saved | cache savings | reuse savings — a real measurement, kept | cache read savings — `cacheReadSavingsUsd` at the card's input minus cache-read rate, with its own priced-call count, labelled "Cache read savings" |
+| Wasted | cache-write premium not recovered | not applicable — OpenAI charges no cache-write premium | not applicable — the cache-write duration is not recorded (`cacheWritePremiumUsd`) |
+| Net | saved − wasted | not applicable as a distinct concept; definitionally equals saved | not applicable (`netCacheUsd`) |
+| Efficiency | saved ÷ (saved + \|wasted\|) | not applicable | not applicable (`cacheEfficiency`) |
+| Predicates | `{net_negative, cache_drop}` | `{cache_drop}`, worded "reuse drop" in user copy | not applicable (`cachePredicates`) |
+
+**Antigravity (#1144 S1).** `cache-report --source antigravity` routes to `build_antigravity_cache_report_result` in `bin/_lib_source_analytics.py`. It reports `cacheReadPercent`, `cacheReadSavingsUsd`, `cacheReadTokens` and `cacheCreationTokens` (labelled "Cache create", with the absent, measured-zero and measured states) over verified calls only, and lists Claude's hit-rate, write-premium, net, efficiency and predicate fields and Codex's `cachedInputPercent` / `cachedInputTokens` under `notApplicable`. An All request for `--sort reuse` or `--only token-reuse` keeps selecting the Codex section.
 
 **The names are not invented here, and the CLI is the reference implementation.** `cache-report --source codex` does not route through `bin/_cctally_cache_report.py` at all — it routes to `build_codex_reuse_result` in `bin/_lib_source_analytics.py`, which already renders a "Cached Input" column, publishes `cachedInputPercent` / `cachedInputTokens`, and titles its share artifact "Token Reuse Report". That kernel contains no anomaly concept whatsoever. This subsection documents what the CLI does and requires the dashboard wire and UI to match it; the CLI itself is unmodified by #443 S2.
 

@@ -594,9 +594,9 @@ def _cache_failure_wasted_usd(model, lost, *, speed, prompt_tokens):
 
     `prompt_tokens` (REQUIRED, #929) is the SOURCE request's real prompt total
     (input + cache creation + cache read). Both synthetic calls pass it as
-    `prompt_tokens_for_tier`, so a prompt-length-priced card (Claude Haiku 5.5)
-    bills the subset at the card the real request selected, never at the card
-    the smaller subset would select on its own."""
+    `prompt_tokens_for_tier`, so a prompt-length-priced card (Claude Haiku 5.5,
+    Claude Sonnet 4 and 4.5) bills the subset at the card the real request
+    selected, never at the card the smaller subset would select on its own."""
     write = _calculate_entry_cost(
         model or "",
         claude_usage_dict(

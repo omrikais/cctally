@@ -20,7 +20,9 @@ from _cctally_core import (
     parse_iso_datetime,
 )
 from _cctally_cache import (
-    CodexHistoryUnavailable, _codex_provider_roots, codex_cli_read_scope,
+    CodexHistoryUnavailable, CodexTotalsBusy,
+    find_cache_busy_cause, report_owned_scope,
+    _codex_provider_roots, _require_codex_service_tier, codex_cli_read_scope,
     codex_root_scope_sql, codex_root_withheld, codex_row_withheld,
     codex_withholding_candidates,
 )
@@ -32,10 +34,13 @@ from _lib_codex_metadata import (
     resolve_codex_threads_table,
 )
 from _lib_quota import build_blocks
-from _lib_pricing import _calculate_codex_entry_cost
+from _lib_pricing import _calculate_codex_entry_cost, codex_entry_speed
 from _cctally_quota import load_codex_quota_observations
 from _lib_source_analytics import (
     AnalyticsWindow,
+    SourceCapabilityError,
+    SourceUsageError,
+    SourceWarning,
     QUALIFIED_METADATA_WARNING,
     QualifiedCodexEntry,
     SourceResult,
@@ -44,6 +49,11 @@ from _lib_source_analytics import (
     build_codex_range_result,
     build_codex_report_result,
     build_codex_reuse_result,
+    AntigravityAnalyticsAttempt,
+    build_antigravity_cache_report_result,
+    build_antigravity_diff_result,
+    build_antigravity_project_result,
+    build_antigravity_range_cost_result,
     assign_collision_safe_project_labels,
     emitted_project_label,
     opaque_project_key,
@@ -72,10 +82,6 @@ class QualifiedMetadataUnavailable(RuntimeError):
     def __init__(self, *args: object, transient: bool = True) -> None:
         super().__init__(*args)
         self.transient = bool(transient)
-
-
-class SourceUsageError(ValueError):
-    """A provider-aware request is syntactically or semantically invalid."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,6 +133,7 @@ class RootedCodexAccountingEntry:
     # because one rollout path may host a healthy and a malformed conversation
     # at once and one decision would be wrong for one of them.
     conversation_key: str = ""
+    service_tier: str | None = None
 
 
 _OPAQUE_PROJECT_KEY_RE = re.compile(r"^project:[0-9a-f]{24}$")
@@ -143,7 +150,7 @@ _QUALIFIED_CODEX_ENTRIES_SQL = """
            CAST(threads.git_json AS BLOB) AS git_json_blob,
            threads.conversation_key AS joined_conversation_key,
            threads.source_root_key AS joined_source_root_key,
-           entries.id AS cache_entry_id
+           entries.id AS cache_entry_id, entries.service_tier
       FROM codex_session_entries AS entries
            INDEXED BY idx_codex_entries_ts_root_conversation
       LEFT JOIN codex_conversation_threads AS threads
@@ -393,7 +400,7 @@ _CODEX_ACCOUNTING_ENTRIES_SQL = """
 _ROOTED_CODEX_ACCOUNTING_ENTRIES_SQL = """
     SELECT timestamp_utc, session_id, source_path, source_root_key, model,
            input_tokens, cached_input_tokens, output_tokens,
-           reasoning_output_tokens, total_tokens, account_key, conversation_key
+           reasoning_output_tokens, total_tokens, account_key, conversation_key, service_tier
       FROM codex_session_entries INDEXED BY idx_codex_entries_ts_root_conversation
      WHERE timestamp_utc >= ?
        AND timestamp_utc < ?
@@ -1156,6 +1163,7 @@ def load_cached_rooted_codex_accounting_entries(
     else:
         account_predicate = "AND account_key = ?"
         account_params = (account_key,)
+    _require_codex_service_tier(cache_conn, speed=speed)
     try:
         rows = tuple(cache_conn.execute(
             _ROOTED_CODEX_ACCOUNTING_ENTRIES_SQL.format(
@@ -1184,7 +1192,7 @@ def load_cached_rooted_codex_accounting_entries(
             (
                 timestamp_raw, session_id_raw, source_path_raw, source_root_key_raw,
                 model_raw, input_raw, cached_input_raw, output_raw, reasoning_raw,
-                total_raw, account_key_raw, conversation_key_raw,
+                total_raw, account_key_raw, conversation_key_raw, service_tier,
             ) = row
             source_path = source_path_raw if isinstance(source_path_raw, str) else ""
             source_root_key = source_root_key_raw if isinstance(source_root_key_raw, str) else ""
@@ -1206,7 +1214,7 @@ def load_cached_rooted_codex_accounting_entries(
                 cached_input_tokens,
                 output_tokens,
                 reasoning_output_tokens,
-                speed=speed,
+                speed=codex_entry_speed(speed, service_tier),
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise QualifiedMetadataUnavailable("Codex accounting metadata is unavailable") from exc
@@ -1223,6 +1231,7 @@ def load_cached_rooted_codex_accounting_entries(
             total_tokens=total_tokens,
             cost_usd=cost_usd,
             account_key=entry_account_key,
+            service_tier=service_tier,
             conversation_key=(
                 conversation_key_raw
                 if isinstance(conversation_key_raw, str) else ""
@@ -1447,14 +1456,15 @@ def load_qualified_codex_entries(
         stats = None
         if sync:
             cache_mod = c._load_sibling("_cctally_cache")
-            stats, conn = cache_mod._run_cache_operation_with_recovery(
-                conn,
-                lambda active_conn: cache_mod.discovery_sync(
-                    active_conn, "codex", "accounting", role="one_shot",
-                    sync_fn=lambda conn, **kw: c.sync_codex_cache(
-                        conn, **kw)).stats,
-                origin="source.analytics.codex_sync",
-            )
+            with report_owned_scope():  # #1195 6.14
+                stats, conn = cache_mod._run_cache_operation_with_recovery(
+                    conn,
+                    lambda active_conn: cache_mod.discovery_sync(
+                        active_conn, "codex", "accounting", role="one_shot",
+                        sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                            conn, **kw)).stats,
+                    origin="source.analytics.codex_sync",
+                )
             if stats.lock_contended:
                 raise QualifiedMetadataUnavailable("Codex qualified project metadata is unavailable")
             if _on_sync is not None:
@@ -1464,9 +1474,18 @@ def load_qualified_codex_entries(
                 lambda keys: codex_withholding_candidates(conn, keys),
                 sync_stats=stats)
         rows, inherited_metadata = _read_qualified_codex_rows(
-            conn, start, end, identities, inventory, root_scope=root_scope)
-    except sqlite3.Error as exc:
-        raise QualifiedMetadataUnavailable("Codex qualified project metadata is unavailable") from exc
+            conn, start, end, identities, inventory, speed=speed, root_scope=root_scope)
+    except Exception as exc:
+        # #1106 6.7: a busy ingest is the totals outcome, never the
+        # unavailable-metadata state whose unqualified retry would wait again.
+        # #1195 6.14: either provider's cache busy (a Claude operation the
+        # sync's reconciliation replayed), or one the correction-recovery
+        # retry wrapped.
+        if find_cache_busy_cause(exc) is not None:
+            raise CodexTotalsBusy() from exc
+        if isinstance(exc, sqlite3.Error):
+            raise QualifiedMetadataUnavailable("Codex qualified project metadata is unavailable") from exc
+        raise
     finally:
         if owns_conn:
             conn.close()
@@ -1514,7 +1533,7 @@ def query_qualified_codex_entries(
     try:
         rows, inherited_metadata = _read_qualified_codex_rows(
             cache_conn, start, end, identities, inventory,
-            root_scope=root_scope)
+            speed=speed, root_scope=root_scope)
     except sqlite3.Error as exc:
         raise QualifiedMetadataUnavailable("Codex qualified project metadata is unavailable") from exc
     finally:
@@ -1547,13 +1566,14 @@ def _qualified_window_identities(start, end, source_identities):
 
 
 def _read_qualified_codex_rows(conn, start, end, identities, inventory, *,
-                               root_scope=None):
+                               speed="auto", root_scope=None):
     """The qualified read kernel both entry points share: the bounded rows
     and the inherited thread metadata, on ``conn`` (rows as `sqlite3.Row`).
 
     ``root_scope`` (#1108) drops withheld retired-root rows before
     qualification, so a withheld malformed row cannot raise; the SQL text is
     unchanged."""
+    _require_codex_service_tier(conn, speed=speed)
     conn.row_factory = sqlite3.Row
     rows = _load_qualified_codex_rows(conn, start, end, identities)
     if root_scope is not None:
@@ -1627,7 +1647,7 @@ def _qualify_codex_rows(
             cost_usd = c._calculate_codex_entry_cost(
                 str(row["model"]), input_tokens,
                 cached_input_tokens, output_tokens,
-                reasoning_output_tokens, speed=speed,
+                reasoning_output_tokens, speed=codex_entry_speed(speed, row["service_tier"]),
             )
         except (TypeError, ValueError, OverflowError) as exc:
             # #834 S2 (#829): deterministic. A stored token operand `int()`
@@ -1653,6 +1673,7 @@ def _qualify_codex_rows(
             # never grouped; see the field's comment on `QualifiedCodexEntry`.
             account_key=str(row["account_key"] or _lib_accounts.UNATTRIBUTED),
             cache_entry_id=int(row["cache_entry_id"]),
+            service_tier=row["service_tier"],
         ))
     return tuple(result)
 
@@ -2020,6 +2041,7 @@ def load_codex_project_scoped_entries(
         if not conn.in_transaction:
             conn.execute("BEGIN")
             started_transaction = True
+        _require_codex_service_tier(conn, speed=speed)
         conn.row_factory = sqlite3.Row
         start_iso = start.astimezone(UTC).isoformat()
         end_iso = end.astimezone(UTC).isoformat()
@@ -2113,12 +2135,19 @@ def load_codex_accounting_entries(
         raise ValueError("end must be after start")
     c = _cctally()
     try:
-        entries = (
-            c._collect_codex_entries_direct(start, end)
-            if force_direct else c.get_codex_entries(start, end, skip_sync=not sync)
-        )
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        raise RuntimeError("Codex accounting is unavailable") from exc
+        with report_owned_scope():  # #1195 6.14
+            entries = (
+                c._collect_codex_entries_direct(start, end)
+                if force_direct else c.get_codex_entries(start, end, skip_sync=not sync, speed=speed)
+            )
+    except Exception as exc:
+        # #1106 6.7; #1195 6.14: either provider's cache busy, direct or
+        # wrapped by the correction-recovery retry.
+        if find_cache_busy_cause(exc) is not None:
+            raise CodexTotalsBusy() from exc
+        if isinstance(exc, (OSError, sqlite3.Error, ValueError)):
+            raise RuntimeError("Codex accounting is unavailable") from exc
+        raise
 
     roots = tuple(_codex_provider_roots())
 
@@ -2150,7 +2179,8 @@ def load_codex_accounting_entries(
             cost_usd = c._calculate_codex_entry_cost(
                 str(entry.model), int(entry.input_tokens),
                 int(entry.cached_input_tokens), int(entry.output_tokens),
-                int(entry.reasoning_output_tokens), speed=speed,
+                int(entry.reasoning_output_tokens),
+                speed=codex_entry_speed(speed, entry.service_tier),
             )
         except (TypeError, ValueError, OverflowError) as exc:
             raise RuntimeError("Codex accounting is unavailable") from exc
@@ -2173,6 +2203,7 @@ def load_codex_accounting_entries(
             reasoning_output_tokens=int(entry.reasoning_output_tokens),
             total_tokens=int(entry.total_tokens),
             cost_usd=cost_usd,
+            service_tier=entry.service_tier,
         ))
     return tuple(result)
 
@@ -2494,12 +2525,17 @@ _CLAUDE_DIFF_SECTIONS = frozenset({"overall", "models", "projects", "cache"})
 _CODEX_DIFF_SECTIONS = frozenset({"overall", "models", "projects", "token-reuse"})
 
 
+_ANTIGRAVITY_DIFF_SECTIONS = frozenset({"overall", "models", "projects", "cache"})
+
+
 def _diff_only_for_provider(value: object, provider: str) -> str | None:
     """Keep each all-source diff leg inside its own section vocabulary."""
     if value is None:
         return None
     selected = [item.strip() for item in str(value).split(",") if item.strip()]
-    supported = _CLAUDE_DIFF_SECTIONS if provider == "claude" else _CODEX_DIFF_SECTIONS
+    supported = {"claude": _CLAUDE_DIFF_SECTIONS,
+                 "antigravity": _ANTIGRAVITY_DIFF_SECTIONS}.get(
+                     provider, _CODEX_DIFF_SECTIONS)
     return ",".join(item for item in selected if item in supported)
 
 
@@ -2512,7 +2548,9 @@ def _validate_source_diff_controls(
     if getattr(args, "only", None) is not None:
         if not selected:
             raise SourceUsageError("diff: --only specified no sections")
-        supported = _CODEX_DIFF_SECTIONS if source == "codex" else (_CLAUDE_DIFF_SECTIONS | _CODEX_DIFF_SECTIONS)
+        supported = {"codex": _CODEX_DIFF_SECTIONS,
+                     "antigravity": _ANTIGRAVITY_DIFF_SECTIONS}.get(
+                         source, _CLAUDE_DIFF_SECTIONS | _CODEX_DIFF_SECTIONS)
         unknown = [item for item in selected if item not in supported]
         if unknown:
             raise SourceUsageError(
@@ -2737,12 +2775,23 @@ def _codex_diff_totals(result: SourceResult) -> tuple[tuple[float, int], tuple[f
 
 def _all_source_wire(
     claude: SourceResult, codex: SourceResult, *, diff: bool, report: bool,
+    antigravity: "SourceResult | None" = None,
 ) -> dict[str, object]:
-    """Compose exact provider payloads and only compatible physical totals."""
+    """Compose exact provider payloads and only compatible physical totals.
+
+    #1144 S1 §6.11.1: an Antigravity leg is a third tagged `sources[]`
+    element. An absent leg leaves the combined block byte-identical; an
+    ok, partial or empty leg adds its priced USD and verified tokens and
+    the optional completeness keys; an unavailable leg keeps the legacy
+    sums with both completeness keys false."""
     sources = [
         _source_block_wire(claude, diff=diff),
         _source_block_wire(codex, diff=diff),
     ]
+    if antigravity is not None:
+        # A report leg is passed only when Antigravity has evidence (§6.10).
+        sources.append(_source_block_wire(antigravity, diff=diff))
+    ag_state = None if report else _antigravity_leg_state(antigravity)
     if diff:
         result: dict[str, object] = {"schema_version": 1, "source": "all"}
         if not report:
@@ -2752,6 +2801,12 @@ def _all_source_wire(
                 "cost_usd": {"a": ca + xa, "b": cb + xb, "delta": (cb + xb) - (ca + xa)},
                 "total_tokens": {"a": ta + xa_tokens, "b": tb + xb_tokens, "delta": (tb + xb_tokens) - (ta + xa_tokens)},
             }
+            if ag_state not in (None, "absent"):
+                result["combined"] = _combine_antigravity_diff(
+                    result["combined"], antigravity, legacy_has_rows=(
+                        claude.status in ("ok", "partial")
+                        or codex.status in ("ok", "partial")),
+                legacy_complete="unavailable" not in (claude.status, codex.status))
         result["sources"] = sources
         result["warnings"] = []
         return result
@@ -2763,9 +2818,85 @@ def _all_source_wire(
             "costUsd": claude_cost + codex_cost,
             "totalTokens": claude_tokens + codex_tokens,
         }
+        if ag_state not in (None, "absent"):
+            result["combined"] = _combine_antigravity(
+                result["combined"], antigravity, legacy_has_rows=(
+                    claude.status in ("ok", "partial")
+                    or codex.status in ("ok", "partial")),
+                legacy_complete="unavailable" not in (claude.status, codex.status))
     result["sources"] = sources
     result["warnings"] = []
     return result
+
+
+def _combine_antigravity(combined: dict[str, object], leg: SourceResult, *,
+                         legacy_has_rows: bool, legacy_complete: bool = True,
+                         ) -> dict[str, object]:
+    """§6.11.1 non-diff combined block with a contributing Antigravity leg."""
+    data = leg.data
+    if data.coverage.state == "unavailable":
+        return {**combined, "costComplete": False, "totalTokensComplete": False}
+    totals = data.totals
+    priced = totals.priced_calls > 0
+    cost = combined["costUsd"] + (totals.cost_usd or 0.0)
+    if not priced and not legacy_has_rows:
+        cost = None
+    complete = _antigravity_completeness(data.coverage, totals)
+    return {
+        "costUsd": cost,
+        "totalTokens": combined["totalTokens"] + totals.total_tokens,
+        "costComplete": complete["costComplete"] and legacy_complete,
+        "totalTokensComplete": complete["totalTokensComplete"] and legacy_complete,
+    }
+
+
+def _antigravity_completeness(coverage, totals) -> dict[str, bool]:
+    import _lib_antigravity_report as report
+    body = report.aggregate_json(totals, coverage)
+    return {"costComplete": body["costComplete"],
+            "totalTokensComplete": body["totalTokensComplete"]}
+
+
+def _combine_antigravity_diff(combined: dict[str, object], leg: SourceResult, *,
+                              legacy_has_rows: bool, legacy_complete: bool = True,
+                              ) -> dict[str, object]:
+    """§6.11.1 diff combined block: completeness per a, b and delta, and
+    `deltaComparesPricedSubtotals` when the delta is incomplete."""
+    data = leg.data
+    if data.coverage.state == "unavailable":
+        false = {"a": False, "b": False, "delta": False}
+        return {**combined, "costComplete": dict(false),
+                "totalTokensComplete": dict(false),
+                "deltaComparesPricedSubtotals": True}
+    ag = data.wire["combined"]
+    cost = combined["cost_usd"]
+    tokens = combined["total_tokens"]
+    (agg_a, _cov_a), (agg_b, _cov_b) = data.diff_sides
+
+    def side(name, agg):
+        if agg.priced_calls == 0 and not legacy_has_rows:
+            return None
+        return cost[name] + (ag["cost_usd"][name] or 0.0)
+
+    a_cost, b_cost = side("a", agg_a), side("b", agg_b)
+    out = {
+        "cost_usd": {"a": a_cost, "b": b_cost,
+                     "delta": (None if a_cost is None and b_cost is None
+                               else (b_cost or 0.0) - (a_cost or 0.0))},
+        "total_tokens": {
+            "a": tokens["a"] + (ag["total_tokens"]["a"] or 0),
+            "b": tokens["b"] + (ag["total_tokens"]["b"] or 0),
+            "delta": (tokens["b"] + (ag["total_tokens"]["b"] or 0))
+                     - (tokens["a"] + (ag["total_tokens"]["a"] or 0)),
+        },
+        "costComplete": {k: bool(v and legacy_complete)
+                         for k, v in ag["costComplete"].items()},
+        "totalTokensComplete": {k: bool(v and legacy_complete)
+                                for k, v in ag["totalTokensComplete"].items()},
+    }
+    if not (out["costComplete"]["delta"] and out["totalTokensComplete"]["delta"]):
+        out["deltaComparesPricedSubtotals"] = True
+    return out
 
 
 _TERMINAL_TITLES = {
@@ -3223,12 +3354,23 @@ def build_source_share_snapshot(
     """
     if command not in _TERMINAL_TITLES:
         raise ValueError(f"unknown source share command: {command}")
-    if source_result.source not in {"claude", "codex"}:
-        raise ValueError("source share snapshots require Claude or Codex")
+    if source_result.source not in {"claude", "codex", "antigravity"}:
+        raise ValueError("source share snapshots require Claude, Codex or Antigravity")
     c = _cctally()
     lib = c._share_load_lib()
     start, end = _source_share_period(command, source_result)
-    if source_result.source == "claude" and isinstance(source_result.data, dict):
+    notes = None
+    if source_result.source == "antigravity" and isinstance(
+            source_result.data, _ag_report_types().AntigravityReportResult):
+        # #1145 S2 §6.10: the Antigravity quota report.
+        columns, rows, totals, notes = _antigravity_report_share_parts(
+            source_result, lib)
+    elif source_result.source == "antigravity":
+        # #1144 S1 §6.13: the Antigravity rows and notes; the snapshot and
+        # its period are built below, exactly as for the other two providers.
+        columns, rows, totals, notes = _antigravity_share_parts(
+            command, source_result, lib)
+    elif source_result.source == "claude" and isinstance(source_result.data, dict):
         columns, rows, totals = _claude_legacy_share_rows(command, source_result.data, lib)
     else:
         columns, rows, totals = _source_share_rows(command, source_result, lib)
@@ -3240,12 +3382,13 @@ def build_source_share_snapshot(
     availability = "unavailable" if source_result.status == "unavailable" else (
         "empty" if source_result.status == "empty" else "ok"
     )
-    source_label = "Claude" if source_result.source == "claude" else "Codex"
+    source_label = lib.PROVIDER_LABELS[source_result.source]
     # The all-source CLI path has no display-tz plumbing; its bounds are
     # UTC instants, so `Etc/UTC` is both the honest and the concrete IANA
     # name for them (#503 S2 D7).
     period_label = f"{start.date().isoformat()} → {end.date().isoformat()} (Etc/UTC)"
-    notes = tuple(warning.message for warning in source_result.warnings if source_result.status != "unavailable")
+    if notes is None:
+        notes = tuple(warning.message for warning in source_result.warnings if source_result.status != "unavailable")
     return lib.ShareSnapshot(
         cmd=command,
         title=_TERMINAL_TITLES[command],
@@ -3511,6 +3654,18 @@ def _emit_source_share(
             lib.ComposedSection(snap=claude_snap, drift_detected=False),
             lib.ComposedSection(snap=codex_snap, drift_detected=False),
         )
+        # §6.13 / U8(d): the Antigravity snapshot joins only when its leg is
+        # not absent, so a machine without Antigravity keeps its bytes.
+        report_leg = _antigravity_report_leg(args) if command == "report" else None
+        antigravity = report_leg if command == "report" else _antigravity_leg(args)
+        providers = "Claude + Codex"
+        if (report_leg is not None
+                or _antigravity_leg_state(antigravity) not in (None, "absent")):
+            sections += (lib.ComposedSection(
+                snap=build_source_share_snapshot(
+                    command, antigravity, reveal_projects=reveal_projects),
+                drift_detected=False),)
+            providers = "Claude + Codex + Antigravity"
         # A privacy refusal is a MESSAGE and exit 3, exactly as on the
         # single-source path (`_cctally_share._share_render_and_emit`).
         # Without this catch the same `SharePrivacyViolation` reached the
@@ -3522,7 +3677,7 @@ def _emit_source_share(
             content = lib.compose(
                 sections,
                 opts=lib.ComposeOptions(
-                    title=f"{_TERMINAL_TITLES[command]} — Claude + Codex",
+                    title=f"{_TERMINAL_TITLES[command]} — {providers}",
                     theme=getattr(args, "theme", "light"),
                     format=args.format,
                     no_branding=bool(getattr(args, "no_branding", False)),
@@ -3558,7 +3713,12 @@ def _emit_source_result(
     if getattr(args, "source", "codex") == "all":
         if claude is None:
             raise ValueError("all-source rendering requires a Claude result")
-        wire = _all_source_wire(claude, result, diff=diff, report=report)
+        antigravity = (_antigravity_report_leg(args) if report
+                       else _antigravity_leg(args))
+        wire = _all_source_wire(claude, result, diff=diff, report=report,
+                                antigravity=antigravity)
+        ag_contributes = not report and _antigravity_leg_state(
+            antigravity) not in (None, "absent")
         if bool(getattr(args, "json", False)):
             print(json.dumps(wire, separators=(",", ":")))
         else:
@@ -3578,27 +3738,43 @@ def _emit_source_result(
                     include_unavailable_diagnostic=not project_degradation,
                 ),
             ]
+            if antigravity is not None and report:
+                sections.append(_render_antigravity_report_terminal(
+                    antigravity,
+                    sync_current=bool(getattr(args, "sync_current", False))))
+            elif antigravity is not None:
+                sections.append(_render_antigravity_terminal(
+                    command, antigravity, all_leg=True))
             if not report:
                 combined = wire.get("combined")
                 if isinstance(combined, dict):
+                    # U4: an incomplete combined amount carries `*`; the
+                    # Antigravity footer below names what is excluded.
+                    def mark(name, part="delta"):
+                        flags = combined.get(name)
+                        if isinstance(flags, dict):
+                            return "" if flags.get(part, True) else "*"
+                        return "" if flags is None or flags else "*"
                     if diff:
                         costs = combined.get("cost_usd", {})
                         tokens = combined.get("total_tokens", {})
                         sections.append(
                             "Combined physical accounting: "
-                            f"A {_terminal_amount(costs.get('a') if isinstance(costs, dict) else None)}; "
-                            f"B {_terminal_amount(costs.get('b') if isinstance(costs, dict) else None)}; "
-                            f"Δ {_terminal_delta_amount(costs.get('delta') if isinstance(costs, dict) else None)}; "
-                            f"A {_terminal_tokens(tokens.get('a') if isinstance(tokens, dict) else None)}; "
-                            f"B {_terminal_tokens(tokens.get('b') if isinstance(tokens, dict) else None)}; "
-                            f"Δ {_terminal_delta_tokens(tokens.get('delta') if isinstance(tokens, dict) else None)}"
+                            f"A {'—' if isinstance(costs, dict) and 'a' in costs and costs['a'] is None else _terminal_amount(costs.get('a') if isinstance(costs, dict) else None)}{mark('costComplete', 'a')}; "
+                            f"B {'—' if isinstance(costs, dict) and 'b' in costs and costs['b'] is None else _terminal_amount(costs.get('b') if isinstance(costs, dict) else None)}{mark('costComplete', 'b')}; "
+                            f"Δ {_terminal_delta_amount(costs.get('delta') if isinstance(costs, dict) else None)}{mark('costComplete')}; "
+                            f"A {_terminal_tokens(tokens.get('a') if isinstance(tokens, dict) else None)}{mark('totalTokensComplete', 'a')}; "
+                            f"B {_terminal_tokens(tokens.get('b') if isinstance(tokens, dict) else None)}{mark('totalTokensComplete', 'b')}; "
+                            f"Δ {_terminal_delta_tokens(tokens.get('delta') if isinstance(tokens, dict) else None)}{mark('totalTokensComplete')}"
                         )
                     else:
                         sections.append(
                             "Combined physical accounting: "
-                            f"{_terminal_amount(combined.get('costUsd'))} · "
-                            f"{_terminal_tokens(combined.get('totalTokens'))}"
+                            f"{'—' if 'costUsd' in combined and combined['costUsd'] is None else _terminal_amount(combined.get('costUsd'))}{mark('costComplete')} · "
+                            f"{_terminal_tokens(combined.get('totalTokens'))}{mark('totalTokensComplete')}"
                         )
+            if ag_contributes and antigravity.status != "unavailable":
+                sections.append("\n".join(_antigravity_footer(antigravity)))
             print("\n\n".join(sections))
             if project_degradation:
                 diagnostic = result.warnings[0].message if result.warnings else "Codex analytics are unavailable."
@@ -3627,6 +3803,10 @@ def _emit_source_result(
 
 
 def cmd_source_project(args: object) -> int:
+    return _guard_codex_history(args, _cmd_source_project)
+
+
+def _cmd_source_project(args: object) -> int:
     _cctally()._share_validate_args(args)
     if getattr(args, "source", "codex") == "claude" and getattr(args, "format", None):
         return _emit_source_result(args, _run_claude_json_adapter(args, "project"))
@@ -3636,6 +3816,13 @@ def cmd_source_project(args: object) -> int:
     except SourceUsageError as exc:
         print(f"cctally: {exc}", file=sys.stderr)
         return 2
+    if getattr(args, "source", "codex") == "antigravity":
+        try:
+            leg = antigravity_project_leg(args, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
+        return _emit_antigravity_direct(args, leg, command="project")
     # Keep the Claude compatibility block on the single calendar interval
     # selected for the provider-aware command; without this, its legacy
     # default would silently choose a subscription-week boundary instead.
@@ -3653,6 +3840,13 @@ def cmd_source_project(args: object) -> int:
         _run_claude_json_adapter(args, "project")
         if getattr(args, "source", "codex") == "all" else None
     )
+    if claude is not None:
+        # §6.11.1: the third leg is built before any legacy early exit.
+        try:
+            _attach_antigravity_leg(args, claude, antigravity_project_leg, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
     try:
         population_entries = _source_entries(
             args, start, end, qualified=True, group=getattr(args, "group", "git-root"),
@@ -3724,6 +3918,10 @@ def cmd_source_project(args: object) -> int:
 
 
 def cmd_source_diff(args: object) -> int:
+    return _guard_codex_history(args, _cmd_source_diff)
+
+
+def _cmd_source_diff(args: object) -> int:
     _cctally()._share_validate_args(args)
     if getattr(args, "source", "codex") == "claude" and getattr(args, "format", None):
         return _emit_source_result(args, _run_claude_json_adapter(args, "diff"), diff=True)
@@ -3742,7 +3940,7 @@ def cmd_source_diff(args: object) -> int:
         except ValueError as exc:
             print(f"diff: {exc}", file=sys.stderr)
             return 2
-        except CodexHistoryUnavailable:
+        except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
@@ -3754,6 +3952,13 @@ def cmd_source_diff(args: object) -> int:
     source = getattr(args, "source", "codex")
     claude_only = _diff_only_for_provider(getattr(args, "only", None), "claude")
     codex_only = _diff_only_for_provider(getattr(args, "only", None), "codex")
+    antigravity_only = _diff_only_for_provider(getattr(args, "only", None), "antigravity")
+    if source == "antigravity":
+        return _emit_antigravity_direct(
+            args, antigravity_diff_leg(args, window_a, window_b,
+                                       normalization=normalization,
+                                       only=getattr(args, "only", None)),
+            command="diff")
     if source == "all":
         if claude_only == "":
             claude = SourceResult("claude", "empty", {"sections": []})
@@ -3761,6 +3966,13 @@ def cmd_source_diff(args: object) -> int:
             claude_args = copy(args)
             claude_args.only = claude_only
             claude = _run_claude_json_adapter(claude_args, "diff")
+        # §6.11.1: `--only` filters each leg in its own vocabulary.
+        _attach_antigravity_leg(
+            args, claude,
+            lambda leg_args, a, b: antigravity_diff_leg(
+                leg_args, a, b, normalization=normalization,
+                only=antigravity_only),
+            window_a, window_b)
     else:
         claude = None
     start, end = min(window_a.start_at, window_b.start_at), max(window_a.end_at, window_b.end_at)
@@ -3777,7 +3989,7 @@ def cmd_source_diff(args: object) -> int:
     except QualifiedMetadataUnavailable:
         try:
             entries = _source_entries(entry_args, start, end, qualified=False)
-        except CodexHistoryUnavailable:
+        except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
         except RuntimeError:
             return _emit_source_result(
@@ -3785,7 +3997,7 @@ def cmd_source_diff(args: object) -> int:
                 diff=True, claude=claude,
             )
         metadata_available = False
-    except CodexHistoryUnavailable:
+    except (CodexHistoryUnavailable, CodexTotalsBusy):
         raise
     except RuntimeError:
         return _emit_source_result(
@@ -3818,6 +4030,10 @@ def cmd_source_diff(args: object) -> int:
 
 
 def cmd_source_range_cost(args: object) -> int:
+    return _guard_codex_history(args, _cmd_source_range_cost)
+
+
+def _cmd_source_range_cost(args: object) -> int:
     _cctally()._share_validate_args(args)
     if getattr(args, "source", "codex") == "claude" and getattr(args, "format", None):
         return _emit_source_result(args, _run_claude_json_adapter(args, "range-cost"))
@@ -3827,16 +4043,44 @@ def cmd_source_range_cost(args: object) -> int:
     except SourceUsageError as exc:
         print(f"cctally: {exc}", file=sys.stderr)
         return 2
+    if getattr(args, "source", "codex") == "antigravity":
+        try:
+            leg = antigravity_range_cost_leg(args, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
+        return _emit_antigravity_direct(args, leg, command="range-cost")
+    total_only = getattr(args, "total_only", False) and not getattr(args, "format", None)
+    if getattr(args, "source", "codex") == "all" and total_only:
+        # §6.10: the bare scalar is kept only while Antigravity is absent; any
+        # other leg state (a clean empty window included) cannot be carried
+        # by one number, so the scalar is refused before any legacy work.
+        try:
+            leg = antigravity_range_cost_leg(args, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
+        if _antigravity_leg_state(leg) != "absent":
+            print(SourceCapabilityError("total_only", command="range-cost"),
+                  file=sys.stderr)
+            return 2
+        args._antigravity_leg = leg
     claude = (
         _run_claude_json_adapter(args, "range-cost")
         if getattr(args, "source", "codex") == "all" else None
     )
+    if claude is not None:
+        try:
+            _attach_antigravity_leg(args, claude, antigravity_range_cost_leg, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
     try:
         entries = _source_entries(
             args, start, end, qualified=bool(getattr(args, "project", None)),
             inclusive_end=True,
         )
-    except CodexHistoryUnavailable:
+    except (CodexHistoryUnavailable, CodexTotalsBusy):
         raise
     except (QualifiedMetadataUnavailable, RuntimeError):
         return _emit_source_result(
@@ -3862,6 +4106,10 @@ def cmd_source_range_cost(args: object) -> int:
 
 
 def cmd_source_cache_report(args: object) -> int:
+    return _guard_codex_history(args, _cmd_source_cache_report)
+
+
+def _cmd_source_cache_report(args: object) -> int:
     _cctally()._share_validate_args(args)
     if getattr(args, "source", "codex") == "claude" and getattr(args, "format", None):
         return _emit_source_result(args, _run_claude_json_adapter(args, "cache-report"))
@@ -3871,6 +4119,13 @@ def cmd_source_cache_report(args: object) -> int:
     except SourceUsageError as exc:
         print(f"cctally: {exc}", file=sys.stderr)
         return 2
+    if getattr(args, "source", "codex") == "antigravity":
+        try:
+            leg = antigravity_cache_report_leg(args, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
+        return _emit_antigravity_direct(args, leg, command="cache-report")
     if getattr(args, "source", "codex") == "all":
         # ``reuse`` is Codex-only.  The all-source Claude leg retains its
         # ordinary daily/session default rather than receiving an invalid
@@ -3879,6 +4134,11 @@ def cmd_source_cache_report(args: object) -> int:
         if getattr(claude_args, "sort", None) == "reuse":
             claude_args.sort = None
         claude = _run_claude_json_adapter(claude_args, "cache-report")
+        try:
+            _attach_antigravity_leg(args, claude, antigravity_cache_report_leg, start, end)
+        except SourceUsageError as exc:
+            print(f"cctally: {exc}", file=sys.stderr)
+            return 2
     else:
         claude = None
     try:
@@ -3894,7 +4154,7 @@ def cmd_source_cache_report(args: object) -> int:
             )
         try:
             entries = _source_entries(entry_args, start, end, qualified=False)
-        except CodexHistoryUnavailable:
+        except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
         except RuntimeError:
             return _emit_source_result(
@@ -3926,6 +4186,11 @@ def cmd_source_cache_report(args: object) -> int:
 
 def cmd_source_report(args: object) -> int:
     _cctally()._share_validate_args(args)
+    source = getattr(args, "source", "codex")
+    if source in ("antigravity", "all") and _refuse_protected_report(args):
+        return 2
+    if source == "antigravity":
+        return _cmd_antigravity_report(args)
     if getattr(args, "source", "codex") == "claude" and getattr(args, "format", None):
         return _emit_source_result(
             args, _run_claude_json_adapter(args, "report"), report=True,
@@ -3935,6 +4200,9 @@ def cmd_source_report(args: object) -> int:
         _run_claude_json_adapter(args, "report")
         if getattr(args, "source", "codex") == "all" else None
     )
+    if (claude is not None and _antigravity_report_leg(args) is None
+            and _antigravity_report_evidence()):
+        args._antigravity_report_leg = _antigravity_report_result(args, as_of, None)
     supplied_blocks = getattr(args, "blocks", None)
     already_synced = False
     force_direct_accounting = False
@@ -3942,34 +4210,45 @@ def cmd_source_report(args: object) -> int:
     if getattr(args, "sync_current", False) and supplied_blocks is None:
         c = _cctally()
         try:
-            cache = c.open_cache_db()
-            try:
-                cache_mod = c._load_sibling("_cctally_cache")
-                sync_stats, cache = (
-                    cache_mod._run_cache_operation_with_recovery(
-                        cache,
-                        lambda active_conn: cache_mod.discovery_sync(
-                            active_conn, "codex", "accounting",
-                            role="one_shot",
-                            sync_fn=lambda conn, **kw: c.sync_codex_cache(
-                                conn, **kw)).stats,
-                        origin="source.report.codex_sync",
+            # #1195 6.14: the sync and its explicit reconciliation, whose
+            # authoritative cycle can replay a pending Claude operation into
+            # the same busy store, are report-owned.
+            with report_owned_scope():
+                cache = c.open_cache_db()
+                try:
+                    cache_mod = c._load_sibling("_cctally_cache")
+                    sync_stats, cache = (
+                        cache_mod._run_cache_operation_with_recovery(
+                            cache,
+                            lambda active_conn: cache_mod.discovery_sync(
+                                active_conn, "codex", "accounting",
+                                role="one_shot",
+                                sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                                    conn, **kw)).stats,
+                            origin="source.report.codex_sync",
+                        )
                     )
-                )
-            finally:
-                cache.close()
-            c.reconcile_codex_quota_projection(now=as_of)
+                finally:
+                    cache.close()
+                c.reconcile_codex_quota_projection(now=as_of)
             force_direct_accounting = bool(getattr(sync_stats, "lock_contended", False))
             already_synced = not force_direct_accounting
             if already_synced:
                 cache_mod._warn_compressed_unreadable_once(sync_stats)
-        except CodexHistoryUnavailable:
+        except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
-        except (OSError, sqlite3.Error, RuntimeError):
-            return _emit_source_result(
-                args, build_codex_report_result((), (), as_of=as_of, quota_available=False),
-                report=True, claude=claude,
-            )
+        except Exception as exc:
+            # #1106 6.7; #1195 6.14: either provider's cache busy, direct or
+            # wrapped by the correction-recovery retry, is the totals outcome,
+            # never the unavailable-quota render.
+            if find_cache_busy_cause(exc) is not None:
+                raise CodexTotalsBusy() from exc
+            if isinstance(exc, (OSError, sqlite3.Error, RuntimeError)):
+                return _emit_source_result(
+                    args, build_codex_report_result((), (), as_of=as_of, quota_available=False),
+                    report=True, claude=claude,
+                )
+            raise
     if supplied_blocks is None:
         try:
             blocks = select_codex_report_blocks(
@@ -3992,7 +4271,7 @@ def cmd_source_report(args: object) -> int:
                 args, start, end, qualified=False, sync=not already_synced,
                 force_direct=force_direct_accounting,
             )
-        except CodexHistoryUnavailable:
+        except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
         except RuntimeError:
             return _emit_source_result(
@@ -4009,3 +4288,740 @@ def cmd_source_report(args: object) -> int:
         ),
         report=True, claude=claude,
     )
+
+
+# ── #1144 S1 I6: the Antigravity analytics leg (spec §6.5, §6.10, §6.11) ──
+#
+# S1 analytics use direct accounting over `antigravity_attempts` (§6.12):
+# one `get_antigravity_entries` read (an inline sync, then one read
+# snapshot) gives the attempts, the §6.5 project of each, and the one
+# coverage result of each window. The pure builders in
+# `_lib_source_analytics` turn them into a `SourceResult`.
+
+def _antigravity_command_label(args: object) -> str:
+    return (getattr(args, "antigravity_command", None)
+            or str(getattr(args, "command", "analytics")))
+
+
+def _antigravity_projects(conn, keys, group: str) -> dict:
+    """``{conversation_key: (project_key, project_label)}`` per §6.5: the
+    workspace folder through the selected grouping (exactly as a Codex
+    thread's cwd), else the native git-root URI as the project root, else
+    the unassigned bucket. Grouping never uses a basename."""
+    import _cctally_antigravity_ingest as ingest
+    resolution = _CodexProjectResolution(group)
+    out: dict = {}
+    for chunk in ingest._chunks(sorted(k for k in keys if k)):
+        marks = ",".join("?" * len(chunk))
+        for key, folder, git_root in conn.execute(
+                "SELECT conversation_key, workspace_folder, git_root"
+                " FROM antigravity_conversations WHERE conversation_key IN ("
+                + marks + ")", chunk):
+            if folder:
+                resolved, label = resolution.resolve(folder, None)
+            elif git_root:
+                resolved, label = git_root, _project_label(git_root)
+            else:
+                resolved = label = "(unassigned)"
+            out[key] = (opaque_project_key("antigravity", "antigravity", resolved), label)
+    return out
+
+
+def _antigravity_unassigned() -> tuple[str, str]:
+    return (opaque_project_key("antigravity", "antigravity", "(unassigned)"),
+            "(unassigned)")
+
+
+def antigravity_population(conn, attempts, *, group: str = "git-root",
+                           savings: bool = False) -> list:
+    """Measured, priced, project-resolved attempts with collision-safe labels
+    over exactly ``attempts`` (one read snapshot). Shared by the analytics
+    legs and the explain leg, so both resolve projects identically."""
+    import _lib_antigravity_report as report
+    import _lib_pricing
+    projects = _antigravity_projects(
+        conn, {a.conversation_key for a in attempts}, group)
+    population = []
+    for row in attempts:
+        project_key, project_label = projects.get(
+            row.conversation_key, _antigravity_unassigned())
+        population.append(AntigravityAnalyticsAttempt(
+            row=row, measures=report.attempt_measures(row),
+            price=_lib_pricing.price_antigravity_attempt(row),
+            project_key=project_key, project_label=project_label,
+            conversation_key=row.conversation_key or "",
+            savings_nano=(_lib_pricing.antigravity_cache_read_savings_nano(row)
+                          if savings else None)))
+    return list(assign_collision_safe_project_labels(population))
+
+
+def antigravity_read_windows(args: object, windows, *, group: str = "git-root",
+                             project: object = None, model: object = None,
+                             savings: bool = False):
+    """``[(attempts, coverage)]``, one per inclusive ``(start, end)`` window,
+    read in one snapshot after an inline sync.
+
+    Labels are collision-safe over the whole read population (both diff
+    windows), so a label selects the same project in each window; an
+    ambiguous `--project` label raises `SourceUsageError` after the snapshot
+    closes. A cache that cannot be opened, read or synced, or an unadmitted
+    059, gives every window the `unavailable` coverage result."""
+    import _cctally_antigravity_ingest as ingest
+    import _lib_antigravity_report as report
+    lo = min(start for start, _end in windows)
+    hi = max(end for _start, end in windows)
+    label = _antigravity_command_label(args)
+    try:
+        read = ingest.get_antigravity_entries(lo, hi)
+    except ingest.AntigravityUnavailable:
+        coverage = report.CoverageResult.unavailable(
+            str(SourceCapabilityError("accounting_unadmitted", command=label)))
+        return [((), coverage) for _ in windows]
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        coverage = report.CoverageResult.unavailable(f"{label}: {exc}")
+        return [((), coverage) for _ in windows]
+    try:
+        population = antigravity_population(
+            read.conn_snapshot, read.attempts, group=group, savings=savings)
+        selected = _filter_model_entries(
+            _filter_project_entries(population, project), model)
+        out = []
+        for start, end in windows:
+            lower, upper = ingest.format_bound(start), ingest.format_bound(end)
+            in_window = [a for a in selected if lower <= a.timestamp_utc <= upper]
+            coverage = report.antigravity_coverage(
+                read.conn_snapshot, read.selection, (start, end), sync=read.sync,
+                attempts=[a.row for a in in_window], discovery=read.discovery)
+            out.append((tuple(in_window), coverage))
+        return out
+    finally:
+        read.close()
+
+
+def _antigravity_half_open(start: dt.datetime, end: dt.datetime):
+    """A half-open ``[start, end)`` window as the inclusive pair the
+    fixed-width microsecond reader takes (§6.4)."""
+    return (start, end - dt.timedelta(microseconds=1))
+
+
+def antigravity_project_leg(args: object, start: dt.datetime, end: dt.datetime) -> SourceResult:
+    ((attempts, coverage),) = antigravity_read_windows(
+        args, [_antigravity_half_open(start, end)],
+        group=getattr(args, "group", "git-root"),
+        project=getattr(args, "project", None), model=getattr(args, "model", None))
+    sort = getattr(args, "sort", "cost")
+    return build_antigravity_project_result(
+        attempts, coverage, range_start=start, range_end=end,
+        sort=sort if sort in {"cost", "name", "last-seen"} else "cost",
+        order=getattr(args, "order", "desc"),
+        include_breakdown=bool(getattr(args, "breakdown", False)))
+
+
+def antigravity_range_cost_leg(args: object, start: dt.datetime, end: dt.datetime) -> SourceResult:
+    ((attempts, coverage),) = antigravity_read_windows(
+        args, [(start, end)], project=getattr(args, "project", None))
+    return build_antigravity_range_cost_result(
+        attempts, coverage, start, end,
+        include_breakdown=bool(getattr(args, "breakdown", False)))
+
+
+def antigravity_cache_report_leg(args: object, start: dt.datetime, end: dt.datetime) -> SourceResult:
+    ((attempts, coverage),) = antigravity_read_windows(
+        args, [_antigravity_half_open(start, end)],
+        project=getattr(args, "project", None), savings=True)
+    sort = getattr(args, "sort", None)
+    return build_antigravity_cache_report_result(
+        attempts, coverage,
+        group_by="session" if getattr(args, "by_session", False) else "date",
+        sort=sort if sort in {"date", "recent", "cost"} else None,
+        range_start=start, range_end=end)
+
+
+def antigravity_diff_leg(args: object, window_a: AnalyticsWindow,
+                         window_b: AnalyticsWindow, *, normalization: str,
+                         only: "str | None") -> SourceResult:
+    (a_attempts, a_cov), (b_attempts, b_cov) = antigravity_read_windows(
+        args, [_antigravity_half_open(window_a.start_at, window_a.end_at),
+               _antigravity_half_open(window_b.start_at, window_b.end_at)],
+        savings=True)
+    return build_antigravity_diff_result(
+        a_attempts, b_attempts, a_cov, b_cov, window_a, window_b,
+        only=only, show_all=bool(getattr(args, "show_all", False)),
+        min_delta_usd=(0.10 if getattr(args, "min_delta_usd", None) is None
+                       else float(args.min_delta_usd)),
+        min_delta_pct=(1.0 if getattr(args, "min_delta_pct", None) is None
+                       else float(args.min_delta_pct)),
+        sort=str(getattr(args, "sort", "delta")), top=getattr(args, "top", None),
+        normalization=normalization)
+
+
+def _antigravity_leg(args: object) -> "SourceResult | None":
+    """The All third leg built for this invocation, if any."""
+    leg = getattr(args, "_antigravity_leg", None)
+    return leg if isinstance(leg, SourceResult) else None
+
+
+def _antigravity_leg_state(leg: "SourceResult | None") -> "str | None":
+    if leg is None or leg.data is None:
+        return None
+    return leg.data.coverage.state
+
+
+def _antigravity_footer(leg: SourceResult) -> list[str]:
+    import _lib_antigravity_report as report
+    data = leg.data
+    totals = data.totals if data.totals is not None else report.Aggregate(key="Total")
+    lines = report.footer_lines(data.coverage, totals)
+    if data.diff_sides:
+        # Each diff side carries its own coverage; its store and loss lines
+        # are stated once.
+        for _agg, coverage in data.diff_sides:
+            for line in report.footer_lines(coverage, totals):
+                if line not in lines:
+                    lines.insert(len(lines) - 1, line)
+    return lines
+
+
+def _ag_amount(agg) -> str:
+    if agg is None or agg.priced_calls == 0:
+        return "—"
+    return _terminal_amount(agg.cost_usd) + ("*" if agg.unpriced_calls else "")
+
+
+def _ag_tokens(agg) -> str:
+    if agg is None or agg.verified_calls == 0:
+        return "—"
+    return _terminal_tokens(agg.total_tokens) + ("*" if agg.unverified_calls else "")
+
+
+def _render_antigravity_terminal(command: str, leg: SourceResult, *,
+                                 all_leg: bool = False) -> str:
+    """The Antigravity section: rows in the provider's native tokens, the
+    U4 `*`/`—` markers, and the §6.10 state lines. The footer is rendered
+    separately (after the combined line under All)."""
+    import _lib_antigravity_report as report
+    title = _TERMINAL_TITLES.get(command, "Analytics Report")
+    data = leg.data
+    state = data.coverage.state if data is not None else "unavailable"
+    if state == "absent":
+        return report.ABSENT_LINE
+    lines = [f"Antigravity {title}"]
+    if state == "unavailable":
+        diagnostic = (leg.warnings[0].message if leg.warnings
+                      else "Antigravity accounting is unavailable")
+        return "\n".join([*lines, f"Unavailable: {diagnostic}"])
+    if leg.status == "empty":
+        lines.append(report.ALL_EMPTY_LINE if all_leg else report.LEAF_EMPTY_LINE)
+        return "\n".join(lines)
+    if command == "diff":
+        (agg_a, _ca), (agg_b, _cb) = data.diff_sides
+        lines.append(f"Overall: A {_ag_amount(agg_a)} / {_ag_tokens(agg_a)}; "
+                     f"B {_ag_amount(agg_b)} / {_ag_tokens(agg_b)}")
+        for section in data.sections:
+            lines.append(f"- {section['label']}: {section['status']}")
+            for row in section["rows"]:
+                if section["name"] == "overall":
+                    continue
+                a, b = row["a"], row["b"]
+                if section["name"] == "cache":
+                    def share(side):
+                        pct = side.get("cacheReadPercent")
+                        return "—" if pct is None else f"{float(pct):.1f}%"
+                    lines.append(f"  - {row['label']} [{row['status']}]: "
+                                 f"Cache read share A {share(a)}; B {share(b)}")
+                    continue
+                lines.append(
+                    f"  - {row['label']} [{row['status']}]: "
+                    f"A {_terminal_amount(a.get('cost_usd'))} / {_terminal_tokens(a.get('total_tokens'))}; "
+                    f"B {_terminal_amount(b.get('cost_usd'))} / {_terminal_tokens(b.get('total_tokens'))}")
+        return "\n".join(lines)
+    totals = data.totals
+    lines.append(f"Total: {_ag_amount(totals)} · {_ag_tokens(totals)}")
+    if command == "cache-report":
+        for label, agg, extra in data.rows:
+            measures = extra["measures"]
+            pct = measures["cacheReadPercent"]
+            saved = measures["cacheReadSavingsUsd"]
+            create = measures["cacheCreationTokens"]
+            lines.append(
+                f"- {label}: Cache read share {'—' if pct is None else f'{pct:.1f}%'}; "
+                f"Cache read savings {'—' if saved is None else _terminal_amount(saved)}; "
+                f"Cache create {'—' if create is None else f'{create:,}'}")
+        return "\n".join(lines)
+    breakdown = command == "project" and any(
+        "models" in row for row in data.wire.get("projects", ()))
+    for label, agg, _extra in data.rows:
+        lines.append(f"- {label}: {_ag_amount(agg)} · {_ag_tokens(agg)}")
+        if breakdown:
+            for name in sorted(agg.models):
+                child = agg.models[name]
+                lines.append(f"  - {name}: {_ag_amount(child)} · {_ag_tokens(child)}")
+    return "\n".join(lines)
+
+
+def _emit_antigravity_direct(args: object, leg: SourceResult, *, command: str) -> int:
+    """A direct `--source antigravity` (or subgroup leaf) analytics result."""
+    import _lib_antigravity_report as report
+    data = leg.data
+    if leg.status == "unavailable":
+        diagnostic = (leg.warnings[0].message if leg.warnings else str(
+            SourceCapabilityError("accounting_unadmitted",
+                                  command=_antigravity_command_label(args))))
+        print(diagnostic, file=sys.stderr)
+        return 3
+    if getattr(args, "format", None):
+        snap = build_source_share_snapshot(
+            command, leg, reveal_projects=bool(getattr(args, "reveal_projects", False)))
+        _cctally()._share_render_and_emit(snap, args)
+        return 0
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(source_result_wire(leg, diff=command == "diff"),
+                         separators=(",", ":")))
+        return 0
+    print(_render_antigravity_terminal(command, leg))
+    if data.coverage.state != "absent":
+        print()
+        for line in _antigravity_footer(leg):
+            print(line)
+    return 0
+
+
+def _attach_antigravity_leg(args: object, claude: SourceResult, build, *bounds) -> None:
+    """Build the All third leg once, before any legacy early exit, and keep
+    the Claude leg beside it so a guarded legacy failure can still render
+    both (§6.11.1)."""
+    args._claude_leg = claude
+    if _antigravity_leg(args) is None:
+        args._antigravity_leg = build(args, *bounds)
+
+
+def _guard_codex_history(args: object, command_fn) -> int:
+    """Wrap one All command's Codex loading at its boundary (§6.11.1).
+
+    `CodexHistoryUnavailable` keeps its legacy diagnostic and exit status 3,
+    and an absent Antigravity leg re-raises it untouched (legacy bytes). A
+    contributing Antigravity leg is still rendered beside an unavailable
+    Codex leg."""
+    try:
+        return command_fn(args)
+    except CodexHistoryUnavailable as exc:
+        leg = _antigravity_leg(args)
+        claude = getattr(args, "_claude_leg", None)
+        if (getattr(args, "source", None) != "all" or claude is None
+                or _antigravity_leg_state(leg) in (None, "absent")):
+            raise
+        print(str(exc), file=sys.stderr)
+        command = str(getattr(args, "command", "analytics"))
+        codex = SourceResult("codex", "unavailable", None, (
+            SourceWarning("codex_history_unavailable", str(exc)),))
+        _emit_source_result(args, codex, diff=command == "diff", claude=claude)
+        return 3
+
+
+def _antigravity_share_parts(command: str, leg: SourceResult, lib):
+    """One Antigravity analytics snapshot's columns, rows, totals and notes
+    from the structured result (§6.13).
+
+    Projects are typed `ProjectCell`s (common anonymization and post-render
+    verification); sessions are artifact-local "Session N"; a model outside
+    the known public label set is an artifact-local "Model N". No raw path,
+    response ID, native ID or conversation key is carried. Notes carry the
+    applicable footer lines, the U3 line and the price-basis line."""
+    import _lib_antigravity_report as report
+    data = leg.data
+    coverage = data.coverage
+    totals = data.totals if data.totals is not None else report.Aggregate(key="Total")
+    models = set(totals.models)
+    for section in data.sections:
+        if section["name"] in ("models", "cache"):
+            models.update(row["key"] for row in section["rows"])
+    aliases = lib.artifact_model_labels(sorted(models))
+    text = lib.TextCell
+
+    def cost_text(agg):
+        return text(report.cost_cell(agg))
+
+    rows: list = []
+    if command == "project":
+        columns = (
+            lib.ColumnSpec(key="project", label="Project"),
+            lib.ColumnSpec(key="total", label="Total Tokens", align="right"),
+            lib.ColumnSpec(key="cost", label="Cost (USD)", align="right"),
+        )
+        for label, agg, extra in data.rows:
+            rows.append(lib.Row(cells={
+                "project": lib.ProjectCell(label, rank_cost=agg.cost_nano / 1e9,
+                                           identity=extra["projectKey"]),
+                "total": text(report.total_tokens_cell(agg)),
+                "cost": cost_text(agg),
+            }))
+    elif command == "range-cost":
+        columns = (
+            lib.ColumnSpec(key="model", label="Model", kind="model"),
+            lib.ColumnSpec(key="total", label="Total Tokens", align="right"),
+            lib.ColumnSpec(key="cost", label="Cost (USD)", align="right"),
+        )
+        listed = data.rows or (("Total", totals, {}),)
+        for label, agg, _extra in listed:
+            rows.append(lib.Row(cells={
+                "model": text(aliases.get(label, label) if label != "Total" else "Total"),
+                "total": text(report.total_tokens_cell(agg)),
+                "cost": cost_text(agg),
+            }))
+    elif command == "cache-report":
+        columns = (
+            lib.ColumnSpec(key="label", label="Group"),
+            lib.ColumnSpec(key="share", label="Cache read share", align="right"),
+            lib.ColumnSpec(key="savings", label="Cache read savings", align="right"),
+            lib.ColumnSpec(key="create", label="Cache create", align="right"),
+            lib.ColumnSpec(key="cost", label="Cost (USD)", align="right"),
+        )
+        for index, (label, agg, extra) in enumerate(data.rows, start=1):
+            measures = extra["measures"]
+            pct, saved = measures["cacheReadPercent"], measures["cacheReadSavingsUsd"]
+            create = measures["cacheCreationTokens"]
+            rows.append(lib.Row(cells={
+                "label": text(label if extra["projectKey"] is None else f"Session {index}"),
+                "share": text("—" if pct is None else f"{pct:.1f}%"),
+                "savings": text("—" if saved is None else f"${saved:,.2f}"),
+                "create": text("—" if create is None else f"{create:,}"),
+                "cost": cost_text(agg),
+            }))
+    else:  # diff
+        columns = (
+            lib.ColumnSpec(key="section", label="Section"),
+            lib.ColumnSpec(key="row", label="Row"),
+            lib.ColumnSpec(key="a", label="A Cost (USD)", align="right"),
+            lib.ColumnSpec(key="b", label="B Cost (USD)", align="right"),
+        )
+
+        def side_cost(side):
+            value = side.get("cost_usd")
+            if value is None:
+                return "—"
+            return f"${value:,.2f}" + ("" if side.get("cost_complete") else "*")
+
+        for section in data.sections:
+            for row in section["rows"]:
+                if section["name"] == "projects":
+                    label_cell = lib.ProjectCell(
+                        row["label"], rank_cost=float(row["b"].get("cost_usd") or 0.0),
+                        identity=row["key"])
+                elif section["name"] in ("models", "cache"):
+                    label_cell = text(aliases.get(row["key"], row["key"]))
+                else:
+                    label_cell = text(row["label"])
+                rows.append(lib.Row(cells={
+                    "section": text(section["label"]), "row": label_cell,
+                    "a": text(side_cost(row["a"])), "b": text(side_cost(row["b"])),
+                }))
+    totals_out = (
+        lib.Totalled(label="Total Tokens", value=report.total_tokens_cell(totals)),
+        lib.Totalled(label="Cost (USD)", value=report.cost_cell(totals)),
+    )
+    notes = list(report.share_notes(coverage, totals, model_label=aliases.get))
+    for _agg, side_coverage in (data.diff_sides or ()):
+        for line in report.share_notes(side_coverage, totals, model_label=aliases.get):
+            if line not in notes:
+                notes.insert(max(len(notes) - 2, 0), line)
+    if leg.status == "unavailable":
+        return columns, (), (), ()
+    return columns, tuple(rows), totals_out, tuple(notes)
+
+
+# ── #1145 S2 T7: `report --source antigravity` (spec §6.10) ────────────────
+#
+# One `AntigravityReportResult` feeds the terminal, JSON and share renderers.
+# Every report path dispatches Antigravity explicitly (`cmd_source_report`,
+# `_all_source_wire`, `_emit_source_result`, `_emit_source_share` and
+# `build_source_share_snapshot`), so "non-Claude means Codex" is closed.
+
+def _ag_report_types():
+    import _lib_source_analytics as lib
+    return lib
+
+
+def build_antigravity_report(conn, spend, *, as_of: dt.datetime, weeks: int,
+                             account: "str | None", data_dir=None,
+                             discovery=None):
+    """The report rows of every identity as of ``as_of`` (§6.10): one per
+    (profile, account, pool, window, cycle) for the newest ``weeks`` cycles
+    of each identity, one typed row per identity without a cycle, and one
+    typed row for a machine without any reading. ``spend(start, end)``
+    returns S1's ``(totals, coverage)`` over the interval from the earliest
+    shown cycle's start to the as-of instant (S1's read opens its own cache
+    snapshot, so a reader replaces a cache connection)."""
+    import _cctally_antigravity_quota as AQ
+    import _cctally_core as core
+    import _lib_antigravity_quota as Q
+    lib = _ag_report_types()
+    population = AQ.quota_population(conn, as_of)
+    registry = AQ._load_registry(conn)
+    state = AQ.installation_state(
+        population, core.APP_DIR if data_dir is None else data_dir,
+        fresh=AQ.any_fresh(conn, population), discovery=discovery)
+    profiles = population.profiles
+    multi = len(profiles) > 1
+    decorated = registry.decorated or account is not None
+    ordinal_profile = {p: f"profile {i}" for i, p in enumerate(profiles, 1)}
+    ordinal_account = {}
+    for key in sorted(population.accounts):
+        ordinal_account[key] = ("unattributed" if key == Q.UNATTRIBUTED
+                                else f"account {len(ordinal_account) + 1}")
+    rows = []
+    for ident in AQ.quota_identities(population, account=account):
+        # #1145 S2 amendment A1: each identity reads only its newest
+        # `weeks` components (and their credibility neighbours) and, per
+        # credible one, its last reading captured before the end by index.
+        view = AQ.identity_status(conn, ident, as_of)
+        label = [AQ._status_label(view)]
+        share_label = [AQ._status_label(view)]
+        if multi:
+            label.append(f"profile {AQ._unique_prefix(view.profile_key, profiles)}")
+            share_label.append(ordinal_profile[view.profile_key])
+        if decorated:
+            label.append(registry.label(view.account_key))
+            share_label.append(ordinal_account[view.account_key])
+        base = ["spend_account_unattributed", "credit_overage_unknown"]
+        if view.pool_id == "third-party":
+            base.append("third_party_price_unverified")
+        kind, reason = AQ._state_wire(view)
+        common = dict(profile_key=view.profile_key, account_key=view.account_key,
+                      pool_id=view.pool_id, bucket_id=view.bucket_id,
+                      window_minutes=view.window_minutes,
+                      label=" · ".join(label), share_label=" · ".join(share_label),
+                      decorate_account=decorated)
+        cycles = AQ.report_components(conn, ident.identity, as_of, weeks)
+        if not cycles:
+            rows.append(lib.AntigravityReportRow(
+                capability=kind, reason=reason, freshness=None,
+                withheld=tuple(base + ["quota_unavailable"]), **common))
+            continue
+        latest_ms = (None if view.latest is None
+                     else AQ._floor_ms(view.latest.raw_reset))
+        for cycle, last in cycles:
+            if not cycle.credible:
+                rows.append(lib.AntigravityReportRow(
+                    capability=AQ.RESET_AMBIGUOUS, reason=AQ.RESET_AMBIGUOUS,
+                    freshness=None, cycle_reset_at=cycle.anchor,
+                    nominal_start_at=cycle.start, ends_at=cycle.end,
+                    withheld=tuple(base + ["quota_unavailable"]), **common))
+                continue
+            is_current = (latest_ms is not None
+                          and cycle.lo_ms <= latest_ms <= cycle.hi_ms)
+            row_kind, row_reason = (kind, reason) if is_current else (Q.STATE_USABLE, None)
+            withheld = list(base)
+            if row_kind != Q.STATE_USABLE:
+                withheld.append("quota_unavailable")
+            rows.append(lib.AntigravityReportRow(
+                capability=row_kind, reason=row_reason,
+                freshness=(view.freshness.state if is_current or cycle.live(as_of)
+                           else "ended"),
+                cycle_reset_at=cycle.anchor, nominal_start_at=cycle.start,
+                ends_at=cycle.end, used_percent=last[1],
+                used_at=AQ._parse_stored(last[0]), withheld=tuple(withheld),
+                **common))
+    if not population.profiles:
+        rows = [lib.AntigravityReportRow(
+            profile_key=None, account_key=None, pool_id=None, bucket_id=None,
+            window_minutes=None, label="Antigravity quota",
+            share_label="Antigravity quota", capability=state, reason=state,
+            freshness=None,
+            withheld=("spend_account_unattributed", "credit_overage_unknown",
+                      "quota_unavailable"))]
+    starts = [r.nominal_start_at for r in rows if r.nominal_start_at is not None]
+    spend_start = min(starts) if starts else None
+    totals = coverage = None
+    if spend_start is not None and spend is not None:
+        totals, coverage = spend(spend_start, as_of)
+    return lib.AntigravityReportResult(
+        as_of=as_of, weeks=weeks, installation_state=state, rows=tuple(rows),
+        spend_start=spend_start, spend_totals=totals, spend_coverage=coverage,
+        account_key=account,
+        account_label=None if account is None else registry.label(account))
+
+
+def _ag_report_spend(args: object):
+    """S1's priced subtotal and coverage over one inclusive interval."""
+    def read(start: dt.datetime, end: dt.datetime):
+        ((attempts, coverage),) = antigravity_read_windows(args, [(start, end)])
+        result = build_antigravity_range_cost_result(attempts, coverage, start, end)
+        return getattr(result.data, "totals", None), coverage
+    return read
+
+
+def _ag_stats_scope():
+    """The CLI establishes `process` authority in `main`; a caller that
+    reaches the report handler directly (the share fixture builder) has
+    none, and a stats session needs one."""
+    import contextlib
+    import _cctally_core as core
+    if core.current_authority() is None:
+        return core.establish_authority("process")
+    return contextlib.nullcontext()
+
+
+def _antigravity_report_result(args: object, as_of: dt.datetime,
+                               account: "str | None") -> SourceResult:
+    import _cctally_store_access as store_access
+    with _ag_stats_scope(), store_access.command_session("stats") as session:
+        # The quota read is one stats read unit; S1's spend read (an inline
+        # sync, then one cache snapshot) runs after it closes, so no stats
+        # lock is held across a cache write.
+        result = build_antigravity_report(
+            session.conn, None, as_of=as_of,
+            weeks=int(getattr(args, "weeks", 1)), account=account)
+    if result.spend_start is not None:
+        totals, coverage = _ag_report_spend(args)(result.spend_start, as_of)
+        result = dataclasses.replace(result, spend_totals=totals,
+                                     spend_coverage=coverage)
+    return SourceResult("antigravity", "ok" if result.has_cycle else "empty",
+                        result, ())
+
+
+def _antigravity_report_leg(args: object) -> "SourceResult | None":
+    leg = getattr(args, "_antigravity_report_leg", None)
+    return leg if isinstance(leg, SourceResult) else None
+
+
+def _antigravity_report_evidence() -> bool:
+    """`--source all` appends the Antigravity section only when frames exist
+    or S1 has a root (§6.10); otherwise the output is byte-identical."""
+    import _cctally_antigravity_ingest as ingest
+    if any(root.exists for root in ingest.default_discovery().roots):
+        return True
+    import _cctally_core as core
+    import _cctally_store_access as store_access
+    if not pathlib.Path(core.DB_PATH).exists():
+        # No stats store: no frame, and this check never creates one.
+        return False
+    try:
+        with _ag_stats_scope(), store_access.command_session("stats") as session:
+            row = session.conn.execute(
+                "SELECT 1 FROM antigravity_quota_frames LIMIT 1").fetchone()
+    except (sqlite3.Error, OSError, RuntimeError):
+        return False
+    return row is not None
+
+
+def _refuse_protected_report(args: object) -> bool:
+    """§6.1: a report whose sources include Antigravity refuses a data
+    directory inside a protected root before any store opens."""
+    import os
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_core as core
+    import _lib_antigravity_paths as paths
+    if not (paths.writer_refused(core.APP_DIR, os.environ, pathlib.Path.home())
+            or ingest.antigravity_overlap(core.APP_DIR, ingest.default_discovery())):
+        return False
+    print(str(SourceCapabilityError("data_dir_overlap", command="report")),
+          file=sys.stderr)
+    return True
+
+
+def _ag_report_state_text(row) -> str:
+    import _cctally_antigravity_quota as AQ
+    import _lib_antigravity_quota as Q
+    if row.capability in AQ.INSTALL_LINES:
+        return AQ.INSTALL_LINES[row.capability]
+    if row.capability == Q.NOT_APPLICABLE:
+        return AQ.NOT_APPLICABLE_LINE
+    if row.capability == AQ.RESET_AMBIGUOUS:
+        return AQ.AMBIGUOUS_LINE
+    if row.capability == Q.STATE_UNUSABLE:
+        return f"latest reading unusable: {row.reason}"
+    return str(row.capability)
+
+
+def _ag_report_withheld_text(row) -> str:
+    lib = _ag_report_types()
+    return "$ / 1% — (" + "; ".join(lib.AG_REPORT_REASONS[r] for r in row.withheld) + ")"
+
+
+def _render_antigravity_report_terminal(leg: SourceResult, *,
+                                        sync_current: bool = False) -> str:
+    import _cctally_antigravity_quota as AQ
+    import _lib_antigravity_report as report
+    result = leg.data
+    lines = [f"Antigravity {_TERMINAL_TITLES['report']}"]
+    if sync_current:
+        lines.append("--sync-current does not apply to the Antigravity section.")
+    for row in result.rows:
+        parts = [row.label]
+        if row.used_percent is not None:
+            parts.append(f"cycle {AQ._iso(row.nominal_start_at)} → reset "
+                         f"{AQ._iso(row.cycle_reset_at)}")
+            parts.append(f"{row.used_percent:.1f}% at {AQ._iso(row.used_at)}")
+            if row.capability != "usable":
+                parts.append(_ag_report_state_text(row))
+            if row.freshness == "stale":
+                parts.append("stale")
+        else:
+            if row.cycle_reset_at is not None:
+                parts.append(f"reset {AQ._iso(row.cycle_reset_at)}")
+            parts.append(_ag_report_state_text(row))
+        parts.append(_ag_report_withheld_text(row))
+        lines.append(" · ".join(parts))
+    lines.extend(result.spend_lines)
+    coverage = result.spend_coverage
+    if coverage is not None and coverage.state != "unavailable":
+        totals = result.spend_totals or report.Aggregate(key="Total")
+        lines.extend(report.footer_lines(coverage, totals))
+    return "\n".join(lines)
+
+
+def _antigravity_report_share_parts(leg: SourceResult, lib):
+    """Columns, rows and notes of the Antigravity report snapshot: ordinal
+    profile and account labels, no key, path or free-text label (§6.10)."""
+    import _cctally_antigravity_quota as AQ
+    import _lib_antigravity_report as report
+    result = leg.data
+    text = lib.TextCell
+    columns = (
+        lib.ColumnSpec(key="window", label="Quota window"),
+        lib.ColumnSpec(key="cycle", label="Cycle"),
+        lib.ColumnSpec(key="used", label="Used %", align="right"),
+        lib.ColumnSpec(key="dpp", label="$ / 1%", align="right"),
+        lib.ColumnSpec(key="why", label="Withheld because"),
+    )
+    reasons = _ag_report_types().AG_REPORT_REASONS
+    rows = []
+    for row in result.rows:
+        if row.used_percent is not None:
+            cycle = f"{AQ._iso(row.nominal_start_at)} → {AQ._iso(row.cycle_reset_at)}"
+            used = f"{row.used_percent:.1f}%"
+        else:
+            cycle = (_ag_report_state_text(row) if row.cycle_reset_at is None
+                     else f"{AQ._iso(row.cycle_reset_at)}: {_ag_report_state_text(row)}")
+            used = "—"
+        rows.append(lib.Row(cells={
+            "window": text(row.share_label), "cycle": text(cycle), "used": text(used),
+            "dpp": text("—"),
+            "why": text("; ".join(reasons[r] for r in row.withheld))}))
+    notes = list(result.spend_lines)
+    coverage = result.spend_coverage
+    if coverage is not None:
+        notes.extend(report.share_notes(coverage, result.spend_totals))
+    return columns, rows, None, tuple(notes)
+
+
+def _emit_antigravity_report(args: object, leg: SourceResult) -> int:
+    if getattr(args, "format", None):
+        snap = build_source_share_snapshot(
+            "report", leg, reveal_projects=bool(getattr(args, "reveal_projects", False)))
+        _cctally()._share_render_and_emit(snap, args)
+        return 0
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(source_result_wire(leg), separators=(",", ":")))
+        return 0
+    print(_render_antigravity_report_terminal(leg))
+    return 0
+
+
+def _cmd_antigravity_report(args: object) -> int:
+    """`report --source antigravity` (§6.10)."""
+    as_of = _resolve_source_report_as_of(args)
+    account, exit_code = _cctally().resolve_account_filter(args, "antigravity")
+    if exit_code is not None:
+        return exit_code
+    return _emit_antigravity_report(args, _antigravity_report_result(args, as_of, account))

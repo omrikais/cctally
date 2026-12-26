@@ -68,6 +68,22 @@ Kernel 8 (#862 F3, FR-D2) adds the same per UTC day account presence for
 Codex (``CODEX_ACCOUNT_DAY_KIND``), so the merged Codex reads (the window
 totals, the projected populations and the crossing intervals) seek only
 the accounts with entries on the days they cover.
+
+Kernel 9 (#1144 S1 §6.12) adds the Antigravity contribution
+(``antigravity_contrib``): one ``antigravity_attempts`` row keyed by its
+lineage root (``root_key``), conversation, slot and accepted model, with the
+four priced lanes and thinking as raw token lanes and, as exact count lanes of
+the ``money`` map, the visible-output sum, the six presence counts, the
+verified attempts and their Total Tokens, and the unpriced, incompatible and
+conflicting attempts, beside the priced and cache-read-savings nano-USD
+lanes (``ExactSum(n = nano << SCALE_BITS)``). Its entry order is the
+``ANTIGRAVITY_ENTRY_ORDER_KIND`` membership and its per UTC day account
+presence ``ANTIGRAVITY_ACCOUNT_DAY_KIND``. Every Antigravity row carries every
+one of those lanes, zero when it does not apply, so an incremental group and
+a fresh one always hold the same lane set.
+
+Kernel 10 (#1201) carries automatic cost and saving alongside the two
+whole-tier comparisons. Each request selects its lanes before aggregation.
 """
 from __future__ import annotations
 
@@ -76,10 +92,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, NamedTuple
 
 from _cctally_core import parse_iso_datetime
-from _lib_exact_sum import ExactSum, decode, encode
+from _lib_exact_sum import SCALE_BITS, ExactSum, decode, encode
+from _lib_pricing import codex_entry_speed
 
 PROJECTION_FORMAT: int = 1
-KERNEL_VERSION: int = 8
+KERNEL_VERSION: int = 10
 SLOT_SECONDS = 900
 
 _US_PER_SECOND = 1_000_000
@@ -224,6 +241,18 @@ CLAUDE_PROJECT_WITNESS_KIND = "claude_project_witness"
 #: day (kernel 8): scope ``day_scope(day)``, member the entry's projected
 #: account key (the rollup's), ``n`` = its counted Codex entries that day.
 CODEX_ACCOUNT_DAY_KIND = "codex_account_day"
+#: The ``accounting_membership`` kind of the Antigravity accounts present per
+#: UTC day (kernel 9): scope ``day_scope(day)``, member the account key
+#: (``unattributed``), ``n`` = its counted attempts that day.
+ANTIGRAVITY_ACCOUNT_DAY_KIND = "antigravity_account_day"
+#: The ``accounting_membership`` kind holding the Antigravity entry order
+#: (kernel 9): scope ``antigravity_order_scope`` (one contribution key),
+#: member ``antigravity_order_member`` of each counted attempt in it, ``n = 1``.
+#: A contribution's first witness is its least member and its last its
+#: greatest, so a removed witness is re-sought with one seek. It is a
+#: membership rather than a third ``*_entry_order`` table so a store without
+#: Antigravity keeps the 054 table inventory byte for byte.
+ANTIGRAVITY_ENTRY_ORDER_KIND = "antigravity_entry_order"
 SLOTS_PER_DAY = 86_400 // SLOT_SECONDS
 #: Scope keys hold slots and days as fixed-width offset decimals, so their
 #: text order is their numeric order for every value above ``-_SCOPE_OFFSET``.
@@ -270,6 +299,24 @@ def project_witness_member(which: str, witness: "tuple[int, int]",
 def project_witness(member: str) -> "tuple[int, int]":
     """The ``(ts_us, id)`` a witness member holds."""
     ts_text, id_text, _path = member[1:].split("\x1f", 2)
+    return int(ts_text) - _WITNESS_OFFSET, int(id_text)
+
+
+def antigravity_order_scope(key: "AntigravityContribKey") -> str:
+    """The ``ANTIGRAVITY_ENTRY_ORDER_KIND`` scope of one contribution key."""
+    return "\x1f".join((str(key.root_key), str(key.conversation_key),
+                         slot_scope(key.slot), str(key.account_key),
+                         str(key.model), str(key.speed)))
+
+
+def antigravity_order_member(witness: "tuple[int, int]") -> str:
+    """An attempt's ``(ts_us, id)`` as a sortable order member."""
+    ts_us, entry_id = witness
+    return f"{int(ts_us) + _WITNESS_OFFSET:020d}\x1f{int(entry_id):020d}"
+
+
+def antigravity_order_witness(member: str) -> "tuple[int, int]":
+    ts_text, id_text = member.split("\x1f", 1)
     return int(ts_text) - _WITNESS_OFFSET, int(id_text)
 
 
@@ -400,17 +447,65 @@ class CodexContribKey(NamedTuple):
     speed: str
 
 
+class AntigravityContribKey(NamedTuple):
+    """``accounting_contrib`` key columns after ``generation`` (§5.2; #1144
+    S1 §6.12 stored mapping)."""
+
+    provider: str
+    root_key: str
+    path_absolute: int
+    source_path: str
+    conversation_key: str
+    slot: int
+    account_key: str
+    model: str
+    speed: str
+
+
 CLAUDE_TOKEN_LANES = ("input", "output", "cache_read", "cache_create",
                       "cache_create_5m", "cache_create_1h")
 CODEX_TOKEN_LANES = ("input", "cached_input", "output", "reasoning_output",
                      "reported_total", "cached_clamped", "uncached")
 CLAUDE_MONEY_LANES = ("calculate", "auto", "display", "cache_saved",
                       "cache_wasted", "cache_net")
-CODEX_MONEY_LANES = ("standard", "fast")
+_CODEX_EFFECTIVE_SPEEDS = ("standard", "fast")
+CODEX_MONEY_LANES = ("auto", *_CODEX_EFFECTIVE_SPEEDS)
 #: The Codex cache-report saving per speed lane (kernel 3), extra lanes of the
 #: ``money`` map beside ``CODEX_MONEY_LANES``.
-CODEX_CACHE_SAVED_LANES = {"standard": "cache_saved_standard",
-                           "fast": "cache_saved_fast"}
+CODEX_CACHE_SAVED_LANES = {speed: f"cache_saved_{speed}" for speed in CODEX_MONEY_LANES}
+
+#: Antigravity raw token lanes (kernel 9): the four priced counters and
+#: thinking, each summed over the attempts that report it (§6.8 presence).
+ANTIGRAVITY_TOKEN_LANES = ("input", "output", "cache_create", "cache_read",
+                           "thinking")
+#: Antigravity exact count lanes of the ``money`` map (kernel 9, §6.12).
+ANTIGRAVITY_VISIBLE_LANE = "visible_output"
+ANTIGRAVITY_PRESENCE_LANES = ("present_input", "present_output",
+                              "present_cache_create", "present_cache_read",
+                              "present_thinking", "present_visible_output")
+ANTIGRAVITY_COUNT_LANES = ("verified_attempts", "verified_total_tokens",
+                           "unpriced_attempts", "incompatible_attempts",
+                           "conflict_attempts")
+#: Antigravity money lanes: exact integer nano-USD.
+ANTIGRAVITY_PRICED_LANE = "priced_nano"
+ANTIGRAVITY_READ_SAVINGS_LANE = "read_savings_nano"
+ANTIGRAVITY_ACCOUNT = "unattributed"
+ANTIGRAVITY_SPEED = "standard"
+
+
+def exact_int(value: int) -> ExactSum:
+    """An integer as an exact lane (``n = value << SCALE_BITS``)."""
+    return ExactSum(n=int(value) << SCALE_BITS)
+
+
+def exact_int_value(lane: ExactSum) -> int:
+    """The integer an ``exact_int`` lane sum holds (exact: every addend is a
+    whole multiple of ``2**SCALE_BITS``)."""
+    n = int(lane.n)
+    if n % (1 << SCALE_BITS):
+        raise ValueError("lane does not hold an integer")
+    return n >> SCALE_BITS
+
 
 #: Calibration lanes (kernel 2): the count of entries the calibration's
 #: per-entry split filter keeps, their raw token-class quantities and their
@@ -511,6 +606,12 @@ class PricingKernels:
     #: ``(model, input, cached, speed) -> float`` (kernel 3); ``None`` keeps
     #: the saving lanes out of a test's injected kernels.
     codex_cache_saved: "Callable[..., float] | None" = None
+    #: ``(attempt) -> AntigravityPrice`` and ``(attempt) -> int | None``
+    #: (kernel 9); ``None`` binds the production kernels
+    #: (``_lib_pricing.price_antigravity_attempt`` and
+    #: ``antigravity_cache_read_savings_nano``).
+    antigravity_cost: "Callable[..., Any] | None" = None
+    antigravity_read_savings: "Callable[..., Any] | None" = None
 
 
 def default_pricing() -> PricingKernels:
@@ -629,8 +730,8 @@ def codex_contrib(row: Mapping[str, Any], pricing: PricingKernels,
 
     Codex ``input_tokens`` is cache-inclusive, so the cache report's per-entry
     split is normalized here once: ``cached_clamped = min(input, cached)`` and
-    ``uncached = max(0, input - cached_clamped)``. Both speed lanes are kept;
-    the reader picks the one its speed preference selects.
+    ``uncached = max(0, input - cached_clamped)``. The mixed-tier lanes
+    select the exact value of this request's effective tier.
     """
     ts_us = parse_ts_us(row["timestamp_utc"])
     model = row["model"]
@@ -651,16 +752,19 @@ def codex_contrib(row: Mapping[str, Any], pricing: PricingKernels,
     money = {
         speed: ExactSum.of([pricing.codex_cost(
             model_text, input_tokens, cached, output, reasoning, speed)])
-        for speed in CODEX_MONEY_LANES
+        for speed in _CODEX_EFFECTIVE_SPEEDS
     }
+    effective = codex_entry_speed("auto", row["service_tier"])
+    money["auto"] = money[effective]
     saved_kernel = getattr(pricing, "codex_cache_saved", None)
     if saved_kernel is not None:
         # The cold report's spelling of the model (an empty model reads as
         # ``unknown`` there).
         report_model = model_text or "unknown"
-        for speed, lane in CODEX_CACHE_SAVED_LANES.items():
-            money[lane] = ExactSum.of([saved_kernel(
+        for speed in _CODEX_EFFECTIVE_SPEEDS:
+            money[CODEX_CACHE_SAVED_LANES[speed]] = ExactSum.of([saved_kernel(
                 report_model, input_tokens, cached, speed)])
+        money["cache_saved_auto"] = money[CODEX_CACHE_SAVED_LANES[effective]]
     measures = Measures(
         count=1, first=witness, last=witness,
         tokens={
@@ -675,6 +779,56 @@ def codex_contrib(row: Mapping[str, Any], pricing: PricingKernels,
         money=money,
         fallback_priced=1 if pricing.codex_is_fallback(model_text) else 0,
     )
+    return key, measures
+
+
+def antigravity_contrib(row: Mapping[str, Any], pricing: PricingKernels,
+                        ) -> "tuple[AntigravityContribKey, Measures]":
+    """The contribution of one ``antigravity_attempts`` row (kernel 9).
+
+    ``row`` carries the 15 feed operands by name plus ``id``. Its measures
+    come from the report's own token kernel (``attempt_measures``) and
+    pricer, so a projected total equals the direct accounting over the same
+    attempts: a raw lane sums only the attempts that report it, Total Tokens
+    sums verified attempts only, and money is exact nano-USD."""
+    import _lib_antigravity_report as report
+    import _lib_pricing as pr
+    ts_us = parse_ts_us(row["timestamp_utc"])
+    measured = report.attempt_measures(row)
+    cost = pricing.antigravity_cost or pr.price_antigravity_attempt
+    savings = (pricing.antigravity_read_savings
+               or pr.antigravity_cache_read_savings_nano)
+    price = cost(row)
+    saved = savings(row) if price.nano_usd is not None else None
+    lanes = [int(value or 0) if measured.present(index) else 0
+             for index, value in enumerate(measured.lanes)]
+    model = row["model"]
+    key = AntigravityContribKey(
+        provider="antigravity", root_key=_key_text(row["lineage_root_key"]),
+        path_absolute=0, source_path="",
+        conversation_key=_key_text(row["conversation_key"]),
+        slot=slot_of(ts_us), account_key=ANTIGRAVITY_ACCOUNT,
+        model="" if model is None else str(model), speed=ANTIGRAVITY_SPEED)
+    witness = (ts_us, int(row["id"]))
+    money = {
+        ANTIGRAVITY_VISIBLE_LANE: exact_int(lanes[5]),
+        "verified_attempts": exact_int(1 if measured.verified else 0),
+        "verified_total_tokens": exact_int(measured.total_tokens or 0),
+        "unpriced_attempts": exact_int(1 if price.nano_usd is None else 0),
+        "incompatible_attempts": exact_int(
+            1 if row["vector_state"] == "incompatible" else 0),
+        "conflict_attempts": exact_int(1 if _int(row["conflict"]) else 0),
+        ANTIGRAVITY_PRICED_LANE: exact_int(price.nano_usd or 0),
+        ANTIGRAVITY_READ_SAVINGS_LANE: exact_int(saved or 0),
+    }
+    for index, lane in enumerate(ANTIGRAVITY_PRESENCE_LANES):
+        money[lane] = exact_int(1 if measured.present(index) else 0)
+    measures = Measures(
+        count=1, first=witness, last=witness,
+        tokens={"input": lanes[0], "output": lanes[1],
+                "cache_create": lanes[2], "cache_read": lanes[3],
+                "thinking": lanes[4]},
+        money=money)
     return key, measures
 
 

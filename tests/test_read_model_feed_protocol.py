@@ -34,6 +34,7 @@ the groups.
 """
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import itertools
 import math
@@ -374,8 +375,11 @@ def test_owner_phase_arms_with_readiness_counts_and_bootstrap(world):
     report = _arm(owner, conn)
 
     assert report.armed and report.newly_armed
+    # #1144 S1 §6.12: an admitted store arms Antigravity too (rebuilding
+    # until its first complete walk); scheduling stays the work set's.
     assert dict(report.readiness) == {"claude": "ready",
-                                      "codex": "rebuilding"}
+                                      "codex": "rebuilding",
+                                      "antigravity": "rebuilding"}
     assert conn.execute("SELECT 1 FROM cache_meta WHERE key = ?",
                         (db.ACCOUNTING_WRITER_MARKER_KEY,)).fetchone() is None
     for provider in ("claude", "codex"):
@@ -5731,6 +5735,15 @@ class _InstallLog:
     def pages(self):
         return [w for w in self.windows if w["page"]]
 
+    def census(self):
+        """Every window by class (#1174): a page window by its install
+        outcome (``unrecorded`` when the call left none), and a window
+        that closed with no observed install call."""
+        return dict(collections.Counter(
+            (w["outcome"] or "unrecorded") if w["page"]
+            else "no install call"
+            for w in self.windows))
+
 
 class _Deliveries:
     """``clients`` threads polling ``/api/data`` on a served hub with a
@@ -5869,7 +5882,7 @@ def test_a_page_installation_parks_deliveries_until_commit_or_rollback(
 
 
 def _collections():
-    """Every collection's ``(start, stop)`` interval, from ``gc.callbacks``;
+    """Every collection's ``(start, stop, thread)``, from ``gc.callbacks``;
     the callback is removed by ``done()``."""
     import gc
     starts: dict = {}
@@ -5880,7 +5893,7 @@ def _collections():
         if phase == "start":
             starts[ident] = time.perf_counter()
         elif phase == "stop" and ident in starts:
-            intervals.append((starts.pop(ident), time.perf_counter()))
+            intervals.append((starts.pop(ident), time.perf_counter(), ident))
 
     gc.callbacks.append(callback)
 
@@ -5918,15 +5931,25 @@ def test_no_automatic_collection_runs_inside_a_page_installation(
     """#862 §1 F3.2 (Q2c): gen2 collections reached 1.9 s on the owner thread
     and 2.27 s on conversation sync; one inside an installation would breach
     F1.6's 50 ms. With a low threshold and tracked allocations during every
-    writer window (by the owner itself, or by a competing thread), no
+    writer window, in one bounded turn at its install call (by the owner
+    itself, or by a competing thread that acknowledges the turn), no
     threshold-driven collection may overlap a page installation's window
     (#1175: admission close to reopen, the one install call inside); with
-    the suppression made a no-op (the positive control) they do. Detects:
-    an installation that leaves automatic collection enabled."""
+    the suppression made a no-op (the positive control) a collection on the
+    allocating thread overlaps a committed one. The gate's clock is frozen
+    (#1174): the handoff allowance has its own test, and a host stall
+    before dispatch must not withdraw the attempts this oracle needs.
+    Detects: an installation that leaves automatic collection enabled."""
     import gc
     oracle, w = _oracle_world(world)
     owner, mp = w["owner"], world["mp"]
     _split_estate(oracle, w, entries=12)
+    gate = handoff.DELIVERY_GATE
+    # A frozen clock never ends the gate's drain or turn wait: this
+    # fixture has no deliveries, so it starts with none owed or active.
+    assert (gate._owed, gate._active) == (0, 0), "a clean delivery gate"
+    mp.setattr(owner, "time", _FrozenGateClock())
+    mp.setattr(handoff, "time", _FrozenGateClock())
     if guard == "positive_control":
         class _NoSuppression:
             def suppress(self):
@@ -5944,18 +5967,53 @@ def test_no_automatic_collection_runs_inside_a_page_installation(
             cycle = []
             cycle.append(cycle)
 
-    def allocate(_window):
+    stop_event = threading.Event()
+    turns = threading.Condition()
+    ledger = {"requested": 0, "served": 0, "missed": 0}
+
+    def take_turn():
+        # #1174: one numbered, acknowledged allocation turn. The competitor
+        # serves the newest request it has read, so an acknowledgement
+        # credits only a request posted before its allocation began; after
+        # one miss no turn is requested or credited again.
+        with turns:
+            if ledger["missed"]:
+                return False
+            ledger["requested"] += 1
+            mine = ledger["requested"]
+            turns.notify_all()
+            if turns.wait_for(lambda: ledger["served"] >= mine, 5.0):
+                return True
+            ledger["missed"] += 1
+            stop_event.set()
+            turns.notify_all()
+            return False
+
+    def allocate(window):
+        # One allocation turn inside the window, after admission (#1174).
         if allocator == "owner":
             garbage(400)
+            window["turn"] = True
+        else:
+            window["turn"] = take_turn()
 
     log = _InstallLog(w, owner, mp, call_sleep=0.003, on_call=allocate)
     conn = log.conn
-    stop_event = threading.Event()
 
     def compete():
-        while not stop_event.is_set():
-            garbage(50)
-            time.sleep(0)
+        while True:
+            with turns:
+                turns.wait_for(lambda: stop_event.is_set() or
+                               ledger["requested"] > ledger["served"], 0.05)
+                if stop_event.is_set():
+                    return
+                if ledger["requested"] <= ledger["served"]:
+                    continue
+                mine = ledger["requested"]
+            garbage(400)
+            with turns:
+                ledger["served"] = mine
+                turns.notify_all()
 
     competitor = threading.Thread(target=compete, daemon=True)
     owner.register_applier(_hooked_applier())
@@ -5965,22 +6023,40 @@ def test_no_automatic_collection_runs_inside_a_page_installation(
     done = _collections()
     if allocator == "competitor":
         competitor.start()
+    allocating = (competitor.ident if allocator == "competitor"
+                  else threading.get_ident())
+    runs: list = []
     try:
-        _install_ticks(owner, conn, log, pages=4)
+        runs = _install_ticks(owner, conn, log, pages=4)
     finally:
         stop_event.set()
+        with turns:
+            turns.notify_all()
         if competitor.is_alive():
             competitor.join(5)
+        alive = competitor.is_alive()
         intervals = done()
+    assert not alive, "the competitor exited before its records were read"
+    assert not ledger["missed"], (
+        "the competitor acknowledged every allocation turn", ledger)
     pages = log.pages()
-    assert len(pages) >= 2, "non-vacuity: installations ran"
+    served = [p for p in pages if p["outcome"] == "commit" and p.get("turn")]
+    # #1174: a short floor names its cause from every window's class and
+    # every projector run.
+    assert len(served) >= 2, (
+        "non-vacuity: two installations committed after an allocation turn",
+        log.census(), sum(1 for p in pages if p.get("turn")),
+        [(r.state, r.transactions, r.overruns,
+          round(r.max_lock_hold_ms, 1)) for r in runs])
     assert intervals, "non-vacuity: collections ran"
-    overlapping = _overlapping(intervals, pages)
     if guard == "positive_control":
-        assert overlapping, (
-            "positive control: without the suppression a collection runs "
-            "inside an installation")
+        mine = [(a, b) for a, b, ident in intervals if ident == allocating]
+        assert _overlapping(mine, served), (
+            "positive control: without the suppression a collection on the "
+            "allocating thread runs inside a committed installation",
+            len(served), len(mine), len(intervals))
     else:
+        overlapping = _overlapping([(a, b) for a, b, _ in intervals], pages)
         assert not overlapping, (
             f"{len(overlapping)} collections ran inside a page "
             "installation's window")
@@ -8001,3 +8077,1133 @@ def test_the_explicit_route_installs_pages_under_the_gate(world, handoff,
     assert conn.execute("SELECT name FROM temp.sqlite_master"
                         ).fetchall() == [("user_note",)]
     oracle.assert_oracle(w, "claude")
+
+
+# ── #1181: enrolment as one bounded statement ──────────────────────────────
+
+_ENROL_INSERT = 'INSERT INTO temp."_cctally_rme_'
+_ENROL_NOW = 1_800_000_000.0
+_ENROL_HOLDER = "4242:enrol-test"
+_ENROL_TOKEN = "e1181" * 6 + "ee"
+_ENROL_TABLES = ("accounting_feed_consumers", "read_model_generations",
+                 "read_model_fences")
+_ENROL_TAIL = 1 << 62
+_ENROL_CLAUDE_PATH = "/Users/u/.claude/projects/-p/a.jsonl"
+
+
+class _EnrolRelations:
+    """An applier stand-in that names only the shipped bootstrap
+    relations (enrolment reads nothing else from the applier)."""
+
+    def bootstrap_relations(self, provider):
+        import _cctally_read_model_apply as apply
+        return apply.BOOTSTRAP_RELATIONS[provider]
+
+
+def _enrol_world(world, provider="claude"):
+    """An armed, ready ``provider`` with base rows, and rows written after
+    arming so the head is past the floor. Returns ``(oracle, w, owner,
+    conn, ctx)``; ``ctx`` holds the consumer name, digest, incarnation and
+    the feed's epoch, head and floor."""
+    oracle, w = _oracle_world(world)
+    owner, conn = w["owner"], w["conn"]
+    if provider == "codex":
+        owner.register_applier(_EnrolRelations())
+        _codex_boundary_estate(oracle, w)
+    else:
+        oracle.claude_file(w, _ENROL_CLAUDE_PATH, session="s-a",
+                           project="/p")
+        for minute in range(3):
+            oracle.claude_entry(w, _ENROL_CLAUDE_PATH, minute, 10 + minute)
+    owner.arm_owner_phase(conn)
+    if provider == "codex":
+        oracle.codex_entry(w, "root", "/r/c0.jsonl", "c0", 99, 7)
+    else:
+        oracle.claude_entry(w, _ENROL_CLAUDE_PATH, 99, 7)
+    conn.execute("UPDATE accounting_provider_state SET state = 'ready'"
+                 " WHERE provider = ?", (provider,))
+    return oracle, w, owner, conn, _enrol_ctx(owner, conn, provider)
+
+
+def _enrol_ctx(owner, conn, provider):
+    digest = owner.pricing_digest(provider)
+    epoch, head, floor = _feed_state(conn, provider)
+    return {"provider": provider, "digest": digest,
+            "name": owner.consumer_name(provider, digest),
+            "inc": owner.store_incarnation(conn), "epoch": epoch,
+            "head": head, "floor": floor}
+
+
+def _put_consumer(owner, conn, ctx, **columns):
+    row = {"name": ctx["name"], "provider": ctx["provider"],
+           "format": owner.PROJECTION_FORMAT,
+           "kernel_version": owner.KERNEL_VERSION,
+           "store_incarnation": ctx["inc"], "feed_epoch": ctx["epoch"],
+           "acknowledged_seq": ctx["floor"],
+           "staged_through_seq": ctx["floor"], "page_seq": 0,
+           "lease_owner": "1:expired", "lease_token": "old-token",
+           "lease_until": "2000-01-01T00:00:00.000000Z", "state": "live"}
+    row.update(columns)
+    conn.execute(
+        f"INSERT OR REPLACE INTO accounting_feed_consumers ({', '.join(row)})"
+        f" VALUES ({', '.join('?' for _ in row)})", tuple(row.values()))
+
+
+def _put_generation(owner, conn, ctx, state, epoch, *, target=0,
+                    parent=None):
+    return owner._insert_generation(
+        conn, ctx["provider"], ctx["digest"], state=state, epoch=epoch,
+        target_seq=target, progress={"phase": "pages"}, parent=parent,
+        now=_ENROL_NOW - 3600)
+
+
+def _drop_generations(conn, provider):
+    conn.execute("DELETE FROM read_model_fences WHERE provider = ?",
+                 (provider,))
+    conn.execute("DELETE FROM read_model_generations WHERE provider = ?",
+                 (provider,))
+
+
+def _enrol_images(path):
+    """``{table: {primary key: row dict}}`` for the three tables enrolment
+    writes, read in one snapshot on a fresh connection; a generation's
+    ``store_identity`` equal to this store's path reads ``<self>``."""
+    reader = sqlite3.connect(path, isolation_level=None, timeout=10)
+    keys = {"accounting_feed_consumers": ("name",),
+            "read_model_generations": ("generation",),
+            "read_model_fences": ("generation", "provider", "kind",
+                                  "fence_key", "lo_id")}
+    try:
+        reader.execute("BEGIN")
+        out = {}
+        for table in _ENROL_TABLES:
+            cursor = reader.execute(f"SELECT * FROM {table}")
+            columns = [d[0] for d in cursor.description]
+            rows = {}
+            for values in cursor:
+                row = dict(zip(columns, values))
+                if row.get("store_identity") == path:
+                    row["store_identity"] = "<self>"
+                rows[tuple(row[k] for k in keys[table])] = row
+            out[table] = rows
+        reader.execute("COMMIT")
+        return out
+    finally:
+        reader.close()
+
+
+def _upper(conn, relation):
+    return conn.execute(
+        f'SELECT COALESCE(MAX(rowid), 0) FROM "{relation}"').fetchone()[0]
+
+
+def _progress_text(head, uppers):
+    import json
+    return json.dumps({"phase": "pages", "start_seq": head,
+                       "relations": {r: {"upper": u, "next": 1}
+                                     for r, u in uppers},
+                       "scopes": [], "versioned": None})
+
+
+def _expected_replacement(owner, db, images, ctx, *, page, shadow, insert,
+                          parent, uppers, head=None):
+    """The images after a replacement written by hand from §4.1's rules:
+    the consumer at ``ack = staged = head`` with the failure cleared and
+    its stored provider kept, every K5 builder retired, ``shadow`` reused
+    (or inserted) as the building generation, and one tail fence per
+    relation above its upper key."""
+    import copy
+    head = ctx["head"] if head is None else head
+    stamp = owner._iso(_ENROL_NOW)
+    out = copy.deepcopy(images)
+    consumers = out["accounting_feed_consumers"]
+    row = dict(consumers.get((ctx["name"],), {
+        "name": ctx["name"], "provider": ctx["provider"]}))
+    row.update(format=owner.PROJECTION_FORMAT,
+               kernel_version=owner.KERNEL_VERSION,
+               store_incarnation=ctx["inc"], feed_epoch=ctx["epoch"],
+               acknowledged_seq=head, staged_through_seq=head,
+               page_seq=page, lease_owner=_ENROL_HOLDER,
+               lease_token=_ENROL_TOKEN,
+               lease_until=owner._iso(_ENROL_NOW + owner.LEASE_SECONDS),
+               state="live", failed_token=None, failed_seq=None,
+               failed_reason=None)
+    consumers[(ctx["name"],)] = row
+    generations = out["read_model_generations"]
+    for g in generations.values():
+        if (g["store_incarnation"] == ctx["inc"]
+                and g["projection_format"] == owner.PROJECTION_FORMAT
+                and g["kernel_version"] == owner.KERNEL_VERSION
+                and g["provider"] == ctx["provider"]
+                and g["pricing_digest"] == ctx["digest"]
+                and g["state"] == "building"):
+            g.update(state="failed", updated_at=stamp)
+    progress = _progress_text(head, uppers)
+    if insert:
+        generations[(shadow,)] = {
+            "generation": shadow, "provider": ctx["provider"],
+            "projection_format": owner.PROJECTION_FORMAT,
+            "feed_format": db.ACCOUNTING_FEED_FORMAT,
+            "kernel_version": owner.KERNEL_VERSION,
+            "pricing_digest": ctx["digest"],
+            "speed_policy_version": owner.SPEED_POLICY_VERSION,
+            "store_identity": "<self>", "store_incarnation": ctx["inc"],
+            "feed_epoch": ctx["epoch"],
+            "producer_version": owner.PRODUCER_VERSION,
+            "parent_generation": parent, "target_seq": head,
+            "applied_seq": 0, "state": "building",
+            "page_progress": progress, "created_at": stamp,
+            "updated_at": stamp}
+    else:
+        generations[(shadow,)].update(
+            state="building", feed_epoch=ctx["epoch"], target_seq=head,
+            applied_seq=0, page_progress=progress, parent_generation=parent,
+            updated_at=stamp)
+    fences = out["read_model_fences"]
+    for relation, upper in uppers:
+        key = (shadow, ctx["provider"], "page", relation, upper + 1)
+        fences[key] = {"generation": shadow, "provider": ctx["provider"],
+                       "kind": "page", "fence_key": relation,
+                       "lo_id": upper + 1, "hi_id": _ENROL_TAIL,
+                       "fence_seq": head}
+    return out
+
+
+def _fixed_token(mp, owner):
+    import types
+    mp.setattr(owner.uuid, "uuid4",
+               lambda: types.SimpleNamespace(hex=_ENROL_TOKEN))
+
+
+def _enrol_owner(path, log=None):
+    """The owner connection for an enrolment test (``_BoundaryConnection``,
+    autocommit, no callbacks); ``log`` collects every ``(kind, sql)``."""
+    c = sqlite3.connect(path, isolation_level=None, timeout=10,
+                        factory=_BoundaryConnection)
+    _OPEN.append(c)
+    if log is not None:
+        c.before = lambda _c, kind, sql: log.append((kind, str(sql)))
+    return c
+
+
+def _observed_route(log):
+    statements = [sql for kind, sql in log if kind == "execute"]
+    began = any(sql.lstrip().upper().startswith("BEGIN")
+                for sql in statements)
+    inserted = sum(sql.startswith(_ENROL_INSERT) for sql in statements)
+    if inserted and not began:
+        return "statement"
+    if began and not inserted:
+        return "explicit"
+    return ("mixed", began, inserted)
+
+
+def _t1_case(owner, db, conn, ctx, case):
+    """Arrange ``case`` on the base store; returns ``expect(images)``, the
+    images and fence the enrolment must produce from ``images``."""
+    provider = ctx["provider"]
+    until = owner._iso(_ENROL_NOW + owner.LEASE_SECONDS)
+    relations = _EnrolRelations().bootstrap_relations(provider) if (
+        provider == "codex") else ("session_entries",)
+
+    def fence(ack, staged, page):
+        return owner.ConsumerFence(
+            ctx["name"], provider, ctx["digest"], _ENROL_TOKEN,
+            _ENROL_HOLDER, owner.PROJECTION_FORMAT, owner.KERNEL_VERSION,
+            ctx["inc"], ctx["epoch"], ack, staged, page, until)
+
+    def uppers():
+        return [(r, _upper(conn, r)) for r in relations]
+
+    if case == "fresh":
+        pending = conn.execute(
+            "SELECT generation FROM read_model_generations WHERE provider = ?"
+            " AND state = 'bootstrap_pending'", (provider,)).fetchall()
+        assert len(pending) == 1, "precondition: arming scheduled one"
+        shadow, ups = pending[0][0], uppers()
+        return lambda images: (_expected_replacement(
+            owner, db, images, ctx, page=0, shadow=shadow, insert=False,
+            parent=None, uppers=ups), fence(ctx["head"], ctx["head"], 0))
+    if case == "resume":
+        _drop_generations(conn, provider)
+        _put_generation(owner, conn, ctx, "building", ctx["epoch"],
+                        target=ctx["head"])
+        ack, staged, page = ctx["floor"], ctx["floor"] + 3, 11
+        assert len({ack, staged, page}) == 3
+        _put_consumer(owner, conn, ctx, acknowledged_seq=ack,
+                      staged_through_seq=staged, page_seq=page)
+
+        def expect(images):
+            import copy
+            out = copy.deepcopy(images)
+            out["accounting_feed_consumers"][(ctx["name"],)].update(
+                lease_owner=_ENROL_HOLDER, lease_token=_ENROL_TOKEN,
+                lease_until=until)
+            return out, fence(ack, staged, page)
+
+        return expect
+    if case == "replace_codex_pending_reuse":
+        _drop_generations(conn, provider)
+        conn.execute("DELETE FROM accounting_feed_consumers")
+        _put_generation(owner, conn, ctx, "building", "stale-epoch",
+                        target=1)
+        parent = _put_generation(owner, conn, ctx, "active", "prior-epoch",
+                                 target=1)
+        _put_generation(owner, conn, ctx, "bootstrap_pending", "older")
+        shadow = _put_generation(owner, conn, ctx, "bootstrap_pending", "")
+        ups = uppers()
+        conn.executemany(
+            "INSERT INTO read_model_fences (generation, provider, kind,"
+            " fence_key, lo_id, hi_id, fence_seq) VALUES (?, ?, ?, ?, ?, ?,"
+            " ?)", [(shadow, provider, "page", ups[0][0], ups[0][1] + 1, 5,
+                     1),
+                    (shadow, provider, "page", ups[1][0], 1, 2, 1),
+                    (parent, provider, "scope", "x", 1, 2, 3)])
+        _put_consumer(owner, conn, ctx, feed_epoch="prior-epoch",
+                      page_seq=4, failed_token="an-old-token",
+                      failed_seq=9, failed_reason="old failure")
+        return lambda images: (_expected_replacement(
+            owner, db, images, ctx, page=5, shadow=shadow, insert=False,
+            parent=parent, uppers=ups), fence(ctx["head"], ctx["head"], 5))
+    if case == "replace_insert":
+        _drop_generations(conn, provider)
+        parent = _put_generation(owner, conn, ctx, "active", ctx["epoch"],
+                                 target=1)
+        conn.execute("UPDATE accounting_feed_state SET floor_seq = head_seq"
+                     " WHERE provider = ?", (provider,))
+        ctx.update(_enrol_ctx(owner, conn, provider))
+        _put_consumer(owner, conn, ctx, acknowledged_seq=ctx["floor"] - 1,
+                      page_seq=2)
+        shadow = conn.execute(
+            "SELECT seq FROM sqlite_sequence"
+            " WHERE name = 'read_model_generations'").fetchone()[0] + 1
+        ups = uppers()
+        return lambda images: (_expected_replacement(
+            owner, db, images, ctx, page=3, shadow=shadow, insert=True,
+            parent=parent, uppers=ups), fence(ctx["head"], ctx["head"], 3))
+    assert case == "replace_keeps_provider"
+    pending = conn.execute(
+        "SELECT generation FROM read_model_generations WHERE provider = ?"
+        " AND state = 'bootstrap_pending'", (provider,)).fetchone()[0]
+    _put_consumer(owner, conn, ctx, provider="codex",
+                  state="rebuild_required", page_seq=6)
+    ups = uppers()
+    return lambda images: (_expected_replacement(
+        owner, db, images, ctx, page=7, shadow=pending, insert=False,
+        parent=None, uppers=ups), fence(ctx["head"], ctx["head"], 7))
+
+
+@pytest.mark.parametrize("case", [
+    "fresh", "resume", "replace_codex_pending_reuse", "replace_insert",
+    "replace_keeps_provider"])
+def test_enrol_routes_write_identical_durable_state(world, case):
+    """#1181 T1 (A2): on two copies of one store, with the same holder,
+    clock and token, the statement route and the explicit route (today's
+    transaction) write byte-identical consumer, generation (``page_progress``
+    included) and fence rows and return the same fence, and both equal
+    the rows written by hand from §4.1's rules. Each leg's route is the one
+    its ``execute`` calls show. Detects: a statement-route enrolment whose
+    durable state differs from today's (a wrong head, upper key, progress
+    text, parent, pending reuse or fence; a rewritten provider; a failure
+    left uncleared), which would corrupt a projector's resume or
+    bootstrap."""
+    import _cctally_db as db
+    provider = "codex" if case == "replace_codex_pending_reuse" else (
+        "claude")
+    _oracle, w, owner, conn, ctx = _enrol_world(world, provider)
+    mp = world["mp"]
+    expect = _t1_case(owner, db, conn, ctx, case)
+    assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    _fixed_token(mp, owner)
+    results = {}
+    for route in ("statement", "explicit"):
+        path = _clone(world, f"t1-{route}")
+        before = _enrol_images(path)
+        log: list = []
+        c = _enrol_owner(path, log)
+        if route == "explicit":
+            mp.setattr(owner, "_enrol_route",
+                       lambda _c, _relations: ("explicit", "forced"))
+        f = owner.enrol(c, provider, ctx["digest"], holder=_ENROL_HOLDER,
+                        now=_ENROL_NOW)
+        assert _observed_route(log) == route, (route, log)
+        images = _enrol_images(path)
+        expected_images, expected_fence = expect(before)
+        assert f == expected_fence, (route, f)
+        for table in _ENROL_TABLES:
+            assert images[table] == expected_images[table], (route, table)
+        results[route] = (images, f)
+    assert results["statement"] == results["explicit"]
+
+
+def _race_world(world, base):
+    """A Claude store whose next enrolment resumes (``base="resume"``: a
+    valid consumer with a K6 building target, its ack below the head) or
+    replaces (``"replace"``: the same consumer with no generation;
+    ``"absent"``: no consumer row and no generation)."""
+    _oracle, w, owner, conn, ctx = _enrol_world(world, "claude")
+    _drop_generations(conn, "claude")
+    if base == "resume":
+        ctx["target"] = _put_generation(owner, conn, ctx, "building",
+                                        ctx["epoch"], target=ctx["head"])
+    if base == "absent":
+        conn.execute("DELETE FROM accounting_feed_consumers WHERE name = ?",
+                     (ctx["name"],))
+    else:
+        _put_consumer(owner, conn, ctx, acknowledged_seq=ctx["floor"],
+                      staged_through_seq=ctx["floor"] + 1, page_seq=3)
+    assert ctx["head"] > ctx["floor"], "precondition: the feed moved"
+    return w, owner, conn, ctx
+
+
+_RACE_CASES = {
+    # case: (base, expected outcome, dispatches)
+    "late_foreign_lease": ("resume", "raced", 1),
+    "null_owner_lease": ("resume", "raced", 1),
+    "readiness_rebuilding": ("resume", "rebuilding", 1),
+    "epoch_changed": ("resume", "replace", 2),
+    "incarnation_changed": ("resume", "replace", 2),
+    "floor_raised": ("resume", "replace", 2),
+    "failure_token": ("resume", "failed", 1),
+    "target_disappearing": ("resume", "replace", 2),
+    "feed_row_removed": ("resume", TypeError, 1),
+    "target_appearing": ("replace", "resume", 2),
+    "feed_append_resume": ("resume", "resume", 1),
+    "feed_append_replace": ("replace", "replace", 1),
+    "relation_rows_appended": ("replace", "replace", 1),
+    "non_integer_head": ("replace", ValueError, 1),
+    "takeover_after_commit": ("replace", "raced", 1),
+    "stale_every_attempt": ("resume", "raced", 3),
+}
+#: #1181 review (P3): one case per guarded input that no case above changes
+#: alone (§5.4's stale guard); each changes only that input, and its first
+#: dispatch must abort ``:stale``.
+_GUARD_CASES = {
+    "armed_flag_cleared": ("resume", "disarmed", 1),
+    "rebuild_token_alone": ("resume", "resume", 2),
+    "consumer_format": ("resume", "replace", 2),
+    "consumer_kernel_version": ("resume", "replace", 2),
+    "consumer_state": ("resume", "replace", 2),
+    "consumer_staged_resume": ("resume", "resume", 2),
+    "consumer_page_seq": ("replace", "replace", 2),
+    "consumer_store_incarnation": ("resume", "replace", 2),
+    "consumer_row_deleted": ("resume", "replace", 2),
+    "consumer_row_created": ("absent", "replace", 2),
+}
+_RACE_CASES.update(_GUARD_CASES)
+
+
+@pytest.mark.parametrize("case", list(_RACE_CASES))
+def test_enrol_race_at_the_dispatch_boundary(world, case):
+    """#1181 T2 (A2): a second connection commits one change between the
+    snapshot and the dispatch (after it, for the takeover). A guarded
+    input that changed aborts the statement and the retry decides again on
+    a fresh snapshot, in today's order: a late live lease (owned or NULL)
+    is ``raced``, readiness ``rebuilding``, a failure token ``failed``; an
+    epoch, incarnation or floor change or a vanished target replaces; a new
+    target resumes; a removed feed row fails as today's unpack. Write-time
+    values are never compared: a feed append or new relation rows commit
+    first time, the replacement at the new head and above the new upper
+    keys. A non-integer head raises ``ValueError`` with nothing written; a
+    takeover before the read-back is ``raced`` with the commit counted;
+    stale on every attempt is ``raced`` after exactly three dispatches.
+    The per-input cases (#1181 review) change exactly one guarded input
+    (the armed flag; the rebuild token alone; the consumer's ``format``,
+    ``kernel_version``, ``state``, ``staged_through_seq`` on a resume,
+    ``page_seq`` and ``store_incarnation``; the consumer row deleted or
+    created): the first dispatch aborts ``:stale`` and the retry ends in
+    today's outcome for the changed input. Detects: a write between
+    snapshot and dispatch producing a decision today's code would not make,
+    a lost lease or fence, a decode failure moving past a write, or one
+    guard column dropped from the trigger (the stale write would then
+    commit a resume or replacement decided on the old value)."""
+    base, outcome, dispatches = _RACE_CASES[case]
+    w, owner, conn, ctx = _race_world(world, base)
+    mp, path, db = world["mp"], w["path"], world["db"]
+    other = sqlite3.connect(path, isolation_level=None, timeout=10)
+    _OPEN.append(other)
+    seen = {"calls": 0}
+    real = owner._enrol_dispatch
+    future = owner._iso(_ENROL_NOW + 3600)
+
+    def inject(n):
+        o, name = other, ctx["name"]
+        if case == "late_foreign_lease":
+            o.execute("UPDATE accounting_feed_consumers SET lease_owner = ?,"
+                      " lease_token = 'foreign', lease_until = ?"
+                      " WHERE name = ?", (_live_other_holder(db), future,
+                                          name))
+        elif case == "null_owner_lease":
+            o.execute("UPDATE accounting_feed_consumers SET lease_owner ="
+                      " NULL, lease_token = 'foreign', lease_until = ?"
+                      " WHERE name = ?", (future, name))
+        elif case == "readiness_rebuilding":
+            o.execute("UPDATE accounting_provider_state SET state ="
+                      " 'rebuilding' WHERE provider = 'claude'")
+        elif case == "epoch_changed":
+            o.execute("UPDATE accounting_feed_state SET feed_epoch ="
+                      " 'epoch-1181' WHERE provider = 'claude'")
+        elif case == "incarnation_changed":
+            o.execute("UPDATE cache_meta SET value = 'inc-1181'"
+                      " WHERE key = 'cache_incarnation_id'")
+        elif case == "floor_raised":
+            o.execute("UPDATE accounting_feed_state SET floor_seq = ?"
+                      " WHERE provider = 'claude'", (ctx["floor"] + 1,))
+        elif case == "failure_token":
+            o.execute("UPDATE accounting_feed_consumers SET failed_token ="
+                      " (SELECT rebuild_token FROM accounting_provider_state"
+                      " WHERE provider = 'claude') WHERE name = ?", (name,))
+        elif case == "target_disappearing":
+            o.execute("UPDATE read_model_generations SET state = 'failed'"
+                      " WHERE generation = ?", (ctx["target"],))
+        elif case == "feed_row_removed":
+            o.execute("DELETE FROM accounting_feed_state"
+                      " WHERE provider = 'claude'")
+        elif case == "target_appearing":
+            ctx["target"] = _put_generation(owner, o, ctx, "building",
+                                            ctx["epoch"], target=ctx["head"])
+        elif case in ("feed_append_resume", "feed_append_replace"):
+            o.execute("UPDATE accounting_feed_state SET head_seq ="
+                      " head_seq + 5 WHERE provider = 'claude'")
+        elif case == "relation_rows_appended":
+            import test_read_model_oracle as oracle
+            oracle.claude_entry({"conn": o, "model": w["model"]},
+                                _ENROL_CLAUDE_PATH, 98, 3)
+        elif case == "non_integer_head":
+            o.execute("UPDATE accounting_feed_state SET head_seq = 'x'"
+                      " WHERE provider = 'claude'")
+        elif case == "stale_every_attempt":
+            o.execute("UPDATE accounting_feed_consumers SET lease_until = ?"
+                      " WHERE name = ?",
+                      (f"2000-02-0{n}T00:00:00.000000Z", name))
+        elif case == "armed_flag_cleared":
+            o.execute("DELETE FROM cache_meta WHERE key = ?",
+                      (db.ACCOUNTING_FEED_ARMED_KEY,))
+        elif case == "rebuild_token_alone":
+            o.execute("UPDATE accounting_provider_state SET rebuild_token ="
+                      " 'token-1181' WHERE provider = 'claude'")
+        elif case in ("consumer_format", "consumer_kernel_version"):
+            column = case[len("consumer_"):]
+            o.execute(f"UPDATE accounting_feed_consumers SET {column} ="
+                      f" {column} + 1 WHERE name = ?", (name,))
+        elif case == "consumer_state":
+            o.execute("UPDATE accounting_feed_consumers SET state ="
+                      " 'rebuild_required' WHERE name = ?", (name,))
+        elif case == "consumer_staged_resume":
+            o.execute("UPDATE accounting_feed_consumers SET"
+                      " staged_through_seq = staged_through_seq + 1"
+                      " WHERE name = ?", (name,))
+        elif case == "consumer_page_seq":
+            o.execute("UPDATE accounting_feed_consumers SET page_seq = 8"
+                      " WHERE name = ?", (name,))
+        elif case == "consumer_store_incarnation":
+            o.execute("UPDATE accounting_feed_consumers SET"
+                      " store_incarnation = 'inc-elsewhere' WHERE name = ?",
+                      (name,))
+        elif case == "consumer_row_deleted":
+            o.execute("DELETE FROM accounting_feed_consumers WHERE name = ?",
+                      (name,))
+        elif case == "consumer_row_created":
+            _put_consumer(owner, o, ctx, acknowledged_seq=ctx["floor"],
+                          staged_through_seq=ctx["floor"] + 1, page_seq=3)
+
+    def dispatch(c, sql, params):
+        seen["calls"] += 1
+        n = seen["calls"]
+        if case != "takeover_after_commit" and (
+                n == 1 or case == "stale_every_attempt"):
+            inject(n)
+            seen["live"] = _enrol_ctx(owner, other, "claude") if (
+                case != "feed_row_removed") else None
+            seen["upper"] = _upper(other, "session_entries")
+            seen["images"] = _enrol_images(path)
+            seen["consumer"] = other.execute(
+                "SELECT acknowledged_seq, staged_through_seq, page_seq"
+                " FROM accounting_feed_consumers WHERE name = ?",
+                (ctx["name"],)).fetchone()
+        try:
+            result = real(c, sql, params)
+        except sqlite3.IntegrityError as exc:
+            seen.setdefault("aborts", []).append(str(exc))
+            raise
+        if case == "takeover_after_commit" and n == 1:
+            other.execute("UPDATE accounting_feed_consumers SET lease_token"
+                          " = 'taken' WHERE name = ?", (ctx["name"],))
+            seen["images"] = _enrol_images(path)
+        return result
+
+    mp.setattr(owner, "_enrol_dispatch", dispatch)
+    _fixed_token(mp, owner)
+    progress = owner.ProjectorProgress("claude")
+    raised = f = None
+    try:
+        f = owner.enrol(conn, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                        now=_ENROL_NOW, progress=progress)
+    except (owner.FenceRefused, TypeError, ValueError) as exc:
+        raised = exc
+    assert seen["calls"] == dispatches, (case, seen["calls"], raised)
+    assert not conn.in_transaction and _writer_free(path)
+    if case in _GUARD_CASES:
+        assert seen.get("aborts", [])[:1] == [owner._RME_ABORT_STALE], (
+            case, seen.get("aborts"))
+    images = _enrol_images(path)
+    if isinstance(outcome, type):
+        assert isinstance(raised, outcome), (case, raised)
+        assert images == seen["images"], "a failed enrolment wrote"
+        return
+    if outcome in ("raced", "rebuilding", "failed", "disarmed"):
+        assert isinstance(raised, owner.FenceRefused), (case, raised)
+        assert raised.reason == outcome, (case, raised.reason)
+        assert images == seen["images"], "a refused enrolment wrote"
+        if case == "takeover_after_commit":
+            assert (progress.transactions, progress.enrolments) == (1, 1)
+        return
+    assert raised is None, (case, raised)
+    consumer = images["accounting_feed_consumers"][(ctx["name"],)]
+    assert consumer["lease_token"] == _ENROL_TOKEN and f.token == _ENROL_TOKEN
+    assert (progress.transactions, progress.enrolments) == (1, 1), progress
+    live = seen["live"]
+    # The consumer's positions as the retry's snapshot read them (the base
+    # rows, floor, floor + 1 and page 3, unless the case changed them).
+    stored = seen["consumer"]
+    if outcome == "resume":
+        assert (f.acknowledged_seq, f.staged_through_seq, f.page_seq) == (
+            tuple(stored)), (f, stored)
+        assert (consumer["acknowledged_seq"], consumer["staged_through_seq"],
+                consumer["page_seq"]) == tuple(stored)
+        return
+    page = 0 if stored is None else stored[2] + 1
+    assert (f.acknowledged_seq, f.staged_through_seq, f.page_seq) == (
+        live["head"], live["head"], page), (f, live, stored)
+    assert (f.feed_epoch, f.store_incarnation) == (live["epoch"],
+                                                   live["inc"])
+    building = [g for g in images["read_model_generations"].values()
+                if g["state"] == "building"
+                and g["store_incarnation"] == live["inc"]]
+    assert len(building) == 1 and building[0]["target_seq"] == live["head"]
+    assert building[0]["feed_epoch"] == live["epoch"]
+    tail = [k for k in images["read_model_fences"]
+            if k[0] == building[0]["generation"]]
+    assert tail == [(building[0]["generation"], "claude", "page",
+                     "session_entries", seen["upper"] + 1)], tail
+
+
+_ENROL_HOLD_CASES = [
+    "statement-commit-default", "statement-commit-custom",
+    "statement-stale-default", "statement-missing_receipt-default",
+    "statement-restore_fails-default", "statement-failed_cleanup-default",
+    "statement-interrupt-default", "explicit-commit-default",
+    "explicit-commit-custom", "explicit-rollback-default",
+    # #1181 review (P2): the explicit route's abnormal outcomes.
+    "explicit-failed_cleanup-default", "explicit-unproven_cleanup-default",
+    "explicit-commit_error-default", "explicit-commit_error-custom",
+    "explicit-interrupt-default", "explicit-restore_fails-default"]
+#: The outcomes whose release is never proven (an unbounded hold).
+_UNBOUNDED_OUTCOMES = ("failed_cleanup", "unproven_cleanup")
+
+
+@pytest.mark.parametrize("case", _ENROL_HOLD_CASES)
+def test_enrol_records_every_hold(world, case):
+    """#1181 T3 (A3): every enrolment dispatch is recorded once through
+    ``_Tx._record_hold`` into the caller's ``ProjectorProgress``, under
+    the caller's ``TxBudget``. On a virtual clock each hold lasts 60 ms: a
+    commit (either route) adds a transaction, an enrolment, an overrun and
+    a 60 ms maximum, and none under ``TxBudget(max_ms=100)``; a stale
+    abort or an explicit rollback counts only its overrun; a commit whose
+    read-back finds a takeover, or whose restoration fails, stays counted
+    once (with one WAL notification); a cleanup that cannot prove release
+    records its 10 ms to the cleanup's end as an unbounded hold (an
+    overrun below the budget) and raises ``_InstallerInvariant``; an
+    interrupt inside the dispatch is recorded once and re-raised as
+    itself. On the explicit route (#1181 review), a rollback that raises
+    or that leaves the transaction open is that unbounded hold, raised as
+    ``_InstallerInvariant`` from its cause; a commit error is recorded
+    uncommitted and re-raised as the same object (never ``_FenceLost``); a
+    ``KeyboardInterrupt`` inside the body is rolled back, recorded once
+    and re-raised as itself; a failed ``count_changes`` restore after a
+    commit keeps the commit counted once and raises
+    ``_InstallerInvariant``. Detects: an enrolment hold the D4 counter
+    misses (today ``enrol`` commits outside ``_Tx``), a hold counted twice,
+    a commit whose later failure loses its count, an unproven explicit
+    release reported as bounded (or not raised), or a commit error or
+    interrupt converted or left unrecorded."""
+    route, outcome, budget_name = case.split("-")
+    w, owner, conn, ctx = _race_world(world, "replace")
+    mp, path = world["mp"], w["path"]
+    clock = _VirtualClock()
+    mp.setattr(owner, "time", clock)
+    holds = _hold_log(owner, mp)
+    other = sqlite3.connect(path, isolation_level=None, timeout=10)
+    _OPEN.append(other)
+    c = _enrol_owner(path)
+    budget = owner.TxBudget(max_ms=100.0) if budget_name == "custom" else (
+        owner.TxBudget())
+    wal: list = []
+    real_wal = owner._wal_after_commit
+    mp.setattr(owner, "_wal_after_commit",
+               lambda conn_: (wal.append(1), real_wal(conn_)))
+
+    def rebuilding():
+        other.execute("UPDATE accounting_provider_state SET state ="
+                      " 'rebuilding' WHERE provider = 'claude'")
+
+    def failing_rollback():
+        clock.advance_ms(5)
+        raise sqlite3.OperationalError("injected rollback failure")
+
+    commit_error = sqlite3.OperationalError("injected commit failure")
+    if route == "explicit":
+        mp.setattr(owner, "_enrol_route",
+                   lambda _c, _relations: ("explicit", "forced"))
+
+        def after(_c, kind, sql):
+            if kind == "execute" and str(sql) == "BEGIN IMMEDIATE":
+                clock.advance_ms(5 if outcome in _UNBOUNDED_OUTCOMES
+                                 else 60)
+
+        def before(_c, kind, sql):
+            if kind == "execute" and str(sql) == "BEGIN IMMEDIATE" and (
+                    outcome in ("rollback",) + _UNBOUNDED_OUTCOMES):
+                rebuilding()
+            if kind == "commit" and outcome == "commit_error":
+                raise commit_error
+            if kind == "execute" and outcome == "interrupt" and str(
+                    sql).startswith("SELECT provider, format"):
+                raise KeyboardInterrupt()
+
+        c.before, c.after = before, after
+        if outcome == "unproven_cleanup":
+            c.rollback = lambda: clock.advance_ms(5)
+    else:
+        real = owner._enrol_dispatch
+
+        def dispatch(conn_, sql, params):
+            if outcome == "failed_cleanup":
+                clock.advance_ms(5)
+                sqlite3.Connection.execute(conn_, "BEGIN")
+                exc = sqlite3.OperationalError("injected")
+                exc.sqlite_errorcode = 1
+                raise exc
+            clock.advance_ms(60)
+            if outcome == "interrupt":
+                raise KeyboardInterrupt()
+            if outcome == "stale":
+                rebuilding()
+                other.execute("UPDATE accounting_feed_consumers SET"
+                              " lease_until = '2000-03-01T00:00:00.000000Z'"
+                              " WHERE name = ?", (ctx["name"],))
+            result = real(conn_, sql, params)
+            if outcome == "missing_receipt":
+                other.execute("UPDATE accounting_feed_consumers SET"
+                              " lease_token = 'taken' WHERE name = ?",
+                              (ctx["name"],))
+            return result
+
+        mp.setattr(owner, "_enrol_dispatch", dispatch)
+    if outcome == "restore_fails":
+        c.execute("PRAGMA count_changes = 1")
+        prior = c.before
+
+        def restoring(_c, kind, sql):
+            if str(sql) == "PRAGMA count_changes = 1":
+                raise sqlite3.OperationalError("injected restore failure")
+            if prior is not None:
+                prior(_c, kind, sql)
+
+        c.before = restoring
+    if outcome == "failed_cleanup":
+        c.rollback = failing_rollback
+    progress = owner.ProjectorProgress("claude")
+    expected_error = {
+        "stale": owner.FenceRefused, "rollback": owner.FenceRefused,
+        "missing_receipt": owner.FenceRefused,
+        "restore_fails": owner._InstallerInvariant,
+        "failed_cleanup": owner._InstallerInvariant,
+        "unproven_cleanup": owner._InstallerInvariant,
+        "commit_error": sqlite3.OperationalError,
+        "interrupt": KeyboardInterrupt}.get(outcome)
+    try:
+        if expected_error is None:
+            owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                        now=_ENROL_NOW, progress=progress, budget=budget)
+        else:
+            with pytest.raises(expected_error) as raised:
+                owner.enrol(c, "claude", ctx["digest"],
+                            holder=_ENROL_HOLDER, now=_ENROL_NOW,
+                            progress=progress, budget=budget)
+            if expected_error is owner.FenceRefused:
+                assert raised.value.reason == {
+                    "missing_receipt": "raced"}.get(outcome, "rebuilding")
+            if route == "explicit":
+                cause = raised.value.__cause__
+                if outcome == "failed_cleanup":
+                    assert str(cause) == "injected rollback failure", cause
+                elif outcome == "unproven_cleanup":
+                    assert isinstance(cause, owner.FenceRefused), cause
+                elif outcome == "commit_error":
+                    assert raised.value is commit_error, raised.value
+    finally:
+        c.before = c.after = None
+        if outcome in _UNBOUNDED_OUTCOMES:
+            del c.rollback
+            c.rollback()
+        if outcome == "restore_fails":
+            c.execute("PRAGMA count_changes = 0")
+    assert not c.in_transaction and _writer_free(path)
+    committed = outcome in ("commit", "missing_receipt", "restore_fails")
+    unbounded = outcome in _UNBOUNDED_OUTCOMES
+    held = 10.0 if unbounded else 60.0
+    overrun = 1 if (held > budget.max_ms or unbounded) else 0
+    assert (progress.transactions, progress.enrolments, progress.overruns,
+            progress.unbounded_holds) == (
+        int(committed), int(committed), overrun, int(unbounded)), progress
+    assert progress.max_lock_hold_ms == pytest.approx(held), progress
+    assert holds == [(pytest.approx(held), committed)], holds
+    assert len(wal) == int(committed), wal
+
+
+_EXPLICIT_REASONS = ("no-statement-walk", "temp-store", "journal-mode")
+
+
+def _explicit_reason_owner(world, why):
+    """A copy of the resume store and an owner connection on it that
+    ``_enrol_route`` sends down the explicit route for ``why``, arranged as
+    a real connection reaches it: no statement walk (``_live_write_
+    statement`` unavailable), a TEMP object under file TEMP storage, or a
+    rollback journal. Returns ``(owner, ctx, conn, path, log)``."""
+    w, owner, conn, ctx = _race_world(world, "resume")
+    assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    path = _clone(world, f"explicit-{why}")
+    log: list = []
+    c = _enrol_owner(path, log)
+    if why == "no-statement-walk":
+        world["mp"].setattr(owner, "_live_write_statement", lambda _c: None)
+    elif why == "temp-store":
+        c.execute("CREATE TEMP TABLE user_note (x)")
+        assert c.execute("PRAGMA temp_store").fetchone()[0] != 2, (
+            "precondition: TEMP storage is not memory")
+    else:
+        assert c.execute("PRAGMA journal_mode = DELETE").fetchone()[0] == (
+            "delete")
+    assert owner._enrol_route(c, owner._enrol_relations("claude")) == (
+        "explicit", why)
+    log.clear()
+    return owner, ctx, c, path, log
+
+
+@pytest.mark.parametrize("why", _EXPLICIT_REASONS)
+def test_enrol_explicit_route_writes_the_approved_diagnostic(world, why):
+    """#1181 §2 decision (2), §5.6: a connection that cannot use the
+    statement enrols on the explicit route and writes exactly one
+    ``hook-tick.log`` line ending in the operator-approved
+    ``op=read-model-enrol result=explicit why=<reason>``, for each real
+    reason, reached naturally. Detects: a diagnostic whose wording differs
+    from the approved line (a renamed op, result or key, or a wrong
+    reason), which would break the operator's log searches for why an
+    enrolment took the unbounded-hold route."""
+    owner, ctx, c, _path, log = _explicit_reason_owner(world, why)
+    mp = world["mp"]
+    mp.setattr(owner, "_DIAG_LAST", {})
+    mp.setattr(owner, "_EXPLICIT_NOTED", None)
+    before = _hook_log()
+    f = owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                    now=_ENROL_NOW)
+    assert _observed_route(log) == "explicit", log
+    assert (f.acknowledged_seq, f.staged_through_seq, f.page_seq) == (
+        ctx["floor"], ctx["floor"] + 1, 3), f
+    lines = [line for line in _hook_log()[len(before):].splitlines()
+             if "op=read-model-enrol" in line]
+    assert len(lines) == 1, lines
+    assert lines[0].endswith(
+        f" op=read-model-enrol result=explicit why={why}"), lines
+
+
+@pytest.mark.parametrize("why", _EXPLICIT_REASONS)
+def test_enrol_explicit_release_proof_uses_the_walk_where_available(world,
+                                                                    why):
+    """#1181 §5.5 explicit route step 4 (review N1, review P2): on the
+    ``temp-store`` and ``journal-mode`` routes the statement walk is
+    available, so a rollback after which the walk still sees a live write
+    statement on the connection does not prove release: the 10 ms hold is
+    recorded uncommitted as an unbounded hold (one overrun under the 50 ms
+    budget, one ``unbounded_holds``) and ``_InstallerInvariant`` is raised
+    from the refusal. On the ``no-statement-walk`` route ``not
+    in_transaction`` alone proves enrolment's own transaction ended: the
+    hold is bounded (no overrun) and the refusal re-raises as itself.
+    Detects: an explicit route that ignores the walk where it has one (a
+    writer left live after the rollback would be reported as a released,
+    bounded hold), or one that demands the walk where it is unavailable
+    (every refusal there would discard the connection)."""
+    owner, ctx, c, path, _log = _explicit_reason_owner(world, why)
+    mp = world["mp"]
+    clock = _VirtualClock()
+    mp.setattr(owner, "time", clock)
+    other = sqlite3.connect(path, isolation_level=None, timeout=10)
+    _OPEN.append(other)
+    rolled = {"back": False}
+    real_walk = owner._live_write_statement
+
+    def walk(conn_):
+        seen = real_walk(conn_)
+        return True if rolled["back"] and seen is not None else seen
+
+    def rollback():
+        sqlite3.Connection.rollback(c)
+        rolled["back"] = True
+
+    def before(_c, kind, sql):
+        if kind == "execute" and str(sql) == "BEGIN IMMEDIATE":
+            other.execute("UPDATE accounting_provider_state SET state ="
+                          " 'rebuilding' WHERE provider = 'claude'")
+
+    def after(_c, kind, sql):
+        if kind == "execute" and str(sql) == "BEGIN IMMEDIATE":
+            clock.advance_ms(10)
+
+    mp.setattr(owner, "_live_write_statement", walk)
+    c.rollback, c.before, c.after = rollback, before, after
+    progress = owner.ProjectorProgress("claude")
+    walked = why != "no-statement-walk"
+    try:
+        with pytest.raises(owner._InstallerInvariant if walked
+                           else owner.FenceRefused) as raised:
+            owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                        now=_ENROL_NOW, progress=progress)
+    finally:
+        c.before = c.after = None
+        del c.rollback
+        rolled["back"] = False
+    refusal = raised.value.__cause__ if walked else raised.value
+    assert isinstance(refusal, owner.FenceRefused), raised.value
+    assert refusal.reason == "rebuilding", refusal
+    assert not c.in_transaction and _writer_free(path)
+    assert (progress.transactions, progress.enrolments, progress.overruns,
+            progress.unbounded_holds) == (0, 0, int(walked), int(walked)), (
+        progress)
+    assert progress.max_lock_hold_ms == pytest.approx(10.0), progress
+
+
+@pytest.mark.parametrize("mode", ["resume", "replace"])
+def test_enrol_statement_route_is_one_result_free_execute(world, mode):
+    """#1181 T3 (A1's structure): on the statement route enrolment never
+    opens ``BEGIN``; each attempt is a snapshot read followed by exactly one
+    ``INSERT INTO temp."_cctally_rme_…"`` (a resume that meets one stale
+    abort makes two), a replacement then reads its receipt, and at every
+    Python return of the owner's calls a separate connection takes the
+    writer lock at once. Detects: an enrolment that holds the writer lock
+    across a return to Python (where a GIL-holding thread stalls every
+    other writer), or one that opens a transaction."""
+    w, owner, conn, ctx = _race_world(world, mode)
+    mp, path = world["mp"], w["path"]
+    log: list = []
+    busy: list = []
+    c = _enrol_owner(path, log)
+    c.on_boundary = lambda kind, sql, exc: (
+        None if _writer_free(path) else busy.append((kind, str(sql)[:60])))
+    other = sqlite3.connect(path, isolation_level=None, timeout=10)
+    _OPEN.append(other)
+    real = owner._enrol_dispatch
+    calls = {"n": 0}
+
+    def dispatch(conn_, sql, params):
+        calls["n"] += 1
+        if mode == "resume" and calls["n"] == 1:
+            other.execute("UPDATE accounting_feed_consumers SET lease_until"
+                          " = '2000-04-01T00:00:00.000000Z' WHERE name = ?",
+                          (ctx["name"],))
+        return real(conn_, sql, params)
+
+    mp.setattr(owner, "_enrol_dispatch", dispatch)
+    _fixed_token(mp, owner)
+    f = owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                    now=_ENROL_NOW)
+    c.on_boundary = None
+    assert f.token == _ENROL_TOKEN
+    statements = [sql for kind, sql in log if kind == "execute"]
+    assert not [s for s in statements
+                if s.lstrip().upper().startswith("BEGIN")], statements
+    inserts = [i for i, s in enumerate(statements)
+               if s.startswith(_ENROL_INSERT)]
+    assert len(inserts) == (2 if mode == "resume" else 1), statements
+    previous = -1
+    for index in inserts:
+        assert any(s.lstrip().upper().startswith("SELECT")
+                   for s in statements[previous + 1:index]), (
+            "an attempt dispatched without its snapshot", statements)
+        previous = index
+    after = statements[inserts[-1] + 1:]
+    reads_receipt = [s for s in after if "accounting_feed_consumers" in s
+                     and s.lstrip().upper().startswith("SELECT")]
+    assert bool(reads_receipt) is (mode == "replace"), after
+    assert not busy, ("the writer lock was held at a Python return", busy)
+
+
+def test_enrol_late_trigger_failure_rolls_back_everything(world):
+    """#1181 T3: a main-schema ``BEFORE INSERT`` trigger on
+    ``read_model_fences`` raises on the second relation's tail fence, after
+    the consumer, the retirements, the shadow and the first fence were
+    written inside the one statement. The error re-raises unchanged; the
+    consumer, generations, fences and the TEMP cut are all as before and
+    the connection holds no lock. Detects: a statement-route enrolment that
+    leaves a partial write or a held lock when its program fails late."""
+    _oracle, w, owner, conn, ctx = _enrol_world(world, "codex")
+    path = w["path"]
+    log: list = []
+    c = _enrol_owner(path, log)
+    owner.enrol(c, "codex", ctx["digest"], holder=_ENROL_HOLDER,
+                now=_ENROL_NOW)
+    cut = c.execute('SELECT k, v FROM temp."_cctally_rme_cut" ORDER BY k'
+                    ).fetchall()
+    assert cut, "non-vacuity: the first replacement filled the cut"
+    conn.execute("UPDATE accounting_feed_state SET feed_epoch = 'late-1181'"
+                 " WHERE provider = 'codex'")
+    second = _EnrolRelations().bootstrap_relations("codex")[1]
+    conn.execute(
+        "CREATE TRIGGER t1181_late BEFORE INSERT ON read_model_fences"
+        f" WHEN NEW.fence_key = '{second}'"
+        " BEGIN SELECT RAISE(ABORT, 'injected late failure'); END")
+    before = _enrol_images(path)
+    log.clear()
+    with pytest.raises(sqlite3.IntegrityError) as raised:
+        owner.enrol(c, "codex", ctx["digest"], holder=_ENROL_HOLDER,
+                    now=_ENROL_NOW + 1)
+    assert str(raised.value) == "injected late failure"
+    assert _observed_route(log) == "statement", log
+    assert _enrol_images(path) == before
+    assert c.execute('SELECT k, v FROM temp."_cctally_rme_cut" ORDER BY k'
+                     ).fetchall() == cut
+    assert not c.in_transaction and _writer_free(path)
+
+
+_FOREIGN_TRIGGERS = {
+    "view": 'CREATE TEMP TRIGGER t1181_view INSTEAD OF INSERT ON'
+            ' "_cctally_rme_resume" BEGIN SELECT 1; END',
+    "cut": 'CREATE TEMP TRIGGER t1181_cut AFTER INSERT ON'
+           ' "_cctally_rme_cut" BEGIN SELECT 1; END',
+    "consumers": "CREATE TEMP TRIGGER t1181_consumers AFTER UPDATE ON"
+                 " main.accounting_feed_consumers BEGIN SELECT 1; END",
+    "generations": "CREATE TEMP TRIGGER t1181_generations AFTER INSERT ON"
+                   " main.read_model_generations BEGIN SELECT 1; END",
+    "fences": "CREATE TEMP TRIGGER t1181_fences AFTER INSERT ON"
+              " main.read_model_fences BEGIN SELECT 1; END",
+    "reserved-name-on-fences": 'CREATE TEMP TRIGGER "_cctally_rme_sneak"'
+                               " AFTER INSERT ON main.read_model_fences"
+                               " BEGIN SELECT 1; END",
+}
+
+
+@pytest.mark.parametrize("case", list(_FOREIGN_TRIGGERS))
+def test_enrol_refuses_foreign_temp_triggers(world, case):
+    """#1181 §5.1 step 1: a TEMP trigger on a table the enrolment program
+    writes or reads by an unqualified name (the consumer, generation and
+    fence tables, or the TEMP cut), whatever its name, and a TEMP trigger
+    on an enrolment view whose name is not reserved, refuse the enrolment
+    with ``_InstallerInvariant`` before any write and before the reserved
+    objects are repaired (so the foreign trigger is still there). Detects:
+    an enrolment whose writes a user's TEMP trigger could intercept or
+    extend, or a repair that drops the evidence before it is seen."""
+    w, owner, conn, ctx = _race_world(world, "resume")
+    path = w["path"]
+    log: list = []
+    c = _enrol_owner(path, log)
+    owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                now=_ENROL_NOW)
+    c.execute(_FOREIGN_TRIGGERS[case])
+    objects = c.execute("SELECT type, name, sql FROM temp.sqlite_master"
+                        " ORDER BY name").fetchall()
+    before = _enrol_images(path)
+    log.clear()
+    with pytest.raises(owner._InstallerInvariant):
+        owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                    now=_ENROL_NOW + 1)
+    writes = [sql for _kind, sql in log if sql.lstrip().upper().startswith(
+        ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP"))]
+    assert not writes, writes
+    assert c.execute("SELECT type, name, sql FROM temp.sqlite_master"
+                     " ORDER BY name").fetchall() == objects
+    assert _enrol_images(path) == before
+
+
+def test_enrol_refuses_a_live_autocommit_writer(world):
+    """#1181 §5.1 step 1 (P1): a live, unfetched autocommit ``RETURNING``
+    write on the connection holds the writer lock where ``in_transaction``
+    cannot see it; enrolment refuses with ``_InstallerInvariant`` before
+    its snapshot or any write. Detects: an enrolment that runs beside a
+    live writer on its own connection (its hold would then be unbounded)."""
+    w, owner, conn, ctx = _race_world(world, "resume")
+    path = w["path"]
+    log: list = []
+    c = _enrol_owner(path)
+    cursor = c.execute("INSERT INTO cache_meta (key, value) VALUES"
+                       " ('t1181-live', 'x') RETURNING key")
+    assert not c.in_transaction, "precondition: only the walk sees it"
+    assert owner._live_write_statement(c) is True
+    before = _enrol_images(path)
+    c.before = lambda _c, kind, sql: log.append(str(sql))
+    try:
+        with pytest.raises(owner._InstallerInvariant):
+            owner.enrol(c, "claude", ctx["digest"], holder=_ENROL_HOLDER,
+                        now=_ENROL_NOW)
+    finally:
+        c.before = None
+        cursor.close()
+    assert not [s for s in log if "accounting_" in s or "read_model" in s], (
+        "the refused enrolment read or wrote", log)
+    assert _enrol_images(path) == before
+
+
+def test_enrolment_only_runs_leave_idle_and_cadence_signals(world):
+    """#1181 §5.5 (review F6): enrolment commits count in ``transactions``
+    and in ``enrolments``; the idle and cadence signals read the
+    difference. An owner tick whose only commit is an enrolment (its page
+    then yields) leaves ``last_tick_advanced`` false, so the dashboard's
+    catch-up cadence is unchanged; an explicit ``cache-sync`` drain whose
+    first run only enrols counts that run toward its three-idle exit, and
+    so does the Antigravity drain (#1181 review), which ends
+    ``incomplete:stale`` after exactly three runs. Detects: an enrolment
+    counted as projection progress, which would raise the dashboard's tick
+    duty and lengthen an explicit or Antigravity drain that cannot
+    progress."""
+    owner, mp = world["owner"], world["mp"]
+    conn = _connect(world["path"])
+    _seed_two_paths(conn)
+    _arm(owner, conn)
+    runs: list = []
+    real_run = owner.run_projector
+
+    def run(c, provider, **kwargs):
+        progress = real_run(c, provider, **kwargs)
+        runs.append(progress)
+        return progress
+
+    def yielded(c, provider, generation_id, **kwargs):
+        return owner.BootstrapProgress(generation_id, "pages",
+                                       fence=kwargs["fence"], yielded=True)
+
+    mp.setattr(owner, "run_projector", run)
+    mp.setattr(owner, "bootstrap_step", yielded)
+    mp.setattr(owner, "_owner_phase_due", lambda *a: False)
+    mp.setattr(owner, "OWNER_TICK_SECONDS", 30.0)
+    _fresh_process(owner)
+    owner.owner_tick()
+    claude = [p for p in runs if p.provider == "claude"]
+    assert claude and claude[0].enrolments == 1, claude
+    assert claude[0].transactions == 1, claude
+    assert not owner.last_tick_advanced()
+    runs.clear()
+    owner._FENCES.clear()
+    owner.drain_through(conn, "claude", 10 ** 9, applier=Toy(owner))
+    assert [p.enrolments for p in runs] == [1, 0, 0], runs
+    conn.execute("UPDATE accounting_provider_state SET state = 'ready'"
+                 " WHERE provider = 'antigravity'")
+    assert owner._servability(conn, "antigravity") is None, (
+        "precondition: the Antigravity drain can step")
+    runs.clear()
+    owner._FENCES.clear()
+    result = owner.drain_antigravity(
+        conn, deadline=time.monotonic() + 30.0, selection=None,
+        applier=Toy(owner))
+    steps = [p for p in runs if p.provider == "antigravity"]
+    assert [(p.transactions, p.enrolments) for p in steps] == [
+        (1, 1), (0, 0), (0, 0)], steps
+    assert result.label == "incomplete:stale", result

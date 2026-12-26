@@ -138,6 +138,29 @@ lag instead). The block is exactly:
 - `"degraded"` — the leg ran but the fetch failed (no OAuth token, `401`/`403`, network error, non-JSON). Not a finding; reflected in `status`/`degraded_components` as `models_api`.
 - `"ok"` — the vendor list was obtained; `unpriced_vendor_models` lists the IDs the vendor offers that `_resolve_model_pricing` cannot price. A non-empty list is **actionable** (exit 1).
 
+## Antigravity leg (#1144 S1)
+
+The Antigravity price table (`ANTIGRAVITY_MODEL_PRICING`, watermarked by its own `ANTIGRAVITY_PRICING_SNAPSHOT_DATE`) is checked separately; `PRICING_SNAPSHOT_DATE` stays the Claude and Codex watermark. JSON always carries an `antigravity` object:
+
+| Key | Meaning |
+| --- | --- |
+| `status` | `ok`, or `unavailable` when `cache.db` could not be read (which also degrades the payload's `cache` component). |
+| `coverage[]` | Retained Antigravity calls the pricing kernel leaves unpriced, grouped by `model` and `reason`, with `calls`, `tokenTotal`, `details` and `actionable`. Every retained call is scanned (offline, all history). |
+| `coverageComplete` | Whether every Antigravity store was fully read. |
+| `drift[]` | Card rates that differ from LiteLLM's (network leg; `[]` with `--offline`). |
+| `shape[]` | Table-shape violations of the card table itself. |
+| `snapshotDate` | `ANTIGRAVITY_PRICING_SNAPSHOT_DATE`. |
+
+An unknown model, an unverified token relation, a cache-write price gap, a `no_dated_price` call that no card covers (for example past the open-card cutoff, detail `stale_table`), any drift and any shape violation are actionable and make the exit code `1`. A call inside a window where the evidence cannot date a price change (details `ambiguous_effective_time` and `unevidenced_gap`), and the third-party, unresolved-model and incomplete-usage reasons, are reported but not actionable. The terminal output gains an Antigravity section only when there is a finding:
+
+```
+  Antigravity  (snapshot 2026-12-06)
+    • <model>: <n> calls / <tokens> tokens — unpriced (excluded from Cost) (<reason>)
+    Action: review ANTIGRAVITY_MODEL_PRICING; bump ANTIGRAVITY_PRICING_SNAPSHOT_DATE on sync.
+```
+
+A clean run's terminal output is unchanged. See [Antigravity cost coverage](../antigravity-cost-coverage.md).
+
 ## LiteLLM lag + Codex-existence asymmetry
 
 No source updates immediately except the provider page, which is HTML and

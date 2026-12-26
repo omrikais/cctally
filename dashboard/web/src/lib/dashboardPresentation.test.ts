@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import fixture from '../../__tests__/fixtures/envelope.json';
 import {
+  codexCurrentWeekly,
   presentationCacheReportComposition,
+  failedSources,
+  panelReadState,
   presentationBlocks,
   presentationDailyRows,
   presentationForecastComposition,
@@ -9,13 +12,27 @@ import {
   presentationProjects,
   presentationProviders,
   presentationTrend,
+  type PanelReadSurface,
 } from './dashboardPresentation';
+import { providerLegs } from './periodFooter';
+import {
+  ACCOUNT_A,
+  ACCOUNT_B,
+  FRESH_WEEKLY_KEY,
+  STALE_WEEKLY_KEY,
+  makeCodexSourceData,
+  makeDecoratedCodexSourceData,
+  withTwoLiveWeeklyWindows,
+} from '../test-utils/sourceEnvelope';
 import type {
   CodexPeriodBucket,
+  CodexQuotaDomain,
   DailyPanelRow,
   DashboardSelection,
   Envelope,
+  PanelReadFailures,
   PeriodRow,
+  SourceName,
 } from '../types/envelope';
 
 function cloneFixture(): Envelope {
@@ -784,5 +801,282 @@ describe('provider-neutral dashboard presentation adapters', () => {
     expect(row.key).toBe('project:opaque-qualified-key');
     expect(row.label).toBe('cctally-dev');
     expect(row.drillable).toBe(true);
+  });
+});
+
+// #1222 — the one place the client chooses a scope's current weekly window. The
+// failure detected: a surface showing another window than the account card.
+describe('codexCurrentWeekly (#1222)', () => {
+  const single = (): CodexQuotaDomain => makeCodexSourceData().quota;
+  const pair = (resolved = true): CodexQuotaDomain =>
+    withTwoLiveWeeklyWindows(makeCodexSourceData(), { resolved }).quota;
+  const chosen = (quota: CodexQuotaDomain) => {
+    const selection = codexCurrentWeekly(quota);
+    return selection.kind === 'live'
+      ? [selection.history.current_percent, selection.active.current_percent]
+      : selection.kind;
+  };
+
+  it('takes the only live weekly window when nothing is published', () => {
+    expect(chosen(single())).toEqual([61, 61]);
+  });
+
+  it('takes the named window, and none when it is no longer live', () => {
+    const quota = pair();
+    expect(chosen(quota)).toEqual([25, 25]);
+    quota.summary.active = quota.summary.active.filter((row) => row.key !== FRESH_WEEKLY_KEY);
+    expect(chosen(quota)).toBe('none');
+  });
+
+  it('takes none when the server resolved none of the live windows', () => {
+    expect(chosen(pair(false))).toBe('none');
+  });
+
+  it('leaves the choice to the site when an older server publishes nothing', () => {
+    const two = pair();
+    delete two.current_weekly_key;
+    expect(chosen(two)).toBe('legacy');
+    const closed = single();
+    closed.summary.active = [];
+    expect(chosen(closed)).toBe('legacy');
+    expect(codexCurrentWeekly(null).kind).toBe('legacy');
+  });
+
+  it('follows the mark when a closed row shares the key, and is unsure without it', () => {
+    // An install's older readings are unattributed and its current ones are
+    // not, so an undecorated scope can hold a closed row under the live key.
+    const quota = single();
+    const live = quota.histories.find((row) => row.window_minutes === 10_080)!;
+    quota.histories.unshift({ ...live, current_percent: 90 });
+    expect(chosen(quota)).toBe('legacy');
+    live.current_weekly = true;
+    const active = quota.summary.active.find((row) => row.key === live.key)!;
+    active.current_weekly = true;
+    expect(chosen(quota)).toEqual([61, 61]);
+    quota.summary.active = quota.summary.active.filter((row) => row !== active);
+    expect(chosen(quota)).toBe('none');
+  });
+
+  it('separates two accounts that share a key', () => {
+    const quota = pair();
+    quota.histories = quota.histories.filter((row) => row.window_minutes === 10_080)
+      .map((row) => ({ ...row, key: FRESH_WEEKLY_KEY, account_key: row.key }));
+    quota.summary.active = quota.summary.active.filter((row) => row.key === FRESH_WEEKLY_KEY)
+      .map((row) => ({ ...row, account_key: FRESH_WEEKLY_KEY }));
+    delete quota.current_weekly_key;
+    expect(quota.histories.map((row) => row.account_key))
+      .toEqual([STALE_WEEKLY_KEY, FRESH_WEEKLY_KEY]);
+    expect(chosen(quota)).toEqual([25, 25]);
+  });
+
+  it('never counts a separate model pool as the account week', () => {
+    const quota = single();
+    quota.histories.find((row) => row.window_minutes === 10_080)!.model_scoped = true;
+    expect(chosen(quota)).toBe('legacy');
+  });
+});
+
+// #1179 — which input decides whether a panel says "could not be read". Judging
+// the wrong one either hides a failure behind an empty list or puts a failure
+// line over a provider whose own read succeeded.
+describe('panelReadState (#1179)', () => {
+  const CODEX_SURFACES = [
+    'current-week', 'sessions', 'daily', 'weekly', 'monthly', 'trend', 'blocks',
+    'forecast', 'projects', 'cache-report', 'alerts',
+  ] as const;
+
+  function withFailures(failures: PanelReadFailures, env = cloneFixture()): Envelope {
+    env.panel_read_failures = failures;
+    return env;
+  }
+
+  function failWholeProvider(env: Envelope, source: SourceName): Envelope {
+    const entry = env.sources![source];
+    entry.data = null;
+    entry.availability = 'unavailable';
+    entry.warnings = [{ code: 'source_build_failed', message: 'could not be built' }];
+    return env;
+  }
+
+  const failedFor = (
+    env: Envelope,
+    view: DashboardSelection,
+    panel: PanelReadSurface,
+    accountKey?: string | null,
+  ): SourceName[] => failedSources(panelReadState(env, view, panel, accountKey));
+
+  it.each<[string, PanelReadSurface, PanelReadFailures, Record<DashboardSelection, SourceName[]>]>([
+    ['a Claude tab list reads the legacy input, All the projection', 'sessions',
+      { claude: { retrying: false, legacy: ['sessions'] } },
+      { claude: ['claude'], codex: [], all: [] }],
+    ['the projection alone fails the All list only', 'blocks',
+      { claude: { retrying: false, source: ['blocks'] } },
+      { claude: [], codex: [], all: ['claude'] }],
+    ['Daily under All keeps the outcome of its aggregate', 'daily',
+      { claude: { retrying: false, legacy: ['daily'], source: ['daily'] } },
+      { claude: ['claude'], codex: [], all: [] }],
+    ['Trend is legacy for Claude and the weekly read for Codex', 'trend',
+      {
+        claude: { retrying: false, legacy: ['trend'] },
+        codex: { retrying: true, source: ['weekly'] },
+      },
+      { claude: ['claude'], codex: ['codex'], all: ['claude', 'codex'] }],
+    ['Alerts are the projection in every view', 'alerts',
+      { claude: { retrying: false, source: ['alerts'] } },
+      { claude: ['claude'], codex: [], all: ['claude'] }],
+    ['the rate-change read is one read for every view', 'meter-rate-changes',
+      { claude: { retrying: false, legacy: ['meter-rate-changes'] } },
+      { claude: ['claude'], codex: ['claude'], all: ['claude'] }],
+    ['a session detail is looked up in the projection', 'session-detail',
+      { claude: { retrying: false, legacy: ['sessions'] } },
+      { claude: [], codex: [], all: [] }],
+    ['a project detail needs the legacy list and the projection', 'project-detail',
+      { claude: { retrying: false, legacy: ['projects'] } },
+      { claude: ['claude'], codex: [], all: ['claude'] }],
+  ])('%s', (_name, panel, failures, expected) => {
+    const env = withFailures(failures);
+    for (const view of ['claude', 'codex', 'all'] as const) {
+      expect(failedFor(env, view, panel)).toEqual(expected[view]);
+    }
+  });
+
+  it('judges a focused Codex account by its own reads and the shared alerts', () => {
+    const env = cloneFixture();
+    env.sources!.codex.data = makeDecoratedCodexSourceData();
+    withFailures({
+      codex: {
+        retrying: true,
+        source: ['alerts', 'weekly'],
+        accounts: { [ACCOUNT_B]: ['blocks', 'milestones'] },
+      },
+    }, env);
+
+    // A parent-only failure is not the focused account's, except `alerts`.
+    expect(failedFor(env, 'codex', 'weekly', ACCOUNT_A)).toEqual([]);
+    expect(failedFor(env, 'codex', 'alerts', ACCOUNT_A)).toEqual(['codex']);
+    // Nor is a sibling's.
+    expect(failedFor(env, 'codex', 'blocks', ACCOUNT_A)).toEqual([]);
+    expect(failedFor(env, 'codex', 'blocks', ACCOUNT_B)).toEqual(['codex']);
+    // The unfocused Blocks list is the union of the children's.
+    expect(failedFor(env, 'codex', 'blocks')).toEqual(['codex']);
+    expect(failedFor(env, 'codex', 'milestones')).toEqual([]);
+  });
+
+  it('judges a focused Claude account by its own cycle, not by the reporting account', () => {
+    const env = withFailures({ claude: { retrying: true, legacy: ['milestones'] } });
+    env.claude_current_weeks = {
+      [ACCOUNT_A]: { account_label: 'a', state: 'build_failed', current_week: null, week_label: null },
+      [ACCOUNT_B]: { account_label: 'b', state: 'no_current_reading', current_week: null, week_label: null },
+    } as unknown as Envelope['claude_current_weeks'];
+
+    expect(failedFor(env, 'claude', 'milestones')).toEqual(['claude']);
+    expect(failedFor(env, 'claude', 'milestones', ACCOUNT_B)).toEqual([]);
+    expect(failedFor(env, 'claude', 'current-week', ACCOUNT_A)).toEqual(['claude']);
+
+    // Without the map no account's cycle was read, so the week's own outcome
+    // answers for each of them.
+    env.panel_read_failures = { claude: { retrying: true, legacy: ['current-week'] } };
+    expect(failedFor(env, 'claude', 'current-week', ACCOUNT_B)).toEqual([]);
+    delete env.claude_current_weeks;
+    expect(failedFor(env, 'claude', 'current-week', ACCOUNT_B)).toEqual(['claude']);
+  });
+
+  // Detects endless loading: nobody is rebuilding this store, and only four of
+  // the Codex surfaces said so.
+  it('reads every Codex surface as failed when a rebuild was not admitted', () => {
+    const env = withFailures({ codex: { retrying: true, source: [...CODEX_SURFACES] } });
+    env.hydrating = true;
+    Object.assign(env.sources!.codex, { data: null, warnings: [], last_success_at: null });
+    for (const panel of [...CODEX_SURFACES, 'session-detail', 'project-detail'] as const) {
+      expect(failedFor(env, 'codex', panel), panel).toEqual(['codex']);
+    }
+  });
+
+  it('reads a whole-provider failure from its warning when the key is absent', () => {
+    const env = failWholeProvider(failWholeProvider(cloneFixture(), 'codex'), 'claude');
+
+    // Every Codex list is source-backed; the Claude tab's own lists are not.
+    expect(panelReadState(env, 'codex', 'sessions')).toEqual([
+      { source: 'codex', status: 'failed', retrying: false },
+    ]);
+    expect(failedFor(env, 'all', 'sessions')).toEqual(['claude', 'codex']);
+    expect(failedFor(env, 'claude', 'sessions')).toEqual([]);
+
+    env.panel_read_failures = { codex: { retrying: true } };
+    expect(panelReadState(env, 'codex', 'sessions')[0].retrying).toBe(true);
+  });
+
+  it('keeps a legacy failure on an envelope that carries no source bundle', () => {
+    const env = withFailures({ claude: { retrying: false, legacy: ['weekly'] } });
+    delete env.sources;
+
+    expect(failedFor(env, 'claude', 'weekly')).toEqual(['claude']);
+  });
+
+  it('puts a recorded failure above loading, and a contended ingest below it', () => {
+    const env = withFailures({ claude: { retrying: true, legacy: ['weekly'] } });
+    env.hydrating = true;
+    const status = (view: SourceName, panel: PanelReadSurface) =>
+      panelReadState(env, view, panel)[0].status;
+
+    expect(status('claude', 'weekly')).toBe('failed');
+    expect(status('claude', 'monthly')).toBe('loading');
+
+    env.hydrating = false;
+    env.sources!.codex.data = null;
+    env.sources!.codex.warnings = [{ code: 'source_ingest_contended', message: 'busy' }];
+    expect(status('codex', 'weekly')).toBe('loading');
+  });
+
+  it('forgets a failure on the first envelope without it, whatever the data version', () => {
+    const env = withFailures({ claude: { retrying: true, legacy: ['weekly'] } });
+    env.data_version = 'v1';
+    expect(failedFor(env, 'claude', 'weekly')).toEqual(['claude']);
+
+    const recovered = { ...env, panel_read_failures: undefined };
+    expect(failedFor(recovered, 'claude', 'weekly')).toEqual([]);
+  });
+
+  it('never fills a failed read with rows from another one', () => {
+    // Weekly rows under the Trend heading would present a cost list as a
+    // measured $/1% history.
+    const env = withFailures({
+      claude: { retrying: true, legacy: ['trend', 'trend-history'] },
+    });
+    env.trend = null;
+    expect(presentationTrend(env, 'all').sections[0]).toMatchObject({
+      source: 'claude', rows: [], historyRows: [],
+    });
+
+    // A failed Codex Daily shaped to Claude's calendar would be 30 days of $0.
+    failWholeProvider(env, 'codex');
+    expect(dailyRowsOf(presentationDailyRows(env, 'codex'))).toEqual([]);
+  });
+
+  // Detects a Claude failure that drops every idle day from the Codex heatmap.
+  it('keeps the Codex Daily calendar when only the Claude list failed', () => {
+    const healthy = cloneFixture();
+    const days = healthy.daily.rows.map((row) => row.date);
+    const env = withFailures({ claude: { retrying: true, legacy: ['daily'] } });
+    env.sources!.claude.data!.periods.daily_aggregate = {
+      ...env.sources!.claude.data!.periods.daily_aggregate!, rows: healthy.daily.rows,
+    };
+    env.daily.rows = [];
+    const shown = () => dailyRowsOf(presentationDailyRows(env, 'codex')).map((row) => row.date);
+    expect(shown()).toEqual(expect.arrayContaining(days));
+    // A list that is empty because Claude has no usage lends nothing.
+    delete env.panel_read_failures;
+    expect(shown()).not.toEqual(expect.arrayContaining(days));
+  });
+
+  it('gives a failed provider no figure in the period footer', () => {
+    const rows = [{ ...periodRow('2026-07'), source: 'codex' as const }];
+
+    expect(providerLegs(rows, ['claude'])).toEqual([
+      { source: 'claude', label: 'Claude', cost: null },
+      { source: 'codex', label: 'Codex', cost: 1 },
+    ]);
+    // Without a failure an empty provider keeps its measured zero.
+    expect(providerLegs(rows)[0].cost).toBe(0);
   });
 });

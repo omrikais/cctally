@@ -247,6 +247,7 @@ export function ComposerModal() {
         options: { ...it.options, reveal_projects: !anonOnExport },
         source: it.source,
         account: it.account,
+        claude_account: it.claude_account,
       });
       const refreshed = makeBasketItem({
         panel: it.panel,
@@ -262,6 +263,7 @@ export function ComposerModal() {
         label_hint: it.label_hint,
         source: it.source,
         account: it.account,
+        claude_account: it.claude_account,
         id: it.id,
       });
       // Remove + re-add at the same index. The pair mutates
@@ -325,6 +327,7 @@ export function ComposerModal() {
         options: it.options,
         source: it.source,
         ...(it.account == null ? {} : { account: it.account }),
+        ...(it.claude_account == null ? {} : { claude_account: it.claude_account }),
       })),
       composite: {
         title,

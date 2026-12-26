@@ -314,7 +314,9 @@ export function SettingsOverlay() {
       scope: 'global',
       view: 'any',     // all-views chrome (#156)
       action: () => setOpen(true),
-      when: () => !getState().openModal,
+      // #1198: the Codex/All source-detail modal (z-index 150) sits above
+      // Settings (100) in its own slot, so it is checked too.
+      when: () => !getState().openModal && getState().openSourceDetail == null,
     },
     // Esc at `modal` scope (z-index 100): SCOPE_ORDER beats the conversations
     // `global` Esc deterministically (#156). Routed through the S6 dismiss

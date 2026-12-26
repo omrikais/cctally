@@ -8,7 +8,7 @@
       "cacheCreationTokens": 0,
       "cacheReadTokens": 0,
       "totalTokens": 1200000,
-      "totalCost": 21.0,
+      "totalCost": 22.2,
       "modelsUsed": [
         "claude-opus-4-1",
         "claude-sonnet-4-5"
@@ -28,7 +28,7 @@
           "outputTokens": 80000,
           "cacheCreationTokens": 0,
           "cacheReadTokens": 0,
-          "cost": 3.0
+          "cost": 4.2
         }
       ]
     },
@@ -39,7 +39,7 @@
       "cacheCreationTokens": 0,
       "cacheReadTokens": 0,
       "totalTokens": 360000,
-      "totalCost": 2.1,
+      "totalCost": 3.1500000000000004,
       "modelsUsed": [
         "claude-sonnet-4-5"
       ],
@@ -50,7 +50,7 @@
           "outputTokens": 60000,
           "cacheCreationTokens": 0,
           "cacheReadTokens": 0,
-          "cost": 2.1
+          "cost": 3.1500000000000004
         }
       ]
     }
@@ -60,7 +60,7 @@
     "outputTokens": 260000,
     "cacheCreationTokens": 0,
     "cacheReadTokens": 0,
-    "totalCost": 23.1,
+    "totalCost": 25.35,
     "totalTokens": 1560000
   }
 }

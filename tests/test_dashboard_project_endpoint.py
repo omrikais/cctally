@@ -100,7 +100,8 @@ def _noncontiguous_project_window(
     monkeypatch.setattr(
         _cctally_dashboard,
         "_projects_week_grid",
-        lambda _conn, *, anchor_utc, weeks_back, account_key=None: grid,
+        lambda _conn, *, anchor_utc, weeks_back, account_key=None,
+        anchor_rows=None: grid,
     )
     _cctally_dashboard.reset_projects_env_state()
     _cctally_dashboard._projects_reset_memo()

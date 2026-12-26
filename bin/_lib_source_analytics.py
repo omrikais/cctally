@@ -15,6 +15,51 @@ Availability = Literal["ok", "empty", "partial", "unavailable"]
 _T = TypeVar("_T")
 
 
+class SourceUsageError(ValueError):
+    """A provider-aware request is syntactically or semantically invalid."""
+
+
+#: #1144 S1 Appendix C: the typed Antigravity refusals, by code. Each message
+#: carries its own ``<cmd>:`` prefix, so every caller prints ``str(exc)``
+#: verbatim.
+_CAPABILITY_MESSAGES = {
+    "unsupported_flag": "{command}: {flag} is not supported for Antigravity.",
+    "total_only": ("{command}: --total-only cannot show Antigravity's "
+                   "coverage; use --json or the table."),
+    "prune_refused": ("{command}: {flag} does not apply to Antigravity; "
+                      "Antigravity history is never pruned."),
+    "data_dir_overlap": ("{command}: Antigravity data is not read because the "
+                         "cctally data directory is inside an Antigravity "
+                         "data directory."),
+    "accounting_unadmitted": (
+        "{command}: Antigravity accounting is unavailable until migration "
+        "059_antigravity_accounting is applied (see `cctally db status`)."),
+    # #1145 S2 §6.10 (Appendix C).
+    "report_flags": ("{command}: --detail and --sync-current do not apply to "
+                     "--source antigravity."),
+}
+#: Exit statuses that differ from a usage error's 2: an unadmitted 059 is a
+#: store state, not a request error (spec §6.10, §3 Q5).
+_CAPABILITY_EXIT_CODES = {"accounting_unadmitted": 3}
+
+
+class SourceCapabilityError(SourceUsageError):
+    """A request a provider cannot serve, refused before any store opens.
+
+    ``code`` names the Appendix C refusal; ``exit_code`` is the CLI status
+    the dispatcher returns. ``str(exc)`` is the complete stderr line.
+    """
+
+    def __init__(self, code: str, *, command: str,
+                 flag: "str | None" = None) -> None:
+        template = _CAPABILITY_MESSAGES[code]
+        super().__init__(template.format(command=command, flag=flag))
+        self.code = code
+        self.command = command
+        self.flag = flag
+        self.exit_code = _CAPABILITY_EXIT_CODES.get(code, 2)
+
+
 @dataclass(frozen=True)
 class SourceWarning:
     """A privacy-safe, source-scoped degradation diagnostic."""
@@ -86,6 +131,7 @@ class QualifiedCodexEntry:
     # it, while #582's dirty-path replacement needs the original SQL tie-break
     # when rows share timestamp/root/conversation.
     cache_entry_id: int = field(default=0, compare=False, repr=False)
+    service_tier: str | None = None
 
 
 def emitted_project_label(entry: QualifiedCodexEntry) -> str:
@@ -1345,6 +1391,11 @@ def source_result_wire(result: SourceResult[object], *, diff: bool = False) -> d
         diff = True
     elif isinstance(result.data, CodexReportData):
         data = _report_wire(result.data)
+    elif isinstance(result.data, AntigravityAnalyticsData):
+        data = result.data.wire
+        diff = diff or result.data.command == "diff"
+    elif isinstance(result.data, AntigravityReportResult):
+        data = result.data.wire
     else:
         raise TypeError("unsupported source result data")
     warnings = [{"code": warning.code, "message": warning.message} for warning in result.warnings]
@@ -1367,7 +1418,7 @@ def source_result_wire(result: SourceResult[object], *, diff: bool = False) -> d
 
 def _source_block_wire(result: SourceResult[object], *, diff: bool) -> dict[str, object]:
     """Return one source block without changing its provider-native data."""
-    if result.source == "codex":
+    if result.source in ("codex", "antigravity"):
         direct = source_result_wire(result, diff=diff)
         return {
             "source": direct["source"],
@@ -1421,3 +1472,597 @@ def all_source_result_wire(
     result["sources"] = sources
     result["warnings"] = []
     return result
+
+
+# ── #1144 S1: Antigravity analytics (spec §6.5, §6.10, §6.11) ─────────────
+#
+# The four Antigravity builders take attempts already measured through the
+# one §6.8 kernel and priced through the one §6.9 pricer, with their §6.5
+# project resolved by the glue in the read snapshot, plus the one coverage
+# result of that snapshot. Nothing here re-derives a lane, a price or a
+# completeness key: status and completeness come from the coverage result,
+# sums from `_lib_antigravity_report.Aggregate`.
+
+ANTIGRAVITY_DIFF_SECTIONS = ("overall", "models", "projects", "cache")
+
+#: §6.11.3: the Claude and Codex Cache Report fields that do not exist for
+#: Antigravity (structurally absent, never "unevaluated").
+ANTIGRAVITY_CACHE_NOT_APPLICABLE = (
+    "cacheHitPercent", "cacheWritePremiumUsd", "netCacheUsd", "cacheEfficiency",
+    "cachePredicates", "cachedInputPercent", "cachedInputTokens",
+)
+
+
+def _ag_report():
+    import _lib_antigravity_report
+    return _lib_antigravity_report
+
+
+@dataclass(frozen=True)
+class AntigravityAnalyticsAttempt:
+    """One measured Antigravity attempt and its read-time §6.5 project.
+
+    It carries the fields the shared project and model selectors read
+    (``project_key``, ``project_label``, ``display_label``, ``model``), so
+    `--project` and `--model` select Antigravity rows by exactly the rules
+    Codex rows use."""
+
+    row: object
+    measures: object
+    price: object
+    project_key: str
+    project_label: str
+    conversation_key: str = ""
+    savings_nano: "int | None" = None
+    display_label: "str | None" = None
+
+    @property
+    def model(self) -> str:
+        return self.measures.display_model
+
+    @property
+    def timestamp_utc(self) -> str:
+        return getattr(self.row, "timestamp_utc", None) or ""
+
+
+@dataclass(frozen=True)
+class AntigravityAnalyticsData:
+    """One Antigravity analytics result: the provider-native wire block and
+    the structured aggregates terminal and share output are built from."""
+
+    command: str
+    coverage: object
+    wire: "dict[str, object] | None"
+    totals: object = None
+    rows: tuple = ()
+    range_start: "dt.datetime | None" = None
+    range_end: "dt.datetime | None" = None
+    diff_sides: "tuple | None" = None
+    sections: tuple = ()
+
+
+#: `$ / 1%` withheld reasons (#1145 S2 §6.10) with their Appendix C text.
+AG_REPORT_REASONS = {
+    "spend_account_unattributed": "spend not attributed to an account",
+    "credit_overage_unknown": "credit overage unknown",
+    "third_party_price_unverified": "third-party pricing unverified",
+    "quota_unavailable": "quota unavailable",
+}
+AG_SPEND_CONTEXT_LINE = ("All Antigravity spend (App, CLI and IDE; not attributed"
+                         " to an account)")
+AG_NO_CYCLE_LINE = "spend context unavailable (no quota cycle)"
+
+
+@dataclass(frozen=True)
+class AntigravityReportRow:
+    """One report row (§6.10): one credible or ambiguous cycle of one
+    identity, or one typed row for a state without a cycle."""
+
+    profile_key: "str | None"
+    account_key: "str | None"
+    pool_id: "str | None"
+    bucket_id: "str | None"
+    window_minutes: "int | None"
+    label: str                      # terminal/JSON label (keys as prefixes)
+    share_label: str                # ordinal profile / account labels
+    capability: str                 # usable | not_applicable | disabled | absent
+                                    # | unusable | reset_ambiguous | <install state>
+    reason: "str | None"
+    freshness: "str | None"
+    cycle_reset_at: "dt.datetime | None" = None
+    nominal_start_at: "dt.datetime | None" = None
+    ends_at: "dt.datetime | None" = None
+    used_percent: "float | None" = None
+    used_at: "dt.datetime | None" = None
+    withheld: "tuple[str, ...]" = ()
+    decorate_account: bool = False
+
+
+@dataclass(frozen=True)
+class AntigravityReportResult:
+    """`report --source antigravity` (#1145 S2 §6.10): quota rows with
+    `$ / 1%` always withheld, and one spend context at its real scope."""
+
+    as_of: dt.datetime
+    weeks: int
+    installation_state: str
+    rows: "tuple[AntigravityReportRow, ...]"
+    spend_start: "dt.datetime | None"
+    spend_totals: object = None     # _lib_antigravity_report.Aggregate | None
+    spend_coverage: object = None   # _lib_antigravity_report.CoverageResult | None
+    account_key: "str | None" = None
+    account_label: "str | None" = None
+
+    @property
+    def range_start(self) -> dt.datetime:
+        """The share period's start: the spend interval's, else the as-of."""
+        return self.spend_start or self.as_of
+
+    @property
+    def has_cycle(self) -> bool:
+        return any(row.cycle_reset_at is not None for row in self.rows)
+
+    @property
+    def spend_lines(self) -> "list[str]":
+        """The spend context: once per report, never per row (§6.10)."""
+        if self.spend_start is None:
+            return [AG_NO_CYCLE_LINE]
+        report = _ag_report()
+        totals = self.spend_totals
+        coverage = self.spend_coverage
+        if coverage is not None and coverage.state == "unavailable":
+            return [f"{AG_SPEND_CONTEXT_LINE}: unavailable — "
+                    f"{coverage.unavailable_reason or 'Antigravity accounting is unavailable'}"]
+        cost = report.cost_cell(totals) if totals is not None else "—"
+        tokens = report.total_tokens_cell(totals) if totals is not None else "—"
+        tokens = tokens if tokens == "—" else f"{tokens} tokens"
+        return [f"{AG_SPEND_CONTEXT_LINE}: {cost} · {tokens} · "
+                f"{_iso_z(self.spend_start)} → {_iso_z(self.as_of)}"]
+
+    def row_wire(self, row: AntigravityReportRow) -> dict[str, object]:
+        body: dict[str, object] = {
+            "profileKey": row.profile_key, "poolId": row.pool_id,
+            "bucketId": row.bucket_id, "windowMinutes": row.window_minutes,
+            "label": row.label, "state": row.capability, "reason": row.reason,
+            "freshness": row.freshness,
+            "resetAt": None if row.cycle_reset_at is None else _iso_z(row.cycle_reset_at),
+            "nominalStartAt": (None if row.nominal_start_at is None
+                               else _iso_z(row.nominal_start_at)),
+            "endsAt": None if row.ends_at is None else _iso_z(row.ends_at),
+            "usedPercent": row.used_percent,
+            "usedAt": None if row.used_at is None else _iso_z(row.used_at),
+            "dollarPerPercent": None,
+            "dollarPerPercentReasons": list(row.withheld),
+        }
+        if row.decorate_account:
+            body["accountKey"] = row.account_key
+        return body
+
+    @property
+    def wire(self) -> dict[str, object]:
+        spend: dict[str, object]
+        if self.spend_start is None:
+            spend = {"label": AG_NO_CYCLE_LINE, "available": False}
+        else:
+            totals = self.spend_totals
+            coverage = self.spend_coverage
+            spend = {
+                "label": AG_SPEND_CONTEXT_LINE, "available": True,
+                "rangeStart": _iso_z(self.spend_start), "rangeEnd": _iso_z(self.as_of),
+                "accountScope": "unattributed",
+                "totals": (None if totals is None or coverage is None
+                           else antigravity_tokens_wire(totals, coverage)),
+                "coverageState": None if coverage is None else coverage.state,
+                "coverage": None if coverage is None else coverage.as_json(),
+            }
+        body: dict[str, object] = {
+            "asOf": _iso_z(self.as_of), "weeks": self.weeks,
+            "freshnessSource": "status-line",
+            "installationState": self.installation_state,
+            "rows": [self.row_wire(row) for row in self.rows],
+            "spendContext": spend,
+            "reasonText": dict(AG_REPORT_REASONS),
+        }
+        if self.account_key is not None:
+            body["accountKey"] = self.account_key
+            body["accountLabel"] = self.account_label
+        return body
+
+
+def antigravity_source_warnings(coverage) -> tuple[SourceWarning, ...]:
+    """The tagged warning of an absent or unavailable leg (§6.10 states)."""
+    report = _ag_report()
+    if coverage.state == "absent":
+        return (SourceWarning("antigravity_store_absent", report.ABSENT_LINE),)
+    if coverage.state == "unavailable":
+        return (SourceWarning("antigravity_unavailable",
+                              coverage.unavailable_reason
+                              or "Antigravity accounting is unavailable"),)
+    return ()
+
+
+def antigravity_status(coverage, has_rows: bool) -> Availability:
+    """§6.10: ``unavailable``; ``empty`` for absent or nothing in range;
+    else ``ok`` (a partial result is ``ok`` with completeness keys false)."""
+    if coverage.state == "unavailable":
+        return "unavailable"
+    if coverage.state == "absent" or not has_rows:
+        return "empty"
+    return "ok"
+
+
+def _ag_aggregate(attempts, key: str = "Total"):
+    agg = _ag_report().Aggregate(key=key)
+    for attempt in attempts:
+        agg.add(attempt.row, attempt.measures, attempt.price)
+    return agg
+
+
+def antigravity_tokens_wire(agg, coverage) -> dict[str, object]:
+    """The native lane, Total Tokens, cost and completeness keys of one
+    aggregate (U1, U4, §6.10), with `costUsd` spelled as the analytics
+    envelopes spell it."""
+    body = _ag_report().aggregate_json(agg, coverage)
+    body.pop("models")
+    cost = body.pop("costUSD")
+    return {"costUsd": cost, **body}
+
+
+def _ag_completeness(coverage, agg) -> dict[str, object]:
+    report_json = _ag_report().aggregate_json(agg, coverage)
+    return {"costComplete": report_json["costComplete"],
+            "totalTokensComplete": report_json["totalTokensComplete"]}
+
+
+def _ag_envelope(coverage, agg, body: dict[str, object]) -> dict[str, object]:
+    out = dict(body)
+    out.update(_ag_completeness(coverage, agg))
+    out["coverage"] = coverage.as_json()
+    return out
+
+
+def _ag_unavailable(command: str, coverage) -> SourceResult[AntigravityAnalyticsData]:
+    return SourceResult(
+        "antigravity", "unavailable",
+        AntigravityAnalyticsData(command=command, coverage=coverage, wire=None),
+        antigravity_source_warnings(coverage))
+
+
+def _ag_model_rows(agg, coverage) -> list[dict[str, object]]:
+    return [{"model": name, **antigravity_tokens_wire(agg.models[name], coverage)}
+            for name in sorted(agg.models)]
+
+
+def build_antigravity_project_result(
+    attempts: Iterable[AntigravityAnalyticsAttempt], coverage, *,
+    range_start: dt.datetime, range_end: dt.datetime, sort: str = "cost",
+    order: str = "desc", include_breakdown: bool = False,
+) -> SourceResult[AntigravityAnalyticsData]:
+    """Roll Antigravity attempts up by their qualified §6.5 project."""
+    if coverage.state == "unavailable":
+        return _ag_unavailable("project", coverage)
+    values = assign_collision_safe_project_labels(attempts)
+    groups: dict[str, list[AntigravityAnalyticsAttempt]] = defaultdict(list)
+    for attempt in values:
+        groups[attempt.project_key].append(attempt)
+    rows = []
+    for key, group in groups.items():
+        agg = _ag_aggregate(group, key)
+        rows.append((emitted_project_label(group[0]), agg,
+                     {"projectKey": key,
+                      "sessionCount": len({a.conversation_key for a in group})}))
+    if sort not in {"cost", "name", "last-seen"}:
+        raise ValueError("Antigravity project sort must be cost, name, or last-seen")
+    sort_key = {
+        "cost": lambda r: (r[1].cost_nano, r[0], r[2]["projectKey"]),
+        "name": lambda r: (r[0], r[2]["projectKey"]),
+        "last-seen": lambda r: (r[1].last_utc or "", r[0], r[2]["projectKey"]),
+    }[sort]
+    rows.sort(key=sort_key, reverse=order == "desc")
+    totals = _ag_aggregate(values)
+    projects = []
+    for label, agg, extra in rows:
+        entry: dict[str, object] = {
+            "projectKey": extra["projectKey"],
+            "displayLabel": label,
+            "sessionCount": extra["sessionCount"],
+            "firstSeen": agg.first_utc,
+            "lastSeen": agg.last_utc,
+            "tokens": antigravity_tokens_wire(agg, coverage),
+            "costUsd": agg.cost_usd,
+        }
+        if include_breakdown:
+            entry["models"] = _ag_model_rows(agg, coverage)
+        projects.append(entry)
+    wire = _ag_envelope(coverage, totals, {
+        "rangeStart": _iso_z(range_start), "rangeEnd": _iso_z(range_end),
+        "totals": antigravity_tokens_wire(totals, coverage),
+        "projects": projects,
+    })
+    data = AntigravityAnalyticsData(
+        command="project", coverage=coverage, wire=wire, totals=totals,
+        rows=tuple(rows), range_start=range_start, range_end=range_end)
+    return SourceResult("antigravity", antigravity_status(coverage, bool(values)),
+                        data, antigravity_source_warnings(coverage))
+
+
+def build_antigravity_range_cost_result(
+    attempts: Iterable[AntigravityAnalyticsAttempt], coverage,
+    start: dt.datetime, end: dt.datetime, *, include_breakdown: bool = False,
+) -> SourceResult[AntigravityAnalyticsData]:
+    """Antigravity cost over an inclusive ``[start, end]`` range (§6.10)."""
+    if coverage.state == "unavailable":
+        return _ag_unavailable("range-cost", coverage)
+    values = tuple(attempts)
+    totals = _ag_aggregate(values)
+    rows = tuple((name, totals.models[name], {}) for name in sorted(totals.models))
+    wire = _ag_envelope(coverage, totals, {
+        "start": _iso_z(start), "end": _iso_z(end),
+        "totals": antigravity_tokens_wire(totals, coverage),
+        "models": _ag_model_rows(totals, coverage) if include_breakdown else [],
+    })
+    data = AntigravityAnalyticsData(
+        command="range-cost", coverage=coverage, wire=wire, totals=totals,
+        rows=rows if include_breakdown else (), range_start=start, range_end=end)
+    return SourceResult("antigravity", antigravity_status(coverage, bool(values)),
+                        data, antigravity_source_warnings(coverage))
+
+
+def antigravity_cache_measures(attempts: Iterable[AntigravityAnalyticsAttempt]) -> dict[str, object]:
+    """§6.11.3 over verified attempts, absent lanes as implicit zeros:
+    cache-read share, cache-read savings (with its own priced count), cache
+    read tokens and cache create tokens in the three §6.8 display states."""
+    cache_read = input_tokens = savings = priced = unpriced = verified = 0
+    create_present = False
+    create = 0
+    for attempt in attempts:
+        measures = attempt.measures
+        if not measures.verified:
+            continue
+        verified += 1
+        lanes = [int(value or 0) for value in measures.lanes]
+        input_tokens += lanes[0]
+        cache_read += lanes[3]
+        if measures.present(2):
+            create_present = True
+            create += lanes[2]
+        if attempt.savings_nano is None:
+            unpriced += 1
+        else:
+            priced += 1
+            savings += attempt.savings_nano
+    denominator = input_tokens + cache_read
+    return {
+        "verifiedCalls": verified,
+        "cacheReadPercent": (100.0 * cache_read / denominator) if denominator else None,
+        "cacheReadSavingsUsd": (savings / 1_000_000_000) if priced else None,
+        "cacheReadSavingsPricedCalls": priced,
+        "cacheReadSavingsUnpricedCalls": unpriced,
+        "cacheReadTokens": cache_read,
+        "cacheCreationTokens": create if create_present else None,
+        "inputTokens": input_tokens,
+        "notApplicable": list(ANTIGRAVITY_CACHE_NOT_APPLICABLE),
+    }
+
+
+def build_antigravity_cache_report_result(
+    attempts: Iterable[AntigravityAnalyticsAttempt], coverage, *,
+    group_by: str = "date", sort: "str | None" = None,
+    range_start: dt.datetime, range_end: dt.datetime,
+) -> SourceResult[AntigravityAnalyticsData]:
+    """The Antigravity Cache Report rows (§6.11.3), by UTC date or session."""
+    if coverage.state == "unavailable":
+        return _ag_unavailable("cache-report", coverage)
+    if group_by not in {"date", "session"}:
+        raise ValueError("Antigravity cache-report group_by must be date or session")
+    values = assign_collision_safe_project_labels(attempts)
+    groups: dict[str, list[AntigravityAnalyticsAttempt]] = defaultdict(list)
+    for attempt in values:
+        key = (attempt.timestamp_utc[:10] if group_by == "date"
+               else attempt.conversation_key)
+        groups[key].append(attempt)
+    rows = []
+    for key, group in groups.items():
+        agg = _ag_aggregate(group, key)
+        if group_by == "date":
+            row_key, label = _opaque_key("reuse-date", key), key
+            project_key = project_label = None
+        else:
+            row_key = _opaque_key("reuse-session", "antigravity", key)
+            label = "Antigravity session"
+            project_key = group[0].project_key
+            project_label = emitted_project_label(group[0])
+        rows.append((label, agg, {
+            "key": row_key, "projectKey": project_key, "projectLabel": project_label,
+            "measures": antigravity_cache_measures(group)}))
+    resolved_sort = sort or ("recent" if group_by == "session" else "date")
+    if resolved_sort == "recent":
+        rows.sort(key=lambda r: (r[1].last_utc or "", r[0], r[2]["key"]), reverse=True)
+    elif resolved_sort == "cost":
+        rows.sort(key=lambda r: (r[1].cost_nano, r[0], r[2]["key"]), reverse=True)
+    else:
+        rows.sort(key=lambda r: (r[0], r[2]["key"]))
+    totals = _ag_aggregate(values)
+    wire = _ag_envelope(coverage, totals, {
+        "start": _iso_z(range_start), "end": _iso_z(range_end),
+        "groupBy": group_by,
+        "totals": {**antigravity_tokens_wire(totals, coverage),
+                   **antigravity_cache_measures(values)},
+        "sections": [{
+            "key": "cache-read",
+            "status": "ok" if rows else "empty",
+            "data": {"rows": [{
+                "key": extra["key"], "label": label,
+                "projectKey": extra["projectKey"], "projectLabel": extra["projectLabel"],
+                "lastActivity": agg.last_utc, "costUsd": agg.cost_usd,
+                **extra["measures"],
+            } for label, agg, extra in rows]},
+            "warnings": [],
+        }],
+    })
+    data = AntigravityAnalyticsData(
+        command="cache-report", coverage=coverage, wire=wire, totals=totals,
+        rows=tuple(rows), range_start=range_start, range_end=range_end)
+    return SourceResult("antigravity", antigravity_status(coverage, bool(values)),
+                        data, antigravity_source_warnings(coverage))
+
+
+def _ag_cost(agg) -> float:
+    return agg.cost_nano / 1_000_000_000
+
+
+def _ag_diff_side(agg, coverage, *, days: float, per_day: bool) -> dict[str, object]:
+    cost = agg.cost_usd
+    if per_day and cost is not None:
+        cost = cost / days
+    return {
+        "cost_usd": cost,
+        "total_tokens": agg.total_tokens,
+        "input_tokens": agg.lane_value(0),
+        "output_tokens": agg.lane_value(1),
+        "cache_creation_tokens": agg.lane_value(2),
+        "cache_read_tokens": agg.lane_value(3),
+        "calls": agg.calls,
+        "priced_calls": agg.priced_calls,
+        "unpriced_calls": agg.unpriced_calls,
+        **{snake: value for snake, value in (
+            ("cost_complete", _ag_completeness(coverage, agg)["costComplete"]),
+            ("total_tokens_complete",
+             _ag_completeness(coverage, agg)["totalTokensComplete"]))},
+    }
+
+
+def _ag_diff_delta(a: dict[str, object], b: dict[str, object]) -> dict[str, object]:
+    def sub(name):
+        left, right = a.get(name), b.get(name)
+        return (right or 0) - (left or 0) if (left is not None or right is not None) else None
+    delta = {name: sub(name) for name in (
+        "cost_usd", "total_tokens", "input_tokens", "output_tokens",
+        "cache_creation_tokens", "cache_read_tokens")}
+    delta["cost_complete"] = bool(a["cost_complete"] and b["cost_complete"])
+    delta["total_tokens_complete"] = bool(
+        a["total_tokens_complete"] and b["total_tokens_complete"])
+    return delta
+
+
+def build_antigravity_diff_result(
+    attempts_a: Iterable[AntigravityAnalyticsAttempt],
+    attempts_b: Iterable[AntigravityAnalyticsAttempt],
+    coverage_a, coverage_b, window_a: AnalyticsWindow, window_b: AnalyticsWindow, *,
+    only: "str | None" = None, show_all: bool = True, min_delta_usd: float = 0.10,
+    min_delta_pct: float = 1.0, sort: str = "delta", top: "int | None" = None,
+    normalization: str = "none",
+) -> SourceResult[AntigravityAnalyticsData]:
+    """Compare two half-open windows with the existing section model and
+    noise filter; the cache section uses the §6.11.3 measures. Each side's
+    completeness comes from its own coverage result, and the delta is
+    complete only when both sides are."""
+    states = (coverage_a.state, coverage_b.state)
+    if "unavailable" in states:
+        return _ag_unavailable("diff", coverage_a if states[0] == "unavailable" else coverage_b)
+    per_day = normalization == "per-day"
+    a_days, b_days = _diff_window_length_days(window_a), _diff_window_length_days(window_b)
+    values_a = assign_collision_safe_project_labels(attempts_a)
+    values_b = assign_collision_safe_project_labels(attempts_b)
+    labels = collision_safe_project_label_map(
+        (a.project_key, a.project_label) for a in (*values_a, *values_b))
+
+    def grouped(values, key_fn):
+        out: dict[str, list] = defaultdict(list)
+        for attempt in values:
+            out[key_fn(attempt)].append(attempt)
+        return out
+
+    def section_rows(key_fn, label_fn):
+        ga, gb = grouped(values_a, key_fn), grouped(values_b, key_fn)
+        rows = []
+        for key in sorted(set(ga) | set(gb)):
+            agg_a, agg_b = _ag_aggregate(ga.get(key, ()), key), _ag_aggregate(gb.get(key, ()), key)
+            status = "changed" if key in ga and key in gb else ("new" if key in gb else "dropped")
+            label = label_fn(key, (ga.get(key) or gb.get(key))[0])
+            rows.append(DiffRow(key, label, status,
+                                TokenTotals(total_tokens=agg_a.total_tokens,
+                                            cost_usd=_ag_cost(agg_a) / (a_days if per_day else 1)),
+                                TokenTotals(total_tokens=agg_b.total_tokens,
+                                            cost_usd=_ag_cost(agg_b) / (b_days if per_day else 1))))
+        return rows, ga, gb
+
+    def visible(rows):
+        return _visible_diff_rows(rows, smart_filter=not show_all,
+                                  min_delta_usd=min_delta_usd, min_delta_pct=min_delta_pct,
+                                  sort=sort, top=top)
+
+    sections = []
+    selected = None if only is None else {s.strip() for s in only.split(",") if s.strip()}
+    specs = (
+        ("overall", "Overall", lambda a: "overall", lambda k, a: "Overall", False),
+        ("models", "Models", lambda a: a.model, lambda k, a: k, True),
+        ("projects", "Projects", lambda a: a.project_key, lambda k, a: labels.get(k, k), True),
+        ("cache", "Cache", lambda a: a.model, lambda k, a: k, True),
+    )
+    for key, label, key_fn, label_fn, filtered in specs:
+        if selected is not None and key not in selected:
+            continue
+        rows, ga, gb = section_rows(key_fn, label_fn)
+        shown = visible(rows) if filtered else tuple(rows)
+        payload = []
+        for row in shown:
+            agg_a = _ag_aggregate(ga.get(row.key, ()), row.key)
+            agg_b = _ag_aggregate(gb.get(row.key, ()), row.key)
+            side_a = _ag_diff_side(agg_a, coverage_a, days=a_days, per_day=per_day)
+            side_b = _ag_diff_side(agg_b, coverage_b, days=b_days, per_day=per_day)
+            if key == "cache":
+                side_a.update(antigravity_cache_measures(ga.get(row.key, ())))
+                side_b.update(antigravity_cache_measures(gb.get(row.key, ())))
+            entry = {"key": row.key if key != "projects" else row.key, "label": row.label,
+                     "status": row.status, "a": side_a, "b": side_b,
+                     "delta": _ag_diff_delta(side_a, side_b)}
+            payload.append(entry)
+        sections.append({"name": key, "label": label,
+                         "status": "ok" if payload else "empty", "rows": payload})
+    total_a, total_b = _ag_aggregate(values_a), _ag_aggregate(values_b)
+    side_a = _ag_diff_side(total_a, coverage_a, days=a_days, per_day=per_day)
+    side_b = _ag_diff_side(total_b, coverage_b, days=b_days, per_day=per_day)
+    delta = _ag_diff_delta(side_a, side_b)
+    combined = {
+        "cost_usd": {"a": side_a["cost_usd"], "b": side_b["cost_usd"],
+                     "delta": delta["cost_usd"]},
+        "total_tokens": {"a": side_a["total_tokens"], "b": side_b["total_tokens"],
+                         "delta": delta["total_tokens"]},
+        # §6.11.1 names these optional keys in camelCase on every surface,
+        # diff's snake-cased frozen envelope included.
+        "costComplete": {"a": side_a["cost_complete"], "b": side_b["cost_complete"],
+                         "delta": delta["cost_complete"]},
+        "totalTokensComplete": {"a": side_a["total_tokens_complete"],
+                                "b": side_b["total_tokens_complete"],
+                                "delta": delta["total_tokens_complete"]},
+    }
+    if not (delta["cost_complete"] and delta["total_tokens_complete"]):
+        combined["deltaComparesPricedSubtotals"] = True
+
+    def window_wire(window, coverage):
+        return {"label": window.label, "kind": window.kind,
+                "start_at": _iso_z(window.start_at), "end_at": _iso_z(window.end_at),
+                "coverage": coverage.as_json()}
+
+    wire = {
+        "windows": {"a": window_wire(window_a, coverage_a),
+                    "b": window_wire(window_b, coverage_b)},
+        "combined": combined,
+        "sections": sections,
+        "options": {"only": only, "smart_filter": not show_all, "sort": sort,
+                    "limit": top,
+                    "normalization": normalization if normalization != "none" else None},
+    }
+    data = AntigravityAnalyticsData(
+        command="diff", coverage=coverage_b, wire=wire,
+        totals=_ag_aggregate((*values_a, *values_b)),
+        range_start=min(window_a.start_at, window_b.start_at),
+        range_end=max(window_a.end_at, window_b.end_at),
+        diff_sides=((total_a, coverage_a), (total_b, coverage_b)),
+        sections=tuple(sections))
+    has_rows = bool(values_a or values_b)
+    absent = coverage_a.state == "absent" and coverage_b.state == "absent"
+    status: Availability = "empty" if absent or not has_rows else "ok"
+    warnings = antigravity_source_warnings(coverage_a) if absent else ()
+    return SourceResult("antigravity", status, data, warnings)

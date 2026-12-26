@@ -2647,3 +2647,175 @@ def test_a_slice_never_splits_a_publication_unit(env):
     stats = _conv(ns, slice_budget=budget)
     assert not stats.slice_stopped, stats
     assert {key: _publication(ns, key)[0] for key in keys} == certified
+
+
+# ── #1218 §5.5: a targeted pass reads the rows of its own files ────────────
+
+
+def _unchanged_history(ns, day, count) -> list:
+    """``count`` rollouts the walk skips: a cursor at each one's own size,
+    with evidence the comparison accepts."""
+    root = _cache()._codex_provider_roots()[0].source_root_key
+    paths = [day / _name(9, 1000 + index) for index in range(count)]
+    rows = []
+    for path in paths:
+        path.write_bytes(b"{}\n")
+        st = path.stat()
+        rows.append((str(path), st.st_size, st.st_mtime_ns, st.st_size, root,
+                     st.st_dev, st.st_ino, st.st_ctime_ns, "head", "3:tail"))
+    conn = ns["open_conversations_db"]()
+    try:
+        conn.executemany(
+            "INSERT INTO codex_conversation_source_files (path, size_bytes, "
+            "mtime_ns, last_byte_offset, last_ingested_at, source_root_key, "
+            "device_id, inode, source_ctime_ns, head_sha256, tail_sha256) "
+            "VALUES (?, ?, ?, ?, '2026-07-20T00:00:00Z', ?, ?, ?, ?, ?, ?)",
+            rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return paths
+
+
+@pytest.mark.parametrize("targets", ["none", "401", "archived"])
+def test_a_targeted_transcript_pass_reads_only_its_own_cursors(
+        env, monkeypatch, targets):
+    """#1218. Detects a targeted pass that reads the cursor and the evidence
+    of every retained rollout to ingest one, and one that misses a row past
+    its first statement: that file would be ingested again from its start,
+    or a rewrite of it accepted as unchanged."""
+    ns, provider, day, _ = env
+    history = _unchanged_history(ns, day, 420)
+    if targets == "archived":
+        archive = provider / "archived_sessions"
+        archive.mkdir()
+        moved = archive / history[0].name
+        os.rename(history[0], moved)
+        wanted = history[:1]
+        # The rename moved the ctime; the evidence stays a match, so the case
+        # is only about which rows are read.
+        conn = ns["open_conversations_db"]()
+        try:
+            conn.execute(
+                "UPDATE codex_conversation_source_files "
+                "SET source_ctime_ns=? WHERE path=?",
+                (moved.stat().st_ctime_ns, str(history[0])))
+            conn.commit()
+        finally:
+            conn.close()
+    else:
+        wanted = history[:401] if targets == "401" else []
+    evidence = []
+    real = _cache()._codex_source_evidence
+
+    def counted(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        evidence.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(_cache(), "_codex_source_evidence", counted)
+    work = sys.modules["_lib_work_counters"]
+    before = work.snapshot()[work.CURSOR_ROWS].get(
+        "codex_conversation_source_files", 0)
+    stats = _conv(ns, only_paths={str(path) for path in wanted})
+    read = work.snapshot()[work.CURSOR_ROWS].get(
+        "codex_conversation_source_files", 0) - before
+    assert stats.files_processed == 0
+    assert stats.files_skipped_unchanged == len(wanted)
+    assert read == len(wanted)
+    assert sum(evidence) == len(wanted)
+
+
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_a_targeted_transcript_pass_fails_when_its_evidence_read_does(
+        env, monkeypatch, chunk):
+    """#1218. Detects a failed read taken for files without evidence: a
+    same-size rewrite of one would then be skipped as unchanged, and its
+    ticket acknowledged."""
+    ns, _provider, day, _ = env
+    paths = _unchanged_history(ns, day, 401)
+    real = _cache()._codex_source_evidence
+    reads = []
+
+    class _Failing:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if "source_ctime_ns" in sql:
+                reads.append(sql)
+                if len(reads) >= chunk:
+                    raise sqlite3.OperationalError("disk I/O error")
+            return self._conn.execute(sql, *args)
+
+    monkeypatch.setattr(
+        _cache(), "_codex_source_evidence",
+        lambda conn, *args, **kwargs: real(_Failing(conn), *args, **kwargs))
+    with pytest.raises(sqlite3.OperationalError):
+        _conv(ns, only_paths={str(path) for path in paths})
+    assert len(reads) == chunk
+
+
+@pytest.mark.parametrize("read", ["works", "fails"])
+def test_a_units_rewritten_contributor_is_never_taken_as_unchanged(
+        env, monkeypatch, read):
+    """#1218. A publication unit adds contributors a targeted pass was not
+    given, and only their evidence tells a same-size rewrite. Detects the
+    unit published over the rewritten one, when its evidence was not read
+    (or not readable), and one that then stays unpublished once accounting
+    has taken the replacement."""
+    ns, _provider, day, _ = env
+    a, b, c = day / _name(11, 1), day / _name(12, 2), day / _name(13, 3)
+    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
+                                          cwd="/tmp/proj-a"))
+    _compress(a)
+    write_rollout(b, conversation_records(2, session_id=SESSION, label="b",
+                                          cwd="/tmp/proj-b"))
+    write_rollout(c, conversation_records(1, session_id=SESSION, label="c",
+                                          cwd="/tmp/proj-c"))
+    _sync(ns)
+    _conv(ns)
+    key = _key(ns, a)
+    published = _publication(ns, key)
+    assert published is not None and published[0] > 0
+    texts = ("SELECT source_path, line_offset, text FROM "
+             "codex_conversation_messages ORDER BY source_path, line_offset")
+    before = _conv_rows(ns, texts)
+    # The unit is due: accounting has read one more turn of c.
+    _append(c, conversation_records(2, session_id=SESSION, label="c")[-4:])
+    _sync(ns)
+    old = b.stat()
+    data = b.read_bytes()
+    changed = data.replace(b"Prompt b", b"Prompt X")
+    assert changed != data and len(changed) == len(data)
+    with b.open("r+b") as fh:
+        fh.write(changed)
+    os.utime(b, ns=(old.st_atime_ns, old.st_mtime_ns))
+    failed = []
+    real = _cache()._codex_source_evidence
+
+    def evidence(conn, table, only=None, **kwargs):
+        if read == "fails" and only == [str(b)]:
+            failed.append(True)
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, table, only=only, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_cache(), "_codex_source_evidence", evidence)
+        stats = _conv(ns, only_paths={str(c)})
+    assert bool(failed) == (read == "fails")
+    assert stats.barrier_keys_published == 0 and stats.barrier_retry
+    assert _publication(ns, key) == published
+    assert _conv_rows(ns, texts) == before
+    if read == "fails":
+        # The unit stayed due: the next pass judges the rewrite itself.
+        stats = _conv(ns, only_paths={str(c)})
+        assert stats.barrier_keys_published == 0
+    assert stats.deferred_reason == "source_replaced"
+    assert _conv_rows(ns, texts) == before
+    _sync(ns)
+    _conv(ns)
+    after = [row[2] for row in _conv_rows(ns, texts)]
+    assert _publication(ns, key)[0] > published[0]
+    assert sum("Prompt X" in (text or "") for text in after) == 2
+    assert not any("Prompt b" in (text or "") for text in after)

@@ -2315,6 +2315,198 @@
           "rows": []
         }
       ]
+    },
+    {
+      "source": "antigravity",
+      "accountKey": null,
+      "effectiveSpeed": null,
+      "generation": null,
+      "denominator": {
+        "identity": "totalExplainedRetainedCost",
+        "source": "antigravity",
+        "accountKey": null,
+        "windowStart": "2026-08-10T00:00:00Z",
+        "windowEnd": "2026-08-17T00:00:00Z",
+        "populationDigest": "",
+        "usd": {
+          "state": "withheld",
+          "value": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "qualifications": [],
+          "code": "antigravity_store_absent"
+        }
+      },
+      "coverage": {
+        "requestedStart": "2026-08-10T00:00:00Z",
+        "requestedEnd": "2026-08-17T00:00:00Z",
+        "observedStart": null,
+        "observedEnd": null,
+        "supportUnits": null,
+        "gapCodes": [
+          "antigravity_store_absent"
+        ]
+      },
+      "verdict": "withheld",
+      "code": "antigravity_store_absent",
+      "applicableClassCount": 0,
+      "withheldClassCount": 0,
+      "contributors": [],
+      "classes": [
+        {
+          "contributorClass": "model_mix",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "project_concentration",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "session_concentration",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "five_hour_bursts",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "cache_churn",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "short_high_context",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        },
+        {
+          "contributorClass": "subagent_fanout",
+          "verdict": "not_applicable",
+          "code": null,
+          "supportShortfall": null,
+          "confidence": null,
+          "population": {
+            "requestedStart": "2026-08-10T00:00:00Z",
+            "requestedEnd": "2026-08-17T00:00:00Z",
+            "observedStart": null,
+            "observedEnd": null,
+            "supportUnits": null,
+            "gapCodes": [
+              "antigravity_store_absent"
+            ]
+          },
+          "rows": []
+        }
+      ],
+      "antigravityCoverage": {
+        "lowerBound": true,
+        "stores": {},
+        "observations": {},
+        "undatedObservations": {},
+        "retainedWithoutSource": 0,
+        "lineageWarnings": [],
+        "ledgerLoss": {
+          "state": "none",
+          "lostCalls": 0,
+          "beforeDate": null
+        },
+        "priceBasis": "api-equivalent-list-price",
+        "pricingSnapshotDate": "2026-12-06",
+        "lastSyncUtc": null,
+        "warnings": [
+          "antigravity_store_absent"
+        ]
+      }
     }
   ]
 }

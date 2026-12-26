@@ -74,12 +74,27 @@ def _cursor(ns):
         conn.close()
 
 
+def _upgrade_tier_cache(ns):
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute("UPDATE codex_session_entries SET service_tier=NULL")
+        conn.execute("DELETE FROM schema_migrations WHERE name='060_codex_service_tier'")
+        conn.execute("PRAGMA user_version=59")
+        conn.commit()
+    finally:
+        conn.close()
+    return ns["open_cache_db"]()
+
+
 def test_compressed_only_rollout_ingests_exactly_like_its_plain_twin(
         tmp_path, monkeypatch):
     """T2: same rows, decoded offsets, logical source path, anchored cursor."""
     ns_p, day_p = _store(tmp_path, monkeypatch, "plain")
     plain = day_p / NAME
     records = token_records(6, session_id="s1")
+    records.insert(3, {"type": "event_msg", "payload": {
+        "type": "thread_settings_applied", "thread_id": "s1",
+        "thread_settings": {"service_tier": "priority"}}})
     records[-1]["payload"]["rate_limits"] = {
         "limit_id": "codex", "primary": {"used_percent": 31.0,
         "window_minutes": 10080, "resets_at": 1784966699}}
@@ -100,6 +115,32 @@ def test_compressed_only_rollout_ingests_exactly_like_its_plain_twin(
     assert cursor["path"] == str(logical)
     assert cursor["last_byte_offset"] == offsets[-1] == len(decoded)
     assert cursor.get("container_kind") == rc.ZSTD
+    assert (cursor["last_service_tier"], cursor["service_tier_state"]) == ("fast", 1)
+    conn = _upgrade_tier_cache(ns_z)
+    try:
+        import _cctally_cache as cache
+
+        # Keep a recognizable plain sibling. A wholly unreadable root
+        # correctly refuses pruning independently of tier qualification.
+        write_rollout(day_z / "rollout-keeper.jsonl", token_records(0, session_id="keeper"))
+        with monkeypatch.context() as limited:
+            limited.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
+            skipped = ns_z["sync_codex_cache"](conn, maintenance="caller")
+            assert skipped.full_walk_complete and skipped.container_skipped["decoder-unavailable"]
+            assert conn.execute(
+                "SELECT service_tier_state FROM codex_session_files WHERE path=?",
+                (str(logical),)).fetchone() == (0,)
+            cache._require_codex_service_tier(conn)
+        # The known skipped source is readable again. It must qualify
+        # before pricing the retained requests as Standard.
+        with pytest.raises(cache.CodexHistoryUnavailable, match="cache-sync"):
+            cache._require_codex_service_tier(conn)
+        ns_z["sync_codex_cache"](conn)
+        cache._require_codex_service_tier(conn)
+        assert conn.execute("SELECT service_tier FROM codex_session_entries "
+                            "ORDER BY line_offset").fetchall() == [(None,)] + [("fast",)] * 5
+    finally:
+        conn.close()
     assert cursor.get("decoded_size_bytes") == len(decoded)
     with io.BytesIO(decoded) as fh:
         anchor, _ = rc.anchor_over(fh, start_offset=0,
@@ -423,6 +464,61 @@ def test_unstable_container_after_validation_commits_no_cursor(tmp_path, monkeyp
     conn = ns["open_cache_db"]()
     try:
         assert conn.execute("SELECT COUNT(*) FROM codex_session_files").fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("failure", ["unstable-stat", "decode-error", "verification-pending"])
+def test_failed_tier_prefix_keeps_automatic_pricing_closed(tmp_path, monkeypatch, failure):
+    """An existing compressed cursor must not turn a failed Fast read into Standard."""
+    ns, day = _store(tmp_path, monkeypatch, "retry")
+    cache = sys.modules["_cctally_cache"]
+    logical = day / NAME
+    records = token_records(1, session_id="s1")
+    records.insert(2, {"type": "event_msg", "payload": {
+        "type": "thread_settings_applied", "thread_id": "s1",
+        "thread_settings": {"service_tier": "priority"}}})
+    write_rollout(logical, records)
+    zst = compress_in_place(logical)
+    _sync(ns)
+    assert _cursor(ns)["last_service_tier"] == "fast"
+    conn = _upgrade_tier_cache(ns)
+    original = rc.open_decoded
+
+    def move():
+        stat = zst.stat()
+        os.utime(zst, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+
+    def fail_on_ingest(container, **kwargs):
+        if "should_stop" in kwargs:  # leave the recognition probe intact
+            if failure == "decode-error":
+                raise rc.ContainerError(failure)
+            move()
+        return original(container, **kwargs)
+
+    def walk():
+        return ns["sync_codex_cache"](conn, maintenance="caller")
+
+    try:
+        if failure == "verification-pending":
+            move()
+            assert walk().container_pending == 1
+            assert walk().container_skipped == {"verification-pending": 1}
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(rc, "open_decoded", fail_on_ingest)
+                assert walk().container_skipped == {"decode-error": 1}
+        assert _cursor(ns)["service_tier_state"] == 0
+        with pytest.raises(cache.CodexHistoryUnavailable, match="cache-sync"):
+            cache._require_codex_service_tier(conn)
+        if failure == "unstable-stat":
+            assert walk().container_pending == 1
+        if failure != "decode-error":
+            cache.run_codex_container_verification_drain(wait_for_requests=False)
+        assert walk().full_walk_complete
+        cache._require_codex_service_tier(conn)
+        assert conn.execute("SELECT service_tier FROM codex_session_entries").fetchall() == [
+            ("fast",)]
     finally:
         conn.close()
 
@@ -847,8 +943,10 @@ def _quota_obs_ops(ns, path) -> int:
     return count
 
 
+@pytest.mark.parametrize("antigravity", [False, True],
+                         ids=["alone", "beside_antigravity"])
 def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_quota_reading(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, antigravity):
     """#970 F1 (AC5 A1): durable duplicate quota observations. A rollout read
     from `sessions/` and later pruned keeps its quota observations, which the
     journal retains. Codex rewrites the rollout when it archives it, so every
@@ -857,8 +955,14 @@ def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_quota_reading(
     key both carry the offset, so neither caught it: 15 semantic duplicates
     landed in cache.db and the journal on the operator's store, and the
     journal replays them on every rebuild. Only the genuinely new reading may
-    be added; the accounting rows are the archived file's own entries."""
+    be added; the accounting rows are the archived file's own entries.
+
+    #1145 S2 §8 (#973 held path): re-run beside a journaled Antigravity
+    population, which must change none of the retained Codex results."""
     ns, provider, day = _p2_env(tmp_path, monkeypatch, ACCOUNTS[0])
+    if antigravity:
+        import test_antigravity_accounting as acc
+        assert acc.plant_antigravity_population() > 0
     cc = sys.modules["_cctally_cache"]
     logical = provider / "sessions" / "2026" / "07" / "19" / ARCH_NAME
     original_ends = write_rollout(
@@ -914,8 +1018,9 @@ def _entry_rows(ns, path) -> list:
         conn.close()
 
 
+@pytest.mark.parametrize("upgrade_without_keeper", [False, True])
 def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_accounting_entry(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, upgrade_without_keeper):
     """#970 N1: accounting double count. Accounting rows are keyed by
     (source_path, line_offset) only. A cursorless identity (its cursor row
     gone, its accounting entries retained) whose rollout Codex rewrote when
@@ -928,7 +1033,8 @@ def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_accounting_entry(
     logical = provider / "sessions" / "2026" / "07" / "19" / ARCH_NAME
     write_rollout(logical, token_records(3, session_id="drifted"))
     keeper = provider / "sessions" / "2026" / "07" / "20" / NAME
-    write_rollout(keeper, token_records(1, session_id="keeper", start_minute=50))
+    if not upgrade_without_keeper:
+        write_rollout(keeper, token_records(1, session_id="keeper", start_minute=50))
     _sync(ns)
     retained = _entry_rows(ns, logical)
     assert len(retained) == 3 and None not in {r[4] for r in retained}
@@ -944,13 +1050,26 @@ def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_accounting_entry(
     # The archive rewrite: one more field per line (every offset drifts) and
     # one genuinely new entry at the end.
     rewritten = token_records(4, session_id="drifted")
+    rewritten.insert(2, {"type": "event_msg", "payload": {
+        "type": "thread_settings_applied", "thread_id": "drifted",
+        "thread_settings": {"service_tier": "priority"}}})
     for record in rewritten:
         record["archived"] = True
     archived = provider / "archived_sessions" / ARCH_NAME
     archived_ends = write_rollout(archived, rewritten)
-    token_starts = ([0] + archived_ends[:-1])[2:]
+    token_starts = ([0] + archived_ends[:-1])[3:]
     assert not {r[1] for r in retained} & set(token_starts)   # drifted
     cc = sys.modules["_cctally_cache"]
+    if upgrade_without_keeper:
+        # Every entry is retained without a file cursor. The migration
+        # must still withhold automatic pricing until the archive is read.
+        conn = _upgrade_tier_cache(ns)
+        try:
+            assert not conn.execute("SELECT 1 FROM codex_session_files").fetchone()
+            with pytest.raises(cc.CodexHistoryUnavailable, match="cache-sync"):
+                cc._require_codex_service_tier(conn)
+        finally:
+            conn.close()
     for _ in range(2):
         _sync(ns)
         cc.run_codex_history_provenance_drain(wait_for_requests=False)
@@ -959,6 +1078,13 @@ def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_accounting_entry(
     # BASE: 7 rows, the three retained entries again at drifted offsets.
     assert len(after) == 4, after
     assert set(retained) <= set(after)
+    conn = ns["open_cache_db"]()
+    try:
+        cc._require_codex_service_tier(conn)
+        assert conn.execute("SELECT service_tier FROM codex_session_entries "
+                            "WHERE source_path=?", (str(logical),)).fetchall() == [("fast",)] * 4
+    finally:
+        conn.close()
     (new,) = set(after) - set(retained)
     assert new[1] == token_starts[3]
     assert sum(r[3] for r in after) == 400

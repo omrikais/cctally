@@ -113,8 +113,10 @@ def cmd_daily(args: argparse.Namespace) -> int:
     project_patterns = [p.lower() for p in (getattr(args, "project", None) or [])]
 
     if getattr(args, "instances", False) or project_patterns:
-        joined = list(c.get_claude_session_entries(
-            range_start, range_end, account_key=acct_key))
+        # #1195 6.9: a cache.db busy refuses the report (exit 3).
+        with c.claude_totals_boundary():
+            joined = list(c.get_claude_session_entries(
+                range_start, range_end, account_key=acct_key))
         resolver_cache: dict = {}
         keyed: list = []              # [(ProjectKey, UsageEntry)] — for -i grouping
         filtered_uentries: list = []  # UsageEntry — for -p-only / --format / debug
@@ -212,7 +214,10 @@ def cmd_daily(args: argparse.Namespace) -> int:
 
     # ── Default path (UNCHANGED) ───────────────────────────────────────────
     # Collect entries.
-    all_entries = c.get_entries(range_start, range_end, account_key=acct_key)
+    # #1195 6.9: a cache.db busy refuses the report (exit 3).
+    with c.claude_totals_boundary():
+        all_entries = c.get_entries(
+            range_start, range_end, account_key=acct_key)
 
     c._emit_debug_samples_if_set(
         args, all_entries, command_label="daily",
@@ -287,7 +292,9 @@ def cmd_monthly(args: argparse.Namespace) -> int:
     if acct_exit is not None:
         return acct_exit
 
-    all_entries = c.get_entries(range_start, range_end, account_key=acct_key)
+    with c.claude_totals_boundary():  # #1195 6.9 (see cmd_daily)
+        all_entries = c.get_entries(
+            range_start, range_end, account_key=acct_key)
 
     c._emit_debug_samples_if_set(
         args, all_entries, command_label="monthly",
@@ -400,9 +407,10 @@ def cmd_weekly(args: argparse.Namespace) -> int:
             )
         else:
             fetch_start = range_start
-        all_entries = c.get_entries(
-            fetch_start, range_end, account_key=acct_key
-        )
+        with c.claude_totals_boundary():  # #1195 6.9 (see cmd_daily)
+            all_entries = c.get_entries(
+                fetch_start, range_end, account_key=acct_key
+            )
 
         c._emit_debug_samples_if_set(
             args, all_entries, command_label="weekly",
@@ -519,8 +527,9 @@ def cmd_session(args: argparse.Namespace) -> int:
     if acct_exit is not None:
         return acct_exit
 
-    entries = c.get_claude_session_entries(
-        range_start, range_end, account_key=acct_key)
+    with c.claude_totals_boundary():  # #1195 6.9 (see cmd_daily)
+        entries = c.get_claude_session_entries(
+            range_start, range_end, account_key=acct_key)
 
     # Issue #89: --debug report describes the joined-entry list filtered
     # by --id (post-fallback session_id resolution) when set, matching
@@ -686,8 +695,9 @@ def cmd_range_cost(args: argparse.Namespace) -> int:
     # applied at the loader (SELECT-time), so the scope is the same.
     # P2.2 (issue #89 review-loop): get_entries already returns
     # list[UsageEntry] per bin/_cctally_cache.py:1224 — no list() wrap.
-    entries_list = c.get_entries(start_dt, end_dt, project=args.project,
-                                 account_key=acct_key)
+    with c.claude_totals_boundary():  # #1195 6.9 (see cmd_daily)
+        entries_list = c.get_entries(start_dt, end_dt, project=args.project,
+                                     account_key=acct_key)
     c._emit_debug_samples_if_set(
         args, entries_list, command_label="range-cost",
     )

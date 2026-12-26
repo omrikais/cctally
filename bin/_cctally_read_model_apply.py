@@ -189,7 +189,14 @@ CODEX_TOKEN_COLUMNS = {
     "reported_total": "reported_total_tokens",
     "cached_clamped": "cached_clamped_tokens", "uncached": "uncached_tokens",
 }
-TOKEN_COLUMNS = {"claude": CLAUDE_TOKEN_COLUMNS, "codex": CODEX_TOKEN_COLUMNS}
+#: #1144 S1 §6.12: thinking is stored in the Codex reasoning column.
+ANTIGRAVITY_TOKEN_COLUMNS = {
+    "input": "input_tokens", "output": "output_tokens",
+    "cache_create": "cache_create_tokens", "cache_read": "cache_read_tokens",
+    "thinking": "reasoning_output_tokens",
+}
+TOKEN_COLUMNS = {"claude": CLAUDE_TOKEN_COLUMNS, "codex": CODEX_TOKEN_COLUMNS,
+                 "antigravity": ANTIGRAVITY_TOKEN_COLUMNS}
 _ALL_TOKEN_COLUMNS = tuple(dict.fromkeys(
     (*CLAUDE_TOKEN_COLUMNS.values(), *CODEX_TOKEN_COLUMNS.values())))
 _MEASURE_COLUMNS = ("n", "first_ts", "first_id", "last_ts", "last_id",
@@ -213,13 +220,28 @@ CODEX_OPERANDS = (
     "source_root_key", "source_path", "line_offset", "conversation_key",
     "session_id", "account_key", "timestamp_utc", "model", "input_tokens",
     "cached_input_tokens", "output_tokens", "reasoning_output_tokens",
-    "total_tokens")
-ENTRY_TABLES = {"claude": "session_entries", "codex": "codex_session_entries"}
+    "total_tokens", "service_tier")
+#: The 15 Antigravity feed operands (``_cctally_db.ACCOUNTING_FED_TABLES``).
+ANTIGRAVITY_OPERANDS = tuple(next(
+    table.operands for table in db.ACCOUNTING_FED_TABLES
+    if table.table == "antigravity_attempts"))
+ENTRY_TABLES = {"claude": "session_entries", "codex": "codex_session_entries",
+                "antigravity": "antigravity_attempts"}
 BOOTSTRAP_RELATIONS = {
     "claude": ("session_entries",),
     "codex": ("codex_conversation_threads", "codex_session_files",
               "codex_session_entries"),
+    "antigravity": ("antigravity_attempts",),
 }
+#: Each provider's base-row operands (the ``bootstrap_page`` select).
+ENTRY_OPERANDS = {"claude": CLAUDE_OPERANDS, "codex": CODEX_OPERANDS,
+                  "antigravity": ANTIGRAVITY_OPERANDS}
+
+
+def _unknown_provider(provider: str) -> ValueError:
+    """#1144 S1 §6.12: every provider branch is explicit; nothing falls
+    through to Codex."""
+    return ValueError(f"unknown read-model provider {provider!r}")
 
 
 # ── token lanes and measures ────────────────────────────────────────────────
@@ -594,8 +616,12 @@ def _side(ctx: Ctx, sign: int, row: Mapping[str, Any],
         return None
     if ctx.provider == "claude":
         key, measures = rm.claude_contrib(row, ctx.pricing)
-    else:
+    elif ctx.provider == "codex":
         key, measures = rm.codex_contrib(row, ctx.pricing)
+    elif ctx.provider == "antigravity":
+        key, measures = rm.antigravity_contrib(row, ctx.pricing)
+    else:
+        raise _unknown_provider(ctx.provider)
     return Side(sign, row, key, measures, measures.first[0], seq)
 
 
@@ -678,12 +704,44 @@ def _order_key(provider: str, side: Side) -> tuple:
     if provider == "claude":
         return (key.source_path, key.account_key, key.model, key.speed,
                 side.ts_us, int(row["id"]))
-    return (key.root_key, key.source_path, key.conversation_key,
-            key.account_key, key.model, key.speed, side.ts_us,
-            int(row["line_offset"]), int(row["id"]))
+    if provider == "codex":
+        return (key.root_key, key.source_path, key.conversation_key,
+                key.account_key, key.model, key.speed, side.ts_us,
+                int(row["line_offset"]), int(row["id"]))
+    if provider == "antigravity":
+        # The ``ANTIGRAVITY_ENTRY_ORDER_KIND`` membership key.
+        return (rm.ANTIGRAVITY_ENTRY_ORDER_KIND, rm.antigravity_order_scope(key),
+                rm.antigravity_order_member((side.ts_us, int(row["id"]))))
+    raise _unknown_provider(provider)
+
+
+def _seek_antigravity_order(ctx: Ctx, key, which: str
+                            ) -> "tuple[int, int] | None":
+    """The least (``first``) or greatest (``last``) open order member of one
+    Antigravity contribution key."""
+    scope = rm.antigravity_order_scope(key)
+    desc = which != "first"
+    if ctx.rows is not None:
+        got = ctx.rows.select(
+            "accounting_membership", ("member_key",),
+            eq=(("generation", ctx.generation),
+                ("kind", rm.ANTIGRAVITY_ENTRY_ORDER_KIND),
+                ("scope_key", scope)),
+            order=(("member_key", desc),), limit=1)
+        return None if not got else rm.antigravity_order_witness(got[0][0])
+    row = ctx.conn.execute(
+        "SELECT member_key FROM accounting_membership WHERE generation = ?"
+        " AND kind = ? AND scope_key = ? AND v_to IS NULL"
+        f" ORDER BY member_key {'DESC' if desc else 'ASC'} LIMIT 1",
+        (ctx.generation, rm.ANTIGRAVITY_ENTRY_ORDER_KIND, scope)).fetchone()
+    return None if row is None else rm.antigravity_order_witness(row[0])
 
 
 def _seek_entry_order(ctx: Ctx, key, which: str) -> "tuple[int, int] | None":
+    if ctx.provider == "antigravity":
+        return _seek_antigravity_order(ctx, key, which)
+    if ctx.provider not in ("claude", "codex"):
+        raise _unknown_provider(ctx.provider)
     lo = key.slot * SLOT_US
     order = "ASC" if which == "first" else "DESC"
     if ctx.rows is not None:
@@ -779,11 +837,22 @@ def _apply_sides(ctx: Ctx, sides: "list[Side]") -> None:
     if not sides:
         return
     provider = ctx.provider
-    order_table = CLAUDE_ORDER if provider == "claude" else CODEX_ORDER
+    if provider == "claude":
+        order_table = CLAUDE_ORDER
+    elif provider == "codex":
+        order_table = CODEX_ORDER
+    elif provider == "antigravity":
+        # The entry order is the ``ANTIGRAVITY_ENTRY_ORDER_KIND`` membership
+        # (``_order_key`` returns its ``(kind, scope, member)`` key), so
+        # removals and insertions go through the same table, ``n = 1``.
+        order_table = MEMBERSHIP
+    else:
+        raise _unknown_provider(provider)
     net: "dict[tuple, int]" = {}
     for side in sides:
         okey = _order_key(provider, side)
         net[okey] = net.get(okey, 0) + side.sign
+    present = {"n": 1} if order_table is MEMBERSHIP else {}
     for okey, sign in net.items():
         if sign < 0:
             order_table.put(ctx, okey, None)
@@ -791,7 +860,7 @@ def _apply_sides(ctx: Ctx, sides: "list[Side]") -> None:
         if sign > 0:
             current = order_table.get(ctx, okey)
             if current is None:
-                order_table.put(ctx, okey, {}, current=None)
+                order_table.put(ctx, okey, present, current=None)
     contrib: "dict[Any, Acc]" = {}
     rollup: "dict[tuple, Acc]" = {}
     for side in sides:
@@ -821,7 +890,16 @@ def _apply_sides(ctx: Ctx, sides: "list[Side]") -> None:
             days[day] = days.get(day, 0) + side.sign
         for (scope, account), delta in sorted(days.items()):
             _member(ctx, rm.CLAUDE_ACCOUNT_DAY_KIND, scope, account, delta)
-    else:
+    elif provider == "antigravity":
+        # Kernel 9: the Antigravity accounts present per UTC day.
+        ag_days: "dict[tuple[str, str], int]" = {}
+        for side in sides:
+            day = (rm.day_scope(side.ts_us // DAY_US), side.key.account_key)
+            ag_days[day] = ag_days.get(day, 0) + side.sign
+        for (scope, account), delta in sorted(ag_days.items()):
+            _member(ctx, rm.ANTIGRAVITY_ACCOUNT_DAY_KIND, scope, account,
+                    delta)
+    elif provider == "codex":
         _codex_derived(ctx, sides)
         # Kernel 8 (#862 FR-D2 F5): the Codex accounts present per UTC day,
         # one primary-key upsert per (day, account) the batch nets.
@@ -837,7 +915,7 @@ def _apply_sides(ctx: Ctx, sides: "list[Side]") -> None:
         seq = int(side.seq if side.seq is not None else (ctx.seq or 0))
         keys = [("account_day",
                  f"{provider}{_SEP}{side.key.account_key}{_SEP}{day}")]
-        if provider == "codex":
+        if provider in ("codex", "antigravity"):
             keys.append(("root", side.key.root_key))
         for item in keys:
             revisions[item] = max(revisions.get(item, 0), seq)
@@ -2637,6 +2715,8 @@ class ReadModelApplier:
         return 1, 1
 
     def apply_events(self, conn, provider, events, *, version_at):
+        if provider not in ENTRY_TABLES:
+            raise _unknown_provider(provider)
         ctx = Ctx(conn, provider, version_at)
         entry_table = ENTRY_TABLES[provider]
         sides: "list[Side]" = []
@@ -2702,7 +2782,9 @@ class ReadModelApplier:
                 reconcile_alias_winner(ctx, root, native)
             flush_session_paths(ctx)
             return owner.ApplyStats(rows_written=ctx.rows_written)
-        operands = CLAUDE_OPERANDS if provider == "claude" else CODEX_OPERANDS
+        if provider not in ENTRY_OPERANDS:
+            raise _unknown_provider(provider)
+        operands = ENTRY_OPERANDS[provider]
         rows = conn.execute(
             f"SELECT id, {', '.join(operands)} FROM {relation}"
             " WHERE id BETWEEN ? AND ? ORDER BY id", (lo_id, hi_id)).fetchall()

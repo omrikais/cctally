@@ -34,6 +34,10 @@ import pytest
 
 from conftest import load_script, redirect_paths
 
+from tests._doctor_maintenance_helpers import (
+    held_exclusive, keyed_rows, publish_pending_quarantine,
+    remove_stats_family, seed_dead_marker, seed_invalid_pending,
+    seed_unresumable_pending, write_repair_owner)
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, remaining
 
 _BIN_DIR = str(pathlib.Path(__file__).resolve().parent.parent / "bin")
@@ -2495,3 +2499,1009 @@ def test_db_rebuild_prod_guard_precedes_common_cutover(
     rc = ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=False))
     assert rc == 2
     assert "refusing to rebuild the prod stats.db" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# #1220: stranded stats.db recovery evidence and `db unblock`
+# --------------------------------------------------------------------------
+
+def _stats_marker():
+    import _cctally_core
+    return _cctally_core.DB_PATH.with_name("stats.db.repairing")
+
+
+def _owner_record(owner):
+    """One owner record's bytes: `live`, `dead` or `reused` (a running pid
+    whose start identity is another process's)."""
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as scratch:
+        target = pathlib.Path(scratch) / "owner"
+        write_repair_owner(target, "dead" if owner == "dead" else "live")
+        record = json.loads(target.read_text())
+    if owner == "reused":
+        record["process_start"] = "proc:1"
+    return json.dumps(record).encode("utf-8")
+
+
+_MARKER_CASES = {
+    "live": (lambda: _owner_record("live"), "live"),
+    "dead": (lambda: _owner_record("dead"), "stranded"),
+    "reused-pid": (lambda: _owner_record("reused"), "stranded"),
+    "malformed": (lambda: b"{not json", "stranded"),
+    "empty": (lambda: b"", "stranded"),
+    "not-utf8": (lambda: b"\xff\xfe\x00bad", "stranded"),
+    # Replacement decoding leaves valid JSON here: the owner fields decide.
+    "live-with-undecodable-byte": (
+        lambda: _owner_record("live").replace(b"test-live", b"test-\xff"),
+        "live"),
+    "no-owner-file": (lambda: None, "stranded"),
+    "unreadable": (lambda: _owner_record("dead"), "unverifiable"),
+}
+
+
+@pytest.mark.parametrize("form,case", [
+    (form, case) for form in ("file", "directory") for case in _MARKER_CASES
+    if (form, case) != ("file", "no-owner-file")])
+def test_the_repair_marker_inspector_tells_a_live_owner_from_leftovers(
+        ns, form, case):
+    """#1220 T4 (failures: a live `db repair` whose marker is called stranded
+    loses it to `db unblock`; an unreadable marker is called clear)."""
+    import _cctally_core
+    import _cctally_db
+    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    assert _cctally_db.inspect_stats_repair_marker().state == "absent"
+    payload, expected = _MARKER_CASES[case]
+    marker = _stats_marker()
+    record = marker
+    if form == "directory":
+        marker.mkdir()
+        record = marker / "owner"
+    content = payload()
+    if content is not None:
+        record.write_bytes(content)
+    if case == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a mode-000 file")
+        record.chmod(0)
+    control = _cctally_db.inspect_stats_repair_marker()
+    assert (control.kind, control.state) == ("repair_marker", expected)
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("at-source", ("resumable", None)),
+    ("no-members-no-incident", ("resumable", None)),
+    ("not-json", ("stranded", "invalid")),
+    ("not-utf8", ("stranded", "invalid")),
+    ("at-both", ("stranded", "unresumable")),
+    ("at-neither", ("stranded", "unresumable")),
+    ("unreadable", ("unverifiable", None)),
+])
+def test_the_pending_record_inspector_names_what_can_still_resume(
+        ns, case, expected):
+    """#1220 T4 (failures: a record that no resume can finish is reported as
+    pending forever; #1053's legitimate record is called stranded)."""
+    import json
+    import shutil
+    import _cctally_core
+    import _cctally_db
+    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    assert _cctally_db.inspect_pending_quarantine().state == "absent"
+    if case != "no-members-no-incident":
+        _cctally_core.DB_PATH.write_bytes(b"main")
+    pending = publish_pending_quarantine()
+    record = json.loads(pending.read_text())
+    incident = pathlib.Path(record["incidentPath"])
+    if case == "no-members-no-incident":
+        assert record["members"] == []
+        shutil.rmtree(incident)
+    elif case == "not-json":
+        pending.write_text("{not json")
+    elif case == "not-utf8":
+        pending.write_bytes(b"\xff\xfe\x00")
+    elif case == "at-both":
+        (incident / "stats.db").write_bytes(b"main")
+    elif case == "at-neither":
+        _cctally_core.DB_PATH.unlink()
+    elif case == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a mode-000 file")
+        pending.chmod(0)
+    control = _cctally_db.inspect_pending_quarantine()
+    assert control.kind == "pending_quarantine"
+    assert (control.state, control.reason) == expected
+
+
+def _seed_history(ns):
+    """A current-epoch stats.db whose journal covers usage, cost, milestone
+    and 5-hour rows (a pre-journal store, imported). Returns its rows.
+
+    One `db rebuild` first: a rebuild also materializes the open 5-hour block
+    of the newest snapshot, which the import does not (the projection edge
+    `test_cutover._assert_blocks_converge` documents)."""
+    import argparse
+    import _cctally_core
+    from tests.test_cutover import _build_legacy_install
+    _build_legacy_install(ns)
+    _cctally_core.open_db().close()
+    imported = keyed_rows(_cctally_core.DB_PATH)
+    assert all(imported.values()), imported
+    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=False)) == 0
+    rows = keyed_rows(_cctally_core.DB_PATH)
+    assert {**rows, "five_hour_blocks": None} == {
+        **imported, "five_hour_blocks": None}
+    return rows
+
+
+def _unblock(capsys, *, as_json=True):
+    """`cctally db unblock --db stats` in process: (exit, payload or stdout,
+    stderr)."""
+    import argparse
+    import json
+    import _cctally_db
+    capsys.readouterr()
+    rc = _cctally_db.cmd_db_unblock(argparse.Namespace(
+        db="stats", json=as_json))
+    out, err = capsys.readouterr()
+    return rc, (json.loads(out) if as_json and out else out), err
+
+
+def _tree():
+    """Every file under the data directory with its bytes, except the lock
+    files a command may create."""
+    import _cctally_core
+    root = _cctally_core.APP_DIR
+    return {str(path.relative_to(root)): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.name.endswith(".lock")}
+
+
+def _move_family_to_incident(name="stats.db-20261222T000000Z"):
+    """The old family moved into one quarantine incident."""
+    import _cctally_core
+    incident = _cctally_core.APP_DIR / "quarantine" / name
+    incident.mkdir(parents=True, exist_ok=True)
+    _cctally_core.DB_PATH.replace(incident / "stats.db")
+    return incident
+
+
+def _pending_for(incident, members):
+    """A schema-valid pending record over ``members`` and ``incident``."""
+    import json
+    import _cctally_core
+    import _cctally_db
+    pending = _cctally_db._quarantine_pending_path(_cctally_core.DB_PATH)
+    pending.write_text(json.dumps({
+        "schemaVersion": 1, "originalPath": str(_cctally_core.DB_PATH),
+        "incidentPath": str(incident), "members": members,
+        "createdAtUtc": "2026-12-22T00:00:00Z"}))
+    return pending
+
+
+def _add_row_the_journal_lacks():
+    import _cctally_core
+    conn = sqlite3.connect(_cctally_core.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO weekly_cost_snapshots (captured_at_utc, "
+            "week_start_date, week_end_date, cost_usd, source, mode) "
+            "VALUES ('2026-01-05T09:00:00Z', '2026-01-01', '2026-01-08', "
+            "99.0, 'cctally-range-cost', 'auto')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("store", ["present", "absent", "zero-byte"])
+@pytest.mark.parametrize("evidence", ["marker", "invalid", "unresumable"])
+def test_the_printed_command_clears_the_block_and_keeps_every_row(
+        ns, tmp_path, evidence, store):
+    """#1220 T3 (failures: the command Doctor names drops rows, on its first
+    run or when it is run again; it does not end the block): the command
+    read from Doctor's own `db.stats.file` row, run twice, and then an
+    ordinary report. Doctor is clean after it."""
+    import json
+    import re
+    import shlex
+    import subprocess
+    import sys
+    import _cctally_core
+    from tests.test_cmd_doctor import CCTALLY, _cli_env, _doctor_json
+
+    db = _cctally_core.DB_PATH
+    _seed_history(ns)
+    if store == "present":
+        _add_row_the_journal_lacks()
+    rows = keyed_rows(db)
+    preserved = None
+    if store != "present":
+        if evidence == "marker":
+            remove_stats_family()
+        else:
+            preserved = _move_family_to_incident()
+    if store == "zero-byte":
+        db.touch()
+    if evidence == "marker":
+        control = seed_dead_marker()
+    elif evidence == "invalid":
+        control = seed_invalid_pending()
+    elif preserved is None:
+        control = seed_unresumable_pending()
+    else:
+        control = _pending_for(preserved, ["stats.db-journal", "stats.db"])
+    control_bytes = control.read_bytes()
+    before = db.read_bytes() if store == "present" else None
+    env = _cli_env(tmp_path)
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(CCTALLY), *args], env=env,
+                              capture_output=True, text=True, timeout=300)
+
+    assert run("report").returncode == 3, "premise: the evidence blocks"
+    row = _doctor_json(env)[1]["db.stats.file"]
+    assert row["severity"] == "fail", row
+    [printed] = re.findall(r"`([^`]+)`", row["remediation"])
+    command = shlex.split(printed)
+    assert command[:3] == ["cctally", "db", "unblock"]
+    first = run(*command[1:], "--json")
+    assert first.returncode == 0, first.stderr
+    payload = json.loads(first.stdout)
+    assert payload["schemaVersion"] == 1 and payload["db"] == "stats"
+    assert payload["status"] == "unblocked"
+    assert payload["rebuilt"] is (store != "present")
+    kind = "repair_marker" if evidence == "marker" else "pending_quarantine"
+    moved = {item["kind"]: pathlib.Path(item["path"])
+             for item in payload["moved"]}
+    assert set(moved) == {kind} | (
+        {"family_member"} if store == "zero-byte" else set())
+    assert moved[kind].read_bytes() == control_bytes
+    assert moved[kind].parent == pathlib.Path(payload["evidenceDir"])
+    assert payload["preservedCopy"] == (
+        str(preserved / "stats.db") if preserved else None)
+    assert payload["missingMembers"] == (
+        ["stats.db-journal"] if evidence == "unresumable" else [])
+    assert not control.exists() and not _stats_marker().exists()
+    if before is not None:
+        assert db.read_bytes() == before
+    assert keyed_rows(db) == rows
+    row = _doctor_json(env)[1]["db.stats.file"]
+    assert row["severity"] == "ok", row
+
+    published = db.read_bytes()
+    second = run(*command[1:])
+    assert second.returncode == 0, second.stderr
+    assert "nothing is blocking stats.db" in second.stdout
+    assert db.read_bytes() == published
+
+    report = run("report")
+    assert report.returncode == 0, report.stderr
+    assert keyed_rows(db) == rows
+
+
+def _orphan_wal(ns):
+    """stats.db missing, a nonempty WAL still beside it, a dead marker."""
+    import _cctally_core
+    _seed_history(ns)
+    _move_family_to_incident()
+    pathlib.Path(f"{_cctally_core.DB_PATH}-wal").write_bytes(b"wal" * 40)
+    seed_dead_marker()
+
+
+def _split_sidecar(ns, *, restored=False, placeholder=False):
+    """The record's incident holds only the WAL; the main file is still, or
+    again (an older backup), beside the data. A read-only open of a WAL store
+    leaves an empty ``placeholder`` where the WAL was."""
+    import _cctally_core
+    _seed_history(ns)
+    incident = _cctally_core.APP_DIR / "quarantine" / "stats.db-20261222T000000Z"
+    incident.mkdir(parents=True)
+    (incident / "stats.db-wal").write_bytes(b"wal" * 40)
+    if restored:
+        os.utime(_cctally_core.DB_PATH, (1_700_000_000, 1_700_000_000))
+        seed_invalid_pending()
+    else:
+        _pending_for(incident, ["stats.db-wal", "stats.db"])
+    if placeholder:
+        _cctally_core.DB_PATH.with_name("stats.db-wal").touch()
+
+
+def _hidden_copy(ns, *, where="incident", zero=False):
+    """stats.db missing, no usage reading in the journal, one preserved copy
+    that is then the only copy of the history."""
+    import shutil
+    import _cctally_core
+    _seed_history(ns)
+    shutil.rmtree(_cctally_core.JOURNAL_DIR)
+    if where == "incident":
+        _move_family_to_incident()
+    else:
+        _cctally_core.DB_PATH.replace(
+            _cctally_core.DB_PATH.with_name("stats.db.bak-20261222T000000Z"))
+    if zero:
+        _cctally_core.DB_PATH.touch()
+    seed_dead_marker()
+
+
+@pytest.mark.parametrize("seed,step,present", [
+    pytest.param(_orphan_wal, "cp ", True, id="orphan-wal-copy-back"),
+    pytest.param(_orphan_wal, "mv ", True, id="orphan-wal-move-away"),
+    pytest.param(_split_sidecar, "mv -n ", True, id="split-wal-return"),
+    pytest.param(lambda ns: _split_sidecar(ns, placeholder=True), "mv -f ",
+                 True, id="split-wal-return-over-empty"),
+    pytest.param(lambda ns: _split_sidecar(ns, restored=True), "mv ", True,
+                 id="restored-backup-wal-away"),
+    pytest.param(_hidden_copy, "cp ", True, id="only-copy-copy-back"),
+    pytest.param(lambda ns: _hidden_copy(ns, zero=True), "cp ", True,
+                 id="only-copy-over-zero-byte"),
+    pytest.param(lambda ns: _hidden_copy(ns, where="backup"), "cp ", True,
+                 id="only-backup-copy-back"),
+    pytest.param(_hidden_copy, "mv ", False, id="only-copy-go-on"),
+])
+def test_a_refusal_changes_nothing_and_its_printed_step_ends_it(
+        ns, tmp_path, capsys, seed, step, present):
+    """#1220 T4 (failures: the only copy of the history is hidden behind an
+    empty index; the printed instruction leads back to the same refusal)."""
+    import subprocess
+    import _cctally_core
+    seed(ns)
+    before = _tree()
+    refusals = []
+    for _run in range(2):
+        rc, out, err = _unblock(capsys)
+        assert (rc, out) == (3, "")
+        assert _tree() == before
+        refusals.append(err)
+    assert refusals[0] == refusals[1]
+
+    # Follow the printed step to the letter: every command line of that
+    # verb, with the one placeholder replaced by a real folder.
+    other = tmp_path / "another folder"
+    other.mkdir()
+    commands = [line.strip() for line in refusals[0].splitlines()
+                if line.startswith("    ")]
+    exact = [line for line in commands if line.startswith(step)
+             and (step != "mv " or not line.startswith("mv -n "))]
+    assert exact, commands
+    for line in exact:
+        subprocess.run(
+            ["bash", "-c", line.replace("ANOTHER_FOLDER", f"'{other}'")],
+            check=True)
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert payload["status"] == "unblocked"
+    assert (_cctally_core.DB_PATH.exists()) is present
+    if present:
+        assert all(keyed_rows(_cctally_core.DB_PATH).values())
+
+
+def test_unblock_keeps_a_live_repair_and_an_unreadable_control(ns, capsys):
+    """#1220 T4 (failure: `db unblock` takes the marker of a running
+    `db repair`, or acts on evidence it could not read)."""
+    _seed_history(ns)
+    write_repair_owner(_stats_marker(), "live")
+    before = _tree()
+    rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "repair is in progress" in err
+    assert _tree() == before
+    _stats_marker().unlink()
+
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file")
+    pending = seed_invalid_pending()
+    pending.chmod(0)
+    rc, _out, err = _unblock(capsys)
+    assert rc == 3 and pending.name in err and "permissions" in err
+    assert pending.exists()
+
+
+def test_unblock_reports_a_held_maintenance_lock(ns, capsys, monkeypatch):
+    """#1220 T4 (failure: the command waits without end behind a running
+    maintenance command, or acts beside it)."""
+    import _cctally_core
+    import _cctally_db
+    _seed_history(ns)
+    marker = seed_dead_marker()
+    monkeypatch.setattr(_cctally_db, "_STATS_UNBLOCK_WAIT_S", 0.05)
+    with held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
+        rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "stats.db.maintenance.lock" in err
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("failing", ["claim", "first-move"])
+def test_a_failed_unblock_leaves_no_empty_evidence_folder(
+        ns, capsys, monkeypatch, failing):
+    """#1220 T4 (failure: every retry on a full disk leaves one more empty
+    folder that nothing removes)."""
+    import _cctally_core
+    import _cctally_db
+    _seed_history(ns)
+    pending = seed_invalid_pending()
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    if failing == "claim":
+        monkeypatch.setattr(_cctally_db, "_claim_repair_marker", full_disk)
+    else:
+        monkeypatch.setattr(_cctally_db._StatsUnblock, "move", full_disk)
+    rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "No space left on device" in err
+    assert "moved aside" not in err
+    assert pending.exists()
+    evidence = _cctally_core.APP_DIR / _cctally_db._STATS_EVIDENCE_DIR_NAME
+    assert list(evidence.iterdir()) == []
+
+
+@pytest.mark.parametrize("record", ["invalid", "resumable"])
+def test_unblock_clears_both_controls_without_moving_the_family(
+        ns, capsys, record):
+    """#1220 T4 (failures: a second leftover keeps the block; the command
+    carries out the moves a resumable record lists)."""
+    import _cctally_core
+    rows = _seed_history(ns)
+    seed_dead_marker()
+    if record == "invalid":
+        seed_invalid_pending()
+    else:
+        publish_pending_quarantine()
+    before = _cctally_core.DB_PATH.read_bytes()
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert {item["kind"] for item in payload["moved"]} == {
+        "repair_marker", "pending_quarantine"}
+    assert _cctally_core.DB_PATH.read_bytes() == before
+    _cctally_core.open_db().close()
+    assert keyed_rows(_cctally_core.DB_PATH) == rows
+
+
+@pytest.mark.parametrize("damaged", [False, True],
+                         ids=["intact-record", "damaged-record"])
+@pytest.mark.parametrize("main", ["source", "incident"])
+def test_unblock_recovers_a_real_interrupted_quarantine(
+        ns, capsys, monkeypatch, main, damaged):
+    """#1220 T4 (failure: a quarantine that a full disk stopped, before or
+    after the main file moved, loses rows or stays blocked)."""
+    import _cctally_core
+    import _cctally_db
+    db = _cctally_core.DB_PATH
+    rows = _seed_history(ns)
+    real_replace, real_write = os.replace, _cctally_db._atomic_write_private_json
+
+    def replace(source, target, **kwargs):
+        if main == "source" and pathlib.Path(source) == db:
+            raise OSError("disk full")
+        return real_replace(source, target, **kwargs)
+
+    def write(target, payload):
+        if pathlib.Path(target).name == "manifest.json":
+            raise OSError("disk full")
+        return real_write(target, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_cctally_db.os, "replace", replace)
+        patch.setattr(_cctally_db, "_atomic_write_private_json", write)
+        with pytest.raises(OSError, match="disk full"):
+            _cctally_db._quarantine_db_family_strict(db)
+    assert db.exists() is (main == "source")
+    if damaged:
+        _cctally_db._quarantine_pending_path(db).write_text("{")
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert payload["rebuilt"] is (main == "incident")
+    assert keyed_rows(db) == rows
+    _cctally_core.open_db().close()
+    assert keyed_rows(db) == rows
+
+
+@pytest.mark.parametrize("shape", ["bytes", "empty-directory", "directory"])
+def test_unblock_archives_a_marker_of_any_shape(ns, capsys, shape):
+    """#1220 T4 (failure: a marker that no reader decodes blocks forever, or
+    is deleted instead of kept)."""
+    import _cctally_core
+    _seed_history(ns)
+    marker = _stats_marker()
+    if shape == "bytes":
+        marker.write_bytes(b"\xff\xfe\x00bad")
+    else:
+        marker.mkdir()
+        if shape == "directory":
+            (marker / "owner").write_bytes(b"\xff\xfe\x00bad")
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    kept = pathlib.Path(payload["evidenceDir"]) / marker.name
+    if shape == "bytes":
+        assert kept.read_bytes() == b"\xff\xfe\x00bad"
+    elif shape == "directory":
+        assert (kept / "owner").read_bytes() == b"\xff\xfe\x00bad"
+    else:
+        assert payload["moved"] == [], "an empty directory holds nothing"
+    assert not marker.exists()
+    _cctally_core.open_db().close()
+
+
+def test_a_repair_that_takes_the_marker_over_keeps_it(
+        ns, capsys, monkeypatch):
+    """#1220 T4 (failure: the last step removes the marker of a `db repair`
+    that claimed it while the command worked)."""
+    import _cctally_core
+    import _cctally_db
+    _seed_history(ns)
+    seed_dead_marker()
+    pending = seed_invalid_pending()
+    real = _cctally_db._owner_record_removal_lock
+
+    def taken_over(marker):
+        write_repair_owner(marker, "live")
+        return real(marker)
+
+    monkeypatch.setattr(_cctally_db, "_owner_record_removal_lock", taken_over)
+    rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "repair is in progress" in err
+    assert _cctally_db.inspect_stats_repair_marker().state == "live"
+    assert not pending.exists(), "the rest of the recovery is complete"
+
+
+def test_unblock_rebuilds_a_missing_store_past_its_leftovers(ns, capsys):
+    """#1220 T4 (failure: an empty journal or a stale `-shm` beside a missing
+    stats.db makes the publication fail or attach to the rebuilt file)."""
+    import _cctally_core
+    db = _cctally_core.DB_PATH
+    rows = _seed_history(ns)
+    remove_stats_family()
+    pathlib.Path(f"{db}-journal").touch()
+    pathlib.Path(f"{db}-shm").write_bytes(b"shm" * 40)
+    seed_dead_marker()
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert payload["rebuilt"] is True
+    assert sorted(pathlib.Path(item["path"]).name for item in payload["moved"]
+                  if item["kind"] == "family_member") == [
+        "stats.db-journal", "stats.db-shm"]
+    assert keyed_rows(db) == rows
+    _cctally_core.open_db().close()
+    assert keyed_rows(db) == rows
+
+
+def test_unblock_replays_a_journal_that_holds_only_a_cost_row(ns, capsys):
+    """#1220 T4 (failure: a journal without a usage reading is taken for an
+    empty one, and its cost history is dropped)."""
+    import _cctally_core
+    from tests.test_cutover import _JOURNAL_TABLES, _build_legacy_install
+    db = _cctally_core.DB_PATH
+    _build_legacy_install(ns)
+    conn = sqlite3.connect(db)
+    for table in _JOURNAL_TABLES:
+        if table != "weekly_cost_snapshots":
+            conn.execute(f"DELETE FROM {table}")
+    conn.commit()
+    conn.close()
+    _cctally_core.open_db().close()
+    rows = keyed_rows(db)
+    assert rows["weekly_cost_snapshots"]
+    assert not rows["weekly_usage_snapshots"]
+    remove_stats_family()
+    seed_dead_marker()
+    rc, payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert payload["rebuilt"] is True
+    assert keyed_rows(db) == rows
+
+
+def test_unblock_says_when_there_is_nothing_to_rebuild_from(ns, capsys):
+    """#1220 T4 (failure: an empty start is reported as a recovery)."""
+    import _cctally_core
+    seed_dead_marker()
+    rc, out, err = _unblock(capsys, as_json=False)
+    assert rc == 0, err
+    assert "the journal is empty" in out
+    assert not _cctally_core.DB_PATH.exists()
+    assert not _stats_marker().exists()
+
+
+def _stop_after_moving(kind):
+    """Interrupt `db unblock` right after it moved a file of ``kind``."""
+    def patch_move(patch, stop):
+        import _cctally_db
+        real = _cctally_db._StatsUnblock.move
+
+        def move(run, moved_kind, source):
+            real(run, moved_kind, source)
+            if moved_kind == kind:
+                stop()
+        patch.setattr(_cctally_db._StatsUnblock, "move", move)
+    return patch_move
+
+
+@pytest.mark.parametrize("seam", [
+    _stop_after_moving("pending_quarantine"),
+    _stop_after_moving("family_member"),
+    ("_cctally_db", "_run_stats_rebuild_locked"),
+    ("_cctally_journal", "_stamp_replace_scratch"),
+    ("_cctally_db", "_owner_record_removal_lock"),
+], ids=["record-moved", "leftover-moved", "before-rebuild",
+        "before-publication", "before-the-marker-clears"])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_an_interrupted_unblock_stays_blocked_and_the_next_run_finishes(
+        ns, capsys, monkeypatch, seam, error):
+    """#1220 T4 (failures: an ordinary open after a crash publishes an empty
+    index over recoverable history, or takes the rebuilt stats.db for an old
+    member and moves it away)."""
+    import importlib
+    import _cctally_core
+    import _cctally_db
+    rows = _seed_history(ns)
+    incident = _move_family_to_incident()
+    pathlib.Path(f"{_cctally_core.DB_PATH}-shm").write_bytes(b"shm" * 40)
+    seed_dead_marker()
+    _pending_for(incident, ["stats.db-journal", "stats.db"])
+
+    def stop(*_args, **_kwargs):
+        raise error("interrupted here")
+
+    with monkeypatch.context() as patch:
+        if callable(seam):
+            seam(patch, stop)
+        else:
+            patch.setattr(importlib.import_module(seam[0]), seam[1], stop)
+        if error is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt):
+                _unblock(capsys)
+        else:
+            rc, _out, err = _unblock(capsys)
+            assert rc == 3 and "interrupted here" in err
+    with pytest.raises(_cctally_db.StatsDbMaintenanceError):
+        _cctally_core.open_db()
+    rc, _payload, err = _unblock(capsys)
+    assert rc == 0, err
+    assert keyed_rows(_cctally_core.DB_PATH) == rows
+    _cctally_core.open_db().close()
+    assert keyed_rows(_cctally_core.DB_PATH) == rows
+
+
+def test_unblock_reports_a_failure_after_publication(
+        ns, capsys, monkeypatch):
+    """#1220 T4 (failures: a published index stays blocked because of a lost
+    follow-up record; the failure is reported as success)."""
+    import _cctally_completion
+    import _cctally_core
+    import _cctally_journal
+    rows = _seed_history(ns)
+    remove_stats_family()
+    seed_dead_marker()
+    real = _cctally_journal.rebuild_stats_index
+
+    def published_then_lost(**kwargs):
+        real(**kwargs)
+        raise _cctally_completion.ResidualObligationNotDurable("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _cctally_journal, "rebuild_stats_index", published_then_lost)
+        rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "disk full" in err
+    assert not _stats_marker().exists()
+    _cctally_core.open_db().close()
+    assert keyed_rows(_cctally_core.DB_PATH) == rows
+
+
+def test_unblock_keeps_a_failed_publication_verdict(
+        ns, capsys, monkeypatch):
+    """#1220 T4 (failure: an index that failed its check after publication is
+    opened as a healthy one because the command cleared the block)."""
+    import _cctally_core
+    import _cctally_db
+    import _cctally_journal
+    _seed_history(ns)
+    remove_stats_family()
+    seed_dead_marker()
+    real = _cctally_journal.validate_published_stats_index
+
+    def failing(destination, high_water, **kwargs):
+        if kwargs.get("expected_record_path"):
+            return "forced verdict"
+        return real(destination, high_water, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _cctally_journal, "validate_published_stats_index", failing)
+        rc, _out, err = _unblock(capsys)
+    assert rc == 3 and "forced verdict" in err
+    with pytest.raises(_cctally_db.StatsPublicationFailedError):
+        _cctally_core.open_db()
+
+
+def test_a_killed_unblock_leaves_its_own_claim_as_the_blocker(ns, tmp_path):
+    """#1220 T4 (failure: after a SIGKILL during the rebuild nothing blocks
+    the missing store, and the next command publishes an empty index). The
+    only control is a record, so the command's own claim becomes the dead
+    marker."""
+    import json
+    import signal
+    import subprocess
+    import sys
+    import _cctally_core
+    import _cctally_db
+    from tests.test_cmd_doctor import CCTALLY, _cli_env
+    from tests.test_stats_rebuild_cutover_388 import _await_marker
+    rows = _seed_history(ns)
+    remove_stats_family()
+    pending = seed_invalid_pending()
+    paused = tmp_path / "paused.pid"
+    env = _cli_env(tmp_path)
+    command = [sys.executable, str(CCTALLY), "db", "unblock", "--db", "stats",
+               "--json"]
+    child = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**env,
+             "CCTALLY_TEST_STATS_REBUILD_PAUSE_AT": "rebuild_before_cutover",
+             "CCTALLY_TEST_STATS_REBUILD_MARKER": str(paused)})
+    try:
+        _await_marker(paused, child)
+    finally:
+        os.kill(child.pid, signal.SIGKILL)
+        child.communicate(timeout=30)
+    assert not pending.exists()
+    assert _cctally_db.inspect_stats_repair_marker().state == "stranded"
+    report = subprocess.run(
+        [sys.executable, str(CCTALLY), "report"], env=env,
+        capture_output=True, text=True, timeout=300)
+    assert report.returncode == 3
+    assert not _cctally_core.DB_PATH.exists()
+    second = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=300)
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["rebuilt"] is True
+    assert keyed_rows(_cctally_core.DB_PATH) == rows
+
+
+_UNBLOCK = "cctally db unblock --db stats"
+_REPAIR_RUNNING = "stats.db repair is in progress"
+
+
+@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
+def test_a_blocked_command_names_the_command_that_ends_it(
+        ns, tmp_path, capsys, seed):
+    """#1220 T5 (failures: a command tells the user to wait for a repair that
+    no longer runs; with stats.db missing, `config set` says that no account
+    was ever observed). `config set` keeps its own usage exit."""
+    import socket
+    import subprocess
+    import sys
+    import _cctally_core
+    from tests.test_cmd_doctor import CCTALLY, _cli_env
+    _seed_history(ns)
+    control = seed()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    for args, code in (
+            (["report"], 3),
+            (["db", "backup", "--db", "stats"], 3),
+            (["dashboard", "--port", port, "--no-browser"], 3),
+            (["config", "set", "budget.accounts", '{"work": 50}'], 2)):
+        run = subprocess.run(
+            [sys.executable, str(CCTALLY), *args], env=_cli_env(tmp_path),
+            capture_output=True, text=True, timeout=120)
+        assert run.returncode == code, (args, run.stderr)
+        assert _UNBLOCK in run.stderr, (args, run.stderr)
+
+    def config_set():
+        capsys.readouterr()
+        assert ns["main"](args) == 2
+        return capsys.readouterr().err
+
+    remove_stats_family()
+    assert _UNBLOCK in config_set()
+    with held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
+        held = config_set()
+    assert "maintenance is in progress" in held and _UNBLOCK not in held
+    control.unlink()
+    assert "no accounts observed yet" in config_set()
+    write_repair_owner(_stats_marker(), "live")
+    assert "maintenance is in progress" in config_set()
+
+
+@pytest.mark.parametrize("control,says", [
+    ("dead", _UNBLOCK), ("resumable", _UNBLOCK), ("live", _REPAIR_RUNNING)])
+def test_an_old_index_beside_a_control_is_not_deferred(
+        ns, monkeypatch, control, says):
+    """#1220 T5 (failure: every open starts a rebuild worker that the control
+    blocks, so the deferral never ends)."""
+    import _cctally_core
+    import _cctally_db
+    import _cctally_store
+    _seed_history(ns)
+    conn = sqlite3.connect(_cctally_core.DB_PATH)
+    conn.execute("PRAGMA user_version = 1024")
+    conn.close()
+    if control == "resumable":
+        publish_pending_quarantine()
+    else:
+        write_repair_owner(_stats_marker(), control)
+
+    def no_worker():
+        raise AssertionError("a rebuild worker was started")
+
+    monkeypatch.setattr(
+        _cctally_store, "defer_stats_epoch_rebuild", no_worker)
+    before = _tree()
+    with pytest.raises(_cctally_db.StatsDbMaintenanceError, match=says):
+        _cctally_core.open_db()
+    assert _tree() == before
+
+
+@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
+def test_a_running_command_is_not_reported_as_a_leftover(ns, capsys, seed):
+    """#1220 T5 (failure: during the long rebuild of `db unblock`, which keeps
+    the leftover in place, other commands tell the user to run it again)."""
+    import _cctally_core
+    import _cctally_db
+    _seed_history(ns)
+    seed()
+    corrections = [
+        ["db", "rederive", "--family", "claude-usage", "--yes"],
+        ["db", "journal-repair", "--violation", "0" * 64, "--yes"],
+    ]
+
+    def says(argv):
+        capsys.readouterr()
+        assert ns["main"](argv) == 3, argv
+        return capsys.readouterr().err
+
+    with held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
+        for argv in corrections:
+            err = says(argv)
+            assert "maintenance is in progress" in err, (argv, err)
+            assert _UNBLOCK not in err, (argv, err)
+        conn = sqlite3.connect(_cctally_core.DB_PATH)
+        conn.execute("PRAGMA user_version = 1024")
+        conn.close()
+        with pytest.raises(_cctally_db.StatsDbMaintenanceError,
+                           match="maintenance is in progress"):
+            _cctally_core.open_db()
+        remove_stats_family()
+        err = says(["db", "repair", "--db", "stats", "--yes"])
+        assert "maintenance is in progress" in err and _UNBLOCK not in err
+
+
+def test_an_open_never_moves_part_of_a_record_it_cannot_finish(ns):
+    """#1220 T5 (failure: the resume moves the first member, fails on the
+    second and leaves the family split between two folders)."""
+    import shutil
+    import _cctally_core
+    import _cctally_db
+    db = _cctally_core.DB_PATH
+    _seed_history(ns)
+    pathlib.Path(f"{db}-shm").write_bytes(b"shm" * 40)
+    incident = _cctally_core.APP_DIR / "quarantine" / "stats.db-20261222T000000Z"
+    incident.mkdir(parents=True)
+    shutil.copy(db, incident / "stats.db")
+    _pending_for(incident, ["stats.db-shm", "stats.db"])
+    before = _tree()
+    with pytest.raises(_cctally_db.StatsDbMaintenanceError, match=_UNBLOCK):
+        _cctally_core.open_db()
+    assert _tree() == before
+
+
+def test_a_dashboard_request_never_looks_up_the_marker_owner(
+        ns, monkeypatch):
+    """#1220 T5 (failure: a request thread starts `ps`, or is answered with
+    an authority error, because the refusal inspects the marker)."""
+    import _cctally_core
+    import _cctally_db
+    import _cctally_store
+    import _cctally_store_access
+    _seed_history(ns)
+    seed_dead_marker()
+    monkeypatch.setattr(
+        _cctally_db, "_repair_marker_is_live",
+        lambda _marker: pytest.fail("the owner was looked up"))
+    refusal = _cctally_core.StoreUnavailable(
+        store="stats", reason="maintenance")
+    refusal.maintenance_source = "repair_marker"
+    with _cctally_core.establish_authority("query"):
+        mapped = _cctally_store_access._command_unavailable(refusal)
+    assert str(mapped) == (
+        _cctally_store._stats_open_maintenance_timeout_message())
+
+
+def _write_state():
+    """What a refused command must leave as it was."""
+    import _cctally_core
+    return {name: data for name, data in _tree().items()
+            if name.startswith(("journal", "quarantine", "stats.db"))
+            and not name.startswith("journal/.")}, (
+        _cctally_core.DB_PATH.exists())
+
+
+@pytest.mark.parametrize("store", ["present", "absent"])
+@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
+def test_no_command_builds_a_stats_db_beside_a_control(
+        ns, capsys, seed, store):
+    """#1220 T5 (failure: one of these commands creates or replaces stats.db
+    while the old main file sits in the quarantine folder, after which the
+    record can never resume; `db vacuum` rewrites it without a journal that
+    was moved away; a correction appends to the journal first)."""
+    import _cctally_db
+    _seed_history(ns)
+    if store == "absent":
+        _move_family_to_incident()
+    seed()
+    before = _write_state()
+    migration = f"stats.db:{_cctally_db._STATS_MIGRATIONS[-1].name}"
+    commands = [
+        ["db", "rebuild", "--db", "stats"],
+        ["db", "rederive", "--family", "claude-usage", "--yes"],
+        ["db", "journal-repair", "--violation", "0" * 64, "--yes"],
+        ["db", "skip", migration],
+    ]
+    commands += ([["db", "unskip", migration],
+                  ["db", "vacuum", "--db", "stats"]] if store == "present"
+                 else [["db", "repair", "--db", "stats", "--yes"]])
+    for argv in commands:
+        capsys.readouterr()
+        assert ns["main"](argv) == 3, argv
+        assert _UNBLOCK in capsys.readouterr().err, argv
+        assert _write_state() == before, argv
+    import json
+    for argv in commands[1:3]:
+        assert ns["main"]([*argv, "--json"]) == 3, argv
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "failed", payload
+        assert _UNBLOCK in payload["errors"][0], payload
+
+
+@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
+def test_a_control_that_appears_later_stops_the_corrections_rebuild(
+        ns, monkeypatch, capsys, seed):
+    """#1220 T5 (failure: a correction that passed its entry check replaces
+    stats.db after a repair or a quarantine began)."""
+    import json
+    import _cctally_core
+    import _cctally_journal_repair
+    from tests.test_derivation_completion import _append_divergent_batch
+    monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
+    jr, J = _jr(), _jlib()
+    _seed_one_snapshot(jr, J)
+    _append_divergent_batch(J, "2026-01-04T09:00:00Z")
+    assert ns["main"](["db", "journal-repair", "--json"]) == 0
+    [violation] = json.loads(capsys.readouterr().out)[
+        "unacknowledgedViolations"]
+    before = _cctally_core.DB_PATH.read_bytes()
+    monkeypatch.setattr(
+        _cctally_journal_repair, "_call_rebuild_error_hook", seed)
+    assert ns["main"](["db", "journal-repair", "--violation",
+                       violation["fingerprint"], "--yes"]) == 3
+    assert _UNBLOCK in capsys.readouterr().err
+    assert _cctally_core.DB_PATH.read_bytes() == before
+
+
+@pytest.mark.parametrize("journal", ["none", "partial"])
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_db_rebuild_keeps_a_store_from_before_the_journal(
+        ns, capsys, mode, journal):
+    """#1220 T5 (failure: `db rebuild` replaces a pre-journal store with what
+    an absent or partial journal holds, and drops its history)."""
+    import _cctally_core
+    from tests.test_cutover import _build_legacy_install
+    db = _cctally_core.DB_PATH
+    _build_legacy_install(ns)
+    if journal == "partial":
+        _jr().append_record(
+            _claude_obs(_jlib(), at="2026-01-04T09:00:00Z", pct=7.0))
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(f"PRAGMA journal_mode={mode}")
+        conn.execute("UPDATE weekly_cost_snapshots SET cost_usd = 13.5")
+        conn.commit()
+        rows = keyed_rows(db)
+        assert ns["main"](["db", "rebuild", "--db", "stats"]) == 3
+        assert "`cctally report`" in capsys.readouterr().err
+        assert keyed_rows(db) == rows
+    finally:
+        conn.close()
+    assert ns["main"](["report"]) == 0
+    imported = keyed_rows(db)
+    for table, kept in rows.items():
+        assert all(row in imported[table] for row in kept), table

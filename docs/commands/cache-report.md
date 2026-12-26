@@ -17,7 +17,7 @@ cctally cache-report
     [--offline] [--project PROJECT] [--json]
     [--anomaly-threshold-pp PP] [--anomaly-window-days N] [--no-anomaly]
     [--sort {date,net,cache,recent,cost,anomaly,reuse}]
-    [--source {claude,codex,all}] [--speed {auto,standard,fast}]
+    [--source {claude,codex,antigravity,all}] [--speed {auto,standard,fast}]
 ```
 
 ## Purpose
@@ -38,7 +38,7 @@ without relabeling it as Claude cache behavior.
 - **Eval** — which of the four evaluation states the row is in (see [Evaluation states](#evaluation-states))
 
 Claude financial fields use each retained response's effective
-`message.usage.speed`. Current Opus 5.5/5/4.8, Fable 5.2 and Mythos 5.2
+`message.usage.speed`. Current Opus 5.6/5.5/5/4.8, Fable 5.2 and Mythos 5.2
 fast rows use the 2x fast rate; historical retained Opus 4.6/4.7 fast rows
 use 6x. Cache reads and both
 cache-write TTLs stack on that effective base rate, so Total, Saved, Wasted,
@@ -66,7 +66,7 @@ anomaly verdict. Per-model rows remain visible for both providers.
 | `--anomaly-window-days N` | Claude trailing baseline window in days. Default `14`. |
 | `--no-anomaly` | Disable Claude `cache_drop` and `net_negative` triggers. |
 | `--sort` | Override the source-native sort order. `reuse` is Codex-only; `net`, `cache`, and `anomaly` are Claude-only. |
-| `--source {claude,codex,all}` | Analytics provider; default `claude`. `cctally claude cache-report` and `cctally codex cache-report` are fixed-source equivalents. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude cache-report`, `cctally codex cache-report` and `cctally antigravity cache-report` are fixed-source equivalents. |
 | `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all, not a non-default Claude-only request. |
 
 ## Examples
@@ -191,6 +191,12 @@ requested filter.
   the `session_files.session_id` mapping.
 - Per-model child rows are always rendered. There is no flag to suppress
   them.
+
+## Antigravity
+
+`--source antigravity` (or the fixed form `cctally antigravity cache-report`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "cache-report: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. Antigravity has no cache hit rate: it reports "Cache read share" (cache read ÷ (input + cache read)), "Cache read savings" (at the card's input rate minus its cache-read rate) and "Cache create", over calls with a verified token relation, and lists the Claude and Codex cache concepts it lacks under `notApplicable` (see the [Cache Report vocabulary](../codex-parity.md#cache-report-vocabulary)). `--sort reuse`, `net`, `cache` and `anomaly` are refused.
+
+With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
 ## See also
 

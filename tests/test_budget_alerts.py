@@ -634,3 +634,474 @@ def test_null_period_row_does_not_refire(ns, monkeypatch):
     threshold90 = [r for r in rows if r["threshold"] == 90]
     assert len(threshold90) == 1, rows
     assert threshold90[0]["period"] is None  # still the original NULL row
+
+
+# ══ #1145 S2 F19: Antigravity callback crossings and budgets ═══════════════
+#
+# The Antigravity world is the T4 hand-off world (a redirected namespace with a
+# committed agy registration). Receipts are planted into the private spool as
+# the receiver would, and the quota leg folds and settles them in process, so a
+# notifier is captured through the real dispatcher with an injected spawn.
+
+UTC = dt.timezone.utc
+AG_QUIET = {"gemini-weekly": 0.9, "3p-5h": 0.9, "3p-weekly": 0.9}
+
+
+def _ag_world(tmp_path, monkeypatch):
+    from tests.test_antigravity_accounting import _AgwWorld
+    return _AgwWorld(tmp_path, monkeypatch)
+
+
+def _ag_write_config(world, cfg):
+    (world.data / "config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+
+
+def _ag_config(world) -> dict:
+    path = world.data / "config.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _ag_plant(world, *, used, captured=None, email="alpha@example.invalid",
+              cli_root=None, bucket="gemini-5h", others=None):
+    """One receipt published into the spool with the gates and the
+    Antigravity rule part the receiver reads from the current config.
+    ``bucket`` reads ``used`` %; the others read ``others`` or 10 %."""
+    import os as _os
+    import _lib_accounts as A
+    import _lib_antigravity_paths as P
+    import _lib_antigravity_quota as Q
+    from tests.test_antigravity_accounting import AGQ_REG, _agq_payload
+    if captured is None:
+        # Strictly increasing capture seconds: two receipts captured in one
+        # second would tie the arming cutoff and read as backfill.
+        captured = max(dt.datetime.now(UTC).replace(microsecond=0),
+                       getattr(world, "_ag_last_capture", dt.datetime.min.replace(tzinfo=UTC))
+                       + dt.timedelta(seconds=1))
+        world._ag_last_capture = captured
+    now = captured
+    fractions = {"gemini-5h": 0.9, **AG_QUIET}
+    for name, pct in (others or {}).items():
+        fractions[name] = round(1.0 - pct / 100.0, 6)
+    fractions[bucket] = round(1.0 - used / 100.0, 6)
+    frame = Q.normalize_frame(_agq_payload(now=now, email=email, fractions=fractions), now)
+    cfg = _ag_config(world)
+    receipt = Q.build_receipt(
+        frame, registration_id=AGQ_REG,
+        profile_key=Q.profile_key(cli_root or world.cli_root),
+        account_key=A.account_key("antigravity", frame.email),
+        alert_gates=Q.alert_gates(cfg), alert_rules=Q.extract_alert_rules(cfg),
+        captured_at=now, nonce=_os.urandom(16).hex())
+    P.ensure_state_dir(world.data)
+    name = P.spool_name(receipt["captured_at"], receipt["receipt_id"])
+    (world.state_dir / "spool" / name).write_bytes(Q.canonical_bytes(receipt))
+    return receipt
+
+
+def _ag_quota_pass(world):
+    """One worker quota leg (append, fold, settle) holding the lease."""
+    import time as _time
+    lease = world.flock(world.state_dir / "quota.lease")
+    try:
+        return world.module().quota_leg(
+            world.data, deadline_mono=_time.monotonic() + 30, settle=True)
+    finally:
+        world.unflock(lease)
+
+
+def _ag_capture_notifier(monkeypatch):
+    """The real dispatcher, with a notify-send host and a recording spawn:
+    each entry is the notifier's exact argument list."""
+    import _cctally_alerts
+    real = _cctally_alerts._dispatch_alert_notification
+    sent = []
+
+    def popen(args, **_kwargs):
+        sent.append(list(args))
+
+    def dispatch(payload, **kwargs):
+        kwargs.update(popen_factory=popen, platform="linux",
+                      which_on_path=lambda _name: True)
+        return real(payload, **kwargs)
+
+    monkeypatch.setattr(_cctally_alerts, "_dispatch_alert_notification", dispatch)
+    return sent
+
+
+AG_VENDOR_WIDE = ("Antigravity budgets are vendor-wide: Antigravity spend has "
+                  "no account evidence.")
+
+
+def _ag_spend_seam(monkeypatch) -> dict:
+    """S1's priced subtotal, as the budget reads it, set by the test: the
+    status, the worker and `budget --vendor antigravity` all read it here."""
+    import types
+    import _cctally_milestones as M
+    spend = {"usd": 0.0}
+
+    def period_spend(_cache, _start, _upper, **_kwargs):
+        coverage = types.SimpleNamespace(state="ok", cost_complete=True, warnings=(),
+                                         unavailable_reason=None)
+        return (spend["usd"] or None), coverage
+
+    monkeypatch.setattr(M, "_antigravity_period_spend", period_spend, raising=False)
+    return spend
+
+
+def _ag_main(ns, argv):
+    """``main(argv)`` with its stdout and stderr captured."""
+    import contextlib
+    import io
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = ns["main"](argv)
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue(), err.getvalue()
+
+
+def _ag_budget_pass(world, *, room=30.0):
+    import time as _time
+    return world.module().budget_leg(world.data, deadline_mono=_time.monotonic() + room)
+
+
+def _ag_expire_reservation(world):
+    import _lib_antigravity_paths as P
+
+    def expire(state):
+        state["budget_reservation_wall"] = 0.0
+        state.pop("budget_next_attempt_wall", None)
+        return state
+
+    P.update_state(world.data, expire)
+
+
+def _ag_as_worker(fn):
+    """Run ``fn`` on a fresh thread under the worker's ``process`` store
+    authority (a new thread starts with none)."""
+    import _cctally_core as core
+    with core.establish_authority("process"):
+        return fn()
+
+
+class _AgHeld:
+    def __init__(self, world, step, thread, box):
+        self.world, self.step, self.thread, self.box = world, step, thread, box
+        try:
+            self.pid = world.held(step, timeout=20.0)
+        except AssertionError:
+            thread.join(5)
+            import _lib_antigravity_paths as P
+            raise AssertionError("pass never reached %s: %r; state=%r" % (
+                step, box, P.read_state(world.data)))
+
+    def finish(self):
+        self.world.release(self.step, self.pid)
+        self.thread.join(30)
+        assert not self.thread.is_alive()
+        return self.box.get("result", self.box.get("error"))
+
+
+def _ag_hold_budget(world, step):
+    """A budget pass in a thread, held at ``step`` by the worker barrier."""
+    box = {}
+    world.hold(step)
+
+    def run():
+        try:
+            box["result"] = _ag_budget_pass(world)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = repr(exc)
+
+    thread = threading.Thread(target=lambda: _ag_as_worker(run), daemon=True)
+    thread.start()
+    return _AgHeld(world, step, thread, box)
+
+
+def _ag_background(fn):
+    box = {}
+    thread = threading.Thread(
+        target=lambda: box.setdefault("result", _ag_as_worker(fn)), daemon=True)
+    thread.start()
+
+    def join():
+        thread.join(30)
+        assert not thread.is_alive()
+        return box.get("result")
+
+    return join
+
+
+def _ag_period_start() -> str:
+    now = dt.datetime.now(UTC)
+    import _cctally_milestones as M
+    start, _end = M._resolve_codex_budget_period_window("calendar-month", now, {}, None)
+    return start.isoformat(timespec="seconds")
+
+
+def _ag_last_log(world) -> "list[str]":
+    import _cctally_core as core
+    lines = (core.LOG_DIR / "alerts.log").read_text(encoding="utf-8").splitlines()
+    return lines[-1].split("\t")
+
+
+def _ag_next_command(args) -> str:
+    import re
+    found = re.search(r"`(cctally [^`]*)`", args[5])
+    assert found, args
+    return found.group(1)
+
+
+def _ag_ladder(world):
+    conn = world.ns["open_db"]()
+    try:
+        return [(int(t), a is not None) for t, a in conn.execute(
+            "SELECT threshold, alerted_at FROM budget_milestones "
+            "WHERE vendor = 'antigravity' ORDER BY threshold")]
+    finally:
+        conn.close()
+
+
+def _ag_projected_rows(world) -> int:
+    conn = world.ns["open_db"]()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM projected_milestones "
+                            "WHERE metric LIKE '%antigravity%'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_antigravity_callback_crossings_are_vendor_isolated(tmp_path, monkeypatch):
+    """#1145 S2 §8 F19. Detects an Antigravity quota crossing that does not
+    fire exactly once (below the threshold, exactly at it, replayed), a
+    notifier title or next command that names the wrong provider or cycle,
+    and an Antigravity budget that changes Claude's or Codex's settings or
+    spend, claims on stale authority, or fires projected alerts."""
+    world = _ag_world(tmp_path, monkeypatch)
+    try:
+        sent = _ag_capture_notifier(monkeypatch)
+        _ag_write_config(world, {"alerts": {"enabled": True, "quota": {"enabled": True}}})
+
+        # ── quota: below, exactly at, and replayed ──────────────────────────
+        _ag_plant(world, used=50.0)
+        _ag_quota_pass(world)                       # arms at its first `on` reading
+        _ag_plant(world, used=89.0)
+        _ag_quota_pass(world)
+        assert sent == [], "a crossing below the threshold dispatches nothing"
+        _ag_plant(world, used=90.0)
+        _ag_quota_pass(world)
+        assert len(sent) == 1, sent
+        assert sent[0][4] == "Antigravity Gemini 5h quota 90%", sent
+        _ag_plant(world, used=90.0)                 # replayed: the claim stands
+        _ag_quota_pass(world)
+        assert len(sent) == 1, sent
+
+        # ── a delayed 80 → 92 batch fires once ──────────────────────────────
+        _ag_plant(world, used=80.0, bucket="gemini-weekly")
+        _ag_plant(world, used=92.0, bucket="gemini-weekly")
+        _ag_quota_pass(world)
+        assert [a[4] for a in sent[1:]] == ["Antigravity Gemini weekly quota 90%"], sent
+
+        # ── gates off, a crossing, gates on: suppressed, never late ─────────
+        _ag_write_config(world, {"alerts": {"enabled": True, "quota": {"enabled": False}}})
+        _ag_plant(world, used=96.0, bucket="3p-5h")
+        _ag_quota_pass(world)
+        _ag_write_config(world, {"alerts": {"enabled": True, "quota": {"enabled": True}}})
+        _ag_plant(world, used=97.0, bucket="3p-5h")
+        _ag_quota_pass(world)
+        assert len(sent) == 2, sent
+
+        # ── rehydration and a rebuild deliver nothing ───────────────────────
+        import _cctally_journal as jr
+        jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
+        _ag_plant(world, used=97.0, bucket="3p-5h")
+        _ag_quota_pass(world)
+        assert len(sent) == 2, sent
+
+        # ── budgets: set and unset never touch Claude's or Codex's ──────────
+        ns = world.ns
+        spend = _ag_spend_seam(monkeypatch)
+        legacy = {"weekly_usd": 300.0, "codex": {"amount_usd": 50.0, "period": "calendar-month"}}
+        cfg = _ag_config(world)
+        cfg["budget"] = json.loads(json.dumps(legacy))
+        _ag_write_config(world, cfg)
+        assert ns["main"](["budget", "set", "20", "--vendor", "antigravity"]) == 0
+        after = _ag_config(world)["budget"]
+        assert after.pop("antigravity") == {
+            "amount_usd": 20.0, "period": "calendar-month", "alerts_enabled": True,
+            "alert_thresholds": [90, 100]}
+        assert after == legacy
+        assert ns["main"](["budget", "unset", "--vendor", "antigravity"]) == 0
+        assert _ag_config(world)["budget"] == legacy
+        assert ns["main"](["budget", "set", "20", "--vendor", "antigravity"]) == 0
+
+        # ── accounts and projection are refused at every entry ──────────────
+        for argv in (["config", "set", "budget.antigravity.accounts", '{"x": 1}'],
+                     ["config", "set", "budget.antigravity.projected_enabled", "true"],
+                     ["config", "set", "budget.antigravity",
+                      '{"amount_usd": 5, "accounts": {"x": 1}}']):
+            code, _out, err = _ag_main(ns, argv)
+            assert code == 2 and AG_VENDOR_WIDE in err, (argv, err)
+        assert _ag_config(world)["budget"]["antigravity"]["amount_usd"] == 20.0
+
+        # ── --project is Claude-only: every form refuses before any write,
+        # as `--vendor codex --project` does (a set used to write a
+        # vendor-wide budget and an unset used to clear it) ──────────────
+        before = _ag_config(world)
+        for argv in (["budget", "set", "25", "--vendor", "antigravity", "--project"],
+                     ["budget", "unset", "--vendor", "antigravity", "--project"],
+                     ["budget", "--vendor", "antigravity", "--project"]):
+            code, _out, err = _ag_main(ns, argv)
+            assert code == 2 and "--project" in err, (argv, code, err)
+            assert _ag_config(world) == before, argv
+
+        # ── one positive budget dispatch, its log line and its command ──────
+        spend["usd"] = 19.0                         # 95 %: proves 90, not 100
+        _ag_plant(world, used=10.0, bucket="3p-weekly")
+        _ag_quota_pass(world)
+        assert _ag_budget_pass(world) == "complete"
+        assert len(sent) == 3, sent
+        assert sent[2][4] == "Antigravity budget 90%", sent
+        start = _ag_period_start()
+        fields = _ag_last_log(world)
+        assert fields[1:] == ["antigravity_budget", "90", f"antigravity:budget@{start}",
+                              "real", "queued", "warn", "*"], fields
+        command = _ag_next_command(sent[2])
+        assert command == "cctally budget --vendor antigravity", sent[2]
+        code, out, _err = _ag_main(ns, command.split()[1:])
+        assert code == 0 and "Antigravity budget" in out and "$19.00" in out, out
+        # The CLI contract's `…Z` form on every `--json` timestamp (#1145 S2
+        # amendment A1): an offset form here broke consumers that parse `Z`.
+        code, out, _err = _ag_main(ns, ["budget", "--vendor", "antigravity", "--json"])
+        body = json.loads(out)
+        assert code == 0 and body["periodStartAt"] == (
+            dt.datetime.fromisoformat(start).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")), body
+        assert body["periodEndAt"].endswith("Z") and "+" not in body["periodEndAt"], body
+        rows = _ag_ladder(world)
+        assert rows == [(90, True)], rows
+        assert _ag_projected_rows(world) == 0
+
+        # ── two passes within 15 s: the second waits; none without room ────
+        _ag_plant(world, used=11.0, bucket="3p-weekly")
+        _ag_quota_pass(world)
+        assert _ag_budget_pass(world, room=1.0) == "deferred"
+        assert len(sent) == 3
+
+        # ── an unset that commits first prevents the claim ──────────────────
+        spend["usd"] = 21.0
+        _ag_expire_reservation(world)
+        held = _ag_hold_budget(world, "budget_before_claim_lock")
+        assert ns["main"](["budget", "unset", "--vendor", "antigravity"]) == 0
+        assert held.finish() == "complete"
+        assert len(sent) == 3 and _ag_ladder(world) == [(90, True)]
+
+        # ── a set that waits for the claim sees its latch ───────────────────
+        spend["usd"] = 10.0                         # 50 %: nothing proven
+        assert ns["main"](["budget", "set", "20", "--vendor", "antigravity"]) == 0
+        spend["usd"] = 21.0                         # 105 %: proves 100
+        _ag_plant(world, used=12.0, bucket="3p-weekly")
+        _ag_quota_pass(world)
+        _ag_expire_reservation(world)
+        held = _ag_hold_budget(world, "budget_claim_locked")
+        import _cctally_config
+        setter = _ag_background(lambda: _cctally_config._ag_budget_write(
+            "budget.antigravity.alert_thresholds", "90,100"))
+        assert held.finish() == "complete"
+        assert setter()["alert_thresholds"] == [90, 100]
+        assert len(sent) == 4 and sent[3][4] == "Antigravity budget 100%", sent
+        assert _ag_ladder(world) == [(90, True), (100, True)]
+
+        # ── a hand-edited accounts block is refused by `budget` and the worker
+        cfg = _ag_config(world)
+        cfg["budget"]["antigravity"]["accounts"] = {"x": 1}
+        _ag_write_config(world, cfg)
+        code, _out, err = _ag_main(ns, ["budget", "--vendor", "antigravity"])
+        assert code == 2 and AG_VENDOR_WIDE in err, err
+        _ag_plant(world, used=13.0, bucket="3p-weekly")
+        _ag_quota_pass(world)
+        _ag_expire_reservation(world)
+        assert _ag_budget_pass(world) == "skipped"
+        assert len(sent) == 4
+        assert _ag_config(world)["budget"]["weekly_usd"] == 300.0
+    finally:
+        survivors = world.close()
+    assert survivors == []
+
+
+def test_antigravity_rows_never_reach_dashboard_or_tui(ns):
+    """#1145 S2 §6.12 read boundaries. Detects an Antigravity budget or quota
+    row reaching the dashboard alert envelope the TUI consumes, the Codex
+    source's alert wire, the Codex historic-root enumeration, or the Claude
+    and Codex content digests, and an Antigravity flood that pushes a legacy
+    row out from under a SQL limit (each plant exceeds its limit)."""
+    import sqlite3
+
+    import _cctally_core as core
+    import _cctally_dashboard_envelope as env
+    import _cctally_dashboard_sources as ds
+    import _cctally_quota as cq
+    import _cctally_tui as tui
+    import _lib_dashboard_sources as lds
+
+    conn = ns["open_db"]()
+    conn.close()
+    raw = sqlite3.connect(str(core.DB_PATH))
+
+    def insert(table, **cols):
+        raw.execute(f"INSERT INTO {table} ({', '.join(cols)}) VALUES "
+                    f"({', '.join('?' * len(cols))})", tuple(cols.values()))
+
+    def budget(vendor, period_start, threshold, alerted, account="*"):
+        insert("budget_milestones", vendor=vendor, period_start_at=period_start,
+               period="calendar-month", threshold=threshold, budget_usd=50.0,
+               spent_usd=46.0, consumption_pct=92.0, crossed_at_utc=alerted,
+               alerted_at=alerted, account_key=account)
+
+    def terminal(source, root, slot, reset, alerted):
+        insert("quota_threshold_events", source=source, source_root_key=root,
+               logical_limit_key="weekly" if source == "codex" else "gemini",
+               observed_slot=slot, window_minutes=300, resets_at_utc=reset,
+               threshold=90, qualifying_kind="actual", qualifying_percent=91.0,
+               severity="warn", created_at_utc=alerted, disposition="alerted",
+               alerted_at=alerted, account_key="unattributed")
+
+    # Legacy positives: one Claude and one Codex budget row, one Codex quota row.
+    budget("claude", "2026-05-26T14:00:00+00:00", 90, "2026-05-27T00:00:00Z")
+    budget("codex", "2026-05-01T00:00:00+00:00", 90, "2026-05-27T00:00:01Z")
+    terminal("codex", "default", "weekly", "2026-06-01T00:00:00Z", "2026-05-27T00:00:02Z")
+    raw.commit()
+
+    def views():
+        reader = ns["open_db"]()
+        try:
+            envelope = env._build_alerts_envelope_array(reader)
+            return {
+                "envelope": envelope,
+                "tui": [tui.alert_row_owner(a["axis"], a.get("vendor"), a.get("metric"))
+                        for a in envelope],
+                "codex_wire": ds._alerts_wire(reader),
+                "roots": sorted(cq._historic_root_keys(reader)),
+                "claude": lds.claude_stats_digest(reader),
+                "codex": lds.codex_stats_digest(reader),
+            }
+        finally:
+            reader.close()
+
+    before = views()
+    assert {a["axis"] for a in before["envelope"]} == {"budget", "codex_budget"}
+    assert set(before["tui"]) == {"claude", "codex"}
+    assert any(r.get("axis") == "quota" for r in before["codex_wire"])
+    assert before["roots"] == ["default"]
+
+    # The flood: newer than every legacy row and past every limit.
+    flood = ds.SOURCE_HISTORY_LIMIT + 20
+    for i in range(flood):
+        stamp = f"2026-12-{1 + i // 100:02d}T{(i // 60) % 24:02d}:{i % 60:02d}:00Z"
+        budget("antigravity", f"2026-{1 + i % 12:02d}-01T00:00:{i % 60:02d}+00:00",
+               1 + i // 12 % 100, stamp)
+        terminal("antigravity", "p" * 16, "gemini-5h",
+                 f"2026-12-{1 + i // 24 % 28:02d}T{i % 24:02d}:00:00.000Z", stamp)
+    raw.commit()
+    raw.close()
+
+    assert views() == before

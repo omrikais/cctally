@@ -28,6 +28,7 @@ import _lib_fsevents as fse  # noqa: E402
 import _lib_ingest_frontier as frontier  # noqa: E402
 from _fake_fsevents import FakeFSEvents  # noqa: E402
 from test_codex_prune_drain import _no_detached_drains  # noqa: F401,E402
+from test_discovery_incarnation import _until_ctime_moves  # noqa: E402
 from _lib_source_predicate import (  # noqa: E402
     ROLE_CLAUDE_PROJECTS, ROLE_CODEX_ARCHIVE, ROLE_CODEX_SESSIONS, RootSpec)
 
@@ -1508,10 +1509,17 @@ def test_a_pass_level_deferral_still_withholds_the_transcripts_ack(
     del other
 
 
+#: #1195: the ledger record a refused Claude accounting walk appends, written
+#: raw so that a ledger reader without the reason still sees it.
+_INTERRUPTED = {"provider": "claude", "path": "", "v": frontier.REGISTRY_FORMAT,
+                "kind": "rescan", "reason": "interrupted"}
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("provider,evidence,expected", [
     ("claude", True, "targeted"), ("claude", False, "source_replaced")])
 def test_a_covered_same_size_change_reaches_the_resolver_not_a_rebuild(
-        conv_store, provider, evidence, expected):
+        conv_store, provider, evidence, expected, interrupted):
     """Detects (#789 fix8 R-REPLACED): a covered Claude transcripts plan
     turning a change record for a same-size, new-mtime source whose cursor
     row carries the §5.6 evidence into ``full`` / ``source_replaced``, which
@@ -1519,7 +1527,13 @@ def test_a_covered_same_size_change_reaches_the_resolver_not_a_rebuild(
     transcript store (minutes of CPU, and a `conversation_rebuild_*_pending`
     marker an interrupted rebuild leaves behind); the Claude resolver hashes
     the whole committed prefix, so its targeted read finds a rewrite. (Codex
-    plans no covered transcripts pass since #789 fix12.)"""
+    plans no covered transcripts pass since #789 fix12.)
+
+    #1195 T3s conversation isolation: a refused Claude accounting walk's
+    ``rescan``/``interrupted`` record in the same slice is the accounting
+    consumer's alone; a transcripts plan that turned it into
+    ``discovery_rescan:interrupted`` would replace a targeted resolver read
+    (and the ``source_replaced`` decision) with a weaker full pass."""
     store, cache, now = conv_store
     store.baseline(provider)
     if provider == "claude":
@@ -1539,11 +1553,598 @@ def test_a_covered_same_size_change_reaches_the_resolver_not_a_rebuild(
             f"UPDATE {table} SET head_sha256='h', tail_sha256='t'"
             " WHERE path=?", (str(src),))
     store.change(provider, src)
+    if interrupted:
+        frontier.write_registry(store.app, records=[dict(_INTERRUPTED)])
     plan = store.plan(provider)
     if expected == "targeted":
         assert (plan.mode, plan.paths) == ("targeted", frozenset({str(src)}))
     else:
         assert (plan.mode, plan.reason) == ("full", "source_replaced")
+
+
+@pytest.mark.parametrize("change", ["append", "same_size_replacement"])
+def test_1195_the_native_transcripts_route_keeps_evaluating_past_the_record(
+        live, change):
+    """#1195 T3s conversation isolation, native ticket route (the
+    dashboard's `ConversationSyncFrontier.plan_provider`). Detects: a
+    refused Claude accounting walk's ``rescan``/``interrupted`` record (an
+    empty path) planning the transcripts consumer ``full`` /
+    ``ambiguous_activity`` (a whole-estate transcript pass) instead of the
+    targeted read of the transcript that changed, and an acknowledgement
+    that advances before that transcript's new content is in the store.
+    The same-size replacement (the #789 fix8 regression shape: same size,
+    new mtime) must still replace the transcript's content."""
+    cache = live.cache
+    conv = live.ns["open_conversations_db"]()
+    producer = live.holder()
+    try:
+        owner = cache._discovery_owner("transcripts")
+        roots = cache._discovery_roots("claude")
+        live.append("a.jsonl", _assistant("m1", "r1"))
+        producer.upkeep()
+        cutoff = owner.capture_cutoff()
+        assert owner.plan_provider("claude", conv, roots=roots).mode == "full"
+        cache.discovery_sync(conv, "claude", "transcripts", role="holder")
+        assert owner.seed_provider("claude", conv, roots=roots, trusted=True,
+                                   cutoff=cutoff)
+        if change == "append":
+            path = live.append("a.jsonl", _assistant("m2", "r2"))
+            expected = {"m1", "m2"}
+        else:
+            path = live.project / "a.jsonl"
+            replacement = _assistant("m9", "r9")
+            assert len(replacement) == path.stat().st_size, "premise"
+            st = path.stat()
+            path.write_text(replacement)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            assert path.stat().st_size == st.st_size
+            live.fake.emit(str(path), {"modified", "is_file"})
+            expected = {"m9"}
+        producer.upkeep()
+        frontier.write_registry(live.app, records=[dict(_INTERRUPTED)])
+        cutoff = owner.capture_cutoff()
+        plan = owner.plan_provider("claude", conv, roots=roots)
+        assert plan.reason not in ("ambiguous_activity",
+                                   "discovery_rescan:interrupted"), plan
+        if change == "append":
+            assert (plan.mode, plan.paths) == (
+                "targeted", frozenset({str(path)}))
+        else:
+            assert (plan.mode, plan.paths) in (
+                ("targeted", frozenset({str(path)})),
+                ("full", frozenset())), plan
+        cache.discovery_sync(
+            conv, "claude", "transcripts", role="holder",
+            **({"only_paths": set(plan.paths)} if plan.mode == "targeted"
+               else {}))
+        messages = {msg for (msg,) in conv.execute(
+            "SELECT msg_id FROM conversation_messages")}
+        assert expected <= messages, messages
+        if change != "append":
+            assert "m1" not in messages, messages
+        # The acknowledgement advances only at the commit, after the content.
+        assert owner.plan_provider("claude", conv, roots=roots).mode != (
+            "caught_up")
+        owner.commit_provider(plan, conv, roots=roots, trusted=True,
+                              cutoff=cutoff)
+        assert owner.plan_provider("claude", conv, roots=roots).mode == (
+            "caught_up")
+    finally:
+        producer.release()
+        conv.close()
+
+
+# ── #1195 T3s: the durable full-walk trigger of a refused Claude walk ──────
+
+
+def _1195_interrupted(app) -> list:
+    from test_901_sync_transactions import _activity_tickets
+    return [t for t in _activity_tickets(pathlib.Path(app))
+            if (t.get("provider"), t.get("kind"), t.get("reason"))
+            == ("claude", "rescan", "interrupted")]
+
+
+def _1195_marker(path) -> "tuple | None":
+    fresh = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return fresh.execute(
+            "SELECT value FROM cache_meta "
+            "WHERE key = 'claude_ingest_walk_complete'").fetchone()
+    finally:
+        fresh.close()
+
+
+@pytest.mark.parametrize("variant", [
+    "held", "released", "failed_withdrawal", "ledger_oserror",
+    "malformed_ledger"])
+def test_1195_a_refused_full_walk_leaves_a_durable_full_walk_trigger(
+        live, monkeypatch, capsys, variant):
+    """#1195 T3s (A4), accounting rows. Detects: a full walk refused by an
+    exhausted cache.db wait that leaves the walk-complete marker vouching for
+    it with nothing else pending, so the accounting consumer's next plan is
+    ``caught_up`` and a retained source's unapplied bytes (no change record
+    of their own) are never read; a refusal whose lock was released before
+    the cleanup that writes a record instead of withdrawing; a non-busy
+    withdrawal failure that writes no record; a ledger append failure that
+    replaces the typed busy; a malformed ledger that loses the record (or
+    whose repair leaves the next plan covered); and a record that the next
+    complete walk does not consume.
+
+    ``ledger_oserror`` is residual R2, the one case A4 excludes: the marker
+    could not be withdrawn and the record could not be written, so nothing
+    durable is left and the next one-shot plan is ``caught_up`` with the
+    unapplied bytes of the refused batch unread. The row pins exactly that
+    state (and that an explicit walk still converges) rather than a trigger
+    the store does not have."""
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _1195_error, _1195_spy_cache_connections,
+        _busy_cache_policy, _CacheWriter, _StatementSpy)
+
+    cache = live.cache
+    monkeypatch.setattr(cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
+    live.append("a.jsonl", _assistant("m1", "r1"))
+    live.baseline()
+    # Retained sources with unapplied bytes and no change record of their
+    # own: the covered plan answers caught_up.
+    live.append("a.jsonl", _assistant("m2", "r2"), emit=False)
+    live.append("b.jsonl", _assistant("m3", "r3", session="s-2"), emit=False)
+    assert live.sync().plan_mode == "caught_up"
+    ack = frontier.read_durable_ack(live.conn, "claude")
+    if variant == "malformed_ledger":
+        frontier.activity_marker_path(live.app).write_text("{not a record\n")
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(live.core.CACHE_DB_PATH)
+    state: dict = {}
+
+    def on_commit(paths):
+        if "first" not in state:
+            state["first"] = paths
+            writer.hold()
+
+    def before(conn, sql):
+        if (variant == "failed_withdrawal" and "first" in state
+                and sql.startswith("DELETE FROM cache_meta")):
+            raise _1195_error("ioerr")
+
+    spy.on_commit, spy.before = on_commit, before
+    if variant in ("released", "failed_withdrawal"):
+        spy.on_busy = writer.release
+    if variant == "ledger_oserror":
+        real = frontier.write_registry
+
+        def failing(app_dir, **kw):
+            if any(r.get("reason") == "interrupted"
+                   for r in kw.get("records") or ()):
+                raise OSError("the ledger is unwritable")
+            return real(app_dir, **kw)
+
+        monkeypatch.setattr(frontier, "write_registry", failing)
+    capsys.readouterr()
+    try:
+        conn = live.ns["open_cache_db"]()
+        try:
+            with pytest.raises(cache.ClaudeCacheBusy):
+                stats = cache.sync_cache(conn)
+                pytest.fail(f"the busy did not refuse: {stats}")
+        finally:
+            conn.close()
+    finally:
+        writer.close()
+    spy.on_commit = spy.before = spy.on_busy = None
+    err = capsys.readouterr().err
+    records = _1195_interrupted(live.app)
+    marker = _1195_marker(live.core.CACHE_DB_PATH)
+    if variant == "ledger_oserror":
+        # R2: the marker could not be withdrawn and the record not written,
+        # so the store keeps no trigger: the next one-shot trusts the
+        # refused walk and leaves its unapplied bytes unread.
+        assert "could not record an interrupted Claude walk" in err, err
+        assert (marker is not None, records) == (True, [])
+        monkeypatch.setattr(frontier, "write_registry", real)
+        assert frontier.read_durable_ack(live.conn, "claude") == ack
+        assert live.sync().plan_mode == "caught_up"
+        partial = live.rows()
+        assert "m1" in partial and len(partial) < 3, partial
+        # Only an explicit (or otherwise triggered) full walk recovers it.
+        live.baseline()
+        assert live.rows() == ["m1", "m2", "m3"]
+        return
+    if variant == "malformed_ledger":
+        # The repair rotates the ledger (possibly into a new epoch) and
+        # appends the record: whatever the next plan's reason, it walks.
+        assert marker is not None and len(records) == 1, records
+        assert frontier.read_durable_ack(live.conn, "claude") == ack
+        first = live.sync()
+        assert first.plan_mode == "full", first
+        assert live.rows() == ["m1", "m2", "m3"]
+        assert live.sync().plan_mode == "caught_up"
+        return
+    if variant == "released":
+        assert (marker, records) == (None, [])
+    else:
+        assert marker is not None and len(records) == 1, records
+        assert (records[0]["epoch"], records[0]["seq"] > ack.sequence) == (
+            ack.epoch, True), (records, ack)
+    plans: list = []
+    real_plan = frontier.plan_discovery
+
+    def recording(*args, **kwargs):
+        plan = real_plan(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(frontier, "plan_discovery", recording)
+    assert live.sync().plan_mode == "full"
+    if variant == "released":
+        assert plans[0].reason != "discovery_rescan:interrupted", plans[0]
+    else:
+        assert plans[0].reason == "discovery_rescan:interrupted", plans[0]
+    assert live.rows() == ["m1", "m2", "m3"]
+    assert live.sync().plan_mode == "caught_up"
+
+
+@pytest.mark.parametrize("trigger", ["rescan_dropped", "d11_fallback"])
+def test_1195_t3s_a_planned_full_walk_refused_keeps_a_durable_trigger(
+        live, monkeypatch, trigger):
+    """#1195 T3s (A4), planned-walk rows. The full walk here is the one the
+    accounting consumer's own one-shot planning chose: from a ledger
+    ``rescan`` record of another reason (``dropped``), or as the D11
+    fallback after a certified targeted pass whose acknowledgement already
+    consumed the change record that planned it. The walk then meets a real
+    exhausted cache.db wait (a competing ``BEGIN IMMEDIATE`` after its first
+    batch). Detects: a refused planned walk that acknowledges or certifies
+    itself (moving the acknowledgement or publication sequence past work it
+    did not do); one that leaves no durable trigger once its planning
+    trigger is spent, so the next plan is covered and a retained source's
+    unapplied bytes (no change record of their own) are never read; and an
+    ``interrupted`` record the next complete walk does not consume."""
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _1195_spy_cache_connections, _busy_cache_policy,
+        _CacheWriter, _StatementSpy)
+
+    cache = live.cache
+    monkeypatch.setattr(cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
+    live.append("a.jsonl", _assistant("m1", "r1"))
+    live.baseline()
+    # Retained sources with unapplied bytes and no change record of their
+    # own: only a full walk reads them.
+    live.append("a.jsonl", _assistant("m2", "r2"), emit=False)
+    live.append("b.jsonl", _assistant("m3", "r3", session="s-2"), emit=False)
+    if trigger == "rescan_dropped":
+        frontier.write_registry(
+            live.app, records=(frontier.rescan_record("claude", "dropped"),))
+    else:
+        # A change record the targeted pass reads and acknowledges.
+        changed = live.append("c.jsonl", _assistant("m4", "r4",
+                                                     session="s-3"))
+    before = _1195_ack_state(live.core.CACHE_DB_PATH)
+    assert before[0] is not None
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(live.core.CACHE_DB_PATH)
+    state: dict = {}
+    plans: list = []
+    real_plan = frontier.plan_discovery
+
+    def recording(*args, **kwargs):
+        plan = real_plan(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    def on_commit(paths):
+        if state.get("full") and "held" not in state:
+            state["held"] = list(paths)
+            writer.hold()
+
+    def sync_fn(conn, **kwargs):
+        if trigger == "d11_fallback" and kwargs.get("only_paths"):
+            # The targeted pass: certified, with its own path outstanding
+            # (D11 sends a reporting one-shot on to the full path).
+            stats = cache.sync_cache(conn, **kwargs)
+            stats.outstanding_paths = frozenset({str(changed)})
+            return stats
+        # The full walk: everything acknowledged so far is the baseline the
+        # refusal must leave in place.
+        state["full"] = True
+        state["ack_at_walk"] = _1195_ack_state(live.core.CACHE_DB_PATH)
+        return cache.sync_cache(conn, **kwargs)
+
+    spy.on_commit = on_commit
+    monkeypatch.setattr(frontier, "plan_discovery", recording)
+    conn = live.ns["open_cache_db"]()
+    try:
+        with pytest.raises(cache.ClaudeCacheBusy) as info:
+            result = live.sync(conn=conn, sync_fn=sync_fn)
+            pytest.fail(f"the planned walk's busy did not refuse: {result}")
+        assert (info.value.store, info.value.reason) == ("cache", "busy")
+    finally:
+        writer.close()
+        conn.close()
+    spy.on_commit = None
+    monkeypatch.setattr(frontier, "plan_discovery", real_plan)
+    assert "held" in state, "the planned full walk never committed a batch"
+    if trigger == "rescan_dropped":
+        # The planner chose this walk from the `dropped` record.
+        assert (plans[0].mode, plans[0].reason) == (
+            "full", "discovery_rescan:dropped"), plans[0]
+        assert state["ack_at_walk"] == before
+    else:
+        # The targeted pass was planned, run and acknowledged first.
+        assert plans[0].mode == "targeted", plans[0]
+        assert str(changed) in plans[0].paths
+        targeted_ack = state["ack_at_walk"][0]
+        assert targeted_ack.sequence > before[0].sequence
+        assert str(changed) in targeted_ack.outstanding
+    # No acknowledgement or certification of the refused walk itself.
+    after = _1195_ack_state(live.core.CACHE_DB_PATH)
+    assert after == state["ack_at_walk"], (after, state["ack_at_walk"])
+    records = _1195_interrupted(live.app)
+    assert len(records) == 1 and records[0]["seq"] > after[0].sequence, (
+        records, after)
+    expected = ["m1", "m2", "m3"] + (["m4"] if trigger == "d11_fallback"
+                                     else [])
+    assert len(live.rows()) < len(expected), live.rows()
+    # The next accounting plan walks, whatever its reason; it converges and
+    # its acknowledgement consumes every pending record.
+    nxt = live.sync()
+    assert nxt.plan_mode == "full", nxt
+    assert live.rows() == expected
+    assert live.sync().plan_mode == "caught_up"
+
+
+def _1195_readiness(path) -> "tuple | None":
+    import _cctally_db
+
+    fresh = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return _cctally_db.accounting_provider_readiness(fresh, "claude")
+    finally:
+        fresh.close()
+
+
+@pytest.mark.parametrize("variant", ["held", "armed_wipe"])
+def test_1195_t3s_a_refused_walk_keeps_rebuild_token_readiness(
+        live, monkeypatch, variant):
+    """#1195 T3s (A4), armed-store rows. Detects: a refused full walk on an
+    armed store that changes Claude's readiness (a held refusal flipping a
+    ready provider, or a refused rebuild settling a wipe it never refilled,
+    so the read model serves an empty provider as ready); a later walk that
+    cannot settle the refused wipe's token; and an acknowledgement refused
+    after a successful settlement that reverts it."""
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _1195_spy_cache_connections, _busy_cache_policy,
+        _CacheWriter, _StatementSpy)
+    import _cctally_read_model_owner as rmo
+
+    cache = live.cache
+    db = live.core.CACHE_DB_PATH
+    monkeypatch.setattr(cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
+    live.append("a.jsonl", _assistant("m1", "r1"))
+    live.baseline()
+    assert rmo.arm_owner_phase(live.conn).armed
+    before = _1195_readiness(db)
+    assert before is not None and before[0] == "ready", before
+    live.append("a.jsonl", _assistant("m2", "r2"), emit=False)
+    live.append("b.jsonl", _assistant("m3", "r3", session="s-2"), emit=False)
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(db)
+
+    def on_commit(paths):
+        writer.hold()
+
+    spy.on_commit = on_commit
+    try:
+        conn = live.ns["open_cache_db"]()
+        try:
+            with pytest.raises(cache.ClaudeCacheBusy):
+                stats = cache.sync_cache(
+                    conn, rebuild=(variant == "armed_wipe"))
+                pytest.fail(f"the busy did not refuse: {stats}")
+        finally:
+            conn.close()
+    finally:
+        writer.close()
+    spy.on_commit = None
+    refused = _1195_readiness(db)
+    if variant == "held":
+        assert refused == before, (refused, before)
+    else:
+        assert refused[0] == "rebuilding" and refused[1] not in (
+            None, before[1]), (refused, before)
+        # The next walk settles the matching token, and its acknowledgement
+        # then meets the lock: the settlement stands.
+        ack_writer = _CacheWriter(db)
+        real_write = frontier.write_durable_ack
+
+        def held_write(*args, **kwargs):
+            ack_writer.hold()
+            return real_write(*args, **kwargs)
+
+        monkeypatch.setattr(frontier, "write_durable_ack", held_write)
+        try:
+            with pytest.raises(cache.ClaudeCacheBusy):
+                result = live.sync()
+                pytest.fail(f"the acknowledgement's busy did not refuse: "
+                            f"{result}")
+        finally:
+            ack_writer.close()
+        monkeypatch.setattr(frontier, "write_durable_ack", real_write)
+        settled = _1195_readiness(db)
+        assert settled[:2] == ("ready", refused[1]), (settled, refused)
+    live.sync()
+    assert live.rows() == ["m1", "m2", "m3"]
+    assert _1195_readiness(db)[0] == "ready"
+    assert live.sync().plan_mode == "caught_up"
+
+
+# ── #1195 T9: the Claude accounting adapter's own reads and writes ─────────
+
+
+def _1195_ack_state(path) -> tuple:
+    """The stored acknowledgement and publication sequence, read through a
+    fresh read-only connection."""
+    fresh = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return (frontier.read_durable_ack(fresh, "claude"),
+                frontier._meta_value(
+                    fresh, frontier.DISCOVERY_PUBLICATION_SEQ_KEY))
+    finally:
+        fresh.close()
+
+
+def _1195_spy_issuers(depth: int = 6) -> tuple:
+    from test_901_sync_transactions import _1195_SPY_FRAMES
+
+    names: list = []
+    frame = sys._getframe(2)   # past the test's own ``before`` hook
+    while frame is not None and len(names) < depth:
+        if frame.f_code.co_name not in _1195_SPY_FRAMES or names:
+            names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return tuple(names)
+
+
+#: (row, issuers, store change before the sync, how the busy arrives).
+#: ``issuers`` is the exact innermost chain of the statement the busy hits:
+#: republishing and the planner read the same keys first.
+_1195_T9_ROWS = [
+    ("population_creation", None, "population", "contention"),
+    ("ack_acquisition", None, "changed", "contention"),
+    ("ack_reread_in_write", ("_meta_value", "read_durable_ack",
+                             "write_durable_ack"), "changed", "injected"),
+    ("ack_unchanged_read", ("_meta_value", "read_durable_ack",
+                            "_ack_unchanged"), "changed", "injected"),
+    ("ack_unchanged_schema", ("_schema_identity", "_ack_unchanged"),
+     "idle", "injected"),
+    ("ack_unchanged_population", ("_meta_value", "_ack_unchanged"),
+     "idle", "injected"),
+    ("planner_ack_read", ("_meta_value", "read_durable_ack",
+                          "plan_discovery"), "idle", "injected"),
+    ("coverage_read", ("_meta_value", "coverage_proven"), "idle",
+     "injected"),
+    ("republish_metadata_read", ("_meta_value", "republish_ack"), "idle",
+     "best_effort"),
+]
+
+
+@pytest.mark.parametrize("row,issuers,change,arrival", _1195_T9_ROWS,
+                         ids=[r[0] for r in _1195_T9_ROWS])
+def test_1195_t9_a_busy_in_the_adapter_refuses_without_acknowledging(
+        live, monkeypatch, row, issuers, change, arrival):
+    """#1195 T9 (A5, §6.7). Detects: a Claude accounting one-shot whose
+    population creation, acknowledgement write or correctness read meets an
+    exhausted cache.db wait and either reads it as absence (no baseline, a
+    stale acknowledgement, an unseeded store) or acknowledges anyway, so a
+    report prints after a store read that never happened or the
+    acknowledgement moves past work the walk did not do. Each refusal leaves
+    the prior acknowledgement, its outstanding set and the publication
+    sequence unchanged. The publication-metadata read of `republish_ack`
+    stays best-effort."""
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _1195_error, _1195_spy_cache_connections,
+        _busy_cache_policy, _CacheWriter, _StatementSpy)
+
+    cache = live.cache
+    live.append("a.jsonl", _assistant("m1", "r1"))
+    live.baseline()
+    if change == "population":
+        live.conn.execute(
+            "DELETE FROM cache_meta WHERE key = ?",
+            (frontier.discovery_population_key("claude"),))
+        live.conn.commit()
+    elif change == "changed":
+        live.append("a.jsonl", _assistant("m2", "r2"))
+    before = _1195_ack_state(live.core.CACHE_DB_PATH)
+    assert before[0] is not None
+    spy = _StatementSpy()
+    _1195_spy_cache_connections(monkeypatch, spy)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(live.core.CACHE_DB_PATH)
+    state: dict = {}
+
+    def before_statement(conn, sql):
+        if issuers is None or "hit" in state:
+            return
+        if _1195_spy_issuers()[:len(issuers)] == issuers:
+            state["hit"] = sql
+            raise _1195_error("busy")
+
+    spy.before = before_statement
+    if row == "population_creation":
+        writer.hold()
+    elif row == "ack_acquisition":
+        real_write = frontier.write_durable_ack
+
+        def held_write(*args, **kwargs):
+            state["hit"] = "write_durable_ack"
+            writer.hold()
+            return real_write(*args, **kwargs)
+
+        monkeypatch.setattr(frontier, "write_durable_ack", held_write)
+    conn = live.ns["open_cache_db"]()
+    try:
+        if arrival == "best_effort":
+            live.sync(conn=conn)
+        else:
+            with pytest.raises(cache.ClaudeCacheBusy) as info:
+                result = live.sync(conn=conn)
+                pytest.fail(f"the {row} busy did not refuse: {result}")
+            assert (info.value.store, info.value.reason) == ("cache", "busy")
+    finally:
+        writer.close()
+        conn.close()
+    if row == "population_creation":
+        state["hit"] = "ensure_population"
+    assert "hit" in state, f"the {row} statement never ran"
+    if arrival != "best_effort":
+        assert _1195_ack_state(live.core.CACHE_DB_PATH) == before
+
+
+def test_1195_t9_a_targeted_ack_before_a_refused_full_fallback_stands(
+        live, monkeypatch):
+    """#1195 T9 (A5, §6.7 unit of failure). Detects: a one-shot whose
+    certified targeted pass was acknowledged (with a path still outstanding)
+    and whose same-invocation full fallback meets an exhausted cache.db
+    wait, but which either prints from the stopped full walk or rolls the
+    targeted acknowledgement back; the targeted acknowledgement stands and
+    the report refuses."""
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _busy_cache_policy, _CacheWriter)
+
+    cache = live.cache
+    live.append("a.jsonl", _assistant("m1", "r1"))
+    live.baseline()
+    held = live.append("b.jsonl", _assistant("m2", "r2", session="s-2"))
+    before = _1195_ack_state(live.core.CACHE_DB_PATH)
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    writer = _CacheWriter(live.core.CACHE_DB_PATH)
+    calls: list = []
+
+    def sync_fn(conn, **kwargs):
+        calls.append(kwargs.get("only_paths"))
+        if len(calls) == 1:
+            stats = cache.sync_cache(conn, **kwargs)
+            stats.outstanding_paths = frozenset({str(held)})
+            return stats
+        writer.hold()
+        return cache.sync_cache(conn, **kwargs)
+
+    try:
+        with pytest.raises(cache.ClaudeCacheBusy):
+            result = live.sync(sync_fn=sync_fn)
+            pytest.fail(f"the full fallback's busy did not refuse: {result}")
+    finally:
+        writer.close()
+    assert len(calls) == 2 and calls[0], calls
+    ack, pub = _1195_ack_state(live.core.CACHE_DB_PATH)
+    assert ack.sequence > before[0].sequence, (ack, before)
+    assert str(held) in ack.outstanding
+    assert int(pub) == int(before[1]) + 1
 
 
 # ── #789 fix9: Codex replacements, ack races and residual rules ───────────
@@ -2232,3 +2833,280 @@ def test_r_alias_polls_no_codex_alias(live, monkeypatch):
     listed = {(e["provider"], e["reason"]) for e in
               dp._read_coverage(live.app).get("incomplete") or ()}
     assert ("codex", "too_many_aliases") not in listed
+
+
+# ── #1193: settled deferrals through the real one-shot paths ─────────────
+#
+# "report" is the TUI sync thread's and a reporting CLI's `discovery_sync`
+# (role one_shot, nothing carried); "claude_hook_child" carries an
+# outstanding path forward (spec 4.5, test 578's pair).
+
+def _torn_rewrite(live, *parts) -> pathlib.Path:
+    """Rewrite ``a.jsonl`` in place (never shrinking it) and emit its
+    change event."""
+    path = live.project / "a.jsonl"
+    before = path.stat().st_size
+    with open(path, "r+b") as fh:
+        fh.write("".join(parts).encode())
+        fh.truncate()
+    assert path.stat().st_size >= before
+    live.fake.emit(str(path), {"modified", "is_file"})
+    return path
+
+
+def _live_marker(live, path):
+    return live.conn.execute(
+        "SELECT deferred_incarnation FROM session_files WHERE path=?",
+        (str(path),)).fetchone()[0]
+
+
+def _live_state(live):
+    return sorted(live.conn.execute(
+        "SELECT msg_id, req_id, output_tokens, line_offset"
+        " FROM session_entries"), key=repr)
+
+
+def _live_parity(live) -> bool:
+    incremental = _live_state(live)
+    live.cache.sync_cache(live.conn, rebuild=True)
+    return _live_state(live) == incremental
+
+
+def _live_deferred(live, carry, y):
+    """Commit ``ma, mb`` under a baseline, then defer a torn in-place
+    rewrite ``mx`` + the first half of ``y`` (long enough that the rewrite
+    never shrinks the file) through one covered one-shot."""
+    live.append("a.jsonl", _assistant("ma", "ra", 60),
+                _assistant("mb", "rb", 50))
+    live.baseline()
+    x = _assistant("mx", "rx", 40)
+    src = _torn_rewrite(live, x, y.rstrip("\n")[:len(y) // 2])
+    assert live.sync(carry_outstanding=carry).plan_mode == "targeted"
+    assert _live_marker(live, src) is not None
+    ack = frontier.read_durable_ack(live.conn, "claude")
+    assert ack.outstanding == frozenset()
+    return src, x
+
+
+def _live_spies(live, monkeypatch, src) -> dict:
+    """Parses, attribution replays, opens of ``src`` and the paths each
+    sync was asked for (``None``: a full walk)."""
+    import builtins
+    seen = {"parse": 0, "replay": 0, "opens": 0, "calls": []}
+    real_parse = live.cache._iter_sync_entries
+
+    def parse(*args, **kwargs):
+        seen["parse"] += 1
+        return real_parse(*args, **kwargs)
+    attr = live.cache._claude_attribution()
+    real_replay = attr.rehydrate_claude_attribution
+
+    def replay(*args, **kwargs):
+        seen["replay"] += 1
+        return real_replay(*args, **kwargs)
+    real_os_open, real_open = os.open, builtins.open
+
+    def os_open(path, *args, **kwargs):
+        if os.fspath(path) == str(src):
+            seen["opens"] += 1
+        return real_os_open(path, *args, **kwargs)
+
+    def py_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == str(src):
+            seen["opens"] += 1
+        return real_open(file, *args, **kwargs)
+    monkeypatch.setattr(live.cache, "_iter_sync_entries", parse)
+    monkeypatch.setattr(attr, "rehydrate_claude_attribution", replay)
+    monkeypatch.setattr(os, "open", os_open)
+    monkeypatch.setattr(live.cache, "open", py_open, raising=False)
+    return seen
+
+
+def _recording(live, seen):
+    def sync(conn, **kw):
+        seen["calls"].append(kw.get("only_paths"))
+        return live.cache.sync_cache(conn, **kw)
+    return sync
+
+
+@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
+def test_a_settled_deferral_stays_caught_up_until_its_change_record(
+        live, monkeypatch, caller):
+    """Detects (#1193 test 9, A9; machine safety): a persistent deferral
+    walking the whole estate on every one-shot (an outstanding path), or
+    the deferred file read on every call. With a committed marker and the
+    retained cursor the durable outstanding set is empty, repeated one-shots
+    return ``caught_up`` without a sync, a full walk certifies without
+    opening the file, and the change record of the completing write makes
+    the next plan target exactly that path and reach parity."""
+    carry = caller == "claude_hook_child"
+    y = _assistant("my", "ry", 300, session="s-" + "p" * 600)
+    src, x = _live_deferred(live, carry, y)
+    seen = _live_spies(live, monkeypatch, src)
+    for _ in range(2):
+        result = live.sync(sync_fn=_recording(live, seen),
+                           carry_outstanding=carry)
+        assert result.plan_mode == "caught_up"
+    # A caught-up plan syncs an empty path set: no source is read.
+    assert seen["calls"] == [set(), set()] and seen["opens"] == 0
+    stats = live.cache.sync_cache(live.conn)
+    assert stats.full_walk_complete and stats.files_deferred_incomplete == 1
+    assert (seen["opens"], seen["parse"]) == (0, 0)
+    assert frontier.read_durable_ack(live.conn, "claude").outstanding == (
+        frozenset())
+    _torn_rewrite(live, x, y)
+    seen.update(calls=[])
+    result = live.sync(sync_fn=_recording(live, seen),
+                       carry_outstanding=carry)
+    assert result.plan_mode == "targeted"
+    assert seen["calls"] == [{str(src)}]
+    assert _live_marker(live, src) is None
+    assert [r[0] for r in _live_state(live)] == ["mx", "my"]
+    assert _live_parity(live)
+
+
+@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
+@pytest.mark.parametrize("change", ["append", "chmod"])
+def test_a_change_before_the_prepass_reads_refreshes_without_a_parse(
+        live, monkeypatch, caller, change):
+    """Detects (#1193 test 5(c), A7; machine safety, accuracy): a write or a
+    metadata-only change landing between the frozen stat and the pre-pass's
+    reads that parses the torn file, leaves it outstanding or escalates the
+    one-shot to a full walk, on several successive syncs; and the
+    completion around those reads either stranded (no evidence left to
+    retry it) or read from a moved file. A completion before the frozen
+    stat followed by a ctime-only change commits on that sync; one appended
+    after the frozen stat leaves this sync's refresh, keeps its change
+    record pending and commits on the next targeted sync."""
+    carry = caller == "claude_hook_child"
+    y = _assistant("my", "ry", 300, session="s-" + "p" * 2000)
+    torn = y.rstrip("\n")
+    src, x = _live_deferred(live, carry, y)
+    seen = _live_spies(live, monkeypatch, src)
+    real_os_open = os.open
+    armed = []
+
+    def injecting(path, *args, **kwargs):
+        if armed and os.fspath(path) == str(src):
+            armed.pop()()
+        return real_os_open(path, *args, **kwargs)
+    monkeypatch.setattr(os, "open", injecting)
+    state = (_live_state(live), live.conn.execute(
+        "SELECT size_bytes, last_byte_offset FROM session_files"
+        " WHERE path=?", (str(src),)).fetchone())
+    step = len(torn) // 12
+    k = len(torn) // 2
+    for _ in range(3):
+        k += step
+        _torn_rewrite(live, x, torn[:k])
+        frozen = src.stat()
+        if change == "append":
+            k += step
+            action = (lambda k=k: _torn_rewrite(live, x, torn[:k]))
+        else:
+            def action(frozen=frozen):
+                # The ctime must really move past the frozen stat, or the
+                # pre-pass would see an exact hit instead of a refresh.
+                mode = 0o600 if src.stat().st_mode & 0o44 else 0o644
+                _until_ctime_moves(src, frozen, lambda: os.chmod(src, mode))
+        armed.append(action)
+        seen.update(parse=0, replay=0, calls=[])
+        result = live.sync(sync_fn=_recording(live, seen),
+                           carry_outstanding=carry)
+        assert not armed, "the injection before the pre-pass's reads fired"
+        assert result.plan_mode == "targeted"
+        assert seen["calls"] == [{str(src)}]
+        assert (seen["parse"], seen["replay"]) == (0, 0)
+        marker = json.loads(_live_marker(live, src))
+        assert marker["observed"] == [frozen.st_dev, frozen.st_ino,
+                                      frozen.st_size, frozen.st_mtime_ns,
+                                      frozen.st_ctime_ns]
+        ack = frontier.read_durable_ack(live.conn, "claude")
+        assert ack.outstanding == frozenset()
+        assert (_live_state(live), live.conn.execute(
+            "SELECT size_bytes, last_byte_offset FROM session_files"
+            " WHERE path=?", (str(src),)).fetchone()) == state
+    seen.update(calls=[])
+    if change == "chmod":
+        _torn_rewrite(live, x, y)
+        completed = src.stat()
+
+        def action():
+            mode = 0o600 if src.stat().st_mode & 0o44 else 0o644
+            _until_ctime_moves(src, completed, lambda: os.chmod(src, mode))
+        armed.append(action)
+        live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
+        assert not armed
+    else:
+        armed.append(lambda: _torn_rewrite(live, x, y))
+        live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
+        assert not armed
+        assert _live_marker(live, src) is not None
+        assert [r[0] for r in _live_state(live)] == ["ma", "mb"]
+        seen.update(calls=[])
+        result = live.sync(sync_fn=_recording(live, seen),
+                           carry_outstanding=carry)
+        assert result.plan_mode == "targeted"
+        assert seen["calls"] == [{str(src)}]
+    assert _live_marker(live, src) is None
+    assert [r[0] for r in _live_state(live)] == ["mx", "my"]
+    assert _live_parity(live)
+
+
+@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
+def test_sustained_appends_during_the_completing_walk_settle_each_sync(
+        live, monkeypatch, caller):
+    """Detects (#1193 test 5(d), A7; machine safety, accuracy): a completed
+    rewrite that Claude Code keeps appending to during every walk escalating
+    to a full walk, going outstanding, committing from a moved file or
+    replaying more than ``main`` does for a changed file. Each raced sync
+    parses the file once, commits nothing, keeps the cursor, the marker and
+    the empty outstanding set, and plans no full walk; the first quiet sync
+    commits, a drain sync settles the rest, and the state equals the
+    rebuild's."""
+    carry = caller == "claude_hook_child"
+    y = _assistant("my", "ry", 300, session="s-" + "p" * 600)
+    src, x = _live_deferred(live, carry, y)
+    seen = _live_spies(live, monkeypatch, src)
+    real_readline = live.cache._DigestingReader.readline
+    armed = []
+
+    def readline(self):
+        line = real_readline(self)
+        if armed and line:
+            armed.pop()()
+        return line
+    monkeypatch.setattr(live.cache._DigestingReader, "readline", readline)
+    _torn_rewrite(live, x, y)
+    tags = []
+    for n in range(3):
+        tags.append(f"mz{n}")
+        armed.append(lambda n=n: live.append(
+            "a.jsonl", _assistant(f"mz{n}", f"rz{n}", 20)))
+        before = (_live_state(live), _live_marker(live, src),
+                  live.conn.execute(
+                      "SELECT size_bytes, last_byte_offset FROM session_files"
+                      " WHERE path=?", (str(src),)).fetchone())
+        seen.update(parse=0, replay=0, calls=[])
+        result = live.sync(sync_fn=_recording(live, seen),
+                           carry_outstanding=carry)
+        assert not armed, "the append during the completing walk fired"
+        assert result.plan_mode == "targeted"
+        assert seen["calls"] == [{str(src)}]
+        assert seen["parse"] == 1
+        # A changed file replays once per sync, as on main.
+        assert seen["replay"] == 1
+        assert (_live_state(live), _live_marker(live, src),
+                live.conn.execute(
+                    "SELECT size_bytes, last_byte_offset FROM session_files"
+                    " WHERE path=?", (str(src),)).fetchone()) == before
+        ack = frontier.read_durable_ack(live.conn, "claude")
+        assert ack.outstanding == frozenset()
+    seen.update(calls=[])
+    live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
+    assert None not in seen["calls"]
+    assert _live_marker(live, src) is None
+    live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
+    assert None not in seen["calls"]
+    assert sorted(r[0] for r in _live_state(live)) == ["mx", "my"] + tags
+    assert _live_parity(live)

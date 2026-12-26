@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import dataclasses
+import json
+import sqlite3
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -265,3 +269,255 @@ def test_a_stats_fault_still_wins_a_mixed_projection_failure(ns):
     envelope = ns["snapshot_to_envelope"](snap, now_utc=now)
 
     assert envelope["sync_failure"]["kind"] == "stats_corruption"
+
+
+# --- #1179: the failed-read key ------------------------------------------
+
+_1179_NOW = dt.datetime(2026, 12, 24, 8, 0, tzinfo=dt.timezone.utc)
+
+
+def _1179_key(ns, snap, monkeypatch, *, scheduled=True):
+    """``panel_read_failures`` of ``snap``'s envelope, None when absent."""
+    envelope_mod = sys.modules[ns["snapshot_to_envelope"].__module__]
+    monkeypatch.setattr(envelope_mod, "_PANEL_RETRY_SCHEDULED", scheduled)
+    return ns["snapshot_to_envelope"](snap, now_utc=_1179_NOW).get(
+        "panel_read_failures")
+
+
+def _1179_seed(ns):
+    """The sync-mode seed: hydrating, over the bootstrap source bundle."""
+    tui = ns["_cctally_tui"]
+    return dataclasses.replace(
+        ns["_empty_dashboard_snapshot"](), generated_at=_1179_NOW,
+        hydrating=True, source_bundle=tui._tui_hydrating_source_bundle())
+
+
+def _1179_tick(ns, monkeypatch, held, exc):
+    """The frame the publisher holds after a build over ``held`` raised."""
+    ref = ns["_SnapshotRef"](held)
+
+    def raising(**_kwargs):
+        raise exc
+
+    monkeypatch.setitem(ns, "_tui_build_snapshot", raising)
+    ns["_make_run_sync_now_locked"](
+        ref=ref, hub=SimpleNamespace(publish=lambda _snap: None),
+        pinned_now=_1179_NOW, display_tz_pref_override=None)(skip_sync=True)
+    return ref.get()
+
+
+def _1179_refused(tui, held):
+    """``held`` kept because the next build's stats read was refused."""
+    return tui._tui_last_coherent_frame(
+        held, tui._TuiStoreRefusalPending(
+            None, errors=("stats-open: maintenance",), failures=()),
+        now_utc=_1179_NOW)
+
+
+def test_1179_a_frame_no_build_completed_names_every_unread_panel(
+        ns, monkeypatch):
+    """Detects: the exhausted-corruption frame and a crash of the first build
+    both publish empty panels that read as "no data", and one that promises a
+    retry nobody scheduled for it. A crash over a frame a build did complete
+    keeps that frame's own list, because its rows are still that build's. Also
+    detects a rebuild that runs over such a frame shown as failed."""
+    tui = ns["_cctally_tui"]
+    db = sys.modules["_cctally_db"]
+    seed = _1179_seed(ns)
+    assert _1179_key(ns, seed, monkeypatch) is None, "a seed is loading"
+    dead = tui._tui_stats_retry_degraded_snapshot(
+        now_utc=_1179_NOW,
+        exc=sqlite3.DatabaseError("database disk image is malformed"),
+        precompute_envelope=False, runtime_bind=None)
+    crashed = _1179_tick(ns, monkeypatch, seed, RuntimeError("/secret/boom"))
+    assert not crashed.hydrating and "sync crashed:" in crashed.last_sync_error
+    for frame in (dead, crashed):
+        assert frame.source_bundle is None
+        key = _1179_key(ns, frame, monkeypatch)
+        assert key == {"claude": {"retrying": False,
+                                  "legacy": list(tui.PANEL_READ_IDS)}}
+        # Kept through maintenance it is still unread; under a rebuild that
+        # runs it is loading.
+        assert _1179_key(ns, _1179_refused(tui, frame), monkeypatch) == key
+        running = _1179_tick(ns, monkeypatch, frame,
+                             db.StatsEpochRebuildDeferred("spawned"))
+        assert running.hydrating
+        assert _1179_key(ns, running, monkeypatch) is None
+    bundle = tui._tui_hydrating_source_bundle()
+    built = dataclasses.replace(
+        seed, hydrating=False, panel_read_failures=("sessions",),
+        source_bundle=dataclasses.replace(bundle, sources={
+            name: dataclasses.replace(state, data_version=f"gen:{name}")
+            for name, state in bundle.sources.items()}))
+    kept = _1179_tick(ns, monkeypatch, built, RuntimeError("boom"))
+    assert kept.panel_read_failures == ("sessions",)
+
+
+def test_1179_only_a_rebuild_nobody_runs_reads_as_failed(ns, monkeypatch):
+    """Detects: a rebuild whose worker never started shown as loading
+    forever, and a running rebuild shown as failed. The first open, the
+    publisher and the returned heal frame each build such a frame."""
+    tui = ns["_cctally_tui"]
+    db = sys.modules["_cctally_db"]
+    dash = sys.modules["_cctally_dashboard"]
+
+    def frames(outcome):
+        exc = db.StatsEpochRebuildDeferred(outcome)
+        yield dash._dashboard_stats_deferred_snapshot(
+            SimpleNamespace(no_sync=False, host="127.0.0.1"),
+            pinned_now=_1179_NOW, exc=exc)
+        yield tui._tui_stats_retry_degraded_snapshot(
+            now_utc=_1179_NOW, exc=db.StatsHealDeferred(outcome),
+            precompute_envelope=False, runtime_bind=None)
+        yield _1179_tick(ns, monkeypatch, _1179_seed(ns), exc)
+
+    every = list(tui.PANEL_READ_IDS)
+    for frame in frames("failed"):
+        assert frame.hydrating
+        key = _1179_key(ns, frame, monkeypatch)
+        assert key["claude"] == {
+            "retrying": True, "legacy": every, "source": every}
+        assert key["codex"] == {"retrying": True, "source": every}
+        assert _1179_key(ns, frame, monkeypatch, scheduled=False)[
+            "claude"]["retrying"] is False
+        # The next admission succeeds: the frame is loading again.
+        for outcome in ("spawned", "pending"):
+            running = _1179_tick(ns, monkeypatch, frame,
+                                 db.StatsEpochRebuildDeferred(outcome))
+            assert running.hydrating
+            assert _1179_key(ns, running, monkeypatch) is None
+        # So is one whose next read met maintenance, which ends by itself.
+        kept = _1179_refused(tui, frame)
+        assert kept.hydrating
+        assert _1179_key(ns, kept, monkeypatch) is None
+        # A settings rebuild ends the wait when the refusal is not one that
+        # ends by itself: the frame is not loading, so it must not read empty.
+        ended = _1179_tick(ns, monkeypatch, frame, tui._TuiStoreRefusalPending(
+            None, errors=("stats-read: corrupt",), failures=()))
+        assert not ended.hydrating
+        assert _1179_key(ns, ended, monkeypatch) == {
+            **key, "claude": {**key["claude"], "retrying": False}}
+    for frame in frames("spawned"):
+        assert _1179_key(ns, frame, monkeypatch) is None
+
+
+def test_1179_a_failed_walk_carries_its_own_panels_ids(ns, monkeypatch):
+    """Detects: a failed first walk whose defaulted panels read as empty,
+    with a source bundle or without one; a held generation that loses its own
+    failed reads or takes the live build's; a freeze that hides a failed live
+    read (alerts are read from stats on every build); and a persisted freeze
+    that breaks an older binary."""
+    import _cctally_read_model_serving as serving
+    tui = ns["_cctally_tui"]
+    seed = _1179_seed(ns)
+    live_only = {"alerts", "meter-rate-changes"}
+    try:
+        serving.note_walk_failed("claude", seed, sync_error="e",
+                                 prior_sync_at=None, coherent=False)
+        for frame in (seed, dataclasses.replace(seed, source_bundle=None)):
+            held = serving.retain_failed(frame)
+            assert set(held.panel_read_failures) == (
+                set(tui.PANEL_READ_IDS) - live_only)
+            assert _1179_key(ns, held, monkeypatch)["claude"]["legacy"] == (
+                list(held.panel_read_failures))
+        serving.reset_process_state()
+        prior = dataclasses.replace(
+            seed, panel_read_failures=("alerts", "sessions"))
+        live = dataclasses.replace(
+            seed, panel_read_failures=("milestones", "trend"))
+        serving.note_walk_failed("claude", dataclasses.replace(
+            prior, source_bundle=dataclasses.replace(
+                seed.source_bundle, sources={
+                    name: dataclasses.replace(state, data_version="gen",
+                                              data={})
+                    for name, state in seed.source_bundle.sources.items()})),
+            sync_error="e", prior_sync_at=None, coherent=True)
+        assert serving.retain_failed(live).panel_read_failures == (
+            "milestones", "sessions")
+        freeze = serving._FAILED["claude"].freeze
+        # An older binary replaces the frame's fields with the payload's
+        # panels, so a name it does not know there ends its every build.
+        payload = serving.encode_payload("claude", None, freeze.panels)
+        assert {name for name, _ in json.loads(payload)["panels"]["d"]} \
+            == set(serving.CLAUDE_FIELDS)
+        assert serving.decode_payload("claude", payload)[1] == dict(
+            freeze.panels)
+        assert serving._apply(live, {"claude": freeze}).panel_read_failures \
+            == ("milestones", "sessions")
+        # A refill with nothing to serve is loading, whatever the build met;
+        # an older binary's payload names no failure.
+        nothing = serving.Freeze("claude", "t", None, None)
+        assert serving._apply(live, {"claude": nothing}).panel_read_failures \
+            == ("milestones",)
+        older = {k: v for k, v in freeze.panels.items()
+                 if k != "panel_read_failures"}
+        assert serving._apply(live, {"claude": dataclasses.replace(
+            freeze, panels=older)}).panel_read_failures == ("milestones",)
+    finally:
+        serving.reset_process_state()
+
+
+def test_1179_a_failed_rate_change_read_is_flagged_and_recovers(
+        ns, monkeypatch):
+    """Detects: a real SQL error on a current store reading as "no rate
+    changes". Only a store older than epoch 1012 lacks the shape."""
+    conn = ns["open_db"]()
+    try:
+        conn.execute(
+            "INSERT INTO meter_rate_change_events (provider, account_key,"
+            " effective_from, previous_units_per_point, new_units_per_point,"
+            " severity, detected_at_utc, created_at_utc) VALUES ('claude',"
+            " 'unattributed', '2026-12-20T00:00:00+00:00', 2.0, 1.0, 'alarm',"
+            " '2026-12-21T00:00:00+00:00', '2026-12-21T00:00:00+00:00')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def build():
+        return ns["_tui_build_snapshot"](
+            now_utc=_1179_NOW, skip_sync=True, precompute_envelope=True)
+
+    def alter(sql):
+        conn = ns["open_db"]()
+        try:
+            conn.execute(sql)
+            conn.commit()
+        finally:
+            conn.close()
+
+    good = build()
+    assert len(good.meter_rate_changes) == 1
+    assert _1179_key(ns, good, monkeypatch) is None
+    alter("ALTER TABLE meter_rate_change_events"
+          " RENAME COLUMN baseline_withheld_days TO gone")
+    import _lib_snapshot_cache as sc
+    sc.reset_dispatch_state()
+    failed = build()
+    assert "meter_rate_changes: no such column" in failed.last_sync_error
+    key = _1179_key(ns, failed, monkeypatch)
+    assert key["claude"]["legacy"] == ["meter-rate-changes"]
+    assert "no such column" not in str(key)
+    alter("ALTER TABLE meter_rate_change_events"
+          " RENAME COLUMN gone TO baseline_withheld_days")
+    recovered = build()
+    assert recovered.meter_rate_changes == good.meter_rate_changes
+    assert _1179_key(ns, recovered, monkeypatch) is None
+
+    build_rows = ns["_build_meter_rate_change_array"]
+    old = sqlite3.connect(":memory:")
+    try:
+        old.execute("CREATE TABLE accounts (account_key TEXT, provider TEXT,"
+                    " email TEXT, label TEXT)")
+        old.execute("PRAGMA user_version = 1011")
+        assert build_rows(old) == []
+        old.execute("PRAGMA user_version = 1012")
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            build_rows(old)
+        # Another error on an old store is a failed read there too.
+        old.execute("PRAGMA user_version = 1011")
+        old.execute("CREATE VIEW meter_rate_change_events AS"
+                    " SELECT nofunc(1) AS provider")
+        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+            build_rows(old)
+    finally:
+        old.close()

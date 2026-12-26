@@ -47,7 +47,9 @@ from zoneinfo import ZoneInfo
 
 from _cctally_core import open_db, parse_iso_datetime
 from _cctally_config import save_config, _load_config_unlocked
+from _lib_dashboard_sources import source_read_failures
 from _lib_fmt import stable_sum
+from _lib_forecast import corrected_percent_point
 from _lib_pricing import _calculate_entry_cost, claude_usage_dict
 from _lib_display_tz import _resolve_tz, resolve_display_tz_name
 
@@ -69,6 +71,17 @@ def _share_stats_reader():
 
 def _share_load_lib(*args, **kwargs):
     return sys.modules["cctally"]._share_load_lib(*args, **kwargs)
+
+
+def _share_read_refusal(cause: "Exception | None" = None):
+    """The refusal of a share one of whose inputs could not be read (#1179
+    §5.7), for a caller to raise: an empty list would be exported as a
+    period without usage. A ``ValueError``, so a builder must not make a
+    project read inside a guard that catches one."""
+    from _cctally_dashboard_sources import SourceCapabilityUnavailable
+    refusal = SourceCapabilityUnavailable("a share input could not be read")
+    refusal.__cause__ = cause
+    return refusal
 
 
 def _optional_float(value):
@@ -437,29 +450,19 @@ def _share_top_projects_for_range(
     """
     # #1157 §3.1: the (up to twelve-month) joined read is folded into the
     # per-project buckets inside its query session, never materialized.
-    fold_failed = False
+    pricing_failed = False
 
     def fold(entries) -> dict[str, float]:
-        nonlocal fold_failed
+        nonlocal pricing_failed
         bucket: dict[str, float] = {}
-        try:
-            for entry in entries:
-                usage = claude_usage_dict(   # #195 chokepoint
-                    input_tokens=entry.input_tokens,
-                    output_tokens=entry.output_tokens,
-                    cache_creation_tokens=entry.cache_creation_tokens,
-                    cache_read_tokens=entry.cache_read_tokens,
-                    cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
-                    speed=getattr(entry, "speed", None),
-                )
-                cost = _calculate_entry_cost(
-                    entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
-                )
-                key = entry.project_path or "(unknown)"
-                bucket[key] = bucket.get(key, 0.0) + cost
-        except Exception:
-            fold_failed = True
-            raise
+        for entry in entries:
+            try:
+                cost = _share_entry_cost(entry)
+            except Exception:
+                pricing_failed = True
+                raise
+            key = entry.project_path or "(unknown)"
+            bucket[key] = bucket.get(key, 0.0) + cost
         return bucket
 
     try:
@@ -468,17 +471,21 @@ def _share_top_projects_for_range(
         bucket = sys.modules["_cctally_dashboard"].get_claude_session_entries(
             range_start, range_end, skip_sync=skip_sync, consume=fold,
         )
-    except Exception:
-        if fold_failed:
-            # A failure inside the fold itself (pricing) propagates, as it
-            # did when the fold ran after the read.
+    except Exception as exc:
+        if pricing_failed:
+            # A pricing failure propagates, as it did when the fold ran after
+            # the read. The rows stream from the store, so any other failure
+            # inside the fold is the read's own.
             raise
-        # `get_claude_session_entries` already has its own fallback chain,
-        # but if even that fails (e.g., HOME unset in a fixture run with
-        # no monkeypatch), don't break the whole share render — just emit
-        # an empty top_projects.
-        return []
-    ranked = sorted(bucket.items(), key=lambda kv: -kv[1])
+        # `get_claude_session_entries` already has its own fallback chain;
+        # past it the projects are unknown, not absent.
+        raise _share_read_refusal(exc)
+    return _share_ranked_projects(bucket)
+
+
+def _share_ranked_projects(costs: "dict[str, float]") -> list[tuple[str, float]]:
+    """``{project: cost}`` as the builders' capped top-projects list."""
+    ranked = sorted(costs.items(), key=lambda kv: -kv[1])
     return [(path, cost) for path, cost in ranked[:_SHARE_TOP_PROJECTS_BUILDER_CAP]]
 
 
@@ -508,8 +515,8 @@ def _share_per_day_per_project_for_range(
         entries = sys.modules["_cctally_dashboard"].get_claude_session_entries(
             range_start, range_end, skip_sync=skip_sync,
         )
-    except Exception:
-        return out
+    except Exception as exc:
+        raise _share_read_refusal(exc)
     for entry in entries:
         usage = claude_usage_dict(   # #195 chokepoint
             input_tokens=entry.input_tokens,
@@ -604,8 +611,8 @@ def _share_per_block_per_project_by_ownership(starts, iso_by_start_epoch):
                 earliest, latest + 2 * five_hours, skip_sync=True,
             )
         )
-    except Exception:
-        return out
+    except Exception as exc:
+        raise _share_read_refusal(exc)
     owned, leftovers = _lib_blocks.partition_entries_by_owner(entries, windows)
     for start in starts:
         block_iso = iso_by_start_epoch[int(start.timestamp())]
@@ -640,10 +647,13 @@ def _share_per_block_per_project(
     lookup rather than a second derivation, so no third key shape is created
     (CLAUDE.md "5-hour windows").
 
-    Fallback (rollup empty/unreadable): `_share_per_block_per_project_by_
-    ownership`, which prices the entries each block owns. Fires only during
-    the first tick after fresh install or before stats-migration
-    `002_five_hour_block_projects_backfill_v1` completes. Issue #33.
+    The rollup answers only for an interval with one block (#876): the rows
+    of two accounts' blocks are not one block's breakdown, and one of them may
+    still be provisional. Every other interval reads
+    `_share_per_block_per_project_by_ownership`, which prices the entries each
+    block owns, and so does a rollup that is empty or unreadable (the first
+    tick after a fresh install, or before stats-migration
+    `002_five_hour_block_projects_backfill_v1` completes, issue #33).
     """
     if not recent_blocks:
         return {}
@@ -667,26 +677,69 @@ def _share_per_block_per_project(
             placeholders = ",".join("?" for _ in epochs)
             rows = conn.execute(
                 f"SELECT unixepoch(b.block_start_at) AS start_epoch, "
-                f"       p.project_path, p.cost_usd "
-                f"  FROM five_hour_block_projects p "
-                f"  JOIN five_hour_blocks b ON b.id = p.block_id "
+                f"       p.project_path, p.cost_usd, b.id "
+                f"  FROM five_hour_blocks b "
+                f"  LEFT JOIN five_hour_block_projects p ON b.id = p.block_id "
                 f" WHERE unixepoch(b.block_start_at) IN ({placeholders})",
                 epochs,
             ).fetchall()
         finally:
             conn.close()
-        for start_epoch, project_path, cost in rows:
-            block_iso = iso_by_start_epoch.get(int(start_epoch))
-            if block_iso is None:
+        claims: dict[int, set[int]] = {}
+        for start_epoch, _project_path, _cost, block_id in rows:
+            claims.setdefault(int(start_epoch), set()).add(block_id)
+        for start_epoch, project_path, cost, _block_id in rows:
+            if cost is None or len(claims[int(start_epoch)]) != 1:
                 continue
+            bucket = out.setdefault(iso_by_start_epoch[int(start_epoch)], {})
             proj = project_path or "(unknown)"
-            out.setdefault(block_iso, {})
-            out[block_iso][proj] = out[block_iso].get(proj, 0.0) + float(cost)
-        if out:
-            return out
+            bucket[proj] = bucket.get(proj, 0.0) + float(cost)
+    except (sqlite3.DatabaseError, OSError):
+        out = {}
+    missing = {epoch: iso for epoch, iso in iso_by_start_epoch.items()
+               if iso not in out}
+    if missing:
+        out.update(_share_per_block_per_project_by_ownership(
+            [start for start in starts
+             if int(start.timestamp()) in missing], missing))
+    return out
+
+
+def _share_blocks_cost_note(rows) -> "str | None":
+    """The note of a blocks artifact over these panel rows (#876): a retained
+    cost that stops at its last reading, or an open block that is not the
+    active one, whose final cost is not settled yet. An unreadable store adds
+    nothing."""
+    import _cctally_five_hour
+    import _lib_five_hour_close as close_kernel
+
+    if not rows:
+        return None
+    now = _share_now_utc()
+    states = {close_kernel.partial_cost(
+        row.cost_basis, last_reading=row.last_observed_at, reset=row.end_at,
+        active=False) for row in rows if row.cost_basis is not None}
+    epochs = [int(parse_iso_datetime(
+        row.start_at, "blocks.start_at").timestamp()) for row in rows]
+    try:
+        conn = _share_stats_reader()
+        try:
+            still_open = [dict(row) for row in conn.execute(
+                "SELECT is_closed, five_hour_window_key, five_hour_resets_at "
+                "FROM five_hour_blocks WHERE is_closed = 0 "
+                "AND unixepoch(block_start_at) IN "
+                f"({','.join('?' for _ in epochs)})", epochs)]
+            if still_open:
+                _, current = _cctally_five_hour._latest_seven_day_and_window(
+                    conn)
+                if not all(_cctally_five_hour._block_is_active(
+                        block, current, now) for block in still_open):
+                    states.add("pending")
+        finally:
+            conn.close()
     except (sqlite3.DatabaseError, OSError):
         pass
-    return _share_per_block_per_project_by_ownership(starts, iso_by_start_epoch)
+    return close_kernel.partial_cost_note(states)
 
 
 def _build_share_panel_data(panel: str, options: dict,
@@ -876,6 +929,78 @@ def _build_current_week_share_panel_data(options: dict,
     }
 
 
+def _build_claude_account_week_share_panel_data(options: dict, child, *,
+                                                as_of: "dt.datetime") -> dict:
+    """One focused Claude account's current-week panel_data (#960).
+
+    One fold of the account's own entries from its effective cycle start to
+    ``as_of``, the served snapshot's build instant, prices the spend, the rate,
+    every day and every project, so the artifact agrees with itself; ``child``
+    supplies the percentage and the bounds. Nothing falls back to the merged
+    rows or to the empty shape: a read that cannot answer for this account
+    raises.
+    """
+    import _cctally_cache
+    import _cctally_core
+    import _cctally_read_model_serving as serving
+    cw = child.current_week
+    zone = _resolve_tz(options.get("display_tz"), fallback=dt.timezone.utc)
+
+    def refuse_refill(conn) -> None:
+        # In the fold's own read transaction: a refill that started after
+        # `refuse_rebuilding` answered would leave a partial, consistent week.
+        if "claude" in serving.rebuilding_providers(conn):
+            raise serving.SourceRebuilding(("claude",))
+
+    def fold(entries) -> tuple:
+        days: "dict[dt.date, list[float]]" = {}
+        projects: "dict[str, list[float]]" = {}
+        for entry in entries:
+            cost = _share_entry_cost(entry)
+            days.setdefault(
+                entry.timestamp.astimezone(zone).date(), []).append(cost)
+            projects.setdefault(
+                entry.project_path or "(unknown)", []).append(cost)
+        return (
+            {day: stable_sum(costs) for day, costs in days.items()},
+            {path: stable_sum(costs) for path, costs in projects.items()})
+
+    try:
+        days, projects = sys.modules[
+            "_cctally_dashboard"].get_claude_session_entries(
+                cw.week_start_at, as_of, skip_sync=True,
+                account_key=child.account_key, consume=fold,
+                guard=refuse_refill)
+    except (_cctally_core.StoreUnavailable, sqlite3.Error,
+            _cctally_cache.AccountAttributionUnavailable) as exc:
+        raise ValueError("source capability unavailable") from exc
+
+    first_day = cw.week_start_at.astimezone(zone).date()
+    span = (as_of.astimezone(zone).date() - first_day).days
+    progression = [
+        {"date": day.isoformat(), "cost_usd": days.get(day, 0.0)}
+        for day in (first_day + dt.timedelta(days=i) for i in range(span + 1))
+    ]
+    spent = stable_sum(days.values())
+    used_pct = cw.used_pct
+    remaining = (cw.week_end_at - _share_now_utc()).total_seconds() / 86400.0
+    return {
+        "kpi_cost_usd":       spent,
+        "kpi_pct_used":       used_pct / 100.0,
+        # The card's own divisor (#661 S2 section 3.4).
+        "kpi_dollar_per_pct": (
+            spent / (corrected_percent_point(used_pct) or used_pct)
+            if used_pct > 0 else None),
+        "kpi_days_remaining": max(0.0, remaining),
+        "daily_progression":  progression,
+        "top_projects":       _share_ranked_projects(projects),
+        "week_start_date":    first_day.isoformat(),
+        "display_tz":         options.get("display_tz", "Etc/UTC"),
+        "period_start_at":    cw.week_start_at,
+        "period_end_at":      cw.week_end_at,
+    }
+
+
 def _build_trend_share_panel_data(options: dict,
                                    snap: "DataSnapshot | None") -> dict:
     """Trend panel_data — 8 weeks of $/% + 3-week delta KPI.
@@ -966,7 +1091,11 @@ def _build_daily_share_panel_data(options: dict,
     # range from the dates rendered above so the rollup covers exactly
     # what the panel shows (rather than re-deriving "7 days ago" from
     # now and potentially clipping the oldest bucket).
+    # The same window bounds the per-day cross-tab (issue #33). Both reads stay
+    # outside the date guard, which would swallow their refusal.
     top_projects: list[tuple[str, float]] = []
+    per_day_per_project: dict[str, dict[str, float]] = {}
+    window = None
     if days:
         try:
             first_date = dt.date.fromisoformat(days[0]["date"])
@@ -977,33 +1106,17 @@ def _build_daily_share_panel_data(options: dict,
             )
             # Include the last day in full — end-exclusive boundary at
             # the start of the next display-tz day.
-            range_end = dt.datetime(
+            window = range_start, dt.datetime(
                 last_date.year, last_date.month, last_date.day,
                 tzinfo=_range_tz,
             ) + dt.timedelta(days=1)
-            top_projects = sys.modules["cctally"]._share_top_projects_for_range(range_start, range_end)
         except (ValueError, KeyError):
-            top_projects = []
-    # Per-day × per-project breakdown (issue #33 cross-tab Detail).
-    per_day_per_project: dict[str, dict[str, float]] = {}
-    if days:
-        try:
-            first_date = dt.date.fromisoformat(days[0]["date"])
-            last_date = dt.date.fromisoformat(days[-1]["date"])
-            pdpp_range_start = dt.datetime(
-                first_date.year, first_date.month, first_date.day,
-                tzinfo=_range_tz,
-            )
-            pdpp_range_end = dt.datetime(
-                last_date.year, last_date.month, last_date.day,
-                tzinfo=_range_tz,
-            ) + dt.timedelta(days=1)
-            per_day_per_project = sys.modules["cctally"]._share_per_day_per_project_for_range(
-                pdpp_range_start, pdpp_range_end,
-                display_tz=display_tz_name,
-            )
-        except (ValueError, KeyError):
-            per_day_per_project = {}
+            pass
+    if window is not None:
+        c = sys.modules["cctally"]
+        top_projects = c._share_top_projects_for_range(*window)
+        per_day_per_project = c._share_per_day_per_project_for_range(
+            *window, display_tz=display_tz_name)
     for d in days:
         d["projects"] = per_day_per_project.get(d["date"], {})
     return {"days": days, "top_projects": top_projects}
@@ -1041,6 +1154,7 @@ def _build_monthly_share_panel_data(options: dict,
     # Monthly top_projects: aggregate across the entire 12-month window.
     # Range = [first day of oldest month, last day of newest month + 1].
     top_projects: list[tuple[str, float]] = []
+    window = None
     if months:
         try:
             oldest_year, oldest_month = months[0]["month"].split("-")
@@ -1054,10 +1168,11 @@ def _build_monthly_share_panel_data(options: dict,
             if nm == 13:
                 ny += 1
                 nm = 1
-            range_end = dt.datetime(ny, nm, 1, tzinfo=dt.timezone.utc)
-            top_projects = sys.modules["cctally"]._share_top_projects_for_range(range_start, range_end)
+            window = range_start, dt.datetime(ny, nm, 1, tzinfo=dt.timezone.utc)
         except (ValueError, KeyError):
-            top_projects = []
+            pass
+    if window is not None:    # outside the guard: it would swallow a refusal
+        top_projects = sys.modules["cctally"]._share_top_projects_for_range(*window)
     return {"months": months, "top_projects": top_projects}
 
 
@@ -1233,6 +1348,7 @@ def _build_blocks_share_panel_data(options: dict,
     # block's end — also the active block, if any). Mirrors what the
     # panel actually shows the user.
     top_projects: list[tuple[str, float]] = []
+    window = None
     if recent:
         try:
             range_start = parse_iso_datetime(
@@ -1251,9 +1367,11 @@ def _build_blocks_share_panel_data(options: dict,
                 range_end = parse_iso_datetime(
                     recent[-1]["start_at"], "blocks.recent_blocks[-1].start_at",
                 ) + dt.timedelta(hours=5)
-            top_projects = sys.modules["cctally"]._share_top_projects_for_range(range_start, range_end)
+            window = range_start, range_end
         except (ValueError, KeyError):
-            top_projects = []
+            pass
+    if window is not None:    # outside the guard: it would swallow a refusal
+        top_projects = sys.modules["cctally"]._share_top_projects_for_range(*window)
     # Per-block × per-project breakdown (issue #33 cross-tab Detail).
     per_block_per_project = sys.modules["cctally"]._share_per_block_per_project(recent)
     for r in recent:
@@ -1262,6 +1380,7 @@ def _build_blocks_share_panel_data(options: dict,
         "current_block": cb,
         "recent_blocks": recent,
         "top_projects":  top_projects,
+        "cost_note":     _share_blocks_cost_note(rows[:8]),
     }
 
 
@@ -1544,6 +1663,60 @@ def _share_account_selection(req: dict) -> "str | None":
     return account
 
 
+def _share_claude_account_selection(req: Mapping, *, panel,
+                                    source: str) -> "str | None":
+    """Resolve the optional focused Claude account (#960).
+
+    ``account`` names the Codex account of a flow; this names its Claude one,
+    so a flow under All can carry both. Only the Current Week panel is scoped
+    by it. An absent or null value is unscoped. Every other value the server
+    cannot honor is refused, because ignoring it would answer with the card
+    owner's figures under another account's name.
+    """
+    key = req.get("claude_account")
+    if key is None:
+        return None
+    if (panel != "current-week" or source not in ("claude", "all")
+            or not isinstance(key, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", key)):
+        raise ValueError("source capability unavailable")
+    return key
+
+
+def _share_claude_account_week(data_snap, claude_account: str, *,
+                               now_utc: "dt.datetime"):
+    """The served snapshot's ``available`` child of ``claude_account`` whose
+    cycle holds ``now_utc`` (#960); anything else is refused."""
+    child = next(
+        (c for c in getattr(data_snap, "claude_account_weeks", ())
+         if c.account_key == claude_account), None)
+    if (child is None or child.state != "available"
+            or not (child.current_week.week_start_at <= now_utc
+                    < child.current_week.week_end_at)):
+        raise ValueError("source capability unavailable")
+    return child
+
+
+def _share_card_owner_account(data_snap, panel: str) -> "str | None":
+    """The account an unfocused Claude Current Week report describes (#960).
+
+    The owner of the card its modal shows: the merged rows would list every
+    account's days and projects under that one card's spend and percentage.
+    ``None`` when nothing tells the accounts apart (a store with one account
+    publishes no per-account weeks) or the owner's own cycle cannot be served;
+    the report is then unscoped.
+    """
+    if panel != "current-week":
+        return None
+    owner = getattr(
+        getattr(data_snap, "current_week", None), "account_key", None)
+    try:
+        return _share_claude_account_week(
+            data_snap, owner, now_utc=_share_now_utc()).account_key
+    except ValueError:
+        return None
+
+
 def _share_account_display_label(source: str, account: "str | None",
                                  *, reveal: bool) -> "str | None":
     """The reveal-aware account label to stamp on a share artifact (#341 Task 4).
@@ -1739,7 +1912,8 @@ def _share_codex_period_bounds(*, state, panel: str, options: dict, rows,
     families resolve that from the panel's own value before calling
     here, and that can differ from the options-derived default —
     grounding in one zone while labelling with another states a date
-    the artifact's own rows do not use.
+    the artifact's own rows do not use. A weekly row's own `start_at` comes
+    first: its label (`08-08 19:00`) is no date (#1222).
     """
     now_override, start_override, err = _share_resolve_period(panel, options)
     if err is not None:
@@ -1757,7 +1931,10 @@ def _share_codex_period_bounds(*, state, panel: str, options: dict, rows,
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        raw = row.get("first_seen") or row.get("last_activity") or row.get("label")
+        raw = (
+            (row.get("start_at") if panel in ("weekly", "trend") else None)
+            or row.get("first_seen") or row.get("last_activity")
+            or row.get("label"))
         parsed = _share_parse_bucket_start(
             "monthly" if panel == "monthly" else "daily", raw, zone)
         if parsed is not None:
@@ -1766,7 +1943,8 @@ def _share_codex_period_bounds(*, state, panel: str, options: dict, rows,
         starts = [
             parsed for row in rows if isinstance(row, Mapping)
             if (parsed := _share_parse_bucket_start(
-                "weekly", row.get("label"), zone)) is not None
+                "weekly", row.get("start_at") or row.get("label"), zone)
+            ) is not None
         ]
         return (max(starts) if starts else end - dt.timedelta(days=7)), end
     return (min(starts) if starts else end), end
@@ -1826,6 +2004,34 @@ def _codex_block_instant(ls, row, field: str) -> "str | None":
     return None
 
 
+def _share_codex_current_week_rows(hero, rows: tuple, display_tz: str) -> tuple:
+    """The weekly row a current-week export states (#1222).
+
+    An account can hold two live weekly windows, and the row that started last
+    is then not always the one its card and modal show. The hero names the
+    resolved cycle. Periods end where the next one starts, except the live one,
+    so at most one row holds the cycle's start. None does while the cycle has
+    no spend, because a row exists only for a period with accounting; the
+    export then states the cycle at zero, as the card does. A merged "All
+    accounts" body has a cycle per account and no single one, so it keeps the
+    last row, as does a body with no cycle.
+    """
+    cycle = hero.get("cycle") if "cycles" not in hero else None
+    if isinstance(cycle, Mapping):
+        start = parse_iso_datetime(str(cycle["start_at"]), "codex.cycle.start_at")
+        for row in rows:
+            if row.get("start_at") and row.get("end_at") and (
+                parse_iso_datetime(str(row["start_at"]), "codex.week.start_at")
+                <= start
+                < parse_iso_datetime(str(row["end_at"]), "codex.week.end_at")
+            ):
+                return (row,)
+        zone = _resolve_tz(display_tz, fallback=dt.timezone.utc)
+        return ({"label": start.astimezone(zone).strftime("%m-%d %H:%M"),
+                 "start_at": cycle["start_at"]},)
+    return rows[-1:]
+
+
 def _build_codex_source_share_snapshot(ls, *, state, panel: str,
                                        template_id: str, options: dict):
     """Adapt S4 normalized data through canonical Codex share kernels."""
@@ -1853,8 +2059,6 @@ def _build_codex_source_share_snapshot(ls, *, state, panel: str,
         weekly = periods.get("weekly") if isinstance(periods, Mapping) else None
         if not isinstance(weekly, Mapping):
             raise ValueError("source capability unavailable")
-        all_rows = tuple(weekly.get("rows", ()))
-        source_rows = all_rows[-1:] if all_rows else ()
         command = "codex-weekly"
         # RESOLVED, never passed through (#503 S2 review F9). The panel
         # value is a display label, and `_lib_view_models._display_tz_label`
@@ -1863,6 +2067,8 @@ def _build_codex_source_share_snapshot(ls, *, state, panel: str,
         # artifact, which D7 exists to prevent.
         display_tz = _share_resolved_display_tz(
             weekly.get("display_tz") or options.get("display_tz"))
+        source_rows = _share_codex_current_week_rows(
+            hero, tuple(weekly.get("rows", ())), display_tz)
     elif panel in ("daily", "monthly", "weekly", "trend"):
         periods = data.get("periods")
         period_key = "weekly" if panel == "trend" else panel
@@ -1978,8 +2184,11 @@ def _build_codex_source_share_snapshot(ls, *, state, panel: str,
         )
         def cells(row):
             percent = row.get("current_percent", 0.0)
+            # #1074: one model's separate limit is not the account's usage.
+            scope = (f" ({row.get('model_pool')} only)"
+                     if row.get("model_scoped") else "")
             return {
-                "label": ls.TextCell(_codex_block_label(ls, row)),
+                "label": ls.TextCell(_codex_block_label(ls, row) + scope),
                 "usage": ls.TextCell(f"{float(percent or 0.0):.1f}%"),
                 "resets": ls.TextCell(str(row.get("resets_at", "—"))),
             }
@@ -2062,7 +2271,11 @@ def _share_apply_current_week_freshness(snapshot, state, panel: str):
     """Qualify retained current-week actuals with provider-local evidence age."""
     if panel != "current-week" or not _share_current_week_evidence_is_stale(state):
         return snapshot
-    provider = "Claude" if state.source == "claude" else "Codex"
+    return _share_note_stale_week(
+        snapshot, "Claude" if state.source == "claude" else "Codex")
+
+
+def _share_note_stale_week(snapshot, provider: str):
     note = (
         f"{provider} current-week spend is based on stale provider-cycle evidence."
     )
@@ -2084,7 +2297,9 @@ def _share_apply_current_week_freshness(snapshot, state, panel: str):
 # spelling. An item saved under 2 is therefore not comparable rather than a
 # false `drift_detected`. Every later change to a value the digest hashes bumps
 # it again, so one number never names two digest definitions.
-_SHARE_DATA_DIGEST_VERSION = 3
+#
+# Version 4 (#960): the focused Claude account joined the digest input.
+_SHARE_DATA_DIGEST_VERSION = 4
 
 
 def _share_digest_value(ls, value):
@@ -2162,7 +2377,8 @@ def _share_snapshot_digest_projection(ls, snapshot):
 
 
 def _share_digest_input(*, panel: str, template_id: str, source: str,
-                        snapshots, account: "str | None" = None, ls=None):
+                        snapshots, account: "str | None" = None, ls=None,
+                        claude_account: "str | None" = None):
     """The digest payload: a projection of the built snapshots, and nothing else.
 
     `snapshots` MUST be the PRE-toggle tuple. `_share_apply_content_toggles`
@@ -2184,7 +2400,10 @@ def _share_digest_input(*, panel: str, template_id: str, source: str,
     # It stays TOP-LEVEL rather than being read off the snapshots: an
     # account-focus change must change identity even when two scoped snapshots
     # happen to hold equal values. Absent → omitted.
+    # #960: the focused Claude account likewise, under its own key.
     account_key = {"account": account} if account is not None else {}
+    if claude_account is not None:
+        account_key["claude_account"] = claude_account
     return {
         "panel": panel,
         "template_id": template_id,
@@ -2234,6 +2453,25 @@ def _share_scope_codex_state(state, account: "str | None"):
     scoped = {
         key: scope[key] for key in _CODEX_ACCOUNT_SCOPED_DOMAINS if key in scope
     }
+    # #1222: the merged hero describes the first account, so its cycle and its
+    # evidence age are not this account's. The account's entry in `cycles` and
+    # its own card state those.
+    hero = data.get("hero")
+    if isinstance(hero, Mapping):
+        cycle = next(
+            (entry for entry in hero.get("cycles") or ()
+             if isinstance(entry, Mapping)
+             and entry.get("accountKey") == account), None)
+        hero = {**{key: value for key, value in hero.items()
+                   if key not in ("cycle_freshness", "cycles")},
+                "cycle": cycle}
+        freshness = next(
+            (card.get("cycleFreshness") for card in data.get("accounts") or ()
+             if isinstance(card, Mapping) and card.get("accountKey") == account),
+            None)
+        if freshness is not None:
+            hero["cycle_freshness"] = freshness
+        scoped["hero"] = MappingProxyType(hero)
     return replace(state, data=MappingProxyType({**dict(data), **scoped}))
 
 
@@ -2269,10 +2507,17 @@ def _share_budget_notes(data) -> tuple[str, ...]:
     )
 
 
+def _share_refuse_failed_reads(failed, needed) -> None:
+    """Refuse a share one of whose ``needed`` panel reads is in ``failed``."""
+    if not set(needed).isdisjoint(failed):
+        raise _share_read_refusal()
+
+
 def _share_build_source_snapshots(*, ls, template, template_id: str,
                                   panel: str, options: dict, source: str,
                                   source_explicit: bool, data_snap,
-                                  account: "str | None" = None):
+                                  account: "str | None" = None,
+                                  claude_account: "str | None" = None):
     """Branch by provider before invoking any provider-specific builder."""
     claude_snapshot = None
     claude_state = None
@@ -2286,12 +2531,32 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         import _cctally_read_model_serving
         _cctally_read_model_serving.refuse_rebuilding((source,))
     if source in ("claude", "all"):
-        claude_data_snap, period_err = _share_apply_period_override(
-            panel, options, data_snap,
-        )
+        try:
+            claude_data_snap, period_err = _share_apply_period_override(
+                panel, options, data_snap,
+            )
+        except sqlite3.Error as exc:
+            raise _share_read_refusal(exc)
         if period_err is not None:
             raise _SharePeriodError(period_err)
-        panel_data = _build_share_panel_data(panel, options, claude_data_snap)
+        account_week = None
+        if claude_account is None:
+            claude_account = _share_card_owner_account(data_snap, panel)
+        if claude_account is None:
+            if _now_override is None:
+                _share_refuse_failed_reads(
+                    getattr(data_snap, "panel_read_failures", ()),
+                    # The unscoped card report lists the merged daily rows.
+                    (panel, "daily") if panel == "current-week" else (panel,))
+            panel_data = _build_share_panel_data(
+                panel, options, claude_data_snap)
+        else:
+            import _cctally_read_model_serving
+            _cctally_read_model_serving.refuse_rebuilding(("claude",))
+            account_week = _share_claude_account_week(
+                data_snap, claude_account, now_utc=_share_now_utc())
+            panel_data = _build_claude_account_week_share_panel_data(
+                options, account_week, as_of=data_snap.generated_at)
         claude_snapshot = replace(
             template.builder(panel_data=panel_data, options=options),
             template_id=template_id,
@@ -2305,9 +2570,10 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         # does not carry the additive S4 source bundle.
         if source_explicit or source == "all":
             claude_state = _source_state_for_share(data_snap, "claude")
-            claude_snapshot = _share_apply_current_week_freshness(
-                claude_snapshot, claude_state, panel,
-            )
+            if account_week is None:
+                claude_snapshot = _share_apply_current_week_freshness(
+                    claude_snapshot, claude_state, panel,
+                )
             # #556 S5 §5.12 (Unit 2 review F7). The budget note was wired into
             # the Codex builder only, while §5.12 says "the configured-budget
             # sections" and the Claude Forecast panel renders one after S5 — so
@@ -2325,15 +2591,30 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
                         notes=tuple(claude_snapshot.notes) + notes,
                     )
 
+        if account_week is not None:
+            # Always the positional name: the reveal toggle and the export
+            # status line promise project names, never an account's label.
+            claude_snapshot = replace(
+                claude_snapshot, subtitle=_share_account_display_label(
+                    "claude", claude_account, reveal=False))
+            if account_week.current_week.freshness_label == "stale":
+                # The account's own evidence, not the owner's card's.
+                claude_snapshot = _share_note_stale_week(
+                    claude_snapshot, "Claude")
+
     codex_snapshot = None
     codex_state = None
     if source in ("codex", "all"):
-        codex_state = _share_scope_codex_state(
-            _share_codex_state_for_period(
-                data_snap, panel=panel, options=options,
-            ),
-            account,
+        merged_state = _share_codex_state_for_period(
+            data_snap, panel=panel, options=options,
         )
+        codex_state = _share_scope_codex_state(merged_state, account)
+        # An undecorated source publishes no child and serves its merged body.
+        _share_refuse_failed_reads(
+            source_read_failures(
+                merged_state,
+                None if codex_state is merged_state else account),
+            ("weekly",) if panel in ("current-week", "trend") else (panel,))
         codex_snapshot = _build_codex_source_share_snapshot(
             ls,
             state=codex_state,
@@ -2476,6 +2757,8 @@ def _handle_share_render_post_impl(handler) -> None:
     try:
         source, source_explicit = _share_source_selection(req)
         account = _share_account_selection(req)
+        claude_account = _share_claude_account_selection(
+            req, panel=req.get("panel"), source=source)
     except ValueError:
         handler._respond_json(400, {
             "code": "source_capability_unavailable",
@@ -2592,12 +2875,13 @@ def _handle_share_render_post_impl(handler) -> None:
             # #416 §5.6: the captured account has always reached the digest and
             # the response label; it must reach the BODY too.
             account=account,
+            claude_account=claude_account,
         )
     except _SharePeriodError as exc:
         handler._respond_json(400, exc.payload)
         return
-    except _share_source_rebuilding():
-        sys.modules["_cctally_dashboard"]._send_source_rebuilding(handler)
+    except _share_source_rebuilding() as exc:
+        sys.modules["_cctally_dashboard"]._send_source_rebuilding(handler, exc)
         return
     except ValueError as exc:
         _share_public_failure(handler, exc, phase="render provider", capability=True)
@@ -2672,6 +2956,7 @@ def _handle_share_render_post_impl(handler) -> None:
             source=source,
             snapshots=digest_snaps,
             account=account,
+            claude_account=claude_account,
             ls=ls,
         ))
     except Exception:
@@ -2689,6 +2974,14 @@ def _handle_share_render_post_impl(handler) -> None:
         account_meta["account"] = account
         if account_label is not None:
             account_meta["account_label"] = account_label
+    # #960: echoed because an older server ignores the qualifier and answers
+    # with the owner's figures; the client refuses a body without the echo.
+    if claude_account is not None:
+        account_meta["claude_account"] = claude_account
+        claude_label = _share_account_display_label(
+            "claude", claude_account, reveal=reveal)
+        if claude_label is not None:
+            account_meta["claude_account_label"] = claude_label
 
     # #503 S1 B1 — does this export contain project names at all?
     #
@@ -2833,6 +3126,8 @@ def _handle_share_compose_post_impl(handler) -> None:
             # shipped composer posts today) → account-agnostic and byte-stable;
             # malformed → the same fail-closed rejection as `source`.
             section_account = _share_account_selection(snap_recipe)
+            section_claude_account = _share_claude_account_selection(
+                snap_recipe, panel=panel, source=source)
         except ValueError:
             handler._respond_json(400, {
                 "code": "source_capability_unavailable",
@@ -2891,6 +3186,7 @@ def _handle_share_compose_post_impl(handler) -> None:
                 source_explicit=source_explicit,
                 data_snap=data_snap,
                 account=section_account,
+                claude_account=section_claude_account,
             )
         except _SharePeriodError as exc:
             handler._respond_json(400, {
@@ -2898,8 +3194,9 @@ def _handle_share_compose_post_impl(handler) -> None:
                 "field": f"sections[{idx}].snapshot.{exc.payload['field']}",
             })
             return
-        except _share_source_rebuilding():
-            sys.modules["_cctally_dashboard"]._send_source_rebuilding(handler)
+        except _share_source_rebuilding() as exc:
+            sys.modules["_cctally_dashboard"]._send_source_rebuilding(
+                handler, exc)
             return
         except ValueError as exc:
             _share_public_failure(
@@ -2948,6 +3245,7 @@ def _handle_share_compose_post_impl(handler) -> None:
                 # #341 Task 4: carry the section's captured account so a
                 # focus-changed section re-digests as drift (matching render).
                 account=section_account,
+                claude_account=section_claude_account,
             ))
         except Exception:
             digest_now = ""
@@ -3385,7 +3683,7 @@ _SHARE_HISTORY_COMPOSED_MAX_SECTIONS = 20
 # The fields that belong to exactly one branch. A row carrying the other
 # branch's fields is rejected rather than silently half-read.
 _SHARE_HISTORY_PANEL_ONLY_FIELDS = ("template_id", "options", "source",
-                                    "account")
+                                    "account", "claude_account")
 _SHARE_HISTORY_COMPOSED_ONLY_FIELDS = ("sections", "composite")
 
 
@@ -3468,10 +3766,20 @@ def _share_history_validate_section(tpl_mod, sec, idx: int) -> dict:
         raise _ShareHistoryError({
             "error": "malformed account key",
             "field": f"{field}.account"}) from None
+    try:
+        claude_account = _share_claude_account_selection(
+            sec, panel=panel, source=source)
+    except ValueError:
+        raise _ShareHistoryError({
+            "code": "source_capability_unavailable",
+            "error": "source capability unavailable",
+            "field": f"{field}.claude_account"}) from None
     return {
         "panel": panel, "template_id": template_id,
         "options": dict(options), "source": source,
         **({"account": account} if account is not None else {}),
+        **({"claude_account": claude_account}
+           if claude_account is not None else {}),
     }
 
 
@@ -3573,6 +3881,8 @@ def _handle_share_history_post_impl(handler) -> None:
     try:
         source, _ = _share_source_selection(req)
         account = _share_account_selection(req)
+        claude_account = _share_claude_account_selection(
+            req, panel=panel, source=source)
     except ValueError:
         handler._respond_json(400, {
             "code": "source_capability_unavailable",
@@ -3634,6 +3944,8 @@ def _handle_share_history_post_impl(handler) -> None:
         "options": options,
         "source": source,
         **({"account": account} if account is not None else {}),
+        **({"claude_account": claude_account}
+           if claude_account is not None else {}),
         "format": fmt,
         "destination": destination,
         "exported_at": _share_now_utc_iso(),

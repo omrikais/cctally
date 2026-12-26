@@ -2,9 +2,11 @@
 import { act, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Toast } from './Toast';
-import { _resetForTests, dispatch } from '../store/store';
+import { _resetForTests, dispatch, getState } from '../store/store';
 import type { AlertsConfig } from '../store/store';
-import type { SourceAlertRow } from '../types/envelope';
+import type { Envelope, PanelReadFailures, SourceAlertRow } from '../types/envelope';
+import { closeSSE, startSSE, _resetForTests as _resetSSE } from '../store/sse';
+import fixture from '../../__tests__/fixtures/envelope.json';
 import { AXIS_CHIP_LABEL } from '../lib/alertAxis';
 
 const CONFIG: AlertsConfig = {
@@ -108,5 +110,79 @@ describe('<Toast /> source-aware alert rendering', () => {
     expect(container.querySelector('.chip--codex_budget')?.textContent)
       .toBe(AXIS_CHIP_LABEL.codex_budget);
     expect(AXIS_CHIP_LABEL.codex_budget).toBe('BUDGET');
+  });
+});
+
+// #1179 — the stream seeds each alert feed on the first frame that could read
+// it, so the panel that said "couldn't read" does not announce old alerts.
+describe('alert toasts after a feed that could not be read', () => {
+  let emit: (env: Envelope) => void;
+  let second = 0;
+
+  beforeEach(() => {
+    _resetSSE();
+    second = 0;
+    class FakeEventSource {
+      onerror = null;
+      constructor() {
+        emit = () => { throw new Error('no update listener'); };
+      }
+      addEventListener(name: string, fn: (event: MessageEvent) => void) {
+        if (name === 'update') {
+          emit = (env) => fn({ data: JSON.stringify(env) } as MessageEvent);
+        }
+      }
+      close() {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    startSSE();
+  });
+  afterEach(() => { closeSSE(); _resetSSE(); });
+
+  function frame(
+    claude: SourceAlertRow[], codex: SourceAlertRow[], rates: string[] = [],
+    failures?: PanelReadFailures,
+  ): void {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    second += 1;
+    env.generated_at = `2026-04-24T10:00:0${second}Z`;
+    env.sources!.claude.data!.alerts.rows = claude as never;
+    env.sources!.codex.data!.alerts.rows = codex as never;
+    env.display ??= {} as never;
+    env.alerts = [];
+    env.alerts_settings = {} as never;
+    env.meter_rate_changes = rates.map((id) => ({ id })) as never;
+    env.panel_read_failures = failures;
+    act(() => emit(env));
+    expect(getState().snapshot?.generated_at).toBe(env.generated_at);
+  }
+  const newer = { ...claudeRow, id: 'weekly:2026-04-13:95:0', threshold: 95 } as SourceAlertRow;
+
+  // Detects the whole retained Claude history announced as new on recovery,
+  // while the readable Codex feed must keep announcing from its own seed.
+  it('announces nothing on recovery, and still announces a genuinely new alert', () => {
+    render(<Toast />);
+    const failed: PanelReadFailures = { claude: { retrying: true, source: ['alerts'] } };
+    frame([], [], [], failed);
+    frame([claudeRow], []);
+    expect(document.querySelector('.toast--alert')).toBeNull();
+    frame([claudeRow, newer], []);
+    expect(document.querySelector('.toast--alert')).toHaveTextContent('95%');
+  });
+
+  it('does not hold back the feed that was readable from the start', () => {
+    render(<Toast />);
+    const failed: PanelReadFailures = { claude: { retrying: true, source: ['alerts'] } };
+    frame([], [], [], failed);
+    frame([], [codexRow], [], failed);
+    expect(document.querySelector('.toast--alert .source-chip')).toHaveTextContent('Codex');
+  });
+
+  // Detects a past metering-rate change announced after its read recovers.
+  it('seeds the rate changes on their own first readable frame', () => {
+    frame([], [], [], { claude: { retrying: true, legacy: ['meter-rate-changes'] } });
+    frame([], [], ['meter_rate:old']);
+    expect(getState().toast).toBeNull();
+    expect(getState().alertToastQueue).toEqual([]);
   });
 });

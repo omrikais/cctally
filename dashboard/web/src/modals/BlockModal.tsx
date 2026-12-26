@@ -4,6 +4,7 @@ import { openShareModal } from '../store/shareSlice';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { Modal } from './Modal';
 import { BlockTimeline, RETAINED_FACTS_NOTE_ID } from './BlockTimeline';
+import { BLOCK_COST_NOTE_ID, BlockCostNote, blockCostNote } from './BlockCostNote';
 import { ShareIcon } from '../components/ShareIcon';
 import { ZoneTag } from '../components/ZoneTag';
 import { fmt, roundIsoToTenMinutes, type FmtCtx } from '../lib/fmt';
@@ -159,6 +160,7 @@ function BlockContent({
   const retainedFactsNoteId = detail.facts_source === 'retained'
     ? RETAINED_FACTS_NOTE_ID
     : undefined;
+  const costNote = blockCostNote(detail, ctx);
 
   return (
     <div className="modal-content">
@@ -184,7 +186,9 @@ function BlockContent({
           className="m-kv kv-cost"
           role="group"
           aria-label={`Total cost: ${fmt.usd2(detail.cost_usd)}`}
-          aria-describedby={retainedFactsNoteId}
+          aria-describedby={costNote == null
+            ? retainedFactsNoteId
+            : `${BLOCK_COST_NOTE_ID} ${RETAINED_FACTS_NOTE_ID}`}
         >
           <svg className="icon" aria-hidden="true">
             <use href="/static/icons.svg#dollar" />
@@ -238,6 +242,8 @@ function BlockContent({
           </div>
         ) : null}
       </div>
+
+      <BlockCostNote text={costNote} />
 
       <BlockTimeline detail={detail} />
 

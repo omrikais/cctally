@@ -130,6 +130,17 @@ describe('HeroStrip — Codex hero coherence (#753)', () => {
     expect(visible.textContent).toContain('last coherent figure');
   });
 
+  it('drops the stale note, whose "this spend is current" is then untrue (#1222)', () => {
+    showCodex(envWith((slice) => {
+      const hero = slice.sources!.codex.data!.hero;
+      hero.update_state = 'updating';
+      hero.cycle_freshness = 'stale';
+    }));
+    const label = document.querySelector('.hero-spent')!.getAttribute('aria-label');
+    expect(label).toMatch(/reconciling/i);
+    expect(label).not.toMatch(/evidence is stale/i);
+  });
+
   it('leaves the zone label alone on a coherent generation', () => {
     const env = envWith((slice) => {
       slice.sources!.codex.data!.hero.cost_usd = 40;

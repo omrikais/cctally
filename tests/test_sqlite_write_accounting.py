@@ -518,6 +518,127 @@ def test_a_wrapper_object_is_unwrapped_for_attribution(accounting, tmp_path):
         conn.close()
 
 
+# -- the offset log, the classifier, the counter and xSync (#1136 §7) ---------
+# The settlement's coverage proofs read every WAL write by offset: a
+# classifier that misfiled a checksum rewrite or an in-place overwrite would
+# let an L that misses a byte class pass.
+
+def test_classify_wal_writes_on_known_sequence(accounting, tmp_path):
+    P = 1024
+    frame = 24 + P
+    synthetic = [
+        ("WAL", 0, 32),
+        ("WAL", 32, 24), ("WAL", 56, P),
+        ("WAL", 32 + frame, 24), ("WAL", 56 + frame, P),
+        ("WAL", 56, P),                       # in-place overwrite of frame 0
+        ("WAL", 32, 24), ("WAL", 32 + frame, 24),  # checksum rewrites
+        ("MAIN_DB", 0, P),
+    ]
+    assert acct.classify_wal_writes(synthetic, P) == {
+        "header": 1, "frame_header": 2, "frame_data": 2,
+        "header_rewrite": 2, "data_overwrite": 1, "other": 0,
+        "wal_bytes": 32 + 4 * 24 + 3 * P,
+    }
+    assert acct.classify_wal_writes([("WAL", 33, 24)], P)["other"] == 1
+
+    db = tmp_path / "known.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA page_size = 4096")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute("CREATE TABLE one(x INTEGER)")
+        conn.execute("CREATE TABLE big(b BLOB)")
+        conn.execute("INSERT INTO one VALUES (0)")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with acct.write_log() as log:
+            conn.execute("UPDATE one SET x = x + 1")
+            conn.commit()
+        assert acct.classify_wal_writes(log, 4096) == {
+            "header": 1, "frame_header": 1, "frame_data": 1,
+            "header_rewrite": 0, "data_overwrite": 0, "other": 0,
+            "wal_bytes": 32 + 24 + 4096}
+        with acct.write_log() as log:
+            conn.execute("UPDATE one SET x = x + 1")
+            conn.commit()
+        assert acct.classify_wal_writes(log, 4096)["header"] == 0
+        # A tiny cache spills page `one` mid-transaction; its rewrite at
+        # commit overwrites that frame's data in place and rewrites the
+        # checksums of every frame after it.
+        conn.execute("PRAGMA cache_size = 16")
+        conn.execute("PRAGMA cache_spill = ON")
+        with acct.write_log() as log:
+            conn.execute("UPDATE one SET x = x + 1")
+            conn.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL "
+                         "SELECT i + 1 FROM n WHERE i < 200) "
+                         "INSERT INTO big SELECT randomblob(3000) FROM n")
+            conn.execute("UPDATE one SET x = x + 1")
+            conn.commit()
+        forced = acct.classify_wal_writes(log, 4096)
+        assert forced["data_overwrite"] >= 1 and forced["header_rewrite"] >= 1
+        assert forced["other"] == 0
+        assert forced["frame_header"] >= 200
+    finally:
+        conn.close()
+
+
+def test_the_vfs_process_counter_reads_cumulative_bytes(accounting, tmp_path):
+    """X from the oracle: every byte the wrapper passed to any file."""
+    sys.path.insert(0, str(TESTS.parent / "bin"))
+    import _lib_write_io as wio
+
+    counter = acct.vfs_process_counter(acct)
+    first = counter.read()
+    assert first.status == "ok" and isinstance(first.value, int)
+    conn = sqlite3.connect(tmp_path / "x.db")
+    try:
+        conn.execute("CREATE TABLE t(b BLOB)")
+        conn.execute("INSERT INTO t VALUES (randomblob(50000))")
+        conn.commit()
+    finally:
+        conn.close()
+    second = counter.read()
+    assert second.value - first.value >= 50000
+    wio.reset_for_tests(counter=counter)
+    try:
+        obs = wio.end_interval(wio.begin_interval("maintenance"))
+        assert obs.status == "ok" and obs.process_write_bytes == 0
+    finally:
+        wio.reset_for_tests()
+
+
+def test_an_injected_main_db_sync_failure_leaves_frames_unbackfilled(
+        accounting, tmp_path):
+    """The repeated-copy arm: a failed checkpoint sync keeps nBackfill, so
+    the next checkpoint copies the same frames again."""
+    db = tmp_path / "sync.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute("CREATE TABLE t(b BLOB)")
+        conn.execute("INSERT INTO t VALUES (randomblob(40000))")
+        conn.commit()
+        with acct.write_log() as log:
+            with acct.fail_sync("MAIN_DB", times=1) as failures:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except sqlite3.Error:
+                    pass
+            first_copy = sum(n for c, _o, n in log if c == "MAIN_DB")
+        assert failures.count == 1
+        assert first_copy > 0
+        with acct.write_log() as log:
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert row[0] == 0 and row[1] == row[2]
+        assert sum(n for c, _o, n in log if c == "MAIN_DB") == first_copy
+    finally:
+        conn.close()
+
+
 # -- unsupported runtimes, child evidence ---------------------------------------
 
 @pytest.mark.parametrize("mutation, text", [

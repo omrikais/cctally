@@ -63,9 +63,8 @@ def _import_pricing_kernel():
     this order: ``CACHE_WRITE_1H_MULTIPLIER`` (the derived 1-hour cache-write
     rate, #195), ``_claude_fast_multiplier`` (the Fast-mode multiplier for a
     model), ``claude_usage_dict`` (the single cost-feeding usage-dict
-    constructor, #413), ``TIERED_THRESHOLD`` (the legacy 200K marginal-tier
-    boundary) and ``_select_claude_request_card`` (the whole-request card
-    selector, #929).
+    constructor, #413) and ``_select_claude_request_card`` (the whole-request
+    card selector, #929).
 
     Same shape and same justification as ``_import_stable_sum`` above:
     ``_lib_pricing`` is a PURE stdlib leaf with no sibling imports, so binding
@@ -82,7 +81,6 @@ def _import_pricing_kernel():
             m.CACHE_WRITE_1H_MULTIPLIER,
             m._claude_fast_multiplier,
             m.claude_usage_dict,
-            m.TIERED_THRESHOLD,
             m._select_claude_request_card,
         )
     from pathlib import Path
@@ -103,22 +101,12 @@ def _import_pricing_kernel():
         m.CACHE_WRITE_1H_MULTIPLIER,
         m._claude_fast_multiplier,
         m.claude_usage_dict,
-        m.TIERED_THRESHOLD,
         m._select_claude_request_card,
     )
 
 
 (CACHE_WRITE_1H_MULTIPLIER, _claude_fast_multiplier,
- claude_usage_dict, DEFAULT_TIERED_THRESHOLD,
- _select_claude_request_card) = _import_pricing_kernel()
-
-
-# ``DEFAULT_TIERED_THRESHOLD`` above is Anthropic's per-call >200K-tokens tier,
-# READ FROM ``_lib_pricing.TIERED_THRESHOLD`` rather than duplicated here, so
-# the two cannot drift. ``_compute_entry_cache_dollars`` resolves it at CALL
-# time instead of binding it as a default argument, so this module global is
-# the one place the value is taken from.
-# Callers may still override via the ``tiered_threshold`` kwarg.
+ claude_usage_dict, _select_claude_request_card) = _import_pricing_kernel()
 
 
 # Minimum baseline samples for the per-row anomaly classifier.
@@ -362,7 +350,6 @@ def _compute_entry_cache_dollars(
     *,
     input_tokens: int,
     pricing: dict,
-    tiered_threshold: "int | None" = None,
     cache_1h_tokens: int | None = None,
     speed=None,
 ) -> tuple[float, float, float]:
@@ -373,79 +360,44 @@ def _compute_entry_cache_dollars(
     ``wasted_usd`` = the cache-WRITE premium over base input, priced by TTL
         (#195): the 1-hour portion against ``2 ×`` base input, the REMAINDER
         against today's create rate. ``cache_1h_tokens is None`` (split
-        unknown) and ``== 0`` (all-5m) both take the verbatim pre-#195
-        expression, so this stays byte-identical for every pre-split row.
+        unknown) and ``== 0`` (all-5m) both take the single pre-#195
+        expression, so a pre-split row keeps its bits at the base card.
     ``net_usd``    = ``saved_usd − wasted_usd``. Positive = caching helped.
 
-    Applies Anthropic's per-call >200K-tokens tier (mirrors the
-    ``_tiered`` helper in ``_calculate_entry_cost``). Aggregating tokens
-    across multiple calls and then pricing would under-count savings on
-    any single call that crossed the tier. Resolves ``anthropic/`` and
-    ``anthropic.`` aliases via ``_lookup_pricing`` so cache-dollar
-    numbers stay aligned with cost numbers.
+    One entry is one request. Aggregating tokens across requests and then
+    pricing would select the wrong card for a prompt-length priced model.
+    Resolves ``anthropic/`` and ``anthropic.`` aliases via
+    ``_lookup_pricing`` so cache-dollar numbers stay aligned with cost
+    numbers.
 
     Unknown models (no pricing entry) → ``(0.0, 0.0, 0.0)`` silently;
     the CLI's ``_calculate_entry_cost`` path emits the one-shot stderr
     warning for unknown models elsewhere.
 
-    ``tiered_threshold=None`` resolves ``DEFAULT_TIERED_THRESHOLD`` HERE rather
-    than in the signature. A default argument is evaluated once, at
-    function-definition time, so a change to the module global would never
-    reach the calls.
-
     ``input_tokens`` (REQUIRED keyword, #929) is the entry's uncached input.
-    A whole-request card (Claude Haiku 5.5) selects ONE card per request from
-    its full prompt — input + cache creation + cache read — exactly as the
-    cost kernel does, so the card is selected once here, before any rate is
-    read. Selecting from the cache tokens alone would price a long request at
-    the base card. A legacy card is returned unchanged and every expression
-    below runs exactly as before.
+    A whole-request card (Claude Haiku 5.5, Claude Sonnet 4 and 4.5) selects
+    ONE card per request from its full prompt — input + cache creation + cache
+    read — exactly as the cost kernel does, so the card is selected once here,
+    before any rate is read. Selecting from the cache tokens alone would price
+    a long request at the base card. A flat card is returned unchanged.
     """
-    if tiered_threshold is None:
-        tiered_threshold = DEFAULT_TIERED_THRESHOLD
     p = _lookup_pricing(model, pricing) or {}
     if not p:
         return (0.0, 0.0, 0.0)
-    # The selected card carries no `_above_200k_tokens` key, so
-    # `_tiered_rate` returns its flat rates, and the wasted expression below
-    # is already the direct TTL form on the selected input rate.
     p = _select_claude_request_card(
         p, input_tokens=input_tokens,
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens)
 
-    def _tiered_rate(tokens: int, base_key: str, tiered_key: str) -> float:
-        """Blended $/token rate for a single-call token count under tiered pricing."""
-        base_rate = p.get(base_key, 0.0)
-        tiered_rate = p.get(tiered_key)
-        if tokens <= 0:
-            return 0.0
-        if tokens > tiered_threshold and tiered_rate is not None:
-            below = tiered_threshold
-            above = tokens - tiered_threshold
-            return (below * base_rate + above * tiered_rate) / tokens
-        return base_rate
+    def _rate(tokens: int, key: str) -> float:
+        """The selected card's $/token rate; 0.0 for a nonpositive count."""
+        return p.get(key, 0.0) if tokens > 0 else 0.0
 
-    base_for_read = _tiered_rate(
-        cache_read_tokens,
-        "input_cost_per_token",
-        "input_cost_per_token_above_200k_tokens",
-    )
-    read_rate = _tiered_rate(
-        cache_read_tokens,
-        "cache_read_input_token_cost",
-        "cache_read_input_token_cost_above_200k_tokens",
-    )
-    base_for_create = _tiered_rate(
-        cache_creation_tokens,
-        "input_cost_per_token",
-        "input_cost_per_token_above_200k_tokens",
-    )
-    create_rate = _tiered_rate(
-        cache_creation_tokens,
-        "cache_creation_input_token_cost",
-        "cache_creation_input_token_cost_above_200k_tokens",
-    )
+    base_for_read = _rate(cache_read_tokens, "input_cost_per_token")
+    read_rate = _rate(cache_read_tokens, "cache_read_input_token_cost")
+    base_for_create = _rate(cache_creation_tokens, "input_cost_per_token")
+    create_rate = _rate(
+        cache_creation_tokens, "cache_creation_input_token_cost")
 
     multiplier = (
         _claude_fast_multiplier(model) if speed == "fast" else 1.0

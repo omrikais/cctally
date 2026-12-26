@@ -1305,7 +1305,7 @@ _CODEX_ENTRIES_SQL = """
            entries.source_root_key, entries.conversation_key, entries.model,
            entries.account_key, entries.input_tokens,
            entries.cached_input_tokens, entries.output_tokens,
-           entries.reasoning_output_tokens
+           entries.reasoning_output_tokens, entries.service_tier
       FROM codex_session_entries AS entries
      WHERE entries.timestamp_utc >= ? AND entries.timestamp_utc < ?
 """
@@ -1322,7 +1322,7 @@ _CODEX_ENTRIES_S3_SQL = """
            entries.source_root_key, entries.conversation_key, entries.model,
            entries.account_key, entries.input_tokens,
            entries.cached_input_tokens, entries.output_tokens,
-           entries.reasoning_output_tokens, entries.line_offset
+           entries.reasoning_output_tokens, entries.service_tier, entries.line_offset
       FROM codex_session_entries AS entries
      WHERE entries.timestamp_utc >= ? AND entries.timestamp_utc < ?
 """
@@ -1392,6 +1392,14 @@ def _read_codex_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
                         plan: "kernel.ExecutionPlan"
                         ) -> tuple[
                             list[AccountingEntry], list[tuple], list]:
+    import _cctally_cache
+    selector = scope.effective_speed or "auto"
+    try:
+        _cctally_cache._require_codex_service_tier(conn, speed=selector)
+    except _cctally_cache.CodexHistoryUnavailable as exc:
+        # Withhold just this provider under --source all, retaining the remedy.
+        raise EstablishmentFailure(
+            EstablishmentError.STORE_UNAVAILABLE.value, str(exc)) from exc
     params: list[Any] = [_iso_sql(scope.window_start), _iso_sql(scope.window_end)]
     expanded = plan.requires_s3_projection()
     # Every Codex query carries `account_key` (#341 / #373). A Codex read that
@@ -1414,8 +1422,7 @@ def _read_codex_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
     threads = {str(row["conversation_key"]): row for row in thread_rows}
 
     c = _cctally()
-    speed = scope.effective_speed or "standard"
-    pricers: dict[str, tuple[Any, bool]] = {}
+    pricers: dict[tuple[str, str], tuple[Any, bool]] = {}
     resolver_cache: dict[str, Any] = {}
     projects: dict[str, tuple[str, str, bool]] = {}
     for conversation_key, thread in threads.items():
@@ -1441,10 +1448,11 @@ def _read_codex_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
         cached_input_tokens = int(row["cached_input_tokens"] or 0)
         output_tokens = int(row["output_tokens"] or 0)
         reasoning_output_tokens = int(row["reasoning_output_tokens"] or 0)
-        compiled = pricers.get(model)
+        speed = _lib_pricing.codex_entry_speed(selector, row["service_tier"])
+        compiled = pricers.get((model, speed))
         if compiled is None:
             compiled = _compiled_codex_pricer(model, speed)
-            pricers[model] = compiled
+            pricers[model, speed] = compiled
         pricer, is_fallback = compiled
         cost = pricer(
             input_tokens, cached_input_tokens, output_tokens,
@@ -1488,7 +1496,7 @@ def _read_codex_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
             row["timestamp_utc"], row["source_root_key"],
             row["conversation_key"], model, row["account_key"],
             row["input_tokens"], row["cached_input_tokens"],
-            row["output_tokens"], row["reasoning_output_tokens"],
+            row["output_tokens"], row["reasoning_output_tokens"], row["service_tier"],
         )
         if expanded:
             digest_row = digest_row + (row["source_path"], row["line_offset"])
@@ -5709,3 +5717,236 @@ def _unavailable_provider_result(scope: DiagnosisScope, *,
         coverage=coverage,
         plan=plan,
     )
+
+
+# --- #1144 S1 §6.11.2: the CLI-only Antigravity leg -----------------------
+#
+# Built OUTSIDE `build_diagnosis` and `command_query_phase`: it reads
+# `antigravity_attempts` through one cache-only query session, opens no
+# stats.db or conversations store, and never syncs. The dashboard's
+# `/api/diagnosis` keeps the legacy two-provider set.
+
+from dataclasses import replace as _dc_replace  # noqa: E402
+
+ANTIGRAVITY_SOURCE = "antigravity"
+ANTIGRAVITY_STORE_ABSENT = "antigravity_store_absent"
+#: Classes Antigravity retains no signal for (no 5-hour quota windows, no
+#: transcript-derived loss or context predicates): withheld with the existing
+#: `signal_unavailable` cause, never a new one.
+_ANTIGRAVITY_SIGNAL_UNAVAILABLE = frozenset({
+    "five_hour_bursts", "short_high_context", "cache_churn",
+})
+
+
+@dataclass(frozen=True)
+class AntigravityDiagnosis:
+    """One Antigravity explain leg: the provider result and the coverage
+    state it was mapped from (`absent` / `empty` / `ok` / `partial` /
+    `unavailable`)."""
+
+    result: kernel.ProviderResult
+    coverage: Any
+
+    @property
+    def state(self) -> str:
+        return self.coverage.state
+
+
+def _antigravity_population_coverage(scope: DiagnosisScope, *, support,
+                                     gaps=(), usd=None, count=None,
+                                     pricing=None, identity=None,
+                                     observed=(None, None)) -> PopulationCoverage:
+    return PopulationCoverage(
+        requested_start=scope.window_start_iso,
+        requested_end=scope.window_end_iso,
+        observed_start=observed[0], observed_end=observed[1],
+        count_coverage=count, usd_coverage=usd, identity_coverage=identity,
+        pricing_coverage=pricing, support_units=support,
+        gap_codes=tuple(gaps),
+    )
+
+
+def _antigravity_denominator(scope: DiagnosisScope, usd: Any,
+                             digest: str = "") -> Denominator:
+    return Denominator(
+        identity="totalExplainedRetainedCost",
+        source=ANTIGRAVITY_SOURCE,
+        account_key=scope.account_key,
+        window_start=scope.window_start_iso,
+        window_end=scope.window_end_iso,
+        population_digest=digest,
+        usd=usd,
+    )
+
+
+def antigravity_absent_result(scope: DiagnosisScope) -> kernel.ProviderResult:
+    """`absent`: every class `not_applicable`, code `antigravity_store_absent`,
+    support not measured. The caller excludes it from the exit status and,
+    under All, from the legacy verdict and class counts."""
+    pop = _antigravity_population_coverage(
+        scope, support=None, gaps=(ANTIGRAVITY_STORE_ABSENT,))
+    classes = [ClassResult(spec.kind, kernel.VerdictState.NOT_APPLICABLE.value,
+                           None, (), pop)
+               for spec in kernel.CONTRIBUTOR_REGISTRY]
+    result = kernel.build_provider_result(
+        ANTIGRAVITY_SOURCE, scope.account_key, None,
+        _antigravity_denominator(scope, kernel.withheld(
+            ANTIGRAVITY_STORE_ABSENT, pop)),
+        classes, coverage=pop)
+    return _dc_replace(result, verdict=kernel.OverallVerdict.WITHHELD.value,
+                   code=ANTIGRAVITY_STORE_ABSENT)
+
+
+def antigravity_unavailable_result(scope: DiagnosisScope, detail: str
+                                   ) -> kernel.ProviderResult:
+    """`unavailable`: the existing unreadable-store shape (every class
+    withheld `provider_unavailable`), so the kernel's terminal predicate
+    exits 3 when nothing else answered."""
+    return _unavailable_provider_result(scope, detail=detail,
+                                        transcripts_visible=True)
+
+
+def _antigravity_digest(attempts: Sequence[Any]) -> str:
+    text = "\0".join(sorted(
+        f"{a.row.lineage_root_key}|{a.row.response_id}" for a in attempts))
+    return hashlib.sha256(
+        ("antigravity-diagnosis-v1\0" + text).encode("utf-8")).hexdigest()
+
+
+def _antigravity_fanout(conn, attempts: Sequence[Any]):
+    """Children grouped by a VERIFIED parent edge in the same lineage
+    (§6.11.2): ``(qualifying_children, identified, unidentified)`` where
+    ``identified`` are conversation keys whose edge state is known."""
+    import _cctally_antigravity_ingest as ingest
+    keys = sorted({a.conversation_key for a in attempts if a.conversation_key})
+    edges: dict[str, tuple] = {}
+    for chunk in ingest._chunks(keys):
+        marks = ",".join("?" * len(chunk))
+        for key, lineage, parent, edge, parent_native in _execute(
+                conn, "SELECT conversation_key, lineage_root_key, parent_conversation_key,"
+                " parent_edge, parent_native_id FROM antigravity_conversations"
+                " WHERE conversation_key IN (" + marks + ")", chunk):
+            edges[key] = (lineage, parent, edge, parent_native)
+    groups: dict[str, set] = {}
+    unidentified: set = set()
+    for key in keys:
+        lineage, parent, edge, parent_native = edges.get(key, (None, None, None, None))
+        if parent_native is None:
+            continue  # a root conversation, not delegated work
+        if edge != "verified" or parent is None:
+            unidentified.add(key)
+            continue
+        groups.setdefault(parent, set()).add(key)
+    qualifying = {child for children in groups.values()
+                  if len(children) >= kernel.DIAGNOSIS_MIN_SUBAGENT_BUCKETS
+                  for child in children}
+    return qualifying, unidentified
+
+
+def build_antigravity_diagnosis(conn, window: DiagnosisScope, account,
+                                *, attempts: Sequence[Any], coverage: Any
+                                ) -> kernel.ProviderResult:
+    """The measured Antigravity provider result for `empty`, `ok` and
+    `partial` coverage (§6.11.2 mapping table).
+
+    ``attempts`` are the window's measured, priced, project-resolved
+    attempts (`antigravity_population`), read in ``conn``'s snapshot.
+    Model mix, project and session dominance divide by Antigravity's own
+    priced denominator; `subagent_fanout` uses verified parent edges; the
+    three signal-less classes are withheld `signal_unavailable`."""
+    scope = window
+    priced = [a for a in attempts if a.price.nano_usd is not None]
+    priced_usd = stable_sum(a.price.nano_usd / 1e9 for a in priced)
+    gaps = tuple(coverage.warnings)
+    stamps = sorted(a.timestamp_utc for a in attempts if a.timestamp_utc)
+    observed = ((stamps[0], stamps[-1]) if stamps else (None, None))
+    pricing = (len(priced) / len(attempts)) if attempts else None
+    usd_cov = (1.0 if not attempts or len(priced) == len(attempts)
+               else len(priced) / len(attempts))
+    population = _antigravity_population_coverage(
+        scope, support=len(attempts), gaps=gaps,
+        usd=usd_cov if attempts else None,
+        count=1.0 if coverage.coverage_complete else None,
+        pricing=pricing, observed=observed)
+    if not attempts:
+        usd = kernel.withheld(WithheldCause.INSUFFICIENT_POPULATION.value,
+                              population)
+    elif not priced:
+        usd = kernel.withheld(WithheldCause.PRICING_UNAVAILABLE.value,
+                              population)
+    else:
+        qualifications = (("pricing_coverage",)
+                          if len(priced) < len(attempts) else ())
+        usd = kernel.available(priced_usd, population, qualifications)
+    denominator = _antigravity_denominator(scope, usd,
+                                           _antigravity_digest(attempts))
+    context = _next_step_context(scope)
+
+    def subjects(key_of, label_of):
+        buckets: dict[str, list] = {}
+        labels: dict[str, str] = {}
+        for attempt in priced:
+            key = key_of(attempt)
+            buckets.setdefault(key, []).append(attempt)
+            labels[key] = label_of(attempt)
+        return [SubjectFacts(
+            subject_key=key, subject_label=labels[key],
+            observed_usd=stable_sum(a.price.nano_usd / 1e9 for a in rows),
+            priced_entry_count=len(rows))
+            for key, rows in sorted(buckets.items())]
+
+    classes = []
+    for spec in kernel.CONTRIBUTOR_REGISTRY:
+        kind = spec.kind
+        if kind in _ANTIGRAVITY_SIGNAL_UNAVAILABLE:
+            classes.append(kernel.classify_class(
+                spec, (), denominator, population=_antigravity_population_coverage(
+                    scope, support=None,
+                    gaps=(WithheldCause.SIGNAL_UNAVAILABLE.value,)),
+                preempting_cause=WithheldCause.SIGNAL_UNAVAILABLE.value))
+            continue
+        if kind == "model_mix":
+            facts = subjects(lambda a: a.model or "unknown",
+                             lambda a: a.model or "unknown")
+        elif kind == "project_concentration":
+            facts = subjects(lambda a: a.project_key,
+                             lambda a: a.display_label or a.project_label)
+        elif kind == "session_concentration":
+            facts = subjects(lambda a: a.conversation_key or a.row.response_id,
+                             lambda a: "Antigravity session")
+        else:  # subagent_fanout
+            qualifying, unidentified = _antigravity_fanout(conn, attempts)
+            members = [a for a in priced if a.conversation_key in qualifying]
+            identified = [a for a in attempts
+                          if a.conversation_key not in unidentified]
+            fan_pop = _dc_replace(
+                population,
+                identity_coverage=((len(identified) / len(attempts))
+                                   if attempts else None),
+                gap_codes=gaps + (("unverified_parent_edges",)
+                                  if unidentified else ()))
+            facts = ([SubjectFacts(
+                subject_key=kernel.SUBJECT_SUBAGENT_FANOUT,
+                subject_label="Subagent fan-out",
+                observed_usd=stable_sum(a.price.nano_usd / 1e9 for a in members),
+                priced_entry_count=len(members),
+                next_step=(f"cctally antigravity session --since "
+                           f"{context['window_start_date']} --until "
+                           f"{context['window_end_date']}"))]
+                if members else [])
+            classes.append(kernel.classify_class(
+                spec, facts, denominator, population=fan_pop,
+                next_step_context=context, predicate_evaluated=True))
+            continue
+        classes.append(kernel.classify_class(
+            spec, facts, denominator, population=population,
+            next_step_context=context))
+    result = kernel.build_provider_result(
+        ANTIGRAVITY_SOURCE, account, None, denominator, classes,
+        coverage=population)
+    if not attempts:
+        # §6.11.2: an empty store answers `insufficient_population`, whatever
+        # the signal-less classes' own cause outranks it with.
+        result = _dc_replace(result, verdict=kernel.OverallVerdict.WITHHELD.value,
+                         code=WithheldCause.INSUFFICIENT_POPULATION.value)
+    return result

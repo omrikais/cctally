@@ -238,6 +238,10 @@ _AUDITED_FUNCTION = "_tui_build_snapshot_once"
 _INSTRUMENTATION_MODULES = {"_perf", "_tick_stats"}
 
 _ALLOWLISTED_UNPHASED_CALLS = {
+    "_tui_ended_build_signal": (
+        "#1199: in the handler of a build that ended, after the phase it was "
+        "in has closed; types the refusal and tells the owner, no I/O."
+    ),
     "_tui_restamp_uncovered": (
         "#862 F1.2: rebuilds the signature, dependency and dispatch tuples "
         "from the uncovered Codex read already taken inside its own phase; "
@@ -259,6 +263,11 @@ _ALLOWLISTED_UNPHASED_CALLS = {
     "_tui_dispatch_key_with_applied_scope": (
         "#1108: rebuilds the dispatch tuple with the applied scope's identity "
         "after the source build; no I/O, bounded by the configured root count."
+    ),
+    "_tui_source_attempt_retention": (
+        "#888 S2 §5.1/§5.2: classifies the source attempt that just ran into "
+        "its (retained_failure, retained_providers) pair from booleans and "
+        "the attempt's in-memory record; no I/O, constant work."
     ),
     "_tui_published_codex_root_scope": (
         "#1108: reads the published Codex generation's in-memory clock_data "
@@ -414,6 +423,11 @@ _ALLOWLISTED_UNPHASED_CALLS = {
         "#1156 spec §5.1: a pure walk over this build's own failure "
         "attributions from `read_failures_start` on, plus the tail flag and "
         "the inherited legs; bounded by the build's failure count, no I/O."
+    ),
+    "_tui_panel_read_failures": (
+        "#1179 spec §5.2: maps this build's own failed root legs to panel "
+        "read IDs through one constant table; bounded by the build's failure "
+        "count, no I/O."
     ),
     "_tui_claude_projection_legs": (
         "#1156 spec §5.5: filters and sorts the memo record's legs against "

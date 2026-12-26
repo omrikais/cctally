@@ -80,6 +80,7 @@ ALERT_AXES = (
     "project_budget",
     "projected",
     "quota",
+    "antigravity_budget",
 )
 
 
@@ -426,8 +427,38 @@ def _scope_projected(ctx, key) -> AlertScope:
     )
 
 
+def _scope_antigravity_quota(ctx, key) -> AlertScope:
+    """#1145 S2 §6.12: an Antigravity quota cycle is ``[anchor − duration,
+    anchor)``; it is never classified into a Codex model pool."""
+    common = {
+        "provider": "antigravity",
+        "account_key": key,
+        "account_scope": _account_scope_for(key),
+        "cost_basis": None,
+        "model_pool": None,
+    }
+    end = _parse_instant(ctx.get("resets_at_utc"))
+    minutes = ctx.get("window_minutes")
+    if (end is None or isinstance(minutes, bool)
+            or not isinstance(minutes, (int, float)) or int(minutes) <= 0):
+        return _withheld(
+            "the Antigravity quota alert retains no cycle anchor or duration, "
+            "so its window cannot be derived",
+            **common,
+        )
+    return AlertScope(
+        available=True,
+        withheld_reason=None,
+        window_start=end - dt.timedelta(minutes=int(minutes)),
+        window_end=end,
+        **common,
+    )
+
+
 def _scope_quota(ctx, key) -> AlertScope:
     source = ctx.get("source")
+    if source == "antigravity":
+        return _scope_antigravity_quota(ctx, key)
     provider = str(source) if isinstance(source, str) and source.strip() else None
     pool = _lib_codex_pools.codex_key_model_pool(ctx.get("logical_limit_key"))
     common = {
@@ -472,6 +503,11 @@ def _scope_quota(ctx, key) -> AlertScope:
     )
 
 
+def _scope_antigravity_budget(ctx, key) -> AlertScope:
+    """#1145 S2 §6.12: the vendor-wide Antigravity calendar budget."""
+    return _scope_budget_family(ctx, key, provider="antigravity", default_period=None)
+
+
 _AXIS_HANDLERS = {
     "weekly": _scope_weekly,
     "five_hour": _scope_five_hour,
@@ -480,6 +516,7 @@ _AXIS_HANDLERS = {
     "project_budget": _scope_project_budget,
     "projected": _scope_projected,
     "quota": _scope_quota,
+    "antigravity_budget": _scope_antigravity_budget,
 }
 
 
@@ -577,6 +614,8 @@ UNRETAINED_FIVE_HOUR_BLOCK = (
 # historical selector at all. Naming those flags would state a scope the
 # command cannot honour, so the whole budget family offers the bare form.
 LIVE_PERIOD_ONLY_COMMAND = "cctally budget"
+#: #1145 S2 §6.12: the Antigravity budget's own live-period status.
+ANTIGRAVITY_BUDGET_COMMAND = "cctally budget --vendor antigravity"
 
 # `cctally forecast` is the same shape for the same reason: its only time knob
 # is `--as-of`, registered `argparse.SUPPRESS` as a test hook rather than a
@@ -599,6 +638,7 @@ CLOSED_FORECAST_WEEK = (
 # cannot be classified without also stating its cause.
 _LIVE_WINDOW_ONLY_COMMANDS = {
     LIVE_PERIOD_ONLY_COMMAND: CLOSED_BUDGET_PERIOD,
+    ANTIGRAVITY_BUDGET_COMMAND: CLOSED_BUDGET_PERIOD,
     LIVE_WEEK_ONLY_COMMAND: CLOSED_FORECAST_WEEK,
 }
 
@@ -663,6 +703,8 @@ def alert_next_step_command(axis, context, scope: AlertScope) -> "str | None":
         return f"cctally five-hour-breakdown --block-start {start:%Y-%m-%dT%H:%M}"
     if axis in ("budget", "codex_budget"):
         return LIVE_PERIOD_ONLY_COMMAND
+    if axis == "antigravity_budget":
+        return ANTIGRAVITY_BUDGET_COMMAND
     if axis == "project_budget":
         # `--until` is inclusive, so the half-open end renders as the last
         # calendar day the window touches.
@@ -673,6 +715,15 @@ def alert_next_step_command(axis, context, scope: AlertScope) -> "str | None":
             f"cctally project --since {start:%Y-%m-%d} "
             f"--until {last_day:%Y-%m-%d}{selector}"
         )
+    if axis == "quota" and ctx.get("source") == "antigravity":
+        # The settlement precomputes the selector set (`--profile` and
+        # `--account` only when needed), so the printed command selects the
+        # claimed cycle, also after a later bridge.
+        command = ctx.get("next_command")
+        if isinstance(command, str) and command:
+            return command
+        return (f"cctally antigravity quota breakdown --bucket "
+                f"{ctx.get('observed_slot')} --reset-at {end:%Y-%m-%dT%H:%M:%SZ}")
     if axis == "quota":
         root = ctx.get("source_root_key")
         limit = ctx.get("logical_limit_key")

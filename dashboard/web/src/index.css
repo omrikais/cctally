@@ -3022,6 +3022,13 @@ button.mcw-weeknav-btn:disabled, button.mcw-blocknav-btn:disabled {
   padding: 10px;
   margin: 12px 0;
 }
+/* #876 — how much of its window the block's cost covers. */
+.mblock-cost-note {
+  margin: 8px 2px 0;
+  color: var(--text-dim);
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+}
 /* #769 S2: names which body of evidence the block modal is showing when the
    headline comes from retained facts and the chart from the current cache. */
 .mblock-timeline-note {
@@ -3878,6 +3885,7 @@ mark.current {
 .panel-empty {
   text-align: center; color: var(--text-faint); font-size: var(--fs-meta); padding: 24px 0;
 }
+.panel-read-line + .panel-read-line { margin-top: var(--space-1); }
 /* #556 S2 §3.7 — a WITHHELD aggregate. It is always rendered as
  * `panel-empty panel-withheld`, and the second class carries no rule on
  * purpose: the state is distinguished by its COPY, which names the missing
@@ -3956,6 +3964,22 @@ mark.current {
   border: 1px solid var(--border-soft); background: var(--panel-bg-2);
   color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 600;
 }
+/* #1074 — the model limit a Codex row belongs to, in the account chip's style.
+   It must stay readable, so it is wide enough for the known names. */
+.blocks-row .label .blocks-pool-chip {
+  flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px; border-radius: var(--radius-pill);
+  border: 1px solid var(--border-soft); background: var(--panel-bg-2);
+  color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 600;
+}
+/* #1074 — a Codex row also states its usage. The label gives way and wraps;
+   neither figure is ever squeezed or pushed out of the card. */
+.blocks-row--limit .meta { gap: 10px; align-items: flex-start; }
+.blocks-row--limit .label { flex: 1 1 auto; flex-wrap: wrap; gap: 4px 6px; }
+.blocks-row--limit .blocks-used,
+.blocks-row--limit .cost { flex: none; white-space: nowrap; }
+.blocks-used { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 /* #798 — a compact, visible cue for a Claude row whose displayed totals come
    from the same unambiguous retained-facts decision as its model children.
    It is intentionally neutral: "Retained" identifies the headline evidence
@@ -3983,6 +4007,10 @@ mark.current {
   color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 600;
 }
 .blocks-row .cost { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+/* #876 — once one row carries the mark, every cost keeps its column, so the
+   digits stay aligned. */
+.has-partial-cost .blocks-row .cost { position: relative; padding-right: 0.7em; }
+.blocks-row .cost-mark { position: absolute; right: 0; }
 
 .blocks-row .gauge-track {
   height: 14px; background: rgba(255, 255, 255, 0.04);
@@ -5653,6 +5681,23 @@ mark.current {
     height: 216px;
     max-height: 216px;
   }
+  /* #876 — the partial-cost footer line wraps to two lines here; the card
+     grows by it, so the rows keep the height they have without it. */
+  .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed:has(.blocks-foot-partial) {
+    height: 250px;
+    max-height: 250px;
+  }
+  /* #1074 — a Codex row is one line taller here; the card grows by it, so the
+     Codex tab keeps its model legend visible. The "All" tab's extra provider
+     line still pushes the legend below the local scroll, as it did before. */
+  .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed:has(.blocks-row--limit) {
+    height: 240px;
+    max-height: 240px;
+  }
+  .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed:has(.blocks-row--limit):has(.blocks-foot-partial) {
+    height: 274px;
+    max-height: 274px;
+  }
   .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed .panel-body {
     max-height: none;
     min-height: 0;
@@ -5676,6 +5721,18 @@ mark.current {
     flex: 1 1 100%;
     order: 1;
   }
+  /* #1074 — a Codex row stacks its usage under its cost, which leaves the
+     label the width for its time and Active badge on one line. */
+  .blocks-row--limit .meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    gap: 2px 8px;
+  }
+  .blocks-row--limit .label { grid-row: 1 / span 2; }
+  .blocks-row--limit .blocks-used,
+  .blocks-row--limit .cost { grid-column: 2; text-align: right; }
+  .blocks-row--limit .cost { grid-row: 1; }
+  .blocks-row--limit .blocks-used { grid-row: 2; }
   /* #264 S1: the desktop bento's per-row fixed heights only apply in the
      @media(min-width:900px) block; below that each `.bento-row` is a 1-col
      stack of content-height cards, and `.dash-grid .panel { min-height: 0 }`
@@ -6161,6 +6218,9 @@ mark.current {
     flex: 0 0 auto;
     font-weight: 600;
   }
+  /* The empty row is one cell, so the first-child rule above keeps it at its
+     full one-line width and the whole dialog scrolls sideways. */
+  .m-histable.mcw-table td.empty-state { flex: 1 1 auto; font-weight: 400; }
   .m-histable.mcw-table td:nth-child(3) {       /* Cumulative $ */
     order: 2;
     flex: 1 1 auto;
@@ -7262,6 +7322,7 @@ mark.current {
 /* #556 S2 §6.4 — the combined blocks footer's second line: the interval the
  * displayed windows span, and the per-provider counts and costs. Two
  * independent five-hour clocks, so this never reads as one continuous run. */
+.blocks-foot-partial,
 .blocks-foot-attribution {
   display: block;
   margin-top: 2px;
@@ -8797,6 +8858,7 @@ mark.current {
   flex-wrap: wrap;
 }
 .account-hero-card-spend { font-family: var(--font-mono); font-weight: 700; color: var(--text); }
+.account-hero-card-spend.is-blank { color: var(--text-dim); }
 .account-hero-card-reset,
 .account-hero-card-window,
 .account-hero-card-note { font-size: 11px; color: var(--text-dim); }

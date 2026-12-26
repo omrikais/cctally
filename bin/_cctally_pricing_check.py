@@ -196,6 +196,99 @@ def _cache_read_failed(exc: BaseException) -> bool:
     return True
 
 
+#: #1216 §5.4: the windowed scan's per-model seeks. The replaced
+#: ``GROUP BY model`` over ``timestamp_utc >= ?`` read every row of the
+#: covering index ``(model, timestamp_utc, ...)`` (migration 047), because
+#: the range sits on its second column. The recursive CTE enumerates the
+#: distinct non-NULL models through ``MIN(model) ... WHERE model > prior``
+#: (index seeks) and, per model, counts and sums ``model = m AND
+#: timestamp_utc >= ?`` (an index range search). Literal per table, so no
+#: read target is interpolated.
+_CLAUDE_TOKEN_SUM = (
+    "COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+"
+    "COALESCE(cache_create_tokens,0)+COALESCE(cache_read_tokens,0)")
+_CODEX_TOKEN_SUM = "COALESCE(total_tokens,0)"
+_WINDOWED_CLAUDE_MODELS_SQL = (
+    "WITH RECURSIVE m(model) AS ("
+    " SELECT (SELECT MIN(model) FROM session_entries"
+    " WHERE model IS NOT NULL)"
+    " UNION ALL"
+    " SELECT (SELECT MIN(t.model) FROM session_entries AS t"
+    " WHERE t.model > m.model)"
+    " FROM m WHERE m.model IS NOT NULL)"
+    " SELECT m.model,"
+    " (SELECT COUNT(*) FROM session_entries AS c"
+    " WHERE c.model = m.model AND c.timestamp_utc >= ?1),"
+    " (SELECT SUM(" + _CLAUDE_TOKEN_SUM + ") FROM session_entries AS s"
+    " WHERE s.model = m.model AND s.timestamp_utc >= ?1)"
+    " FROM m WHERE m.model IS NOT NULL")
+_WINDOWED_CODEX_MODELS_SQL = (
+    "WITH RECURSIVE m(model) AS ("
+    " SELECT (SELECT MIN(model) FROM codex_session_entries"
+    " WHERE model IS NOT NULL)"
+    " UNION ALL"
+    " SELECT (SELECT MIN(t.model) FROM codex_session_entries AS t"
+    " WHERE t.model > m.model)"
+    " FROM m WHERE m.model IS NOT NULL)"
+    " SELECT m.model,"
+    " (SELECT COUNT(*) FROM codex_session_entries AS c"
+    " WHERE c.model = m.model AND c.timestamp_utc >= ?1),"
+    " (SELECT SUM(" + _CODEX_TOKEN_SUM + ") FROM codex_session_entries AS s"
+    " WHERE s.model = m.model AND s.timestamp_utc >= ?1)"
+    " FROM m WHERE m.model IS NOT NULL")
+#: provider -> (table, token sum, covering index, windowed statement).
+_PRICING_SCAN_TABLES = (
+    ("claude", "session_entries", _CLAUDE_TOKEN_SUM,
+     "idx_entries_model_time", _WINDOWED_CLAUDE_MODELS_SQL),
+    ("codex", "codex_session_entries", _CODEX_TOKEN_SUM,
+     "idx_codex_entries_model_time", _WINDOWED_CODEX_MODELS_SQL),
+)
+
+
+def _binary_model_order(model):
+    """The BINARY collation order of a ``model`` value, which the replaced
+    ``GROUP BY model`` follows reading the covering index: numeric, then
+    text, then blob, each text and blob by its bytes."""
+    if isinstance(model, str):
+        return (1, model.encode("utf-8", "surrogatepass"))
+    if isinstance(model, (bytes, bytearray, memoryview)):
+        return (2, bytes(model))
+    return (0, model)
+
+
+def _windowed_observed_model_rows(conn, index, windowed, grouped, cutoff_iso):
+    """The windowed scan's ``(model, count, sum)`` rows of one table, in
+    ``GROUP BY model`` order, read in ONE diagnostic unit (#1216 §5.4).
+
+    The windowed form runs only when the table's covering index exists
+    (checked by name inside the unit); without it each correlated aggregate
+    would scan history, so the replaced statement runs. A `sqlite3.Error`
+    from the windowed statement while the unit's SQLite transaction is
+    still live runs the replaced statement on the same snapshot: the CTE
+    decodes every model, the replaced statement only the window's, and its
+    result and errors are then exactly the replaced code's (review F4). An
+    error after SQLite ended the transaction (an I/O error) propagates to
+    the existing failure path (review N5)."""
+    conn.execute("BEGIN")
+    try:
+        indexed = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (index,)).fetchone() is not None
+        if indexed:
+            try:
+                rows = conn.execute(windowed, (cutoff_iso,)).fetchall()
+            except sqlite3.Error:
+                if not conn.unit_in_transaction():
+                    raise
+            else:
+                return sorted(
+                    (tuple(row) for row in rows if row[1]),
+                    key=lambda row: _binary_model_order(row[0]))
+        return conn.execute(grouped, (cutoff_iso,)).fetchall()
+    finally:
+        conn.execute("ROLLBACK")
+
+
 def _pricing_observed_models(now_utc, *, since=_PRICING_SCAN_DEFAULT_WINDOW,
                              report_unreadable=False):
     """Read-only scan of the session-entry cache for observed models.
@@ -246,28 +339,26 @@ def _pricing_observed_models(now_utc, *, since=_PRICING_SCAN_DEFAULT_WINDOW,
             raise _CacheUnreadable(str(exc)) from exc
         return out
     try:
-        # Token-sum expressions use the ACTUAL cache column names from
-        # bin/_cctally_db.py::_apply_cache_schema (verified — Claude uses
-        # cache_create_tokens, NOT cache_creation_tokens; Codex carries a
-        # materialized total_tokens covering input/cache/output/reasoning).
-        for provider, table, tok_expr in (
-            ("claude", "session_entries",
-             "COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+"
-             "COALESCE(cache_create_tokens,0)+COALESCE(cache_read_tokens,0)"),
-            ("codex", "codex_session_entries",
-             "COALESCE(total_tokens,0)"),
-        ):
+        # Token-sum expressions (`_PRICING_SCAN_TABLES`) use the ACTUAL
+        # cache column names from bin/_cctally_db.py::_apply_cache_schema
+        # (verified — Claude uses cache_create_tokens, NOT
+        # cache_creation_tokens; Codex carries a materialized total_tokens
+        # covering input/cache/output/reasoning).
+        for provider, table, tok_expr, index, windowed in (
+                _PRICING_SCAN_TABLES):
             where = "model IS NOT NULL"
             params: tuple = ()
             if cutoff_iso is not None:
                 where = "timestamp_utc >= ? AND " + where
                 params = (cutoff_iso,)
+            grouped = (f"SELECT model, COUNT(*), SUM({tok_expr}) FROM {table} "
+                       f"WHERE {where} GROUP BY model")
             try:
-                rows = conn.execute(
-                    f"SELECT model, COUNT(*), SUM({tok_expr}) FROM {table} "
-                    f"WHERE {where} GROUP BY model",
-                    params,
-                ).fetchall()
+                if cutoff_iso is not None:
+                    rows = _windowed_observed_model_rows(
+                        conn, index, windowed, grouped, cutoff_iso)
+                else:
+                    rows = conn.execute(grouped, params).fetchall()
             except sqlite3.DatabaseError as exc:
                 # A missing table/column, or a cache.db that is absent or
                 # not readable now: treat as none, as a failed open did.
@@ -278,6 +369,167 @@ def _pricing_observed_models(now_utc, *, since=_PRICING_SCAN_DEFAULT_WINDOW,
                 out.append((provider, model, int(cnt or 0), int(toks or 0)))
     finally:
         conn.close()
+    return out
+
+
+# ── Antigravity legs (#1144 S1 spec §6.9.3) ─────────────────────────────
+#
+# Coverage scans every retained `antigravity_attempts` row through the one
+# pricing kernel (`price_antigravity_attempt`) inside one diagnostic read
+# snapshot (no create, migrate, sync or witness write), and reports the
+# §6.10 coverage result over every lineage. Drift compares the card active
+# on the check date with LiteLLM `gemini/<model>`; shape runs
+# `check_antigravity_table_shapes`. The legacy legs above are unchanged.
+
+_AG_ACTIONABLE = frozenset(("unknown_model", "token_relation_unverified",
+                            "cache_write_price_unavailable"))
+_AG_INFORMATIONAL_DETAILS = frozenset(("ambiguous_effective_time", "unevidenced_gap"))
+_AG_SCAN_COLUMNS = (
+    "model", "timestamp_utc", "time_state", "input_tokens", "output_tokens",
+    "cache_write_tokens", "cache_read_tokens", "thinking_tokens",
+    "visible_output_tokens", "lane_presence", "lane_conflict", "vector_state",
+    "conflict", "lineage_root_key")
+#: Card rate field -> LiteLLM per-token field (the base card).
+_AG_LITELLM_FIELDS = (("input", "input_cost_per_token"),
+                      ("output", "output_cost_per_token"),
+                      ("cache_read", "cache_read_input_token_cost"))
+
+
+def _antigravity_actionable(reason: str, detail) -> bool:
+    if reason in _AG_ACTIONABLE:
+        return True
+    return reason == "no_dated_price" and detail not in _AG_INFORMATIONAL_DETAILS
+
+
+def _antigravity_all_lineages(conn, ingest):
+    """A selection over every lineage and root the ledger holds, keyed on the
+    default discovery's digest for its receipt."""
+    roots = tuple(sorted(r for (r,) in conn.execute(
+        "SELECT root_path FROM antigravity_roots")))
+    lineages = {k for (k,) in conn.execute(
+        "SELECT DISTINCT lineage_root_key FROM antigravity_attempts") if k}
+    lineages |= {k for (k,) in conn.execute(
+        "SELECT DISTINCT lineage_root_key FROM antigravity_profiles") if k}
+    profiles = tuple(sorted(int(i) for (i,) in conn.execute(
+        "SELECT profile_id FROM antigravity_profiles")))
+    discovery = ingest.default_discovery()
+    return ingest.Selection(
+        digest=ingest.selection_digest(discovery), profile_paths=discovery.profile_paths,
+        root_paths=roots, profile_ids=profiles, lineage_keys=tuple(sorted(lineages)),
+        lineage_warnings=ingest._lineage_warnings(conn, sorted(lineages)))
+
+
+def _antigravity_coverage_leg():
+    """``(status, rows, coverage_complete)``: ``unavailable`` when cache.db
+    exists but cannot be read; ``ok`` with no rows when the store or the 059
+    tables are absent (nothing retained to vouch for)."""
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_db
+    import _cctally_store_access as _store_access
+    import _lib_antigravity_report as report
+    import _lib_pricing
+    if not _cctally_core.CACHE_DB_PATH.exists():
+        return "ok", [], False
+    try:
+        reader = _store_access.statement_reader(
+            "cache", startup=False, policy="diagnostic")
+    except sqlite3.Error as exc:
+        if _cache_read_failed(exc):
+            return "unavailable", [], False
+        return "ok", [], False
+    try:
+        reader.execute("BEGIN")
+        if not _cctally_db.accounting_admits_antigravity(reader):
+            return "ok", [], False
+        rows = reader.execute(
+            "SELECT " + ", ".join(_AG_SCAN_COLUMNS) + " FROM antigravity_attempts"
+        ).fetchall()
+        attempts = [dict(zip(_AG_SCAN_COLUMNS, row)) for row in rows]
+        selection = _antigravity_all_lineages(reader, ingest)
+        coverage = report.antigravity_coverage(
+            reader, selection, None, attempts=[
+                a for a in attempts if a["time_state"] == "resolved"])
+    except sqlite3.DatabaseError as exc:
+        if _cache_read_failed(exc):
+            return "unavailable", [], False
+        return "ok", [], False
+    finally:
+        try:
+            if reader.in_transaction:
+                reader.rollback()
+        finally:
+            reader.close()
+    groups: dict = {}
+    for attempt in attempts:
+        price = _lib_pricing.price_antigravity_attempt(attempt)
+        if price.nano_usd is not None:
+            continue
+        model = (_lib_pricing.normalize_antigravity_model(attempt["model"])
+                 or report.UNRESOLVED_MODEL_LABEL)
+        actionable = _antigravity_actionable(price.reason, price.detail)
+        group = groups.setdefault((model, price.reason, actionable), {
+            "model": model, "reason": price.reason, "actionable": actionable,
+            "calls": 0, "tokenTotal": 0, "details": set()})
+        group["calls"] += 1
+        group["tokenTotal"] += sum(int(attempt[lane] or 0) for lane in (
+            "input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens"))
+        if price.detail:
+            group["details"].add(price.detail)
+    out = []
+    for key in sorted(groups, key=lambda k: (k[0], k[1], not k[2])):
+        group = groups[key]
+        group["details"] = sorted(group["details"])
+        out.append(group)
+    return "ok", out, coverage.coverage_complete
+
+
+def _antigravity_scope_litellm(litellm: dict) -> dict:
+    """``{model: entry}`` for the LiteLLM ``gemini/<model>`` entries whose
+    ``litellm_provider`` is ``gemini`` (the developer API, never Vertex)."""
+    out = {}
+    for name, entry in (litellm or {}).items():
+        if (isinstance(entry, dict) and name.startswith("gemini/")
+                and entry.get("litellm_provider") == "gemini"):
+            out[name[len("gemini/"):]] = entry
+    return out
+
+
+def _antigravity_tier_suffix(threshold: int) -> str:
+    return (f"_above_{threshold // 1000}k_tokens" if threshold % 1000 == 0
+            else f"_above_{threshold}_tokens")
+
+
+def _antigravity_drift(litellm: dict, as_of) -> list:
+    """Per-token drift of each card active at ``as_of`` (historical and
+    redirect cards excluded) against LiteLLM; tier fields only when the
+    upstream entry declares the same threshold."""
+    from decimal import Decimal, InvalidOperation
+    import _lib_pricing
+    scoped = _antigravity_scope_litellm(litellm)
+    million = Decimal(1_000_000)
+    out = []
+    for model in sorted(_lib_pricing.ANTIGRAVITY_MODEL_PRICING):
+        card = _lib_pricing.antigravity_active_card(model, as_of)
+        upstream = scoped.get(model)
+        if card is None or upstream is None:
+            continue
+        pairs = [(field, key, getattr(card, field)) for field, key in _AG_LITELLM_FIELDS]
+        if card.tier is not None:
+            suffix = _antigravity_tier_suffix(card.tier_threshold)
+            if any(key + suffix in upstream for _f, key in _AG_LITELLM_FIELDS):
+                pairs += [(f"{field}{suffix}", key + suffix, getattr(card.tier, field))
+                          for field, key in _AG_LITELLM_FIELDS]
+        for field, key, ours in pairs:
+            theirs = upstream.get(key)
+            if theirs is None or ours is None:
+                continue
+            try:
+                differs = Decimal(repr(float(theirs))) * million != ours
+            except (InvalidOperation, TypeError, ValueError):
+                differs = True
+            if differs:
+                out.append({"model": model, "field": field,
+                            "ours": float(ours / million), "theirs": theirs})
     return out
 
 
@@ -327,6 +579,18 @@ def cmd_pricing_check(args: argparse.Namespace) -> int:
     except Exception:
         coverage = []
 
+    import _lib_pricing
+    ag_status, ag_coverage, ag_complete = _antigravity_coverage_leg()
+    if ag_status == "unavailable":
+        # The same unreadable store the legacy coverage leg reports as
+        # `cache`: one degraded component, never a second name for it.
+        status = "degraded"
+        if "cache" not in degraded:
+            degraded.append("cache")
+    ag_shape = [{"model": f.model, "problem": f.problem}
+                for f in _lib_pricing.check_antigravity_table_shapes()]
+    ag_drift: list = []
+
     drift = {"value_drift": [], "missing_from_us": [], "ahead_of_litellm": []}
     existence = {"status": "skipped", "unpriced_vendor_models": []}
     # staleSuppressions is network-derived (needs the LiteLLM scoped table), so
@@ -355,6 +619,7 @@ def cmd_pricing_check(args: argparse.Namespace) -> int:
                 c.PRICING_DRIFT_ALLOWLIST, c.CLAUDE_MODEL_PRICING,
                 c.CODEX_MODEL_PRICING, scoped,
             )
+            ag_drift = _antigravity_drift(litellm, now_utc)
         else:
             status = "degraded"
             degraded.append("litellm")
@@ -374,6 +639,9 @@ def cmd_pricing_check(args: argparse.Namespace) -> int:
         or bool(existence["unpriced_vendor_models"])
         or bool(stale_suppressions)
         or bool(expired_suppressions)
+        or any(row["actionable"] for row in ag_coverage)
+        or bool(ag_drift)
+        or bool(ag_shape)
     )
 
     payload = {
@@ -391,6 +659,15 @@ def cmd_pricing_check(args: argparse.Namespace) -> int:
         "staleSuppressions": list(stale_suppressions),
         "expiredSuppressions": list(expired_suppressions),
         "litellmSource": c.LITELLM_PRICES_URL,
+        # #1144 S1 §6.9.3: the additive Antigravity leg (schemaVersion 1).
+        "antigravity": {
+            "status": ag_status,
+            "coverage": ag_coverage,
+            "coverageComplete": ag_complete,
+            "drift": ag_drift,
+            "shape": ag_shape,
+            "snapshotDate": _lib_pricing.ANTIGRAVITY_PRICING_SNAPSHOT_DATE,
+        },
     }
 
     if getattr(args, "json", False):
@@ -473,8 +750,31 @@ def _render_pricing_check_text(payload: dict, *, offline: bool, actionable: bool
             fld = f".{e['field']}" if e.get("field") else ""
             out(f"    • {e['model']}{fld} (expired {e.get('expires')})\n")
 
+    _render_antigravity_section(payload["antigravity"], out)
+
     # Single-sourced from cmd_pricing_check's exit-code predicate (don't
     # recompute the four-clause boolean here — it would drift).
     if actionable:
         out("\n  Action: review CLAUDE_MODEL_PRICING / CODEX_MODEL_PRICING; "
             "bump PRICING_SNAPSHOT_DATE on sync.\n")
+
+
+def _render_antigravity_section(leg: dict, out) -> None:
+    """The Antigravity section (§6.9.3), only when it has a finding, so a
+    clean run's text is byte-identical to the legacy output."""
+    actionable_rows = [r for r in leg["coverage"] if r["actionable"]]
+    if not (actionable_rows or leg["drift"] or leg["shape"]):
+        return
+    out(f"\n  Antigravity  (snapshot {leg['snapshotDate']})\n")
+    for row in leg["coverage"]:
+        noun = "call" if row["calls"] == 1 else "calls"
+        out(f"    • {row['model']}: {row['calls']} {noun} / {row['tokenTotal']} tokens"
+            f" — unpriced (excluded from Cost) ({row['reason']})\n")
+    for d in leg["drift"]:
+        out(f"    • ANTIGRAVITY_MODEL_PRICING {d['model']}.{d['field']}: "
+            f"ours={d['ours']} litellm={d['theirs']}\n")
+    for f in leg["shape"]:
+        out(f"    • ANTIGRAVITY_MODEL_PRICING {f['model']}: {f['problem']}\n")
+    if actionable_rows or leg["drift"] or leg["shape"]:
+        out("    Action: review ANTIGRAVITY_MODEL_PRICING; bump "
+            "ANTIGRAVITY_PRICING_SNAPSHOT_DATE on sync.\n")

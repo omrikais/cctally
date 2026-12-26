@@ -1,9 +1,4 @@
-"""Issue #86 Session D — Codex `--speed` tier.
-
-Ports the upstream ryoppippi/ccusage adapter/codex/speed.rs test cases for
-the service_tier line-scan, plus cctally's fast-multiplier table, the
-`_resolve_codex_speed` auto-detection, and the kernel multiply.
-"""
+"""Codex request pricing, whole-report overrides and configuration isolation."""
 from __future__ import annotations
 
 import json as _json
@@ -27,34 +22,6 @@ def _load_cctally_module():
 @pytest.fixture(scope="module")
 def cc():
     return _load_cctally_module()
-
-
-# ── service_tier line-scan (ported from speed.rs tests) ───────────────────
-@pytest.mark.parametrize("content", [
-    'service_tier = "fast"',
-    "service_tier = 'priority' # use higher tier",
-    '  service_tier="fast"  ',
-    'service_tier = "priority"',
-])
-def test_detects_fast_or_priority(cc, content):
-    assert cc._codex_config_requests_fast_service_tier(content) is True
-
-
-@pytest.mark.parametrize("content", [
-    'service_tier_override = "fast"',
-    'service_tier = "breakfast"',
-    'service_tier = "standard"',
-    'service_tier = "default"',
-    "# service_tier = \"fast\"",
-    "",
-])
-def test_ignores_unrelated(cc, content):
-    assert cc._codex_config_requests_fast_service_tier(content) is False
-
-
-def test_detects_across_multiline_and_tables(cc):
-    content = "[profiles.work]\nmodel = \"gpt-5.2\"\nservice_tier = \"fast\"\n"
-    assert cc._codex_config_requests_fast_service_tier(content) is True
 
 
 # ── fast multiplier table ─────────────────────────────────────────────────
@@ -84,63 +51,60 @@ def test_kernel_default_is_standard(cc):
     assert cc._calculate_codex_entry_cost(*args) == cc._calculate_codex_entry_cost(*args, speed="standard")
 
 
-# ── resolver auto-detection (HOME-scoped) ─────────────────────────────────
-def test_resolve_auto_fast_with_config(cc, tmp_path, monkeypatch):
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    (tmp_path / ".codex").mkdir()
-    (tmp_path / ".codex" / "config.toml").write_text('service_tier = "fast"\n')
-    monkeypatch.setattr(cc.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
-    assert cc._resolve_codex_speed("auto") == "fast"
+def test_unresolved_pricing_is_never_silently_standard(cc):
+    with pytest.raises(ValueError):
+        cc._calculate_codex_entry_cost("gpt-5", 10, 1, 2, 0, speed="auto")
+    with pytest.raises(ValueError):
+        cc._load_sibling("_lib_pricing").codex_cache_saved_usd(
+            "gpt-5", 10, 1, speed="auto")
 
 
-def test_resolve_auto_standard_without_config(cc, tmp_path, monkeypatch):
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.setattr(cc.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
-    assert cc._resolve_codex_speed("auto") == "standard"
-
-
-@pytest.mark.parametrize("requested", ["fast", "standard"])
-def test_resolve_passthrough(cc, requested, tmp_path, monkeypatch):
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.setattr(cc.pathlib.Path, "home", classmethod(lambda cls: tmp_path))
+@pytest.mark.parametrize("requested", ["auto", "fast", "standard"])
+def test_resolve_passthrough(cc, requested):
     assert cc._resolve_codex_speed(requested) == requested
 
 
-# ── subprocess config-read end-to-end (issue #86 Session D, Step 6b) ─────────
-# The unit tests above monkeypatch Path.home() in-process; this exercises the
-# real CLI: build the gpt-5.5 single-model speed fixture into a tmp HOME and
-# prove `--speed auto` actually reads ~/.codex/config.toml end-to-end (absent
-# → standard pricing; a seeded fast service_tier → fast pricing). The golden
-# harness has no per-mode HOME-mutation hook, so this lives here.
-def _run_codex_daily(home, speed, as_of="2026-04-20T00:00:00Z"):
-    env = dict(os.environ)
-    env.pop("CODEX_HOME", None)  # issue #108: don't inherit a dev's $CODEX_HOME
-    env.update({
-        "HOME": str(home),
-        "TZ": "Etc/UTC",
-        "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-        "CCTALLY_AS_OF": as_of,
-        "NO_COLOR": "1",
-    })
-    out = subprocess.run(
-        [sys.executable, str(CCTALLY), "codex-daily", "--speed", speed, "--json"],
-        capture_output=True, text=True, env=env, check=True,
-    ).stdout
-    return _json.loads(out)["totals"]["costUSD"]
+def _write_session(root, thread, requests):
+    records = [("session_meta", {"id": thread}), ("turn_context", {"model": "gpt-5"})]
+    for index, (minute, tier) in enumerate(requests, start=1):
+        if tier:
+            records.append(("event_msg", {
+                "type": "thread_settings_applied", "thread_id": thread,
+                "thread_settings": {"service_tier": tier}}))
+        records.append(("event_msg", {
+            "type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 100000, "cached_input_tokens": 40000,
+                                     "output_tokens": 20000, "reasoning_output_tokens": 10000,
+                                     "total_tokens": 120000},
+                "total_token_usage": {"total_tokens": index * 120000}}},
+            minute))
+    directory = root / "sessions"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"rollout-{thread}.jsonl").open("w") as f:
+        for kind, payload, *minute in records:
+            _json.dump({"timestamp": f"2026-04-17T10:{(minute or [0])[0]:02}:00Z",
+                        "type": kind, "payload": payload}, f)
+            f.write("\n")
 
 
-def test_auto_reads_config_toml_end_to_end(tmp_path):
-    # Build the gpt-5.5 single-model speed fixture into tmp HOME.
-    builder = REPO_ROOT / "bin" / "build-speed-fixtures.py"
-    subprocess.run([sys.executable, str(builder), "--out", str(tmp_path)], check=True)
-    home = tmp_path / "override-model"
-    std = _run_codex_daily(home, "standard")
-    fast = _run_codex_daily(home, "fast")
-    auto_no_cfg = _run_codex_daily(home, "auto")
-    assert auto_no_cfg == std            # no ~/.codex/config.toml → standard
-    # Seed a fast service_tier and re-run auto → must flip to fast pricing.
-    (home / ".codex").mkdir(parents=True, exist_ok=True)
-    (home / ".codex" / "config.toml").write_text('service_tier = "fast"\n')
-    auto_with_cfg = _run_codex_daily(home, "auto")
-    assert auto_with_cfg == fast
-    assert fast > std
+def test_mixed_requests_in_concurrent_sessions_and_roots(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _write_session(a, "aaaa", [(1, "default"), (3, "priority"), (5, "default")])
+    _write_session(a, "bbbb", [(2, "standard"), (4, None)])
+    _write_session(b, "cccc", [(3, None)])
+    env = dict(os.environ, HOME=str(tmp_path), CODEX_HOME=f"{a},{b}",
+               CCTALLY_DATA_DIR=str(tmp_path / "data"), CCTALLY_DISABLE_UPDATE_CHECK="1",
+               CCTALLY_AS_OF="2026-04-20T00:00:00Z", TZ="Etc/UTC")
+
+    def daily(speed):
+        proc = subprocess.run(
+            [sys.executable, str(CCTALLY), "codex-daily", "--speed", speed, "--json"],
+            capture_output=True, text=True, env=env, check=True)
+        return _json.loads(proc.stdout)["totals"]["costUSD"]
+
+    # Per request, 60k uncached + 40k cached + 20k output costs $0.28.
+    assert daily("standard") == pytest.approx(1.68)
+    assert daily("fast") == pytest.approx(3.36)
+    assert daily("auto") == pytest.approx(1.96)
+    (b / "config.toml").write_text('service_tier = "fast"\n')
+    assert daily("auto") == pytest.approx(1.96)

@@ -23,9 +23,10 @@ disposable stats.db row with the selected retained journal event that materializ
 it. R-DEDUP5 additionally checks the physical reset row against the event's
 logical ``reset_event_ref``, so post-credit cumulative costs remain segment
 facts. R-DEDUP3 is the one mutable projection: it recomputes the open block only
-through that row's own ``last_observed_at_utc``. Missing/unopenable stores and
-absent eligible rows still degrade to incomplete evidence; journal or projection
-disagreement is a failure.
+through that row's own ``last_observed_at_utc``, over the usage production counts
+for it (since #876 its own account's, without requests a closed block holds).
+Missing/unopenable stores and absent eligible rows still degrade to incomplete
+evidence; journal or projection disagreement is a failure.
 
 Why the checked count is not enough
 ===================================
@@ -648,10 +649,58 @@ def _r_dedup2(ctx: _Context) -> None:
         cache.close()
 
 
+def _window_end_rule_active(stats, cache) -> bool:
+    """Whether the store counts an open block by the window-end rule (#876).
+    A store without that rule's tables, or whose cache names no account,
+    predates it."""
+    tables = {row[0] for row in stats.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"five_hour_close_rule", "five_hour_block_members"} <= tables or (
+            "account_key" not in {row[1] for row in cache.execute(
+                "PRAGMA table_info(session_entries)")}):
+        return False
+    import _cctally_five_hour_close
+    return _cctally_five_hour_close.close_rule_active(stats)
+
+
+def _open_block_total(stats, cache, block_id: int):
+    """The cost and entry count of open block ``block_id`` through its last
+    reading, computed by production's own ownership, account and held-request
+    rules (#876 spec 4.7) from the two given stores."""
+    import _cctally_cache
+    import _cctally_five_hour_close
+    import _cctally_record
+
+    stats.row_factory = sqlite3.Row
+    account_key, window_key, *bounds = stats.execute(
+        "SELECT account_key, five_hour_window_key, block_start_at, "
+        "       last_observed_at_utc, five_hour_resets_at "
+        "  FROM five_hour_blocks WHERE id = ?", (block_id,)).fetchone()
+    start, cutoff, reset = (
+        dt.datetime.fromisoformat(_utc(text)) for text in bounds)
+    owned: list = []
+    totals = _cctally_record._compute_block_totals(
+        start, cutoff, owner_key=window_key,
+        windows=_cctally_record._five_hour_ownership_windows(
+            stats, account_key=account_key, target_key=window_key,
+            target_start=start, target_reset=reset, load_start=start,
+            load_end=cutoff),
+        population="account", account_key=account_key,
+        held=_cctally_five_hour_close.held_beside_open_block(
+            stats, None, account_key, window_key=window_key,
+            block_start=start),
+        entries=_cctally_cache._iter_claude_session_entries(
+            cache, start, cutoff, account_key=account_key,
+            with_request_ids=True),
+        owned_entries=owned)
+    return totals["cost_usd"], len(owned)
+
+
 # ── R-DEDUP3 ───────────────────────────────────────────────────────────────
 def _r_dedup3(ctx: _Context) -> None:
     """The ACTIVE 5h block's `total_cost_usd` must equal the recompute over
-    `[block_start_at, last_observed_at_utc]`.
+    `[block_start_at, last_observed_at_utc]`: every entry there, or under the
+    window-end rule (#876) what production counts for the block.
 
     "Active" is `block_start_at + 5h` still ahead of the reference instant —
     the same predicate the dashboard and TUI use for the ACTIVE row. This is the
@@ -671,8 +720,11 @@ def _r_dedup3(ctx: _Context) -> None:
 
         reference = _utc(
             ctx.as_of or dt.datetime.now(dt.timezone.utc).isoformat())
+        # One snapshot: the stored total and the memberships it left out must
+        # come from the same commit.
+        stats.execute("BEGIN")
         active = stats.execute(
-            "SELECT block_start_at, last_observed_at_utc, total_cost_usd, "
+            "SELECT id, block_start_at, last_observed_at_utc, total_cost_usd, "
             "       last_updated_at_utc "
             "  FROM five_hour_blocks "
             " WHERE is_closed=0 AND journal_id IS NULL "
@@ -684,7 +736,7 @@ def _r_dedup3(ctx: _Context) -> None:
             return
 
         (
-            block_start_at, last_observed_at_utc, stored_cost,
+            block_id, block_start_at, last_observed_at_utc, stored_cost,
             last_updated_at_utc,
         ) = active
         block_start_utc = _utc(block_start_at)
@@ -696,8 +748,11 @@ def _r_dedup3(ctx: _Context) -> None:
             name, cache, baseline_migration or last_updated_at_utc
         ):
             return
-        computed_cost, sources = ctx.recompute(
-            cache, block_start_utc, last_obs_utc)
+        if _window_end_rule_active(stats, cache):
+            computed_cost, sources = _open_block_total(stats, cache, block_id)
+        else:
+            computed_cost, sources = ctx.recompute(
+                cache, block_start_utc, last_obs_utc)
         if abs(stored_cost - computed_cost) >= 1e-9:
             ctx.fail(
                 name,

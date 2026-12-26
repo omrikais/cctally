@@ -312,6 +312,37 @@ def test_global_or_quota_gate_reenable_and_rule_change_suppress_already_crossed(
     assert captured == []
 
 
+@pytest.mark.parametrize("sequence", ("batch", "incremental", "late-only"))
+def test_1241_retired_reports_cannot_claim_actual_or_projected_alerts(
+    runtime, monkeypatch, sequence,
+):
+    """Keep the real 77 crossing, reject the stale 80 and projected 95."""
+    ns, quota = runtime
+    old, new = _iso(_at(19)), _iso(_at(21))
+    _write_config(ns, actual=(77, 80), projected=(95,))
+    captured = _capture_dispatch(ns, monkeypatch)
+    expected = []
+    if sequence != "late-only":
+        _seed(ns, observations=[(_at(15, 30), 1, 76)], reset=old)
+        _reconcile(quota, now=_at(15, 40))
+        _seed(ns, observations=[(_at(15, 50), 2, 78)], reset=old)
+        expected.append((old, 77, "actual", "alerted"))
+    _seed(ns, observations=[(_at(16, 10), 3, 8)], reset=new)
+    if sequence != "batch":
+        _reconcile(quota, now=_at(16, 11))
+    _seed(ns, observations=[(_at(17, 20), 4, 80)], reset=old)
+    _reconcile(quota, now=_at(17, 20))
+    assert [(row["resets_at_utc"], row["threshold"], row["qualifying_kind"],
+             row["disposition"]) for row in _rows(ns)] == expected
+    assert len(captured) == len(expected)
+    # The new window remains armed for both kinds.
+    _seed(ns, observations=[(_at(17, 30), 5, 81)], reset=new)
+    _reconcile(quota, now=_at(17, 30))
+    assert [(row["threshold"], row["qualifying_kind"]) for row in _rows(ns)
+            if row["resets_at_utc"] == new] == [
+        (77, "actual"), (80, "actual"), (95, "projected")]
+
+
 def test_new_reset_window_claims_a_new_terminal_lifecycle(runtime, monkeypatch):
     ns, quota = runtime
     _seed(ns, observations=[(_at(10), 10, 80.0)])

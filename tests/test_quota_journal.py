@@ -26,8 +26,8 @@ observation (`t=obs`, `provider=codex`, `payload.kind=quota_window_snapshot`)
 into the journal.
 
   * ``_cctally_cache._append_codex_quota_obs`` — the ingest path, through
-    ``append_record(dedupe_codex_quota=True)``: journal first, key second, under
-    one leaf-lock hold. Every growth of a valid index comes from here.
+    ``append_codex_quota_batch``: journal first, keys second, under one
+    leaf-lock hold.
   * ``_cctally_journal._export_quota_obs`` — the one-time stats cutover, which
     publishes a bootstrap segment by rename (``_write_bootstrap_segment``)
     without appending keys. That publication now deletes the index sidecar
@@ -534,7 +534,7 @@ def test_a_rebuild_over_an_intact_cache_acquires_zero_writer_flocks(
     for offset in (10, 20, 30):
         jr.append_record(_codex_quota_obs(
             jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-            line_offset=offset, captured_at_utc=_iso(10)), now_utc=FIXED)
+            line_offset=offset, captured_at_utc=_iso(10, offset // 10)), now_utc=FIXED)
 
     first = _rebuild(jr)
     assert first.quota_cache_coverage["status"] == "recovered", (
@@ -695,7 +695,7 @@ def test_the_projection_is_identical_on_the_covered_and_replayed_paths(
     for offset in (10, 20):
         jr.append_record(_codex_quota_obs(
             jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-            line_offset=offset, captured_at_utc=_iso(10)), now_utc=FIXED)
+            line_offset=offset, captured_at_utc=_iso(10, offset // 10)), now_utc=FIXED)
 
     def _projection():
         # Named columns rather than `*`: the row carries a per-rebuild
@@ -1283,7 +1283,9 @@ def _seed_observations(jr, jl, count, *, root="root-a", percent_ramp=False):
         jr.append_record(_codex_quota_obs(
             jl, source_root_key=root, source_path=f"/codex/{root}/r.jsonl",
             line_offset=10 + index,
-            captured_at_utc=_iso(10, index if percent_ramp else 0),
+            # #973: distinct instants, so each is its own reading rather
+            # than a drift duplicate placement would alias.
+            captured_at_utc=_iso(10, index),
             used_percent=(10.0 + index if percent_ramp else 10.0),
         ), now_utc=FIXED)
 
@@ -2337,7 +2339,7 @@ def test_a_restart_does_not_re_emit_the_conflict_line(
     for index in range(4):
         obs = _codex_quota_obs(
             jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10))
+            line_offset=10 + index, captured_at_utc=_iso(10, index))
         obs["account"] = "acct-observed"
         jr.append_record(obs, now_utc=FIXED)
 
@@ -2483,7 +2485,7 @@ def test_the_decision_governs_every_observation_under_chunking(
     for index in range(5):
         obs = _codex_quota_obs(
             jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10))
+            line_offset=10 + index, captured_at_utc=_iso(10, index))
         obs["account"] = "o" * 32
         jr.append_record(obs, now_utc=FIXED)
 
@@ -3630,7 +3632,7 @@ def test_conflict_reports_are_threaded_across_chunks(
     for index in range(4):
         obs = _codex_quota_obs(
             jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10))
+            line_offset=10 + index, captured_at_utc=_iso(10, index))
         obs["account"] = "acct-observed"
         jr.append_record(obs, now_utc=FIXED)
 
@@ -3677,7 +3679,7 @@ def test_the_reconciliation_path_emits_no_conflict_line(
     for index in range(4):
         obs = _codex_quota_obs(
             jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10))
+            line_offset=10 + index, captured_at_utc=_iso(10, index))
         obs["account"] = "acct-observed"
         jr.append_record(obs, now_utc=FIXED)
 
@@ -3734,9 +3736,13 @@ def _quota_row(line_offset):
 
 
 def _quota_obs_at(jl, line_offset):
+    # #973: one capture instant per offset, so offsets stay distinct readings
+    # (the same reading at two offsets of one rollout is a drift duplicate).
+    captured = (dt.datetime(2026, 7, 15, 10, tzinfo=UTC)
+                + dt.timedelta(seconds=line_offset % 3600)).isoformat()
     return _codex_quota_obs(
         jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=line_offset, captured_at_utc=_iso(10))
+        line_offset=line_offset, captured_at_utc=captured)
 
 
 def _journal_quota_multiplicity(jr, jl):
@@ -3894,6 +3900,9 @@ def _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, damage):
     shutil.copyfile(CODEX_S1_FIXTURE, rollout)
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
     ns["open_db"]().close()
+    # The earlier sync had a cache.db: creating it only after journal quota
+    # exists is a re-creation that owes recovery (#973 C9) and holds quota.
+    ns["open_cache_db"]().close()
 
     # A retained observation from an earlier (unbudgeted) sync, with its index.
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-15T12:00:00Z")
@@ -3908,7 +3917,7 @@ def _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, damage):
     reads_inside_append: list[str] = []
     inside = {"append": False}
     real_open = jr._open_segment_for_read
-    real_append = jr.append_record
+    real_append = jr.append_codex_quota_batch
 
     def counting_open(path):
         if inside["append"]:
@@ -3923,7 +3932,7 @@ def _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, damage):
             inside["append"] = False
 
     monkeypatch.setattr(jr, "_open_segment_for_read", counting_open)
-    monkeypatch.setattr(jr, "append_record", tracking_append)
+    monkeypatch.setattr(jr, "append_codex_quota_batch", tracking_append)
     cache = ns["open_cache_db"]()
     try:
         stats = ns["sync_codex_cache"](
@@ -3952,8 +3961,8 @@ def _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, damage):
     # The append itself refuses before writing a byte.
     sizes = _segment_sizes()
     with pytest.raises(jr.QuotaIndexUnavailable):
-        real_append(_quota_obs_at(jl, 99), now_utc=FIXED,
-                    dedupe_codex_quota=True, quota_index_policy="budgeted")
+        real_append([jl.prepare_record(_quota_obs_at(jl, 99))],
+                    quota_index_policy="budgeted")
     assert _segment_sizes() == sizes
 
 
@@ -4791,6 +4800,8 @@ def test_unbudgeted_sync_rebuilds_the_index_before_taking_producer_locks(
     cache_mod = importlib.import_module("_cctally_cache")
     (rollout,) = _codex_home_with_rollouts(tmp_path, monkeypatch, "rollout-s1.jsonl")
     ns["open_db"]().close()
+    # As above: the earlier sync's cache.db exists (#973 C9).
+    ns["open_cache_db"]().close()
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-15T12:00:00Z")
     cache_mod._append_codex_quota_obs([_quota_row(10)])
     monkeypatch.delenv("CCTALLY_AS_OF")
@@ -4798,24 +4809,21 @@ def test_unbudgeted_sync_rebuilds_the_index_before_taking_producer_locks(
     _remove_index(keys_path)
     _forget_quota_index(jr)
 
-    reads_inside_append: list[str] = []
-    inside = {"append": False}
-    real_open, real_append = jr._open_segment_for_read, jr.append_record
+    original_sizes = _segment_sizes()
+    reads_inside_append = []
+    real_scan = jr._scan_quota_keys_range
+    real_append = jr.append_codex_quota_batch
 
-    def counting_open(path):
-        if inside["append"]:
-            reads_inside_append.append(Path(path).name)
-        return real_open(path)
+    def tracking_scan(path, start, end, identity):
+        reads_inside_append.append((path.name, start, end))
+        return real_scan(path, start, end, identity)
 
     def tracking_append(*args, **kwargs):
-        inside["append"] = True
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(jr, "_scan_quota_keys_range", tracking_scan)
             return real_append(*args, **kwargs)
-        finally:
-            inside["append"] = False
 
-    monkeypatch.setattr(jr, "_open_segment_for_read", counting_open)
-    monkeypatch.setattr(jr, "append_record", tracking_append)
+    monkeypatch.setattr(jr, "append_codex_quota_batch", tracking_append)
     core = importlib.import_module("_cctally_core")
     flock_free_during_rebuild: list[bool] = []
     real_rebuild = getattr(jr, "rebuild_quota_index", None)
@@ -4840,9 +4848,12 @@ def test_unbudgeted_sync_rebuilds_the_index_before_taking_producer_locks(
     finally:
         cache.close()
 
-    assert reads_inside_append == [], (
-        "the explicit sync rebuilt the index inside a quota append, under the "
-        "cache writer flocks")
+    # #1228 may reconcile new file decisions written since the rebuild.
+    # None of the history present before locking can be read a second time.
+    assert original_sizes and all(
+        start >= original_sizes.get(name, 0)
+        for name, start, end in reads_inside_append), reads_inside_append
+    assert sum(end - start for _, start, end in reads_inside_append) <= 4 * 1024 * 1024
     assert flock_free_during_rebuild == [True]
     assert stats.deferred_reason is None
     assert jr.quota_index_valid()
@@ -5085,3 +5096,1120 @@ def test_a_segment_appearing_after_the_pre_lock_check_never_rebuilds_under_flock
     assert requests and all(requests), requests
     if hazard == "history_sized":
         assert ("_quota-index-rebuild", True) in spawned
+
+
+# --------------------------------------------------------------------------
+# #1145 S2 T2 — Antigravity provenance through admission, export, fold and
+# rebuild (spec §6.5, §6.6, §8 F16 and its revision-3 strengthening)
+# --------------------------------------------------------------------------
+
+AG_NATURAL = "same@example.invalid"
+AG_PROFILE_ROOT = "/home/agq/.gemini/antigravity-cli"
+AG_RESET_OFFSETS = {"gemini-5h": 3600, "gemini-weekly": 3 * 86400,
+                    "3p-5h": 7200, "3p-weekly": 4 * 86400}
+AG_TABLES = ("antigravity_quota_frames", "antigravity_quota_readings",
+             "antigravity_quota_fold_diagnostics", "antigravity_quota_pairs",
+             "antigravity_quota_intervals")
+FIXED_AUG = dt.datetime(2026, 8, 3, 12, 0, 0, tzinfo=UTC)
+
+
+def _ag_receipt_obs(jl, *, captured, email=AG_NATURAL, nonce=1,
+                    used=(10.0, 20.0, 30.0, 40.0), account=None):
+    """One receipt from B1's kernels, journaled as §6.5 defines it. ``account``
+    overrides the top-level stamp (a contradictory record)."""
+    import _lib_accounts as A
+    import _lib_antigravity_quota as Q
+    quota = {}
+    for (bucket, offset), value in zip(AG_RESET_OFFSETS.items(), used):
+        quota[bucket] = {
+            "remaining_fraction": round(1.0 - value / 100.0, 6),
+            "reset_in_seconds": offset,
+            "reset_time": (captured + dt.timedelta(seconds=offset)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")}
+    payload = {"plan_tier": "Pro", "version": "1.20.3", "quota": quota}
+    if email is not None:
+        payload["email"] = email
+    frame = Q.normalize_frame(json.dumps(payload).encode("utf-8"), captured)
+    key = (A.account_key("antigravity", frame.email)
+           if frame.email else Q.UNATTRIBUTED)
+    receipt = Q.build_receipt(
+        frame, registration_id="reg-b2",
+        profile_key=Q.profile_key(AG_PROFILE_ROOT), account_key=key,
+        alert_gates="off", alert_rules=None, captured_at=captured,
+        nonce="%032x" % nonce)
+    return jl.make_obs(at=receipt["captured_at"], src="antigravity-statusline",
+                       provider="antigravity",
+                       account=key if account is None else account,
+                       payload={"kind": "antigravity_quota_receipt", **receipt})
+
+
+def _ag_keys():
+    import _lib_accounts as A
+    return {p: A.account_key(p, AG_NATURAL)
+            for p in ("claude", "codex", "antigravity")}
+
+
+def _ag_quota_evt(jl, kind, *, source, account_key, evt_id, at,
+                  disposition="alerted", extra=None, drop_account=False):
+    payload = {"source": source, "source_root_key": "profile-1",
+               "logical_limit_key": "gemini-weekly", "observed_slot": "gemini",
+               "window_minutes": 10080}
+    if not drop_account:
+        payload["account_key"] = account_key
+    if kind == "quota_threshold_event":
+        payload.update({
+            "resets_at_utc": "2026-08-06T00:00:00.000Z", "threshold": 90,
+            "qualifying_kind": "actual", "qualifying_percent": 91.0,
+            "projected_percent": None, "severity": "warn",
+            "created_at_utc": at, "disposition": disposition,
+            "alerted_at": at if disposition == "alerted" else None,
+            "suppressed_at": at if disposition != "alerted" else None,
+            "journal_identity_version": 2})
+    else:
+        payload.update({"rule_fingerprint": "fp-1", "activated_at_utc": at,
+                        "journal_identity_version": 2})
+    if extra:
+        payload.update(extra)
+    return jl.make_evt(kind=kind, id=evt_id, at=at, payload=payload)
+
+
+def _ag_budget_evt(jl, *, vendor, account_key, evt_id, at, period=None,
+                   drop_account=False):
+    payload = {"vendor": vendor, "period_start_at": "2026-08-01T00:00:00Z",
+               "period": period, "threshold": 90, "budget_usd": 50.0,
+               "spent_usd": 46.0, "consumption_pct": 92.0,
+               "crossed_at_utc": at, "alerted_at": at}
+    if not drop_account:
+        payload["account_key"] = account_key
+    return jl.make_evt(kind="budget", id=evt_id, at=at, payload=payload)
+
+
+def _ag_ingest(jr):
+    for _ in range(5):
+        if jr.run_stats_ingest(mode="authoritative").consumed == 0:
+            return
+    raise AssertionError("ingest did not drain")
+
+
+def _ag_state(ns):
+    """Everything F16 follows for each provider, id columns dropped."""
+    conn = ns["open_db"]()
+    try:
+        out = {t: sorted(tuple(r) for r in conn.execute(f"SELECT * FROM {t}"))
+               for t in AG_TABLES}
+        out["accounts"] = sorted(tuple(r) for r in conn.execute(
+            "SELECT account_key, provider, label, label_source, "
+            "first_seen_utc, last_seen_utc FROM accounts"))
+        out["quota_threshold_events"] = sorted(tuple(r) for r in conn.execute(
+            "SELECT source, account_key, disposition, alerted_at, "
+            "suppressed_at FROM quota_threshold_events"))
+        out["quota_alert_arming"] = sorted(tuple(r) for r in conn.execute(
+            "SELECT source, account_key, rule_fingerprint, activated_at_utc "
+            "FROM quota_alert_arming"))
+        out["budget_milestones"] = sorted(tuple(r) for r in conn.execute(
+            "SELECT vendor, account_key, period, threshold, alerted_at "
+            "FROM budget_milestones"))
+        return out
+    finally:
+        conn.close()
+
+
+def _ag_diag(ns, kind):
+    conn = ns["open_db"]()
+    try:
+        row = conn.execute(
+            "SELECT count FROM antigravity_quota_fold_diagnostics "
+            "WHERE kind = ?", (kind,)).fetchone()
+        return 0 if row is None else row[0]
+    finally:
+        conn.close()
+
+
+def _ag_next_sequence(ns):
+    conn = ns["open_db"]()
+    try:
+        row = conn.execute(
+            "SELECT next_sequence FROM journal_selector_state").fetchone()
+        return None if row is None else row[0]
+    finally:
+        conn.close()
+
+
+def _ag_contradictions(jl, keys, *, captured, tag):
+    """The five §6.5 exclusions, each a distinct physical record."""
+    at = captured.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    stamp_mismatch = _ag_receipt_obs(jl, captured=captured, nonce=900 + tag,
+                                     account="unattributed")
+    no_account = _ag_quota_evt(
+        jl, "quota_threshold_event", source="antigravity",
+        account_key=keys["antigravity"], evt_id=f"qte-noacct-{tag}", at=at,
+        drop_account=True)
+    receipt = _ag_receipt_obs(jl, captured=captured, nonce=950 + tag)
+    named_elsewhere = jl.make_obs(
+        at=receipt["at"], src="antigravity-statusline", provider="codex",
+        account=receipt["account"], payload=receipt["payload"])
+    stamped_antigravity = _ag_quota_evt(
+        jl, "quota_threshold_event", source="codex",
+        account_key=keys["codex"], evt_id=f"qte-stamped-{tag}", at=at)
+    stamped_antigravity["provider"] = "antigravity"
+    disagreeing = _ag_quota_evt(
+        jl, "quota_alert_arming", source="codex", account_key=keys["codex"],
+        evt_id=f"qaa-disagree-{tag}", at=at, extra={"provider": "antigravity"})
+    no_budget_account = _ag_budget_evt(
+        jl, vendor="antigravity", account_key="*", evt_id=f"bm-noacct-{tag}",
+        at=at, drop_account=True)
+    return [stamp_mismatch, no_account, named_elsewhere, stamped_antigravity,
+            disagreeing, no_budget_account]
+
+
+def _conflicting_codex_measurement(tmp_path, monkeypatch, *, antigravity):
+    """#973's held shape: a raw Codex reading (13 %) in the cache and a
+    retained journal fact at the same natural key with a different
+    measurement (14 %), reconciled, then a real `db rebuild` and the journal's
+    quota recovery; optionally beside a journaled Antigravity population.
+    Returns every Codex quota row the two stores hold afterwards."""
+    ns, quota, jr, jl = _load(tmp_path, monkeypatch)
+    _seed_quota(ns, root="root-a", observations=[(_iso(10), 7, 13.0)])
+    _write_quota_config(ns, actual=(90,))
+    jr.append_record(_codex_quota_obs(
+        jl, source_root_key="root-a", source_path="/codex/root-a/rollout.jsonl",
+        line_offset=7, captured_at_utc=_iso(10), used_percent=14.0))
+    if antigravity:
+        import test_antigravity_accounting as acc
+        assert acc.plant_antigravity_population() > 0
+    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
+    quota.reconcile_codex_quota_projection(
+        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=now)
+    _ag_ingest(jr)
+    _rebuild(jr)
+    jr.recover_quota_cache_from_journal(quiet=True)
+    quota.reconcile_codex_quota_projection(
+        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=now)
+    cache = ns["open_cache_db"]()
+    stats = ns["open_db"]()
+    try:
+        held = {"snapshots": sorted(tuple(r) for r in cache.execute(
+            "SELECT source, source_root_key, source_path, line_offset, "
+            "captured_at_utc, logical_limit_key, used_percent, resets_at_utc "
+            "FROM quota_window_snapshots"))}
+        for table in ("quota_window_blocks", "quota_percent_milestones",
+                      "quota_threshold_events", "quota_alert_arming"):
+            # Row ids (an Antigravity row may take one first) and the
+            # per-run projection generation token are incidental.
+            columns = [c[1] for c in stats.execute(f"PRAGMA table_info({table})")
+                       if c[1] not in ("id", "generation")]
+            held[table] = sorted(tuple(r) for r in stats.execute(
+                f"SELECT {', '.join(columns)} FROM {table} WHERE source = 'codex'"))
+        planted = stats.execute(
+            "SELECT COUNT(*) FROM antigravity_quota_frames").fetchone()[0]
+    finally:
+        cache.close()
+        stats.close()
+    return held, planted
+
+
+def test_1145_conflicting_codex_measurement_is_unchanged_beside_antigravity(
+    tmp_path, monkeypatch,
+):
+    """#1145 S2 §8 (#973 control). Detects an Antigravity population that
+    changes which of two conflicting Codex measurements at one natural key
+    survives a live fold, a real `db rebuild` and the journal's quota
+    recovery, or that adds or drops any Codex quota row on either store.
+    #973's held precedence itself is compared, not pinned."""
+    alone, none_planted = _conflicting_codex_measurement(
+        tmp_path / "alone", monkeypatch, antigravity=False)
+    beside, planted = _conflicting_codex_measurement(
+        tmp_path / "beside", monkeypatch, antigravity=True)
+    # Positive preconditions: the conflict and the population both exist.
+    assert none_planted == 0 and planted == 2
+    assert alone["snapshots"] and alone["quota_window_blocks"]
+    assert beside == alone
+
+
+def test_antigravity_provider_survives_admission_bootstrap_and_rebuild(
+    tmp_path, monkeypatch,
+):
+    """#1145 S2 §8 F16. Detects: an Antigravity receipt, account op, budget
+    latch, arming row or terminal event that is dropped, relabelled or
+    re-exported; a later same-key terminal event that replaces the first
+    committed decision; through admission, both bootstrap export surfaces, live fold,
+    a cold rebuild and a second rebuild, beside colliding Claude and Codex
+    identities; a stamp disagreement that is admitted (under the no-cutover,
+    historical and stamped admission modes); a cold rebuild from the first
+    receipt alone that loses the registry row; a closed mixed segment that is
+    certified Codex-only (and elided); and a Codex watermark that Antigravity
+    input moves."""
+    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
+    import _cctally_core as core
+    import _lib_account_protocol as P
+    import _lib_segment_summary as S
+    ns["open_cache_db"]().close()
+    keys = _ag_keys()
+    assert len(set(keys.values())) == 3, "one natural id, three providers"
+    july_at = "2026-07-15T10:00:00.000Z"
+    aug_at = "2026-08-03T10:00:00.000Z"
+
+    # ── July (later closed): a mixed Codex quota / Antigravity segment ─────
+    # Observations only: without the Antigravity receipt this segment would
+    # be quota-only (no retained record) and so elidable.
+    july = [
+        _codex_quota_obs(jl, source_root_key="root-a",
+                         source_path="/codex/root-a/r.jsonl", line_offset=10,
+                         captured_at_utc=_iso(10)),
+        _ag_receipt_obs(jl, captured=dt.datetime(2026, 7, 15, 10, tzinfo=UTC)),
+    ]
+    for rec in july:
+        jr.append_record(rec, now_utc=FIXED)
+    # ── August: events and ops of all three providers ─────────────────────
+    ag_qte = _ag_quota_evt(jl, "quota_threshold_event", source="antigravity",
+                           account_key=keys["antigravity"], evt_id="qte-ag-1",
+                           at=aug_at, extra={"provider": "antigravity"})
+    codex_qte = _ag_quota_evt(jl, "quota_threshold_event", source="codex",
+                              account_key=keys["codex"], evt_id="qte-cx-1",
+                              at=aug_at)
+    # A later event under the same natural key (a lost race's or a replayed
+    # claim): the first committed decision stands, live and after rebuilds.
+    ag_qte_late = _ag_quota_evt(jl, "quota_threshold_event", source="antigravity",
+                                account_key=keys["antigravity"], evt_id="qte-ag-2",
+                                at=aug_at, disposition="suppressed_backfill",
+                                extra={"provider": "antigravity"})
+    ag_arm = _ag_quota_evt(jl, "quota_alert_arming", source="antigravity",
+                           account_key=keys["antigravity"], evt_id="qaa-ag-1",
+                           at=aug_at, extra={"provider": "antigravity"})
+    codex_arm = _ag_quota_evt(jl, "quota_alert_arming", source="codex",
+                              account_key=keys["codex"], evt_id="qaa-cx-1",
+                              at=aug_at)
+    budgets = [
+        _ag_budget_evt(jl, vendor=v, account_key="*", evt_id=f"bm-{v}",
+                       at=aug_at, period="calendar-month")
+        for v in ("claude", "codex", "antigravity")]
+    ag_label = jl.make_account_label(aug_at, keys["antigravity"], "AG",
+                                     provider="antigravity")
+    unattributed = _ag_receipt_obs(
+        jl, captured=dt.datetime(2026, 8, 3, 10, tzinfo=UTC), email=None,
+        nonce=2)
+    august = [jl.make_account_observe(july_at, keys["claude"], "claude"),
+              jl.make_account_observe(july_at, keys["codex"], "codex"),
+              ag_qte, ag_qte_late, codex_qte, ag_arm, codex_arm, *budgets,
+              ag_label, unattributed]
+    for rec in august:
+        jr.append_record(rec, now_utc=FIXED_AUG)
+
+    # ── admission: the antigravity family, admitted by its current stamps ──
+    for rec in (july[1], ag_qte, ag_qte_late, ag_arm, budgets[2], ag_label,
+                unattributed):
+        assert P.record_family(rec) == "antigravity", rec
+    for rec in (july[0], codex_qte, codex_arm, budgets[1]):
+        assert P.record_family(rec) == "codex", rec
+    assert P.record_family(budgets[0]) == "claude-event"
+    for rec in july + august:
+        assert jr.antigravity_semantic_ok(rec), rec
+        assert P.classify_admission(
+            jl.prepare_record(rec), P.Coordinate("s", 0), None).admitted
+    # Lineage: a quota event's provider is its payload source; the legacy
+    # default (no source) stays Codex; the budget allow-list knows the vendor.
+    assert jr.lineage_owner(ag_qte["payload"]) == (
+        "antigravity", keys["antigravity"])
+    assert jr.lineage_owner(codex_qte["payload"]) == ("codex", keys["codex"])
+    legacy = {k: v for k, v in codex_qte["payload"].items()
+              if k not in ("source", "account_key")}
+    assert jr.lineage_owner(legacy) == ("codex", "unattributed")
+    assert jr.lineage_owner(budgets[2]["payload"]) == ("antigravity", "*")
+
+    # ── live fold ─────────────────────────────────────────────────────────
+    _ag_ingest(jr)
+    live = _ag_state(ns)
+    assert len(live["antigravity_quota_frames"]) == 2
+    assert len(live["antigravity_quota_readings"]) == 8
+    registry = {r[0]: r[1:4] for r in live["accounts"]}
+    assert registry[keys["claude"]][0] == "claude"
+    assert registry[keys["codex"]][0] == "codex"
+    assert registry[keys["antigravity"]] == ("antigravity", "AG", "user")
+    assert "unattributed" not in registry
+    assert live["quota_threshold_events"] == sorted([
+        ("antigravity", keys["antigravity"], "alerted", aug_at, None),
+        ("codex", keys["codex"], "alerted", aug_at, None)])
+    assert [r[:2] for r in live["quota_alert_arming"]] == sorted([
+        ("antigravity", keys["antigravity"]), ("codex", keys["codex"])])
+    assert [r[:2] for r in live["budget_milestones"]] == sorted(
+        (v, "*") for v in ("claude", "codex", "antigravity"))
+
+    # ── Codex watermark beside Antigravity's applied coordinate ────────────
+    def _codex_watermark():
+        cache = ns["open_cache_db"]()
+        try:
+            seq = cache.execute(
+                "SELECT value FROM cache_meta "
+                "WHERE key='codex_physical_mutation_seq'").fetchone()
+            rows = [tuple(r) for r in cache.execute(
+                "SELECT * FROM quota_window_snapshots ORDER BY id")]
+            return (None if seq is None else tuple(seq)), rows
+        finally:
+            cache.close()
+
+    watermark = _codex_watermark()
+    assert watermark[1], "positive Codex population"
+    late = _ag_receipt_obs(jl, captured=dt.datetime(2026, 8, 3, 11, tzinfo=UTC),
+                           nonce=3)
+    before = jr.journal_safe_high_water()
+    seg, end = jr.append_record(late, now_utc=FIXED_AUG)
+    start = before[1] if before and before[0] == seg else 0
+    _ag_ingest(jr)
+    assert _codex_watermark() == watermark, "Antigravity moved Codex state"
+    conn = ns["open_db"]()
+    try:
+        assert [tuple(r) for r in conn.execute(
+            "SELECT journal_segment, journal_offset FROM antigravity_quota_frames "
+            "WHERE receipt_id = ?", (late["payload"]["receipt_id"],)
+        )] == [(seg, start)]
+        assert end > start
+    finally:
+        conn.close()
+    live = _ag_state(ns)
+
+    # ── a cold rebuild, then a second rebuild ──────────────────────────────
+    _rebuild(jr)
+    assert _ag_state(ns) == live
+    sidecar = S.read_sidecar(jr.segment_summary_sidecar_path())
+    july_name = jl.segment_name(FIXED)
+    assert sidecar is not None and july_name in sidecar
+    assert not sidecar[july_name].quota_only, "a receipt segment is elidable"
+    assert not sidecar[july_name].codex_quota_only, (
+        "a mixed segment got the Codex-only certificate")
+    _rebuild(jr)
+    assert _ag_state(ns) == live
+
+    # ── both bootstrap export surfaces select only their owned population ──
+    stats = sqlite3.connect(str(core.DB_PATH))
+    stats.row_factory = sqlite3.Row
+    try:
+        stats.execute(
+            "INSERT INTO budget_milestones (vendor, period_start_at, period, "
+            "threshold, budget_usd, spent_usd, consumption_pct, crossed_at_utc,"
+            " alerted_at) VALUES ('claude','2026-07-01T00:00:00Z',NULL,90,1,1,"
+            "100,'2026-07-02T00:00:00Z','2026-07-02T00:00:00Z')")
+        stats.commit()
+        exported = {}
+        for spec in jr._CUTOVER_SPECS:
+            if spec.table in ("budget_milestones", "quota_alert_arming",
+                              "quota_threshold_events"):
+                exported[spec.table] = [
+                    rec for rec, _rowid in jr._export_stats_table(stats, spec)]
+        planted = {
+            t: stats.execute(
+                f"SELECT COUNT(*) FROM {t} WHERE {c} = 'antigravity'"
+            ).fetchone()[0]
+            for t, c in (("budget_milestones", "vendor"),
+                         ("quota_alert_arming", "source"),
+                         ("quota_threshold_events", "source"))}
+    finally:
+        stats.close()
+    assert all(planted.values()), planted
+    assert sorted((r["payload"]["vendor"], str(r["payload"]["period"]))
+                  for r in exported["budget_milestones"]) == sorted([
+        ("claude", "calendar-month"), ("claude", "None"),
+        ("codex", "calendar-month")])
+    for table in ("quota_alert_arming", "quota_threshold_events"):
+        assert [r["payload"]["source"] for r in exported[table]] == ["codex"]
+    for records in exported.values():
+        for rec in records:
+            assert "account_key" not in rec["payload"], "owned rows stay stripped"
+    cache = ns["open_cache_db"]()
+    try:
+        cache.execute("PRAGMA ignore_check_constraints = ON")
+        cache.execute(
+            "INSERT INTO quota_window_snapshots (source, source_root_key, "
+            "source_path, line_offset, captured_at_utc, logical_limit_key, "
+            "window_minutes, used_percent, resets_at_utc) VALUES "
+            "('antigravity','profile-1','/agy',1,'2026-08-03T10:00:00Z',"
+            "'gemini-weekly',10080,5,'2026-08-06T00:00:00Z')")
+        cache.commit()
+    finally:
+        cache.close()
+    quota_export = jr._export_quota_obs()
+    assert quota_export, "positive Codex export"
+    assert {(r["provider"], r["payload"]["source"]) for r in quota_export} == {
+        ("codex", "codex")}
+    assert len(quota_export) == len(watermark[1]), (
+        "every owned Codex row is still exported")
+
+    # ── a cold rebuild whose only Antigravity input is the first receipt ───
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    ns, _quota, jr, jl = _load(cold, monkeypatch)
+    first = _ag_receipt_obs(jl, captured=dt.datetime(2026, 7, 15, 10, tzinfo=UTC))
+    jr.append_record(first, now_utc=FIXED)
+    _rebuild(jr)
+    state = _ag_state(ns)
+    assert len(state["antigravity_quota_frames"]) == 1
+    assert [r[:2] for r in state["accounts"]] == [
+        (keys["antigravity"], "antigravity")]
+
+    # ── contradictory stamps under every admission mode ────────────────────
+    modes = tmp_path / "modes"
+    modes.mkdir()
+    ns, _quota, jr, jl = _load(modes, monkeypatch)
+    import _cctally_core as core
+    import _lib_account_protocol as P
+    keys = _ag_keys()
+    valid = _ag_receipt_obs(jl, captured=dt.datetime(2026, 8, 3, 9, tzinfo=UTC),
+                            nonce=7)
+    phase_a = _ag_contradictions(
+        jl, keys, captured=dt.datetime(2026, 8, 3, 9, 30, tzinfo=UTC), tag=1)
+    for rec in [valid, *phase_a]:
+        assert P.classify_admission(
+            jl.prepare_record(rec), P.Coordinate("s", 0), None).admitted
+        jr.append_record(rec, now_utc=FIXED_AUG)
+    for rec in phase_a:
+        assert not jr.antigravity_semantic_ok(rec), rec
+    _ag_ingest(jr)
+    assert _ag_diag(ns, "excluded_contradictory") == len(phase_a)
+    state = _ag_state(ns)
+    assert len(state["antigravity_quota_frames"]) == 1
+    assert state["quota_threshold_events"] == []
+    assert state["quota_alert_arming"] == []
+    assert state["budget_milestones"] == []
+    boundary = jr.ensure_account_bound_cutover(now_utc=FIXED_AUG)
+    assert boundary is not None
+    phase_b = _ag_contradictions(
+        jl, keys, captured=dt.datetime(2026, 8, 3, 10, 30, tzinfo=UTC), tag=2)
+    coords = [jr.append_record(rec, now_utc=FIXED_AUG) for rec in phase_b]
+    _ag_ingest(jr)
+    total = len(phase_a) + len(phase_b)
+    assert _ag_diag(ns, "excluded_contradictory") == total
+    reasons = set()
+    for segment, offset in [(jl.segment_name(FIXED_AUG), 0),
+                            (coords[-1][0], coords[-1][1] - 1)]:
+        reasons.add(P.classify_admission(
+            jl.prepare_record(phase_b[-1]), P.Coordinate(segment, offset),
+            boundary).reason)
+    assert reasons == {"historical", "stamped"}, reasons
+    # The Codex-only exemption: an UNSTAMPED post-boundary record of a
+    # Codex family, written raw (append_record would stamp it), is admitted
+    # by its family alone and must still be excluded as contradictory.
+    unstamped = _ag_quota_evt(
+        jl, "quota_alert_arming", source="codex", account_key=keys["codex"],
+        evt_id="qaa-unstamped-3", at="2026-08-03T11:00:00.000Z",
+        extra={"provider": "antigravity"})
+    for stamp in ("wpg", "wpr", "wpx"):
+        unstamped.pop(stamp, None)
+    tail_segment = coords[-1][0]
+    tail_path = core.JOURNAL_DIR / tail_segment
+    tail_offset = tail_path.stat().st_size
+    assert P.classify_admission(
+        unstamped, P.Coordinate(tail_segment, tail_offset), boundary).reason == (
+        "codex-only")
+    with open(tail_path, "ab") as handle:
+        handle.write(jl.encode_line(unstamped))
+    _ag_ingest(jr)
+    total = len(phase_a) + len(phase_b) + 1
+    assert _ag_diag(ns, "excluded_contradictory") == total
+    live = _ag_state(ns)
+    _rebuild(jr)
+    assert _ag_diag(ns, "excluded_contradictory") == total, (
+        "a rebuild must recount every occurrence from scratch")
+    assert _ag_state(ns) == live
+    decoded = sum(1 for _ in _journal_lines(jr, jl))
+    assert _ag_next_sequence(ns) == decoded, (
+        "an excluded record must keep its selector slot")
+
+    # ── the real receiver and worker, killed after the first receipt ──────
+    # The receiver publishes into the spool and wakes the worker, which
+    # appends the receipt and is killed before it moves or folds it. A cold
+    # rebuild from that journal alone must yield the frame and the registry
+    # row; the next publication's worker re-appends the stranded receipt (an
+    # exact duplicate the fold ignores) and folds both.
+    _ag_real_receiver_and_worker(tmp_path / "real", monkeypatch)
+
+
+
+AG_REAL_REG = "reg-f16"
+
+
+def _ag_live_payload(fraction: float) -> bytes:
+    """A status-line payload whose resets lie ahead of now."""
+    now = dt.datetime.now(UTC)
+    quota = {}
+    for bucket, offset in AG_RESET_OFFSETS.items():
+        quota[bucket] = {
+            "remaining_fraction": fraction, "reset_in_seconds": offset,
+            "reset_time": (now + dt.timedelta(seconds=offset)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")}
+    return json.dumps({"email": AG_NATURAL, "plan_tier": "Pro", "version": "1.20.3",
+                       "quota": quota}).encode("utf-8")
+
+
+def _ag_real_receiver_and_worker(base, monkeypatch):
+    import signal
+    import subprocess
+    import time
+    base.mkdir()
+    ns, _quota, jr, jl = _load(base, monkeypatch)
+    import _cctally_core as core
+    import _lib_accounts as A
+    import _lib_antigravity_paths as AP
+    bin_dir = Path(__file__).resolve().parents[1] / "bin"
+    data = Path(core.APP_DIR)
+    home = Path(os.environ["HOME"])
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    setup = data / "antigravity-setup"
+    setup.mkdir(parents=True)
+    (setup / "manifest.json").write_text(json.dumps({
+        "state": "committed", "registration_id": AG_REAL_REG,
+        "cli_root": AP.cli_root(home)}))
+    barrier = base / "barrier"
+    barrier.mkdir()
+    monkeypatch.setenv("CCTALLY_TEST_AGQ_BARRIER", str(barrier))
+    monkeypatch.delenv("ANTIGRAVITY_DATA_DIR", raising=False)
+
+    def events():
+        path = barrier / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def receive(fraction):
+        proc = subprocess.run(
+            [sys.executable, str(bin_dir / "_lib_antigravity_statusline.py"),
+             "--registration", AG_REAL_REG, "--data-dir", str(data)],
+            input=_ag_live_payload(fraction), capture_output=True, timeout=30,
+            env=dict(os.environ))
+        assert proc.returncode == 0 and proc.stderr == b"", proc
+
+    def receipt_lines():
+        out = []
+        for seg in sorted(Path(core.JOURNAL_DIR).glob("observations-*.jsonl")):
+            for raw in seg.read_bytes().splitlines():
+                if b"antigravity_quota_receipt" in raw:
+                    out.append(json.loads(raw)["payload"]["receipt_id"])
+        return out
+
+    workers = set()
+    try:
+        (barrier / "hold.before_rename").write_text("")
+        receive(0.9)
+        deadline = time.monotonic() + 60
+        while not list(barrier.glob("held.before_rename.*")):
+            assert time.monotonic() < deadline, events()
+            time.sleep(0.02)
+        (held,) = barrier.glob("held.before_rename.*")
+        first_worker = int(held.name.rsplit(".", 1)[1])
+        workers.add(first_worker)
+        os.kill(first_worker, signal.SIGKILL)
+        while alive(first_worker):
+            time.sleep(0.02)
+        (first,) = receipt_lines()
+        assert len(list((AP.state_dir(data) / "spool").glob("*.json"))) == 1
+
+        # The cold rebuild from the journal the killed worker left.
+        _rebuild(jr)
+        state = _ag_state(ns)
+        assert len(state["antigravity_quota_frames"]) == 1, "the first receipt folded"
+        key = A.account_key("antigravity", AG_NATURAL)
+        assert [r[:2] for r in state["accounts"]] == [(key, "antigravity")]
+
+        # The next publication's worker finishes both receipts.
+        receive(0.8)
+        deadline = time.monotonic() + 90
+        while True:
+            workers |= {e["pid"] for e in events() if e["kind"] == "start"}
+            done = {e["pid"] for e in events() if e["kind"] == "exit"}
+            if len(workers) >= 2 and workers - {first_worker} <= done:
+                break
+            assert time.monotonic() < deadline, events()
+            time.sleep(0.05)
+        lines = receipt_lines()
+        assert lines.count(first) == 2 and len(set(lines)) == 2, lines
+        live = _ag_state(ns)
+        assert len(live["antigravity_quota_frames"]) == 2
+        assert AP.read_state(data).get("settled_through") is not None
+        _rebuild(jr)
+        assert _ag_state(ns) == live
+    finally:
+        for pid in workers | {e["pid"] for e in events() if e["kind"] == "start"}:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+        for proc in list(AP._SPAWNED):
+            proc.poll()
+
+AG_PREVIOUS_EPOCH = 1024
+AG_INDEXES = ("idx_antigravity_quota_frames_identity",
+              "idx_antigravity_quota_frames_coordinate",
+              "idx_antigravity_quota_readings_reset",
+              "idx_antigravity_quota_readings_latest",
+              "idx_antigravity_quota_intervals_end")
+
+
+def test_antigravity_epoch_1025_upgrade_objects(tmp_path, monkeypatch):
+    """#1145 S2 §6.6, §11.3. Detects: an installed 1024 index that the new
+    binary keeps serving (no rebuild, so the three Antigravity tables are
+    missing and every receipt already journaled stays unfolded), an upgrade
+    rebuild that omits a table or index or loses journaled receipts, a cursor
+    that does not reach the journal's end, and Antigravity rows that advance
+    Claude's content revision on the upgraded store. Fails while both the
+    constant and its pin stay at 1024. Amendment A1: the derived pair and
+    interval tables, the frame coordinate index and the partial reading
+    indexes are rebuilt with the epoch and their rows match the journal."""
+    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
+    import _cctally_core as core
+    import _cctally_store as store
+    import _lib_stats_content_revision as k
+    assert core.STATS_INDEX_EPOCH > AG_PREVIOUS_EPOCH
+    keys = _ag_keys()
+    receipts = [
+        _ag_receipt_obs(jl, captured=dt.datetime(2026, 8, 3, 9 + i, tzinfo=UTC),
+                        nonce=40 + i)
+        for i in range(2)]
+    for rec in [jl.make_account_observe("2026-08-03T08:00:00.000Z",
+                                        keys["claude"], "claude"),
+                *receipts,
+                _ag_budget_evt(jl, vendor="antigravity", account_key="*",
+                               evt_id="bm-up", at="2026-08-03T10:00:00.000Z",
+                               period="calendar-month")]:
+        jr.append_record(rec, now_utc=FIXED_AUG)
+    _ag_ingest(jr)
+    expected = _ag_state(ns)
+    assert len(expected["antigravity_quota_frames"]) == 2
+    assert len(expected["antigravity_quota_readings"]) == 8
+    assert len(expected["antigravity_quota_pairs"]) == 1
+    assert expected["antigravity_quota_intervals"]
+    # The 1024 store: the same index without the epoch's objects.
+    conn = sqlite3.connect(str(core.DB_PATH))
+    try:
+        for table in AG_TABLES:
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"PRAGMA user_version = {AG_PREVIOUS_EPOCH}")
+        conn.commit()
+    finally:
+        conn.close()
+    conn = store.resolve_stats_epoch_mismatch()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == (
+            core.STATS_INDEX_EPOCH)
+        names = {r[0]: r[1] for r in conn.execute(
+            "SELECT name, type FROM sqlite_master")}
+        cursor = jr._read_cursor(conn)
+    finally:
+        conn.close()
+    for table in AG_TABLES:
+        assert names.get(table) == "table", table
+    for index in AG_INDEXES:
+        assert names.get(index) == "index", index
+    conn = sqlite3.connect(str(core.DB_PATH))
+    try:
+        partial = {r[0]: r[1] for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE name IN (?, ?)",
+            ("idx_antigravity_quota_readings_reset",
+             "idx_antigravity_quota_readings_latest"))}
+    finally:
+        conn.close()
+    assert all("WHERE state = 'usable'" in sql for sql in partial.values()), partial
+    assert set(AG_TABLES) <= jr._REBUILD_REQUIRED_TABLES
+    assert set(AG_INDEXES) <= jr._REBUILD_REQUIRED_INDEXES
+    assert not set(AG_TABLES) & set(k.TRACKED_TABLES)
+    assert _ag_state(ns) == expected
+    assert cursor == tuple(jr.journal_safe_high_water())
+    # Trigger semantics on the upgraded store: an Antigravity fold row does
+    # not move Claude's content revision.
+    conn = sqlite3.connect(str(core.DB_PATH))
+    try:
+        before = conn.execute(
+            "SELECT seq FROM stats_content_revision").fetchone()
+        conn.execute("DELETE FROM antigravity_quota_readings")
+        conn.execute("UPDATE antigravity_quota_frames SET plan = 'ultra'")
+        conn.execute("DELETE FROM antigravity_quota_intervals")
+        conn.execute("UPDATE antigravity_quota_pairs SET last_captured_at_utc = "
+                     "'2026-08-04T00:00:00.000Z'")
+        conn.commit()
+        assert conn.execute(
+            "SELECT seq FROM stats_content_revision").fetchone() == before
+    finally:
+        conn.close()
+
+
+# ==========================================================================
+# #973 C7: the `codex_quota_occurrence` record
+# ==========================================================================
+
+def _quota_occurrence(jl, *, occurrence="evidence", predecessor=None,
+                      used_percent=13.0, fingerprint="fp-1"):
+    quota = dict(_quota_obs_at(jl, 180)["payload"], used_percent=used_percent)
+    return jl.make_codex_quota_occurrence(
+        occurrence=occurrence, domain='["root-a","/codex/root-a/r.jsonl"]',
+        quota=quota, account=None, predecessor=predecessor,
+        certificate={"complete": True, "unique": True, "reason": None,
+                     "fingerprint": fingerprint})
+
+
+def test_973_quota_occurrence_record_dedupes_on_content_across_index_rebuild(
+        tmp_path, monkeypatch):
+    """Detects (stored data): an occurrence record that every re-read of the
+    same rollout bytes appends again, so the journal grows without bound and
+    replay places duplicate evidence; and an index rebuild that forgets the
+    occurrence keys, so the next process re-appends them all.
+
+    Content identity excludes ingestion detail (the certificate fingerprint),
+    so a re-read emits nothing; a genuinely different correction (another
+    predecessor) is a new record. The decoded record is the occurrence it
+    was built from, and an unknown version is refused by name (C7)."""
+    _ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
+    store = importlib.import_module("_lib_codex_quota_store")
+    first = _quota_occurrence(jl)
+    assert jr.append_record(first, now_utc=FIXED, dedupe_codex_quota=True)
+    assert jr.append_record(
+        _quota_occurrence(jl, fingerprint="fp-2"), now_utc=FIXED,
+        dedupe_codex_quota=True) is None, "a re-read must append nothing"
+
+    keys_path, _meta = _quota_index_paths()
+    _remove_index(keys_path)
+    _forget_quota_index(jr)
+    assert jr.append_record(
+        _quota_occurrence(jl), now_utc=FIXED, dedupe_codex_quota=True) is None, (
+        "the rebuilt index must carry the occurrence's content key")
+
+    transition = _quota_occurrence(
+        jl, occurrence="transition",
+        predecessor={"class_digest": "c" * 64, "record_id": first["id"]})
+    assert jr.append_record(transition, now_utc=FIXED, dedupe_codex_quota=True)
+
+    lines = [rec for rec in _journal_lines(jr, jl)
+             if store.is_occurrence_record(rec)]
+    assert [rec["payload"]["occurrence"] for rec in lines] == [
+        "evidence", "transition"]
+    occ, reason = store.occurrence_from_record(lines[1], ("seg", 0))
+    assert reason is None
+    assert (occ.kind, occ.key, occ.predecessor.record_id) == (
+        "transition", (180, "limit-primary"), first["id"])
+    assert occ.cls.used_percent == 13.0
+
+    future = json.loads(json.dumps(lines[0]))
+    future["payload"]["version"] = 99
+    assert store.occurrence_from_record(future, None) == (
+        None, store.UNSUPPORTED_QUOTA_RECORD)
+    rederive = importlib.import_module("_lib_rederive")
+    assert rederive._OP_CLASSIFICATIONS[jl.QUOTA_OCCURRENCE_KIND].mode == (
+        "retained"), "the rederive planner must leave the record retained"
+
+
+def test_1228_syncs_one_pair_for_new_readings_and_nothing_for_retries(
+    tmp_path, monkeypatch,
+):
+    """An ordinary walk unit must not pay two durable writes per reading."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    jr.ensure_quota_index(budgeted=False)
+    keys, _ = _quota_index_paths()
+    segment = keys.parent / jl.segment_name(FIXED)
+    events = []
+    write, sync = os.write, os.fsync
+
+    def track(op, fd):
+        for path in (segment, keys):
+            if path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+                events.append((op, path.name))
+
+    def writing(fd, data):
+        track("write", fd)
+        return write(fd, data)
+
+    def syncing(fd):
+        track("sync", fd)
+        return sync(fd)
+
+    monkeypatch.setattr(os, "write", writing)
+    monkeypatch.setattr(os, "fsync", syncing)
+    own = {}
+    rows = [_quota_row(i) for i in (20, 10, 10, 30)]
+    first = cache._append_codex_quota_obs(rows, own=own)
+    assert first == cache._append_codex_quota_obs(rows, own=own)
+    _forget_quota_index(jr)
+    assert [item[0] for item in cache._append_codex_quota_obs(rows)] == [
+        "dedupe"] * len(rows)
+    assert events == [("write", segment.name), ("sync", segment.name),
+                      ("write", keys.name), ("sync", keys.name)], events
+    assert [r["payload"]["line_offset"] for r in _journal_lines(jr, jl)] == [
+        20, 10, 30]
+
+
+@pytest.mark.parametrize("interrupt", [
+    "segment-write", "segment-sync", "keys-write", "keys-sync",
+    "precommit", "committed",
+])
+def test_1228_walk_restarts_at_each_durable_boundary(
+    tmp_path, monkeypatch, interrupt,
+):
+    """No cursor or cache row can outrun a sync failure or a lost commit."""
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    (rollout,) = _codex_home_with_rollouts(tmp_path, monkeypatch, "rollout-s1.jsonl")
+    ns["open_db"]().close()
+    conn = ns["open_cache_db"]()
+    jr.ensure_quota_index(budgeted=False)
+    keys, _ = _quota_index_paths()
+    seen = []
+
+    def point(event):
+        seen.append(event)
+        if event == interrupt:
+            raise OSError("interrupted " + event)
+
+    # A file-account decision can precede the quota unit in the same segment.
+    write, sync = os.write, os.fsync
+
+    def is_keys(fd):
+        return os.path.samestat(os.fstat(fd), keys.stat())
+
+    def writing(fd, data):
+        if is_keys(fd):
+            point("keys-write")
+        elif b"quota_window_snapshot" in bytes(data):
+            point("segment-write")
+        return write(fd, data)
+
+    def syncing(fd):
+        sync(fd)
+        if is_keys(fd):
+            point("keys-sync")
+        elif seen == ["segment-write"]:
+            point("segment-sync")
+
+    if interrupt == "precommit":
+        # A Python exception runs W8 finalization, which commits completed
+        # steps. A real process exit must lose the still-open transaction.
+        import subprocess
+        from test_901_sync_transactions import _CACHE_CRASH_CHILD, TESTS_DIR, BIN_DIR
+        conn.close()
+        child = subprocess.run(
+            [sys.executable, "-c", _CACHE_CRASH_CHILD, str(TESTS_DIR),
+             str(BIN_DIR), str(tmp_path), os.environ["CODEX_HOME"]],
+            capture_output=True, text=True, timeout=60)
+        assert child.returncode == 19, child.stderr[-2000:]
+        assert len(_journal_quota_multiplicity(jr, jl)) > 1
+    else:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "write", writing)
+                patch.setattr(os, "fsync", syncing)
+                patch.setattr(cache, "_CODEX_BATCH_PRECOMMIT_HOOK",
+                              lambda: point("precommit"))
+                with pytest.raises(OSError, match="interrupted " + interrupt):
+                    ns["sync_codex_cache"](
+                        conn, quota_reconcile="defer",
+                        _on_file_committed=lambda _path: point("committed"))
+        finally:
+            conn.close()
+        order = ["segment-write", "segment-sync", "keys-write", "keys-sync",
+                 "precommit", "committed"]
+        assert seen == order[:order.index(interrupt) + 1]
+    committed = interrupt == "committed"
+    assert (_file_offsets(ns, [rollout])[rollout.name] > 0) == committed
+    assert bool(_quota_rows(ns)) == committed
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    for _ in range(2):
+        conn = ns["open_cache_db"]()
+        try:
+            ns["sync_codex_cache"](conn)
+            counted = conn.execute(
+                "SELECT line_offset, logical_limit_key, captured_at_utc, used_percent "
+                "FROM quota_window_snapshots WHERE source_path=?", (str(rollout),)
+            ).fetchall()
+        finally:
+            conn.close()
+        assert _file_offsets(ns, [rollout])[rollout.name] == rollout.stat().st_size
+        retained = [r["payload"] for r in _journal_lines(jr, jl)
+                    if jr._is_codex_quota_obs(r)]
+        assert len(counted) > 1
+        assert sorted(counted) == sorted(
+            (r["line_offset"], r["logical_limit_key"], r["captured_at_utc"],
+             r["used_percent"]) for r in retained)
+        assert set(_journal_quota_multiplicity(jr, jl).values()) == {1}
+
+
+@pytest.mark.parametrize("interruption", [
+    "segment", "whole-key", "torn-key", "torn-segment",
+])
+def test_1228_loaded_peer_recovers_a_prefix_across_rollover(
+    tmp_path, monkeypatch, interruption,
+):
+    """An already loaded view must check both files, including torn growth."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    cache._append_codex_quota_obs([_quota_row(1)])
+    keys, _ = _quota_index_paths()
+    # Simulate another process dying after retaining two complete new lines.
+    obs = [_quota_obs_at(jl, i) for i in (2, 3)]
+    for record in obs:
+        jr.append_record(record, now_utc=FIXED)
+    if interruption == "torn-segment":
+        with (keys.parent / jl.segment_name(AUGUST)).open("ab") as stream:
+            stream.write(b'{"t":"obs"')
+    if interruption in ("whole-key", "torn-key"):
+        with keys.open("ab") as stream:
+            stream.write((jr._codex_quota_natural_key(obs[0]) + "\n").encode())
+            if interruption == "torn-key":
+                stream.write(b"o:1")
+    monkeypatch.setattr(jr, "_utc_now", lambda: AUGUST)
+    rows = [_quota_row(i) for i in (2, 3, 4)]
+    if interruption == "torn-key":
+        with pytest.raises(jr.QuotaIndexUnavailable):
+            cache._append_codex_quota_obs(rows, quota_index_policy="budgeted")
+        assert jr.rebuild_quota_index() == "published"
+    result = cache._append_codex_quota_obs(rows)
+    assert [r[0] for r in result] == ["dedupe", "dedupe", "obs"]
+    assert result[-1][2] == (jl.segment_name(AUGUST), 0)
+    _forget_quota_index(jr)
+    cache._append_codex_quota_obs(rows)
+    assert list(_journal_quota_multiplicity(jr, jl).values()) == [1] * 4
+
+
+def test_1228_large_suffix_defers_then_rebuilds(tmp_path, monkeypatch):
+    """The worker must repair an apparently valid index beyond the scan cap."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    cache._append_codex_quota_obs([_quota_row(1)])
+    jr.append_record(_quota_obs_at(jl, 2), now_utc=FIXED)
+    monkeypatch.setattr(jr, "_QUOTA_BATCH_BYTES", 100)
+    with pytest.raises(jr.QuotaIndexUnavailable):
+        cache._append_codex_quota_obs([_quota_row(2)], quota_index_policy="producer_locked")
+    assert jr.rebuild_quota_index() == "published"
+    assert cache._append_codex_quota_obs([_quota_row(2)])[0][0] == "dedupe"
+    assert list(_journal_quota_multiplicity(jr, jl).values()) == [1, 1]
+
+
+def test_1228_matches_per_reading_bytes_coordinates_and_replay(tmp_path, monkeypatch):
+    """Batching preserves stamps, order and exact offsets across buffer flushes."""
+    def capture(directory, batch):
+        ns, _, jr, jl = _load(directory, monkeypatch)
+        cache = importlib.import_module("_cctally_cache")
+        ns["open_cache_db"]().close()
+        monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+        rows = [_quota_row(i) for i in (3, 1, 2)]
+        rows = [row[:4] + (_iso(10, row[3]),) + row[5:16] +
+                ("acct-1", None) for row in rows]
+        if batch:
+            monkeypatch.setattr(jr, "_QUOTA_BATCH_BYTES", 850)
+        else:
+            def single(records, *, quota_index_policy):
+                return [jr.append_record(r, now_utc=FIXED, dedupe_codex_quota=True)
+                        for r in records]
+            monkeypatch.setattr(jr, "append_codex_quota_batch", single)
+        outcomes = cache._append_codex_quota_obs(rows)
+        keys, _ = _quota_index_paths()
+        data = (keys.parent / jl.segment_name(FIXED)).read_bytes()
+        assert jr.recover_quota_cache_from_journal()["status"] == "recovered"
+        conn = ns["open_cache_db"]()
+        try:
+            replay = conn.execute(
+                "SELECT * FROM quota_window_snapshots ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        assert len(replay) == len(rows)
+        return data, outcomes, replay
+
+    assert capture(tmp_path / "single", False) == capture(tmp_path / "batch", True)
+
+
+@pytest.mark.parametrize("damage", ["footer", "key", "segment"])
+def test_1228_uncertain_coverage_never_suppresses_a_new_reading(
+    tmp_path, monkeypatch, damage,
+):
+    """A false progress claim must defer and the worker must actually repair it."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    cache._append_codex_quota_obs([_quota_row(1)])
+    keys, _ = _quota_index_paths()
+    if damage == "footer":
+        with keys.open("r+b") as stream:
+            stream.seek(-2, os.SEEK_END)
+            stream.write(b"x")
+    elif damage == "key":
+        with keys.open("ab") as stream:
+            stream.write(b"broken-01234567890\n")
+    else:
+        segment = keys.parent / jl.segment_name(FIXED)
+        copy = segment.with_name("other")
+        shutil.copyfile(segment, copy)
+        os.replace(copy, segment)
+    with pytest.raises(jr.QuotaIndexUnavailable):
+        cache._append_codex_quota_obs([_quota_row(2)], quota_index_policy="budgeted")
+    assert jr.rebuild_quota_index() == "published"
+    cache._append_codex_quota_obs([_quota_row(1), _quota_row(2)])
+    assert list(_journal_quota_multiplicity(jr, jl).values()) == [1, 1]
+
+
+@pytest.mark.parametrize("damage", ["orphan", "nonhex"])
+def test_1228_review_unproven_index_growth_cannot_suppress_a_reading(
+    tmp_path, monkeypatch, damage,
+):
+    """A complete key alone proves neither presence nor durable coverage."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    cache._append_codex_quota_obs([_quota_row(1)])
+    keys, _ = _quota_index_paths()
+    key = jr._codex_quota_natural_key(_quota_obs_at(jl, 2))
+    with keys.open("ab") as stream:
+        stream.write(((key if damage == "orphan" else "o:" + "g" * 16)
+                      + "\n").encode())
+    with pytest.raises(jr.QuotaIndexUnavailable):
+        cache._append_codex_quota_obs([_quota_row(2)], quota_index_policy="budgeted")
+    assert jr.rebuild_quota_index() == "published"
+    assert cache._append_codex_quota_obs([_quota_row(2)])[0][0] == "obs"
+    assert list(_journal_quota_multiplicity(jr, jl).values()) == [1, 1]
+
+
+@pytest.mark.parametrize("reader", ["ingest", "planned", "recovery", "history"])
+def test_1228_review_replay_must_sync_an_unproven_segment(
+    tmp_path, monkeypatch, reader,
+):
+    """Readable lines after an unsuccessful sync cannot be published."""
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    ns["open_cache_db"]().close()
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    jr.ensure_quota_index(budgeted=False)
+    keys, _ = _quota_index_paths()
+    seg = keys.parent / jl.segment_name(FIXED)
+    sync = os.fsync
+    denied = []
+
+    def fail(fd):
+        if seg.exists() and os.path.samestat(os.fstat(fd), seg.stat()):
+            denied.append(1)
+            raise OSError("sync denied")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail)
+    row = _quota_row(1)
+    with pytest.raises(OSError, match="sync denied"):
+        cache._append_codex_quota_obs([row])
+    if reader == "recovery":
+        assert not jr.recover_quota_cache_from_journal()["complete"]
+    elif reader == "history":
+        with pytest.raises(OSError, match="sync denied"):
+            jr._codex_journal_history_evidence([row[2]], capture=True)
+    else:
+        token = jr.CODEX_APPLIER_PLANNED.set(reader == "planned")
+        try:
+            decoded = [(jl.decode_line(raw), name, off)
+                       for name, off, raw in jr._read_range(None, jr.journal_high_water())]
+            assert jr._cache_applier(decoded) == 0
+        finally:
+            jr.CODEX_APPLIER_PLANNED.reset(token)
+    assert len(denied) == 2 and not _quota_rows(ns)
+    monkeypatch.setattr(os, "fsync", sync)
+    assert cache._append_codex_quota_obs([row])[0][0] == "dedupe"
+    monkeypatch.setattr(os, "fsync", fail)
+    assert jr.recover_quota_cache_from_journal()["complete"]
+    assert len(denied) == 2 and len(_quota_rows(ns)) == 1

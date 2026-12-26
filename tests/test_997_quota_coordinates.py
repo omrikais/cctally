@@ -77,13 +77,16 @@ def _originals(jr) -> dict:
 
 
 def _measure_leg_entry(jr, monkeypatch, originals):
-    """Traced heap at the quota leg's entry, with its input still alive."""
+    """Traced heap at the quota leg's entry, with its input still alive. That
+    is the only reading, so tracing stops there: the leg itself runs untraced
+    (#1158)."""
     seen: list = []
     real = originals["leg"]
 
     def measuring(quota_raw, *args, **kwargs):
         gc.collect()
         seen.append((len(quota_raw), tracemalloc.get_traced_memory()[0]))
+        tracemalloc.stop()
         return real(quota_raw, *args, **kwargs)
 
     monkeypatch.setattr(jr, "_rebuild_quota_cache_leg_raw", measuring)
@@ -192,6 +195,8 @@ def _cache_dump(ns, *, across_a_clear=False) -> dict:
                 continue
             if across_a_clear and table.endswith("_change_log"):
                 continue
+            if table in _OCCURRENCE_STORE:
+                continue  # compared decoded, below
             cursor = conn.execute(f'SELECT * FROM "{table}"')
             columns = [d[0] for d in cursor.description]
             rows = []
@@ -214,9 +219,50 @@ def _cache_dump(ns, *, across_a_clear=False) -> dict:
                             item["value"] = cert
                 rows.append(item)
             out[table] = sorted(rows, key=repr)
+        if "codex_quota_occurrences" in tables:
+            out.update(_occurrence_store_dump(conn))
         return out
     finally:
         conn.close()
+
+
+#: #973 A2-5: the occurrence store's tables. Their integer surrogates (the
+#: occurrence rowid and the interned domain, identity, limit and segment
+#: ids) are physical, so the store is compared as what it decodes to.
+_OCCURRENCE_STORE = (
+    "codex_quota_occurrences", "codex_quota_placements",
+    "codex_quota_dirty_domains", "codex_quota_domains",
+    "codex_quota_identities", "codex_quota_limit_keys",
+    "codex_quota_segments", "codex_quota_file_identities")
+
+
+def _occurrence_store_dump(conn) -> dict:
+    store = importlib.import_module("_lib_codex_quota_store")
+    rows = []
+    for item in store.read_occurrences(conn):
+        o = item["occurrence"]
+        rows.append({
+            "occurrence_id": o.occurrence_id, "kind": o.kind,
+            "domain": o.domain, "identity": list(o.identity),
+            "key": list(o.key),
+            "coord_segment": None if o.coordinate is None
+            else o.coordinate[0],
+            "coord_offset": None if o.coordinate is None
+            else o.coordinate[1],
+            "predecessor": None if o.predecessor is None
+            else [o.predecessor.class_digest, o.predecessor.record_id],
+            "certificate": None if o.certificate is None
+            else [o.certificate.complete, o.certificate.unique,
+                  o.certificate.reason],
+            "placement": item["placement"],
+            "file_identities": sorted(item["file_identities"]),
+            "payload_digest": o.payload_digest,
+            "payload": dict(o.payload)})
+    owed = sorted(domain for (domain,) in conn.execute(
+        "SELECT d.domain FROM codex_quota_dirty_domains w "
+        "JOIN codex_quota_domains d ON d.domain_id = w.domain_id"))
+    return {"codex_quota_occurrences": sorted(rows, key=repr),
+            "codex_quota_dirty_domains": owed}
 
 
 def _as_raw_path(jr, monkeypatch, originals):
@@ -301,7 +347,24 @@ def test_quota_leg_cache_equal_to_raw_path(tmp_path, monkeypatch, layout):
         "the refill replayed out of journal order")
     assert coords["replayed"] == raw["replayed"]
     assert coords["coverage"] == raw["coverage"]
-    assert coords["cache"] == raw["cache"]
+    assert all(row["coord_segment"] is not None
+               for row in coords["cache"].get("codex_quota_occurrences", ())
+               if row["kind"] == "obs"), "the coordinate path lost a coordinate"
+    assert _without_coordinates(coords["cache"]) == _without_coordinates(
+        raw["cache"])
+
+
+def _without_coordinates(cache: dict) -> dict:
+    """#973: an occurrence records its record's journal coordinate, which
+    only the coordinate source carries (`_quota_coordinates` returns None for
+    a plain list of lines, the pre-#997 shape every product caller has left).
+    The two paths must agree on everything else."""
+    out = dict(cache)
+    if "codex_quota_occurrences" in out:
+        out["codex_quota_occurrences"] = [
+            dict(row, coord_segment=None, coord_offset=None)
+            for row in out["codex_quota_occurrences"]]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -368,6 +431,12 @@ def test_quota_leg_restart_after_destructive_clear(tmp_path, monkeypatch):
     calm_coverage["restarts"] = 1
     calm_coverage["concurrentWriter"] = disturbed["coverage"][
         "concurrentWriter"]
+    # #973 C9: the destructive clear arms the recovery obligation, so the
+    # restarted leg also runs the obligation's indexing, in further bounded
+    # units, before it mints and clears; an undisturbed pass owes none.
+    assert disturbed["coverage"]["chunks"] > calm["coverage"]["chunks"]
+    for key in ("chunks", "plannedChunks"):
+        calm_coverage[key] = disturbed["coverage"][key]
     assert disturbed["coverage"] == calm_coverage
     assert disturbed["cache"] == calm["cache"]
 

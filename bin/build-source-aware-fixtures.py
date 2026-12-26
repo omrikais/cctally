@@ -415,9 +415,23 @@ def _capture_source(module, args, *, command: str, state: str) -> str:
             raise RuntimeError("fixture unavailable")
         return original_source_entries(entry_args, *entry_args_rest, **kwargs)
 
+    original_ag_read = source.antigravity_read_windows
+
+    def fixture_antigravity_absent(_args, windows, **_kwargs):
+        # #1144 S1 I6: an All request adds the Antigravity leg. The fixtures
+        # model it as a machine with no Antigravity store (spec §6.11.1
+        # "absent"), never the runner's own discovery or cache.
+        import _lib_antigravity_report as report
+        coverage = report.CoverageResult(
+            state="absent", cost_complete=True, total_tokens_complete=True,
+            coverage_complete=True, warnings=("antigravity_store_absent",),
+            stores=report._empty_stores())
+        return [((), coverage) for _ in windows]
+
     module._emit = lambda content, *, kind, value: emitted.append(content)
     module._cctally_share._emit = lambda content, *, kind, value: emitted.append(content)
     source._source_entries = fixture_entries
+    source.antigravity_read_windows = fixture_antigravity_absent
     try:
         with _legacy_fixture_dependencies(
             module, command, populated=state != "all-claude-empty",
@@ -430,6 +444,7 @@ def _capture_source(module, args, *, command: str, state: str) -> str:
         module._emit = original_emit
         module._cctally_share._emit = original_share_emit
         source._source_entries = original_source_entries
+        source.antigravity_read_windows = original_ag_read
     return emitted[0] if args.format else stdout.getvalue()
 
 

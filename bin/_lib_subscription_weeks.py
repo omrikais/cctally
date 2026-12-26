@@ -43,6 +43,7 @@ import pathlib
 import sqlite3
 import sys
 from dataclasses import dataclass, replace
+from typing import NamedTuple, Sequence
 
 
 def _cctally():
@@ -235,9 +236,33 @@ def _apply_overlap_clamp_to_subweeks(weeks: list[SubWeek]) -> list[SubWeek]:
     return result
 
 
+def _subweek_reset_event_rows(
+    conn: sqlite3.Connection, account_key: "str | None",
+) -> list:
+    """The reset events ``_apply_reset_events_to_subweeks`` applies."""
+    acct_pred = "" if account_key is None else " WHERE account_key = ?"
+    acct_p: tuple = () if account_key is None else (account_key,)
+    # ORDERED THE WAY `_latest_reset_event_for_end` ORDERS (#750 S3, Unit B
+    # review), and the weekrefs twin carries the identical clause. Two rows can
+    # share one `(old_week_end_at, new_week_end_at)` pair and carry different
+    # effective instants — epoch 1013 admits that whenever the rows carry
+    # distinct origins — and the two single-valued roles below take the FIRST
+    # matching row. Unordered, "first" meant "whichever row was written last",
+    # which is not what the chokepoint answers, so two consumers disagreed
+    # about where a week starts. `unixepoch(...)`, never a lexical compare:
+    # the column carries mixed offset spellings.
+    return conn.execute(
+        "SELECT old_week_end_at, new_week_end_at, effective_reset_at_utc "
+        "FROM week_reset_events" + acct_pred
+        + " ORDER BY unixepoch(effective_reset_at_utc) DESC, id DESC",
+        acct_p,
+    ).fetchall()
+
+
 def _apply_reset_events_to_subweeks(
     conn: sqlite3.Connection, weeks: list[SubWeek], *,
     account_key: "str | None" = None,
+    event_rows: "Sequence | None" = None,
 ) -> list[SubWeek]:
     """Override SubWeek boundaries with reset-event effective moments.
 
@@ -290,24 +315,12 @@ def _apply_reset_events_to_subweeks(
     Compares by parsed datetime instant — SubWeek.{start,end}_ts are
     raw snapshot strings that may be written in non-UTC offsets while
     `week_reset_events.{old,new}_week_end_at` are canonicalized UTC.
+
+    ``event_rows`` (#1218): the rows of ``_subweek_reset_event_rows`` the
+    caller already read for this account; ``None`` reads them here.
     """
-    acct_pred = "" if account_key is None else " WHERE account_key = ?"
-    acct_p: tuple = () if account_key is None else (account_key,)
-    # ORDERED THE WAY `_latest_reset_event_for_end` ORDERS (#750 S3, Unit B
-    # review), and the weekrefs twin carries the identical clause. Two rows can
-    # share one `(old_week_end_at, new_week_end_at)` pair and carry different
-    # effective instants — epoch 1013 admits that whenever the rows carry
-    # distinct origins — and the two single-valued roles below take the FIRST
-    # matching row. Unordered, "first" meant "whichever row was written last",
-    # which is not what the chokepoint answers, so two consumers disagreed
-    # about where a week starts. `unixepoch(...)`, never a lexical compare:
-    # the column carries mixed offset spellings.
-    rows = conn.execute(
-        "SELECT old_week_end_at, new_week_end_at, effective_reset_at_utc "
-        "FROM week_reset_events" + acct_pred
-        + " ORDER BY unixepoch(effective_reset_at_utc) DESC, id DESC",
-        acct_p,
-    ).fetchall()
+    rows = (_subweek_reset_event_rows(conn, account_key)
+            if event_rows is None else event_rows)
     if not rows:
         return weeks
     parsed_events: list[
@@ -603,6 +616,88 @@ def _subscription_anchor_rows(
     ).fetchall()
 
 
+class WeekEvidence(NamedTuple):
+    """Stats rows a caller read for ``_compute_subscription_weeks`` (#1218):
+    the anchor rows and, when it read them too, the reset-event rows."""
+
+    anchors: "Sequence"
+    reset_events: "Sequence | None" = None
+
+
+class BuildAnchorRows:
+    """The subscription anchor rows one snapshot build attempt shares (#1218).
+
+    ``_subscription_anchor_rows`` reads every retained snapshot, and one build
+    asks for it twice: for its weekly periods and for its projects grid. The
+    build attempt creates this object and drops it with itself, so nothing
+    outlives an attempt, a retry or an error.
+
+    The rows are held per account under the identity of the snapshot they
+    were read in, and are served again only to a read unit that states the
+    same one: the stats store's bound file, epoch, protocol and Claude content
+    revision, its newest snapshot id, and its main file's settled write
+    signal. The revision moves with every tracked rewrite and delete, the id
+    with every append, and the file with a replacement or a write that
+    neither covers. Without a unit of its own (a refused one, or a plain
+    connection) or with any part missing, nothing is held or served.
+    """
+
+    __slots__ = ("_held",)
+
+    def __init__(self) -> None:
+        self._held: dict = {}
+
+    def rows(self, conn: sqlite3.Connection,
+             account_key: "str | None") -> "Sequence":
+        with _load_lib("_cctally_store_access").read_group(conn):
+            identity = self._identity(conn)
+            held = self._held.get(account_key)
+            if (identity is not None and held is not None
+                    and held[0][0].matches(identity[0])
+                    and held[0][1:] == identity[1:]):
+                return held[1]
+            rows = _subscription_anchor_rows(conn, account_key)
+        if identity is None:
+            self._held.pop(account_key, None)
+        else:
+            self._held[account_key] = (identity, rows)
+        return rows
+
+    @staticmethod
+    def _identity(conn: sqlite3.Connection) -> "tuple | None":
+        try:
+            newest = conn.execute(
+                "SELECT MAX(id) FROM weekly_usage_snapshots").fetchone()[0]
+            store = getattr(conn, "unit_identity", lambda: None)()
+            signal = None if store is None else _settled_write_signal(conn)
+        except (OSError, sqlite3.Error):
+            return None
+        return None if signal is None else (store, signal, newest)
+
+
+def _settled_write_signal(conn: sqlite3.Connection) -> "tuple | None":
+    """The main stats file's write identity, read inside an open unit, or
+    ``None`` when a later commit could leave it unchanged: WAL mode, a
+    filesystem with whole-second stamps, or a write too recent to tell from
+    the next one. The rules are the Codex stats digest's
+    (``_lib_dashboard_sources._stats_relations_digest_memoizable``)."""
+    files = _load_lib("_lib_dashboard_sources")
+    observed_at = files._stats_memo_now()
+    path = next((str(row[2]) for row in conn.execute("PRAGMA database_list")
+                 if row[1] == "main"), "")
+    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if not path or str(mode).lower() == "wal":
+        return None
+    stat = files._stats_file_stat(path)
+    signal = (path, stat.st_dev, stat.st_ino, stat.st_size,
+              stat.st_mtime_ns, stat.st_ctime_ns)
+    if (files._stats_stamps_are_whole_second(*signal[4:])
+            or observed_at - max(signal[4:]) / 1e9
+            < files._stats_digest_settle_seconds(signal)):
+        return None
+    return signal
+
+
 def _compute_subscription_weeks(
     conn: sqlite3.Connection,
     range_start: dt.datetime,
@@ -610,6 +705,7 @@ def _compute_subscription_weeks(
     config: "dict | None" = None,
     *,
     account_key: "str | None",
+    evidence: "WeekEvidence | None" = None,
 ) -> list[SubWeek]:
     """Generate the ordered list of subscription weeks overlapping [range_start, range_end].
 
@@ -636,6 +732,9 @@ def _compute_subscription_weeks(
     with no ``--config`` surface (dashboard) and for the monkeypatch
     carve-out (tests reach ``load_config`` via ``ns["load_config"]``).
 
+    ``evidence`` (#1218): the anchor rows, and possibly the reset events, the
+    caller already read for this account; ``None`` reads the store.
+
     Anthropic's reset day-of-week is not strictly stable across long spans —
     it can shift (observed: Thursday cycles in Feb, Friday cycles from Mar
     onward). A single-anchor 7-day-multiple extrapolation therefore generates
@@ -644,7 +743,9 @@ def _compute_subscription_weeks(
     """
     # Case A: snapshots exist. Account scoping (#341): a real key filters the
     # reset anchors to that account; None is the merged (all-accounts) read.
-    snap_rows = _subscription_anchor_rows(conn, account_key)
+    snap_rows = (
+        _subscription_anchor_rows(conn, account_key) if evidence is None
+        else evidence.anchors)
 
     weeks: list[SubWeek] = []
 
@@ -759,7 +860,8 @@ def _compute_subscription_weeks(
 
         return _apply_overlap_clamp_to_subweeks(
             _apply_reset_events_to_subweeks(
-                conn, weeks, account_key=account_key)
+                conn, weeks, account_key=account_key,
+                event_rows=evidence.reset_events if evidence else None)
         )
 
     # Case A2 (spec A1.6 Step 1 fallback): no usage snapshots, but a

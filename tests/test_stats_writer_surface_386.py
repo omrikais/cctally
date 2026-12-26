@@ -87,6 +87,11 @@ STATS_TABLES = frozenset({
     # It shipped outside this freeze in its first epoch (I2) and joins here
     # with NO exemption.
     "five_hour_credit_boundaries",
+    # #876 epoch 1026 (spec 4.1, 4.5): the close-rule row and the membership
+    # of window-end closes, written inside `_run_cycle`'s BEGIN IMMEDIATE and
+    # into a rebuild's or replay's private scratch.
+    "five_hour_close_rule",
+    "five_hour_block_members",
     # #825/#832 epoch 1018 (spec 5.6 item 9): the outcome quarantine — the
     # trigger log, the whole-prefix envelope and the per-account
     # certificates. Ingest writes them inside `_run_cycle`'s BEGIN IMMEDIATE
@@ -161,6 +166,9 @@ FROZEN_WRITE_SITES = {
         "five_hour_blocks": 1,
         # #943: the boundary companion's CREATE TABLE.
         "five_hour_credit_boundaries": 1,
+        # #876: the two window-end tables' CREATE TABLE.
+        "five_hour_close_rule": 1,
+        "five_hour_block_members": 1,
         # #825/#832 Task 4.0: the CREATE TABLE plus the
         # `trg_usage_snapshot_suppression` body's UPDATE, which points a
         # milestone at the 0 "no snapshot row" sentinel when the snapshot it
@@ -256,11 +264,25 @@ FROZEN_WRITE_SITES = {
     # of `bin/_cctally_record.py`, which loses its child-table pair) inside
     # `_run_cycle`'s ingest scope, and from `_backfill_five_hour_blocks` in a
     # rebuild's or completion's private scratch under its maintenance scope.
+    # #876: the projection's one UPDATE became two on the same connection, the
+    # end columns and `store_open_block_accounting`, which a window-end close
+    # also calls inside `_run_cycle`'s transaction.
     "_cctally_five_hour.py": {
         "five_hour_block_models": 3,
         "five_hour_block_projects": 3,
-        "five_hour_blocks": 3,
+        "five_hour_blocks": 4,
         "schema_migrations": 1,
+    },
+    "_cctally_five_hour_close.py": {
+        # #876: `project_close_rule`'s first-marked insert.
+        "five_hour_close_rule": 1,
+        # `_close_block`'s one UPDATE, on `ctx.conn` inside `_run_cycle`'s
+        # BEGIN IMMEDIATE (R1), and `apply_retained_close`'s, which runs only
+        # in a replay's private scratch database.
+        "five_hour_blocks": 2,
+        # `replace_block_members`: a DELETE and an upsert, called wherever a
+        # close's child rows are replaced, in that caller's regime.
+        "five_hour_block_members": 2,
     },
     # #496 S5b: `_write_selector_state` replaced `_write_effective_metadata`
     # outright — the rebuild was that function's only caller, so it was deleted
@@ -332,7 +354,16 @@ FROZEN_WRITE_SITES = {
         # duplicate.
         "meter_rate_change_events": 2,
         "quota_alert_arming": 2,
-        "quota_threshold_events": 1,
+        # Two, both in `_apply_quota_threshold_event`: the natural-key UPSERT
+        # (#416 spec §7.2) and, since #1145 S2 §6.12, a plain `INSERT OR
+        # IGNORE` taken only for `source = 'antigravity'`, so a later event
+        # under the same key never rewrites the first, delivered decision.
+        # The applier is reached only through `_apply_evt`: live, on
+        # `ctx.conn` inside `_run_cycle`'s `BEGIN IMMEDIATE` under
+        # `stats_write_scope("ingest", ingest_lock=True)`; on a rebuild or
+        # rederive, against its private scratch index under that
+        # maintenance scope. The second statement adds no call path.
+        "quota_threshold_events": 2,
         # Two, both #496 S5b §4.7 and both sanctioned. `_write_quota_projection_
         # state`'s upsert runs in the rebuild's second stats transaction, under
         # the maintenance exclusive that rebuild already holds, in the SAME
@@ -417,7 +448,9 @@ FROZEN_WRITE_SITES = {
         # `maybe_update_five_hour_block` when it creates a block, on `ctx.conn`
         # inside `_run_cycle`'s BEGIN IMMEDIATE (R1) or a scratch replay.
         "five_hour_block_openings": 1,
-        "five_hour_blocks": 5,
+        # #876: `maybe_update_five_hour_block`'s two close sweeps became one
+        # UPDATE over the transition set it already read.
+        "five_hour_blocks": 4,
         # #943: the boundary companion's `INSERT OR IGNORE` in
         # `detect_reset_and_credit`'s five-hour confirm leg, run only when
         # the credit INSERT took effect, on `ctx.conn` inside `_run_cycle`'s

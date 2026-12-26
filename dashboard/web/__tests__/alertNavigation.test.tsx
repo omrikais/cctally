@@ -26,11 +26,19 @@ import {
 } from '../src/store/store';
 import {
   CLOSED_WINDOW_REASON,
+  LIVE_WEEK_MISMATCH_REASON,
   NO_BLOCK_IDENTITY_REASON,
+  OTHER_ACCOUNT_REASON,
   VENDOR_WIDE_PROJECT_REASON,
 } from '../src/lib/alertScope';
+import {
+  CLAUDE_ACCOUNT_ALT,
+  CLAUDE_ACCOUNT_MAIN,
+  makeClaudeCurrentWeeks,
+  makeDecoratedClaudeSourceData,
+} from '../src/test-utils/sourceEnvelope';
 import fixture from './fixtures/envelope.json';
-import type { AlertEntry, Envelope } from '../src/types/envelope';
+import type { AccountCard, AlertEntry, Envelope } from '../src/types/envelope';
 
 // The shared fixture's live subscription week: generated_at 2026-04-24T13:07Z,
 // reset_at_utc 2026-04-28T00:00Z. Every "live" alert below is anchored to it,
@@ -356,5 +364,79 @@ describe('#620 S1 D12 — ForecastModal warning verdict', () => {
     const { container } = render(<ForecastModal />);
     expect(container.querySelector('.mfc-explain')).toBeNull();
     expect(getState().openModal).toBe('forecast');
+  });
+});
+
+// #960 — the envelope's own week belongs to MAIN (it reported last) and ends on
+// 28 April; ALT's ends a day later. Every link below lands on the Claude tab,
+// so it is the PROVIDER slot's account that decides what it may open.
+describe('#960 — week links under an account focus', () => {
+  const ALT_WEEK_START = '2026-04-22T00:00:00Z';
+
+  function decorated(env: Record<string, unknown>): Record<string, unknown> {
+    const e = env as unknown as {
+      current_week: Record<string, unknown>;
+      claude_current_weeks: unknown;
+      sources: { claude: { data: { accounts?: AccountCard[] } } };
+    };
+    e.current_week.account_key = CLAUDE_ACCOUNT_MAIN;
+    e.sources.claude.data.accounts = makeDecoratedClaudeSourceData().accounts;
+    e.claude_current_weeks = makeClaudeCurrentWeeks();
+    return env;
+  }
+  const weekly = (accountKey: string, start: string) => alert({
+    axis: 'weekly', accountKey, accountLabel: 'x', context: { week_start_at: start },
+  } as never);
+  const focus = (slot: 'provider' | 'all', account: string) => dispatch({
+    type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot, account,
+  });
+
+  it('opens the focused account\u2019s week from All and moves no focus', () => {
+    // The All slot names the other account: the link does not land there.
+    focus('all', CLAUDE_ACCOUNT_MAIN);
+    focus('provider', CLAUDE_ACCOUNT_ALT);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    updateSnapshot(decorated(baseEnv()) as unknown as Envelope);
+    dispatch({ type: 'SHOW_ALERT_TOAST', alert: weekly(CLAUDE_ACCOUNT_ALT, ALT_WEEK_START) });
+    const { container } = render(<Toast />);
+    const before = getState().accountFocus;
+
+    fireEvent.click(container.querySelector('.alert-row-open') as HTMLButtonElement);
+    expect(getState().openModal).toBe('current-week');
+    expect(getState().activeSource).toBe('claude');
+    expect(getState().accountFocus).toBe(before);
+  });
+
+  it.each([
+    ['another account is focused', CLAUDE_ACCOUNT_ALT,
+      weekly(CLAUDE_ACCOUNT_MAIN, LIVE_WEEK_START)],
+    ['nobody is focused and another account reported last', null,
+      weekly(CLAUDE_ACCOUNT_ALT, ALT_WEEK_START)],
+  ])('a toast names the other account when %s', (_name, focused, entry) => {
+    updateSnapshot(decorated(baseEnv()) as unknown as Envelope);
+    if (focused != null) focus('provider', focused);
+    dispatch({ type: 'SHOW_ALERT_TOAST', alert: entry });
+    const { container } = render(<Toast />);
+    expect(container.querySelector('.alert-row-open')).toBeNull();
+    expect(container.querySelector('.alert-row-withheld')?.textContent).toBe(OTHER_ACCOUNT_REASON);
+  });
+
+  it('the budget and forecast links refuse a focused week that ends elsewhere', () => {
+    const env = decorated(envWithClaudeBudget('over') as unknown as Record<string, unknown>);
+    (env.forecast as Record<string, unknown>).verdict = 'cap';
+    updateSnapshot(env as unknown as Envelope);
+    focus('provider', CLAUDE_ACCOUNT_ALT);
+    const budget = render(
+      <BudgetComposition env={env as unknown as Envelope} selection="claude" surface="panel" />,
+    );
+    expect(budget.container.querySelector('.budget-explain')).toBeNull();
+    expect(budget.container.querySelector('.alert-row-withheld')?.textContent)
+      .toBe(LIVE_WEEK_MISMATCH_REASON);
+
+    dispatch({ type: 'OPEN_MODAL', kind: 'forecast' });
+    const forecast = render(<ForecastModal />);
+    expect(forecast.container.querySelector('.mfc-explain')).toBeNull();
+    expect(forecast.container.querySelector('.alert-row-withheld')?.textContent)
+      .toBe(LIVE_WEEK_MISMATCH_REASON);
   });
 });

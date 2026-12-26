@@ -329,6 +329,7 @@ BASE_FHB_JSON = """\
     "status": "closed",
     "finalFiveHourPercent": 16.0,
     "totalCost": 323.84,
+    "costBasis": "openLastObservation",
     "dollarsPerPercent": 20.24,
     "inputTokens": 0,
     "outputTokens": 0,

@@ -748,9 +748,8 @@ codex_ground_truth_invariant
 # Speed scalar-multiplier invariants (issue #86 Session D): on a single-model
 # fixture, Σ(--speed fast) == Σ(--speed standard) × per-model multiplier. Two
 # scenarios pin the override (gpt-5.5 → ×2.5) and fallback (gpt-5 → ×2.0)
-# branches of _codex_fast_multiplier exactly. The fixture HOME carries no
-# ~/.codex/config.toml, so the standard/fast values are unambiguous (auto would
-# resolve to standard, but we force the tiers explicitly here).
+# branches of _codex_fast_multiplier exactly. Both comparisons override the
+# per-request tier across the whole report.
 reconcile_invariant "speed_override_2_5x" \
     "$FIXTURES/speed/override-model" \
     "codex-daily --speed fast --json" \

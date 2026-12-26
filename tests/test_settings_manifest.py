@@ -101,8 +101,9 @@ def manifest():
 def test_every_allowed_key_has_exactly_one_rendered_disposition(manifest):
     from _cctally_config import ALLOWED_CONFIG_KEYS
 
-    # 38 since #661 S2 added `alerts.rate_change_enabled`.
-    assert len(ALLOWED_CONFIG_KEYS) == 38
+    # 38 since #661 S2 added `alerts.rate_change_enabled`; 43 since #1145 S2
+    # added the vendor-wide `budget.antigravity` block and its four leaves.
+    assert len(ALLOWED_CONFIG_KEYS) == 43
     for key in ALLOWED_CONFIG_KEYS:
         entries = [e for e in manifest if e["key"] == key]
         assert len(entries) == 1, f"{key} has {len(entries)} dispositions"
@@ -133,7 +134,9 @@ def test_the_partition_matches_the_specified_counts(manifest):
         "editable": 14,
         "readOnly": 1,
         "disclosed": 3,
-        "cliOnly": 20,
+        # 25 since #1145 S2: the Antigravity budget block and its four leaves
+        # are CLI-only, because the dashboard does not mirror that budget.
+        "cliOnly": 25,
     }
 
 
@@ -225,6 +228,14 @@ PINNED_COMMANDS = {
     "budget.codex.period": "cctally config set budget.codex.period calendar-month",
     "budget.codex.alert_thresholds":
         "cctally config set budget.codex.alert_thresholds 90,100",
+    "budget.antigravity": "cctally budget set 50 --vendor antigravity",
+    "budget.antigravity.amount_usd": "cctally budget set 50 --vendor antigravity",
+    "budget.antigravity.period":
+        "cctally config set budget.antigravity.period calendar-week",
+    "budget.antigravity.alerts_enabled":
+        "cctally config set budget.antigravity.alerts_enabled false",
+    "budget.antigravity.alert_thresholds":
+        "cctally config set budget.antigravity.alert_thresholds 90,100",
 }
 
 

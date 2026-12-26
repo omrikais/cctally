@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 # Contract harness for the fail-closed ShellCheck gate (#546).
 #
-# Every case runs the real pinned ShellCheck binary. The synthetic trees prove
-# the version, manifest, surface, target-drift, and warning contracts; the final
-# real-tree leg proves the checked-out shell estate itself is clean.
+# Every case runs the real pinned ShellCheck binary unless it names a small
+# fake engine. The synthetic trees prove the version, manifest, surface,
+# target-drift, and warning contracts; the final real-tree leg proves the
+# checked-out shell estate itself is clean.
+#
+# Exit status (#1134): 3 when any infrastructure fault occurred, taking
+# precedence over everything else; otherwise 1 for any contract mismatch and
+# 0 when clean. An infrastructure fault is a real binary the harness cannot
+# resolve or verify (exactly version 0.11.0) itself, or a real-binary leg run
+# with --quick-gate whose checker exits 4 (ShellCheck could not be run or
+# verified) where 4 was not the expected exit. The quick gate maps 3 to
+# `incomplete` and 1 to `failed`, so a broken runner never bounces a correct
+# change. Fake-engine cases are contract cases: an unexpected exit from one is
+# a mismatch. The real binary is SHELLCHECK_BIN when set, else `shellcheck`
+# from PATH.
 
 set -uo pipefail
 # #940 C11: drop one trailing slash (the macOS default TMPDIR carries one), so
@@ -22,11 +34,12 @@ SHELLCHECK_BIN=${SHELLCHECK_BIN:-$(command -v shellcheck 2>/dev/null || true)}
 
 pass_count=0
 fail_count=0
+infra_count=0
 SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cctally-shellcheck-XXXXXX") || exit 1
 
 cleanup_on_exit () {
     local rc=$?
-    if [ "$fail_count" -eq 0 ] && [ "$rc" -eq 0 ]; then
+    if [ "$fail_count" -eq 0 ] && [ "$infra_count" -eq 0 ] && [ "$rc" -eq 0 ]; then
         rm -rf "$SCRATCH_DIR"
     else
         printf 'Scratch dir preserved for debugging: %s\n' "$SCRATCH_DIR" >&2
@@ -39,6 +52,9 @@ report () {
     if [ "$status" = PASS ]; then
         pass_count=$((pass_count + 1))
         printf 'PASS: %s\n' "$case_name"
+    elif [ "$status" = INFRA ]; then
+        infra_count=$((infra_count + 1))
+        printf 'INFRA: %s%s\n' "$case_name" "${detail:+ — $detail}" >&2
     else
         fail_count=$((fail_count + 1))
         printf 'FAIL: %s%s\n' "$case_name" "${detail:+ — $detail}" >&2
@@ -61,13 +77,24 @@ write_clean () {
     chmod +x "$path"
 }
 
-expect_rc () {
-    local name="$1" want_rc="$2" root="$3" surface="$4" want_text="${5-}"
-    local log="$SCRATCH_DIR/$name.log" rc
+# run_case NAME WANT_RC BINARY MODE ROOT SURFACE [TEXT]: one checker run.
+# MODE is `legacy` or `quick-gate`; BINARY is `real` (the resolved pinned
+# binary) or a fake engine's path.
+run_case () {
+    local name="$1" want_rc="$2" binary="$3" mode="$4" root="$5" surface="$6" want_text="${7-}"
+    local log="$SCRATCH_DIR/$name.log" rc engine="$3"
+    local -a flags=()
+    [ "$binary" = real ] && engine="$SHELLCHECK_BIN"
+    [ "$mode" = quick-gate ] && flags=(--quick-gate)
     "$GATE" --repo-root "$root" --surface "$surface" \
-        --shellcheck "$SHELLCHECK_BIN" > "$log" 2>&1
+        --shellcheck "$engine" ${flags[@]+"${flags[@]}"} > "$log" 2>&1
     rc=$?
-    if [ "$rc" -ne "$want_rc" ]; then
+    if [ "$rc" -ne "$want_rc" ] && [ "$binary" = real ] && [ "$mode" = quick-gate ] && [ "$rc" -eq 4 ]; then
+        report "$name" INFRA "the pinned ShellCheck could not be run or verified (checker exit 4, see $log)"
+    elif [ "$rc" -ne "$want_rc" ] && [ "$binary" = real ] && [ "$mode" = legacy ] \
+        && grep -Eq 'could not (run|read) ShellCheck|is not the pinned|ShellCheck could not (start|check every target)' "$log"; then
+        report "$name" INFRA "the pinned ShellCheck could not be run or verified in a legacy leg (see $log)"
+    elif [ "$rc" -ne "$want_rc" ]; then
         report "$name" FAIL "expected exit $want_rc, got $rc (see $log)"
     elif [ -n "$want_text" ] && ! grep -Fq "$want_text" "$log"; then
         report "$name" FAIL "exit matched, but diagnostic omitted '$want_text' (see $log)"
@@ -76,29 +103,52 @@ expect_rc () {
     fi
 }
 
+# The legacy contract with the real binary.
+expect_rc () {
+    run_case "$1" "$2" real legacy "$3" "$4" "${5-}"
+}
+
+# The quick-gate contract with the real binary (an infrastructure leg).
+expect_qg () {
+    run_case "$1" "$2" real quick-gate "$3" "$4" "${5-}"
+}
+
+# fake_engine NAME BODY: a small ShellCheck stand-in (a bash script).
+fake_engine () {
+    local engine="$SCRATCH_DIR/fake-$1"
+    printf '%s\n%s\n' '#!/usr/bin/env bash' "$2" > "$engine"
+    chmod +x "$engine"
+    printf '%s\n' "$engine"
+}
+
+PINNED_VERSION_TEXT='printf "%s\n" "ShellCheck - shell script analysis tool" "version: 0.11.0"'
+
 if [ ! -x "$GATE" ]; then
     report bootstrap FAIL "$GATE is absent or not executable"
-elif [ -z "$SHELLCHECK_BIN" ]; then
-    report bootstrap FAIL "the pinned shellcheck executable is absent from PATH"
+elif [ -z "$SHELLCHECK_BIN" ] || [ ! -x "$SHELLCHECK_BIN" ]; then
+    report bootstrap INFRA "the pinned shellcheck executable is absent (SHELLCHECK_BIN or PATH)"
+elif ! version_text=$("$SHELLCHECK_BIN" --version 2>/dev/null) \
+        || ! printf '%s\n' "$version_text" | grep -qx 'version: 0.11.0'; then
+    report bootstrap INFRA "$SHELLCHECK_BIN is not the pinned ShellCheck 0.11.0"
 else
     d=$(new_tree clean-private private)
     write_clean "$d/bin/public.sh"
     write_clean "$d/bin/private.sh"
     printf '%s\n' 'public bin/public.sh' 'private bin/private.sh' \
         > "$d/tests/shellcheck-targets.txt"
-    expect_rc clean-private 0 "$d" private
+    expect_qg clean-private 0 "$d" private
 
     d=$(new_tree clean-public public)
     write_clean "$d/bin/public.sh"
     printf '%s\n' 'public bin/public.sh' 'private bin/private.sh' \
         > "$d/tests/shellcheck-targets.txt"
-    expect_rc clean-public 0 "$d" public
+    expect_qg clean-public 0 "$d" public
 
     d=$(new_tree warning private)
     printf '%s\n%s\n' '#!/usr/bin/env bash' 'cd "$1"' > "$d/bin/warning.sh"
     chmod +x "$d/bin/warning.sh"
     printf '%s\n' 'public bin/warning.sh' > "$d/tests/shellcheck-targets.txt"
-    expect_rc warning 3 "$d" private 'SC2164'
+    expect_qg warning 3 "$d" private 'SC2164'
 
     d=$(new_tree empty-manifest private)
     : > "$d/tests/shellcheck-targets.txt"
@@ -171,9 +221,64 @@ else
     # owner checkouts carry .mirror-allowlist, while the published snapshot
     # deliberately does not. Hard-coding `private` made this public harness
     # demand maintainer-only targets that cannot exist in a mirror checkout.
-    expect_rc real-tree 0 "$REPO_ROOT" auto
+    expect_qg real-tree 0 "$REPO_ROOT" auto
+
+    # --- #1134: the --quick-gate exit split (defect 3, tool failure 4) ----
+    d=$(new_tree non-utf8-manifest private)
+    write_clean "$d/bin/clean.sh"
+    printf 'public bin/clean.sh\n# \377\376\n' > "$d/tests/shellcheck-targets.txt"
+    expect_qg non-utf8-manifest-quick-gate 3 "$d" private 'could not be read'
+    expect_rc non-utf8-manifest-legacy 3 "$d" private 'could not be read'
+
+    d=$(new_tree rejected-directive private)
+    printf '%s\n' '#!/usr/bin/env bash' '# ShellCheck: a fixture suppression.' \
+        '# shellcheck disable=SC2086' 'printf "%s\n" $*' > "$d/bin/clean.sh"
+    chmod +x "$d/bin/clean.sh"
+    printf '%s\n' 'public bin/clean.sh' > "$d/tests/shellcheck-targets.txt"
+    expect_qg rejected-directive-quick-gate 3 "$d" private 'not allowed at the warning threshold'
+
+    d=$(new_tree tool-trees private)
+    write_clean "$d/bin/clean.sh"
+    printf '%s\n' 'public bin/clean.sh' > "$d/tests/shellcheck-targets.txt"
+    run_case unverifiable-binary-quick-gate 4 /usr/bin/true quick-gate "$d" private \
+        'could not read ShellCheck version'
+    run_case absent-binary-quick-gate 4 "$SCRATCH_DIR/absent-shellcheck" quick-gate "$d" private \
+        'could not run ShellCheck'
+    engine=$(fake_engine old-version \
+        'printf "%s\n" "ShellCheck - shell script analysis tool" "version: 0.10.0"')
+    run_case wrong-version-quick-gate 4 "$engine" quick-gate "$d" private 'is not the pinned'
+    engine=$(fake_engine verify-then-fail "if [ \"\$1\" = --version ]; then $PINNED_VERSION_TEXT; exit 0; fi
+exit 2")
+    run_case verify-then-fail-quick-gate 4 "$engine" quick-gate "$d" private 'ShellCheck exited 2'
+    run_case verify-then-fail-legacy 3 "$engine" legacy "$d" private 'ShellCheck exited 2'
+    # A target whose ShellCheck process cannot start: the engine answers
+    # --version, then removes itself.
+    engine=$(fake_engine vanishing "if [ \"\$1\" = --version ]; then $PINNED_VERSION_TEXT; rm -f \"\$0\"; exit 0; fi
+exit 0")
+    run_case spawn-failure-quick-gate 4 "$engine" quick-gate "$d" private 'could not start'
+    engine=$(fake_engine vanishing "if [ \"\$1\" = --version ]; then $PINNED_VERSION_TEXT; rm -f \"\$0\"; exit 0; fi
+exit 0")
+    run_case spawn-failure-legacy 3 "$engine" legacy "$d" private 'could not start'
+
+    d=$(new_tree findings-and-failure private)
+    write_clean "$d/bin/findings.sh"
+    write_clean "$d/bin/failing.sh"
+    printf '%s\n' 'public bin/findings.sh' 'public bin/failing.sh' > "$d/tests/shellcheck-targets.txt"
+    engine=$(fake_engine findings-and-failure "if [ \"\$1\" = --version ]; then $PINNED_VERSION_TEXT; exit 0; fi
+for last; do :; done
+if [ \"\$last\" = bin/findings.sh ]; then printf '%s\n' 'bin/findings.sh:2:1: warning: a stand-in finding [SC2164]'; exit 1; fi
+exit 2")
+    run_case findings-and-failure-quick-gate 4 "$engine" quick-gate "$d" private 'a stand-in finding'
+    if ! grep -Fq 'bin/failing.sh: ShellCheck exited 2' "$SCRATCH_DIR/findings-and-failure-quick-gate.log"; then
+        report findings-and-failure-reports-both FAIL "the tool failure was not printed beside the finding"
+    else
+        report findings-and-failure-reports-both PASS
+    fi
 fi
 
 printf '%s\n' '----'
-printf 'passed: %d   failed: %d\n' "$pass_count" "$fail_count"
-[ "$fail_count" -eq 0 ]
+printf 'passed: %d   failed: %d   infrastructure: %d\n' "$pass_count" "$fail_count" "$infra_count"
+if [ "$infra_count" -ne 0 ]; then
+    exit 3
+fi
+[ "$fail_count" -eq 0 ] || exit 1

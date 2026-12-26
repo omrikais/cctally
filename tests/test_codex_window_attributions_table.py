@@ -642,6 +642,13 @@ def test_the_locked_rehydration_phase_makes_one_journal_pass(env, monkeypatch):
         yield from real_iter_range(cursor, hw, segments)
 
     monkeypatch.setattr(jr, "iter_range", counting_iter_range)
+    # The projection reconcile the sync runs after releasing the flocks (the
+    # rebuild's cleared quota recovery obligation changed what quota reads
+    # return, #973 A2-4) reads stats.db's own journal cursor, outside the
+    # locked phase this test is about.
+    import _cctally_quota
+    monkeypatch.setattr(_cctally_quota, "reconcile_codex_quota_projection",
+                        lambda **_kwargs: None)
     conn = ns["open_cache_db"]()
     try:
         ns["sync_codex_cache"](conn, rebuild=True)

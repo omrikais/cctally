@@ -2,6 +2,8 @@ import { useSyncExternalStore } from 'react';
 import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { sourceAccounts } from '../store/accountFocus';
 import { PanelGrip } from '../components/PanelGrip';
+import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailure } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { resolveVerdict } from '../lib/verdict';
@@ -10,10 +12,12 @@ import { fmt } from '../lib/fmt';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
 import {
+  panelReadState,
   presentationForecast,
   presentationForecastComposition,
   type ProviderPresentationSection,
   type ForecastPresentation,
+  type ProviderReadState,
 } from '../lib/dashboardPresentation';
 import { SourceChip } from './sourcePanel';
 import { BudgetComposition } from '../components/BudgetBlock';
@@ -25,8 +29,9 @@ import type { Envelope } from '../types/envelope';
  * the short-register cause when it was withheld.
  *
  * Returns null when the server published no quota object at all, which is
- * every server predating this session and every Codex projection — so the
- * panel keeps exactly the shape it had rather than growing an empty row.
+ * every server predating this session — so the panel keeps exactly the shape
+ * it had rather than growing an empty row. The object is Claude's: a Codex
+ * view must not call this.
  */
 export function forecastBasisLine(
   env: Envelope | null,
@@ -63,11 +68,43 @@ export function ForecastPerAccountValue(): JSX.Element {
   );
 }
 
+// #1179 — the line under the projection. A failed read replaces the "is
+// unavailable" copy, which the absent forecast keeps, and joins the reason of a
+// projection that is still on screen.
+function ForecastReason({
+  section,
+  read,
+}: {
+  section: ProviderPresentationSection<ForecastPresentation> | null;
+  read: ProviderReadState | undefined;
+}) {
+  const shown = section?.value != null;
+  if (!shown && read?.status === 'loading') return <PanelSkeleton lines={1} />;
+  return (
+    <>
+      {read?.status === 'failed' && (
+        <PanelReadFailure
+          source={read.source}
+          noun="forecast"
+          retrying={read.retrying}
+          hasRows={shown}
+          className="provider-section-reason"
+        />
+      )}
+      {section?.reason && (shown || read?.status !== 'failed') && (
+        <div className="provider-section-reason">{section.reason}</div>
+      )}
+    </>
+  );
+}
+
 function ForecastProviderSummary({
   section,
+  read,
   perAccount,
   env,
 }: {
+  read: ProviderReadState | undefined;
   section: ProviderPresentationSection<ForecastPresentation>;
   perAccount: boolean;
   env: Envelope | null;
@@ -137,9 +174,7 @@ function ForecastProviderSummary({
           {' '}{verdict.label}
         </span>
       )}
-      {section.reason && !perAccount && (
-        <div className="provider-section-reason">{section.reason}</div>
-      )}
+      {!perAccount && <ForecastReason section={section} read={read} />}
       {/* #556 S4 — the panel dropped every foot line although the composition
           already handed it one, so both providers lost their footers. Same
           markup as the single-provider card's footer below. (S4's footers are
@@ -178,6 +213,7 @@ export function ForecastPanel() {
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const scope = useAccountScope(activeSource, scopeProviderFor(activeSource));
   const composition = presentationForecastComposition(env, activeSource);
+  const reads = panelReadState(env, activeSource, 'forecast', scope.accountKey);
   // #416 QA P0. On the Codex tab the gate is the scope chokepoint's own answer
   // (decorated AND unfocused), the same predicate the hero uses. On the
   // combined tab there is no Codex chip to focus, so the gate is simply whether
@@ -230,6 +266,7 @@ export function ForecastPanel() {
             <ForecastProviderSummary
               key={section.source}
               section={section}
+              read={reads.find((read) => read.source === section.source)}
               env={env}
               perAccount={section.source === 'codex' && codexPerAccount}
             />
@@ -273,10 +310,12 @@ export function ForecastPanel() {
     ? '≥100%'
     : fmt.pct1(fc.projected);
   // #661 S2 sections 9, 10 and 6.6. Both are null on every server predating
-  // this session and on a Codex projection, so the panel keeps its committed
-  // shape there rather than growing an empty row and an empty chip.
-  const basisLine = forecastBasisLine(env);
-  const rateChange = env?.forecast?.quota?.rate_change ?? null;
+  // this session, so the panel keeps its committed shape there rather than
+  // growing an empty row and an empty chip. `env.forecast` is Claude's on every
+  // source, so the Codex panel must not read it (#1222).
+  const claudeQuota = activeSource === 'claude' ? env?.forecast?.quota : null;
+  const basisLine = claudeQuota == null ? null : forecastBasisLine(env);
+  const rateChange = claudeQuota?.rate_change ?? null;
   const rateChangeActive = rateChange?.active === true;
   return (
     <section
@@ -350,9 +389,7 @@ export function ForecastPanel() {
             </div>
           )}
         </div>
-        {section?.reason && !perAccount && (
-          <div className="provider-section-reason">{section.reason}</div>
-        )}
+        {!perAccount && <ForecastReason section={section} read={reads[0]} />}
         {/* #264 S1 (VOID-1) — pace bar: projection toward the 100% cap, sized
             to week_avg_projection_pct (clamped 0..100) and verdict-tinted, so
             the short-row tile fills its matched height instead of leaving a

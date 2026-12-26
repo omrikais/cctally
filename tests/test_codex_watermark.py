@@ -602,6 +602,7 @@ def test_budgeted_resume_keeps_the_new_generation_watermark(
         _auth_json("acct-a", "a@example.com"))
     head = "\n".join([
         _session_meta_line("2026-07-01T10:00:00Z", "sess-budgeted"),
+        _settings("sess-budgeted", "priority"),
         json.dumps({
             "timestamp": "2026-07-01T10:00:00Z",
             "type": "turn_context",
@@ -662,16 +663,19 @@ def test_budgeted_resume_keeps_the_new_generation_watermark(
             "SELECT total_tokens, account_key FROM codex_session_entries "
             "WHERE timestamp_utc >= '2026-07-01T18:00:00'"))
         file_state = cache.execute(
-            "SELECT ingest_complete, last_total_tokens FROM codex_session_files"
+            "SELECT ingest_complete, last_total_tokens, last_service_tier, "
+            "service_tier_state FROM codex_session_files"
         ).fetchone()
     finally:
         cache.close()
     assert partial == [(1_600, _account_key("acct-b", "b@example.com"))]
-    assert file_state == (0, 1_600)
+    assert file_state == (0, 1_600, "fast", 1)
 
     cache = ns["open_cache_db"]()
     try:
         ns["sync_codex_cache"](cache)
+        assert cache.execute("SELECT DISTINCT service_tier FROM codex_session_entries"
+                             ).fetchall() == [("fast",)]
         final = list(cache.execute(
             "SELECT total_tokens, account_key FROM codex_session_entries "
             "WHERE timestamp_utc >= '2026-07-01T18:00:00' "
@@ -682,3 +686,326 @@ def test_budgeted_resume_keeps_the_new_generation_watermark(
         (1_600, _account_key("acct-b", "b@example.com")),
         (1_700, _account_key("acct-b", "b@example.com")),
     ]
+
+
+_TIER_TS = "2026-07-01T10:00:00Z"
+
+
+def _settings(thread, tier):
+    return json.dumps({"timestamp": _TIER_TS, "type": "event_msg", "payload": {
+        "type": "thread_settings_applied", "thread_id": thread,
+        "thread_settings": {} if tier is None else {"service_tier": tier}}})
+
+
+def _tier_usage(index):
+    return _token_count_line(f"2026-07-01T10:00:{index:02}Z", 10, 10 * index)
+
+
+def test_tiers_follow_only_bound_snapshots_in_physical_order(tmp_path, capsys, monkeypatch):
+    """A child may copy parent records. Missing evidence must clear Fast."""
+    monkeypatch.setattr(lj, "_warned_codex_service_tier", False)
+    path = tmp_path / "rollout-child.jsonl"
+    path.write_text("\n".join([
+        _settings("child", "fast"),
+        json.dumps({"timestamp": _TIER_TS, "type": "session_meta",
+                    "payload": {"id": "child", "session_id": "parent"}}),
+        _tier_usage(1), _settings("child", "priority"), _tier_usage(1),
+        _settings("parent", "default"), _tier_usage(2),
+        _session_meta_line(_TIER_TS, "child"), _tier_usage(3),
+        _settings("child", None), _tier_usage(4),
+        _settings("child", "standard"), _tier_usage(5),
+        _settings("child", ["fast"]), _tier_usage(6),
+        _settings("child", "fast"), _settings("child", "private-unsupported"),
+        _settings("child", "private-unsupported"), _tier_usage(7),
+        _settings("child", "fast"), _session_meta_line(_TIER_TS, "other"),
+        _tier_usage(8),
+    ]) + "\n")
+    with path.open() as fh:
+        rows = [entry for _, entry in _iter(fh, str(path))]
+    assert [entry.service_tier for entry in rows] == [
+        None, "fast", "fast", None, "standard", None, None, None]
+    warning = capsys.readouterr().err
+    assert "private-unsupported" not in warning
+    assert warning.count("service_tier") == 1
+
+
+def test_settings_only_resume_is_scoped_to_the_thread(tmp_path, monkeypatch):
+    """Two files share one home. Only A changes price after its settings tail."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    home = tmp_path / "provider"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    for sid in ("a", "b"):
+        (sessions / f"rollout-{sid}.jsonl").write_text("\n".join([
+            _session_meta_line(_TIER_TS, sid), _settings(sid, "default"),
+            _tier_usage(1)]) + "\n")
+    for change in ("priority", "standard", None):
+        cache = ns["open_cache_db"]()
+        try:
+            ns["sync_codex_cache"](cache)
+        finally:
+            cache.close()
+        with (sessions / "rollout-a.jsonl").open("a") as fh:
+            fh.write(_settings("a", change) + "\n")
+        cache = ns["open_cache_db"]()
+        try:
+            ns["sync_codex_cache"](cache)
+        finally:
+            cache.close()
+        for sid in ("a", "b"):
+            with (sessions / f"rollout-{sid}.jsonl").open("a") as fh:
+                fh.write(_tier_usage({"priority": 2, "standard": 3, None: 4}[change]) + "\n")
+    cache = ns["open_cache_db"]()
+    try:
+        for rebuild in (False, True):
+            ns["sync_codex_cache"](cache, rebuild=rebuild)
+            assert cache.execute(
+                "SELECT service_tier FROM codex_session_entries "
+                "ORDER BY source_path, line_offset").fetchall() == [
+                    ("standard",), ("fast",), ("standard",), (None,),
+                    *(("standard",),) * 4]
+    finally:
+        cache.close()
+
+
+def _legacy_tier_cache(tmp_path, monkeypatch):
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    home = tmp_path / "provider"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    path = home / "sessions" / "rollout-a.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("\n".join([
+        _session_meta_line(_TIER_TS, "a"), _settings("a", "default"),
+        _tier_usage(1), _tier_usage(2), _settings("a", "priority"),
+        _tier_usage(3), _tier_usage(4)]) + "\n")
+    conn = ns["open_cache_db"]()
+    sync = ns["sync_codex_cache"]
+    sync(conn, maintenance="caller")
+    conn.execute("UPDATE codex_session_entries SET service_tier=NULL")
+    conn.execute("UPDATE codex_session_files SET last_service_tier=NULL, "
+                 "service_tier_state=0")
+    conn.commit()
+    return sync, conn, path
+
+
+def test_upgrade_defers_hook_then_enriches_once_in_place(tmp_path, monkeypatch):
+    """Withdraw readiness until the clean pass. Never emit per-row changes."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+    import _cctally_db as db
+    import _cctally_read_model_owner as owner
+
+    try:
+        owner.arm_owner_phase(conn)
+        facts = "SELECT id, line_offset, account_key, total_tokens " \
+                "FROM codex_session_entries ORDER BY id"
+        before = conn.execute(facts).fetchall()
+        marks = conn.execute("SELECT max(seq) FROM codex_accounting_change_log").fetchone()
+        # Observe insertions even if the post-sync feed prune already
+        # removed a full marker that no consumer needs.
+        conn.execute("CREATE TEMP TABLE emitted(op TEXT)")
+        conn.execute("CREATE TEMP TRIGGER capture_feed AFTER INSERT ON "
+                     "accounting_change_feed WHEN NEW.provider='codex' "
+                     "BEGIN INSERT INTO emitted VALUES (NEW.op); END")
+        reads = []
+        # Discovery still performs its bounded first-envelope probe. Count
+        # full prefix traversals independently of that lookup.
+        original = cache._CodexTierEnrichment.read_prefix
+
+        def traced(self, *args, **kwargs):
+            reads.append(self.selected.path)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cache._CodexTierEnrichment, "read_prefix", traced)
+        hook = sync(conn, budget_seconds=2, maintenance="caller")
+        assert cache.CODEX_REPLAY_DRAIN_COMMAND in hook.drain_requested
+        assert not reads and not hook.full_walk_complete
+        assert str(path) in cache._codex_reset_candidates()
+        sync(conn, only_paths={str(path)}, maintenance="caller")
+        assert reads == [path]
+        assert conn.execute(facts).fetchall() == before
+        assert conn.execute("SELECT service_tier FROM codex_session_entries "
+                            "ORDER BY id").fetchall() == [
+                                ("standard",), ("standard",), ("fast",), ("fast",)]
+        assert conn.execute("SELECT last_service_tier, service_tier_state "
+                            "FROM codex_session_files").fetchone() == ("fast", 1)
+        assert conn.execute("SELECT change_kind FROM codex_accounting_change_log "
+                            "WHERE seq > ?", marks).fetchall() == [("full",)]
+        assert conn.execute("SELECT op FROM emitted").fetchall() == [("full",)]
+        assert db.accounting_provider_readiness(conn, "codex")[0] == "rebuilding"
+        assert sync(conn, maintenance="caller").full_walk_complete
+        assert reads == [path]
+        assert db.accounting_provider_readiness(conn, "codex")[0] == "ready"
+        with path.open("a") as fh:
+            fh.write(_tier_usage(5) + "\n")
+        sync(conn, maintenance="caller")
+        assert conn.execute("SELECT service_tier FROM codex_session_entries "
+                            "ORDER BY id DESC LIMIT 1").fetchone() == ("fast",)
+        assert conn.execute(facts).fetchall()[:4] == before
+    finally:
+        conn.close()
+
+
+def _upgrade_tier_cache(conn):
+    import _cctally_cache as cache
+
+    conn.execute("DELETE FROM schema_migrations WHERE name='060_codex_service_tier'")
+    conn.execute("PRAGMA user_version=59")
+    conn.commit()
+    conn.close()
+    return cache.open_cache_db()
+
+
+def test_tier_upgrade_preserves_history_when_source_disappears(tmp_path, monkeypatch):
+    """A refused prune protects absent history. Its missing evidence is genuine."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+
+    conn = _upgrade_tier_cache(conn)
+    try:
+        path.unlink()
+        assert sync(conn, maintenance="caller").prune_refused
+        start = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
+        assert [row.service_tier for row in cache.iter_codex_entries(
+            conn, start, start + dt.timedelta(days=1))] == [None] * 4
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("record_type", [100]), ("type", [100, 10]),
+])
+def test_tier_upgrade_preserves_strict_generation_reset(
+        tmp_path, monkeypatch, kind, expected):
+    """A display-only alias in the saved gap must not admit a second charge."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    path.write_text("\n".join([
+        _session_meta_line(_TIER_TS, "a"), _settings("a", "priority"),
+        _token_count_line(_TIER_TS, 100, 100),
+        json.dumps({kind: "turn_context", "payload": {}}),
+    ]) + "\n")
+    sync(conn, rebuild=True, maintenance="caller")
+    conn = _upgrade_tier_cache(conn)
+    try:
+        with path.open("a") as fh:
+            fh.write(_tier_usage(1) + "\n")
+        for rebuild in (False, True):
+            assert sync(conn, rebuild=rebuild, maintenance="caller").full_walk_complete
+            assert conn.execute("SELECT total_tokens, service_tier "
+                                "FROM codex_session_entries ORDER BY id").fetchall() == [
+                                    (n, "fast") for n in expected]
+    finally:
+        conn.close()
+
+
+def test_legacy_suffix_waits_for_prefix_and_rolls_back_with_it(tmp_path, monkeypatch):
+    """An apply error cannot publish tiers or a cursor without its suffix."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+
+    conn = _upgrade_tier_cache(conn)
+    start = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
+    end = start + dt.timedelta(days=1)
+    try:
+        with pytest.raises(cache.CodexHistoryUnavailable, match="cache-sync"):
+            cache.iter_codex_entries(conn, start, end)
+        assert len(cache.get_codex_entries(start, end, skip_sync=True, speed="fast")) == 4
+        old_end = path.stat().st_size
+        with path.open("a") as fh:
+            fh.write(_tier_usage(5) + "\n")
+        sync(conn, budget_seconds=2, maintenance="caller")
+        conn.execute("CREATE TEMP TRIGGER fail_suffix BEFORE INSERT ON "
+                     "codex_session_entries BEGIN SELECT RAISE(ABORT, 'test'); END")
+        assert sync(conn, maintenance="caller").files_failed == 1
+        with pytest.raises(cache.CodexHistoryUnavailable, match="cache-sync"):
+            cache.get_codex_entries(start, end, skip_sync=True)
+        assert conn.execute("SELECT last_byte_offset, service_tier_state "
+                            "FROM codex_session_files").fetchone() == (old_end, 0)
+        assert conn.execute("SELECT count(*), count(service_tier) "
+                            "FROM codex_session_entries").fetchone() == (4, 0)
+        assert conn.execute("SELECT key FROM cache_meta WHERE key IN "
+                            "('codex_accounting_bulk_clear', 'accounting_feed_suppress')"
+                            ).fetchall() == []
+        conn.execute("DROP TRIGGER fail_suffix")
+        sync(conn, maintenance="caller")
+        assert [row.service_tier for row in cache.get_codex_entries(
+            start, end, skip_sync=True)] == ["standard", "standard", "fast", "fast", "fast"]
+    finally:
+        conn.close()
+
+
+def test_legacy_prefix_changed_after_prepare_is_retried_next_walk(tmp_path, monkeypatch):
+    """A writer changing the source before W11 apply invalidates the stamp."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    try:
+        def append_after_prepare(_path):
+            with path.open("a") as fh:
+                fh.write(_settings("a", "default") + "\n")
+
+        stats = sync(conn, _on_file_prepared=append_after_prepare, maintenance="caller")
+        assert stats.files_failed == 1
+        assert conn.execute("SELECT service_tier_state FROM codex_session_files"
+                            ).fetchone() == (0,)
+        assert conn.execute("SELECT count(service_tier) FROM codex_session_entries"
+                            ).fetchone() == (0,)
+        sync(conn, maintenance="caller")
+        assert conn.execute("SELECT service_tier_state, last_service_tier "
+                            "FROM codex_session_files").fetchone() == (1, "standard")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("missing", ["marker", "committed_version"])
+def test_skipped_or_interrupted_tier_migration_refuses_pricing(
+        tmp_path, monkeypatch, missing):
+    """Stale cursor settings after downgrade cannot authorize new charges."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+
+    try:
+        if missing == "marker":
+            conn.execute("DELETE FROM schema_migrations WHERE name='060_codex_service_tier'")
+        else:
+            conn.execute("PRAGMA user_version=59")
+        conn.commit()
+        with path.open("a") as fh:
+            fh.write(_tier_usage(5) + "\n")
+        with pytest.raises(cache.CodexHistoryUnavailable, match="060_codex_service_tier"):
+            sync(conn, maintenance="caller")
+        with pytest.raises(cache.CodexHistoryUnavailable, match="060_codex_service_tier"):
+            start = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
+            cache.iter_codex_entries(conn, start, start, speed="standard")
+        assert conn.execute("SELECT count(*) FROM codex_session_entries").fetchone() == (4,)
+    finally:
+        conn.close()
+
+
+def test_unbudgeted_drain_reads_legacy_bytes_once(tmp_path, monkeypatch):
+    """A hook handoff cannot require a redundant full validation pass."""
+    sync, conn, path = _legacy_tier_cache(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+
+    try:
+        with path.open("a") as fh:
+            fh.write(_tier_usage(5) + "\n")
+        sync(conn, budget_seconds=1, maintenance="caller")
+        with monkeypatch.context() as trace:
+            original = cache._rc.open_decoded
+            traversals = []
+
+            def traced(*args, **kwargs):
+                if "should_stop" in kwargs:  # exclude bounded root recognition
+                    traversals.append(args[0].path)
+                return original(*args, **kwargs)
+
+            trace.setattr(cache._rc, "open_decoded", traced)
+            cache.run_codex_reset_drain(wait_for_requests=False)
+        assert conn.execute(
+            "SELECT count(*) FROM codex_session_entries WHERE service_tier='fast'"
+        ).fetchone() == (3,)
+        assert traversals == [path]
+    finally:
+        conn.close()

@@ -6,6 +6,7 @@ ledger and the reservations are read back from the durable record.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import fcntl
 import hashlib
@@ -47,6 +48,16 @@ def _env(tmp_path, monkeypatch):
     except ModuleNotFoundError:
         pass  # the 56e66f07a RED run of the crash case predates the module
     return ns, conn, retention, retention._resolve_main_db_path(conn)
+
+
+def _reserved_basis():
+    """X unavailable (#1136): every deletion settles to its reservation R
+    (basis `reserved`, settlement `unchanged`) and marks no exclusion. For
+    the tests whose subject is reservation pacing: the in-debt gate, the
+    continuation and the ledger arithmetic, which a measured charge far
+    below R would otherwise never reach."""
+    wio = importlib.import_module("_lib_write_io")
+    wio.reset_for_tests(counter=wio.ProcessWriteCounter(platform="win32"))
 
 
 def _seed_claude(conn, session_id, rows, ts=OLD, *, text="x" * 200):
@@ -233,7 +244,8 @@ def test_a_deletion_charge_is_recomputable_from_its_record():
     retention = importlib.import_module("_lib_conversation_retention")
     payload = {"phase": "delete", "rows": 493, "page_count": 4_532_015,
                "usable_size": 4096, "page_size": 4096,
-               "reservation_version": retention.RESERVATION_VERSION}
+               "reservation_version": retention.RESERVATION_VERSION,
+               "settlement": "unchanged", "charge_basis": "reserved"}
     expected = retention.deletion_reservation(
         493, page_count=4_532_015, usable_size=4096, page_size=4096)
     assert retention.recompute_charge(payload) == expected
@@ -317,6 +329,7 @@ def test_connection_settings_mirror_the_store_policy(tmp_path, monkeypatch):
 def test_paced_deletion_finishes_across_visits_and_keeps_small_slack(
         tmp_path, monkeypatch):
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     for index in range(120):
         _seed_claude(conn, f"old-{index:03d}", 1)
     _seed_claude(conn, "fresh", 1, FRESH)
@@ -343,6 +356,7 @@ def test_paced_deletion_finishes_across_visits_and_keeps_small_slack(
 def test_a_group_larger_than_the_allowance_runs_once_then_waits(
         tmp_path, monkeypatch):
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     _seed_claude(conn, "a-big", 400)
     _seed_claude(conn, "b-small", 1)
     reservation = _reservation_rows(conn, 400)
@@ -368,8 +382,11 @@ def test_a_group_larger_than_the_allowance_runs_once_then_waits(
 
 def test_restart_does_not_refill_credit(tmp_path, monkeypatch):
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     _seed_claude(conn, "a-big", 400)
-    _visit(retention, conn, NOW)
+    # A visit clock that stands still: the operation starts (and its record
+    # is as of) the visit instant itself (#1136 §13.8).
+    _visit(retention, conn, NOW, clock=lambda: 0.0)
     stored = retention.read_reclaim_pending(conn)["balance_bytes"]
     # A restart is a fresh read of the durable record by a new process: the
     # pacing state holds nothing in memory that could refill the credit.
@@ -383,6 +400,7 @@ def test_restart_does_not_refill_credit(tmp_path, monkeypatch):
 def test_the_continuation_cutoff_is_stable_and_the_stamp_waits_for_both(
         tmp_path, monkeypatch):
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     _seed_claude(conn, "a-big", 400)
     _seed_codex(conn, "codex-old", 3)
     # Last active one minute after the first visit's cutoff: expired by the
@@ -545,10 +563,13 @@ FRACTIONAL = NOW + dt.timedelta(microseconds=900_000)
 def test_reloading_the_record_at_a_fractional_instant_accrues_nothing(
         tmp_path, monkeypatch):
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     for index in range(20):
         _seed_claude(conn, f"old-{index:03d}", 1)
     ops = []
-    stats = _visit(retention, conn, FRACTIONAL, ops)
+    # #1136 §13.8: operations accrue at their own start on the visit clock;
+    # a clock that stands still keeps every reload at the visit instant.
+    stats = _visit(retention, conn, FRACTIONAL, ops, clock=lambda: 0.0)
     deletes = [p for kind, p in ops if kind == "delete" and p["outcome"] == "ok"]
     assert stats is not None and stats.complete is False
     assert len(deletes) >= 2
@@ -582,9 +603,11 @@ def test_a_charge_lands_in_the_hour_its_operation_started(
     VISIT instant, so a visit that ran past the hour filed its later
     operations' charges under the earlier hour. The bucket is now the
     operation's own start (the visit instant plus the visit clock's elapsed
-    time); the allowance still accrues at the visit instant, so every reload
-    chains without accrual, and the record keeps its fixed length."""
+    time). #1136 §13.8: the allowance accrues at that same start, so each
+    reload opens at least where the previous operation closed, never above
+    the credit, and the record keeps its fixed length."""
     ns, conn, retention, _ = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     for index in range(20):
         _seed_claude(conn, f"old-{index:03d}", 1)
     visit = NOW + dt.timedelta(minutes=59, seconds=30)
@@ -608,7 +631,7 @@ def test_a_charge_lands_in_the_hour_its_operation_started(
     assert 0 < ledger.get("2026-07-17T12:00:00Z", 0) < total, ledger
     chain = [(a["balance_after_bytes"], b["balance_before_bytes"])
              for a, b in zip(deletes, deletes[1:])]
-    assert all(after == before for after, before in chain), chain
+    assert all(after <= before <= 4 * MiB for after, before in chain), chain
     assert len(_raw_record(conn, retention).encode()) == \
         retention.RECLAIM_RECORD_LENGTH
     conn.close()
@@ -741,8 +764,9 @@ def test_the_ceiling_never_accelerates_reclaim(tmp_path, monkeypatch):
     # visit at +30 s.
     outcomes = [p["outcome"] for kind, p in ops if kind == "reclaim"]
     assert outcomes[:1] == ["ok"] and "skipped" not in outcomes, ops
-    chunk_minutes = {p["started_at"] for kind, p in ops if kind == "reclaim"}
-    assert chunk_minutes == {"2026-07-17T12:00:00Z"}, "still once a minute"
+    chunk_minutes = {p["started_at"][:16] for kind, p in ops
+                     if kind == "reclaim"}
+    assert chunk_minutes == {"2026-07-17T12:00"}, "still once a minute"
     assert all(p["pages_reclaimed"] <= 16 for _, p in ops)
     conn.close()
 
@@ -920,6 +944,8 @@ r._PLANNER_MIN_DEADLINE_SECONDS = float(sys.argv[5])
 
 
 class Crash:
+    commits = 0
+
     def __init__(self, conn):
         self._conn = conn
 
@@ -927,7 +953,10 @@ class Crash:
         if point == "before_commit":
             os._exit(17)
         self._conn.commit()
-        os._exit(17)
+        Crash.commits += 1
+        # #1136: a deletion commits twice, T1 then T2 (its settlement).
+        if Crash.commits >= (2 if point == "after_settle" else 1):
+            os._exit(17)
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
@@ -935,6 +964,20 @@ class Crash:
 
 now = dt.datetime(2026, 7, 17, 12, 0, tzinfo=dt.timezone.utc)
 if op == "delete":
+    import json
+    if hasattr(r, "final_charge"):
+        real_bound, real_final = r.settled_charge_bound, r.final_charge
+
+        def bound(frames, page_size):
+            print(json.dumps({"frames": frames, "page_size": page_size}),
+                  flush=True)
+            return real_bound(frames, page_size)
+
+        def final(**kwargs):
+            print(json.dumps({"final": kwargs}), flush=True)
+            return real_final(**kwargs)
+
+        r.settled_charge_bound, r.final_charge = bound, final
     if hasattr(r, "_open_deletion_connection"):
         real = r._open_deletion_connection
         r._open_deletion_connection = lambda path: Crash(real(path))
@@ -962,10 +1005,34 @@ os._exit(0)
 """
 
 
+def _settled_from_child(retention, stdout, reservation):
+    """#1136: the durable charge T2 commits, max(L, X), from the f and X
+    the child reported (L only when its settlement admitted it)."""
+    frames = final = None
+    for line in stdout.splitlines():
+        report = json.loads(line)
+        if "frames" in report:
+            frames = report
+        elif "final" in report:
+            final = report["final"]
+    assert final is not None and final["reserved"] == reservation, final
+    x = final["interval_write_bytes"]
+    if final["bound"] is not None:
+        assert frames is not None and final["bound"] == (
+            frames["frames"] * (2 * frames["page_size"] + 48) + 32)
+    if x is None:
+        return reservation
+    return max(x, reservation if final["bound"] is None else final["bound"])
+
+
 @pytest.mark.parametrize("op, point", [
-    ("delete", "before_commit"), ("delete", "after_commit"),
+    ("delete", "before_commit"), ("delete", "between"),
+    ("delete", "after_settle"),
     ("reclaim", "before_commit"), ("reclaim", "after_commit")])
 def test_a_crash_at_each_commit_point(tmp_path, monkeypatch, op, point):
+    """A crash before COMMIT leaves nothing; a crash between a deletion's T1
+    and T2 leaves T1's record, charged R with the settling marker (#1136
+    §4.5); a crash after T2 leaves max(L, X) with no marker."""
     import _cctally_core
     ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
     if op == "delete":
@@ -993,7 +1060,14 @@ def test_a_crash_at_each_commit_point(tmp_path, monkeypatch, op, point):
                 assert rows == 400 and _ledger_total(record) == 0
                 return
             assert rows == 0
-            reservation = delete_reservation
+            raw = _raw_record(conn, retention)
+            if point == "between":
+                reservation = delete_reservation
+                assert retention.settling_marker(raw), "T1's record survives"
+            else:
+                reservation = _settled_from_child(retention, child.stdout,
+                                                  delete_reservation)
+                assert not retention.settling_marker(raw)
             assert record is not None and record.get("ledger") == [{
                 "hour": "2026-07-17T12:00:00Z", "charged": reservation,
                 "largest": reservation}], (
@@ -1011,7 +1085,7 @@ def test_a_crash_at_each_commit_point(tmp_path, monkeypatch, op, point):
         assert state.available(NOW) == 4 * MiB - reservation
     finally:
         conn.close()
-    if op == "delete":
+    if op == "delete" and point == "between":
         conn = ns["open_conversations_db"](attach_cache=False)
         _seed_claude(conn, "next", 1)
         assert _visit(retention, conn, NOW) is None, "no op while in debt"
@@ -1038,6 +1112,7 @@ def test_an_explicit_prune_says_when_the_allowance_stops_it_early(
     overdraws the one minute of credit gates the second, and the command says
     so beside its counts line, still exiting 0."""
     ns, conn, retention, _db = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     _seed_claude(conn, "a-big", 400)     # 64 KiB + 400 x 12 KiB > 4 MiB
     _seed_claude(conn, "b-small", 1)
     conn.close()
@@ -1062,6 +1137,7 @@ def test_an_explicit_prune_that_starts_in_debt_says_so_not_lock_contention(
     process, and exit 0 (the visit returned None for both, so the command
     printed the lock-contention message and exited 1)."""
     ns, conn, retention, _db = _env(tmp_path, monkeypatch)
+    _reserved_basis()
     _seed_claude(conn, "a-big", 400)     # overdraws the one minute of credit
     _seed_claude(conn, "b-small", 1)
     conn.close()
@@ -1183,3 +1259,972 @@ def test_the_dashboard_visit_bounds_its_enumeration(tmp_path, monkeypatch):
     importlib.import_module("_cctally_dashboard")._dashboard_maybe_prune_retention()
     assert budgets, "the dashboard visit enumerated without a budget"
     assert all(b <= retention.SCAN_SLICE_SECONDS for b in budgets)
+
+
+# ── #1136: the settlement (T2) of a deletion's charge ────────────────────
+
+class _Counter:
+    """A process counter the test drives: X is exactly what a test adds
+    inside T1 (`_measured_basis`)."""
+
+    source = "test"
+
+    def __init__(self):
+        self.total = 0
+
+    def read(self):
+        wio = importlib.import_module("_lib_write_io")
+        return wio.CounterReading(self.total, "ok", self.source)
+
+
+def _measured_basis(monkeypatch, retention, x_bytes=4096, *, clock_ns=None):
+    """X available and equal to ``x_bytes`` (a callable of the group, or a
+    constant) for every deletion: the counter advances inside T1, after the
+    rows are deleted."""
+    wio = importlib.import_module("_lib_write_io")
+    counter = _Counter()
+    wio.reset_for_tests(counter=counter, clock_ns=clock_ns)
+    real = retention._delete_group_rows
+
+    def delete_rows(conn, group):
+        out = real(conn, group)
+        counter.total += int(x_bytes(group) if callable(x_bytes) else x_bytes)
+        return out
+
+    monkeypatch.setattr(retention, "_delete_group_rows", delete_rows)
+    return counter
+
+
+class _Faulty:
+    """A deletion connection whose T2 `UPDATE` raises ``update`` once, or
+    whose ``commit_after``-th COMMIT raises after committing."""
+
+    def __init__(self, conn, *, update=None, commit_after=None):
+        self._conn = conn
+        self._update = update
+        self._commit_after = commit_after
+        self.commits = 0
+
+    def execute(self, sql, *args):
+        if self._update is not None and sql.startswith(
+                "UPDATE cache_meta SET value=?"):
+            exc, self._update = self._update, None
+            raise exc
+        return self._conn.execute(sql, *args)
+
+    def commit(self):
+        self._conn.commit()
+        self.commits += 1
+        if self.commits == self._commit_after:
+            raise sqlite3.OperationalError("injected after COMMIT")
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+
+def _cutoff(retention, now=NOW):
+    return retention._cutoff_iso(now - dt.timedelta(days=DAYS))
+
+
+def _delete_one(retention, db_path, key, *, wrap=None, now=NOW,
+                clock=lambda: 0.0):
+    conn = retention.open_deletion_connection(db_path)
+    try:
+        target = conn if wrap is None else wrap(conn)
+        return retention.delete_group(
+            target, retention.ExpiredGroup("claude", False, key), now_utc=now,
+            cutoff_iso=_cutoff(retention, now), clock=clock)
+    finally:
+        conn.close()
+
+
+def _raw_at(db_path, retention):
+    conn = sqlite3.connect(db_path)
+    try:
+        return _raw_record(conn, retention)
+    finally:
+        conn.close()
+
+
+def _expected_record(retention, raw_before, charge, now=NOW):
+    """T2's bytes: the pre-operation state charged ``charge`` at the
+    operation's start, with the visit's cutoff, and no marker."""
+    pre = retention.PacingState.from_record(
+        retention._parse_record_text(raw_before), now)
+    return retention.serialize_reclaim_record(dataclasses.replace(
+        pre.charge(charge, now, started_utc=now),
+        continuation_cutoff=_cutoff(retention, now)).to_record())
+
+
+def _marks():
+    wio = importlib.import_module("_lib_write_io")
+    ex = wio._STATE.ex
+    return [(ex[2][i], ex[3][i]) for i in range(len(ex[0]))]
+
+
+def _settle_env(tmp_path, monkeypatch, rows=20, key="settle"):
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _seed_claude(conn, key, rows)
+    reservation = _reservation_rows(conn, rows)
+    raw_before = _raw_record(conn, retention)
+    conn.close()
+    return retention, db_path, reservation, raw_before
+
+
+def test_stale_settling_marker_cleared_by_next_operation(tmp_path, monkeypatch):
+    """§13.1: T1's marker, left durable by a failed T2 (as a crash between
+    T1 and T2 leaves it), never survives the next writer: the next
+    deletion's T2 and the next reclaim chunk each rebuild the record from
+    `PacingState`. Detects a writer that copies the stored record through,
+    leaving a record the soak's brackets read as never quiescent."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _floor_planner_budget(monkeypatch, retention)
+    _reserved_basis()
+    for key in ("stale-a", "stale-b", "stale-c"):
+        _seed_claude(conn, key, 5)
+    _fill_and_free(conn)
+    conn.close()
+    failing = lambda c: _Faulty(c, update=sqlite3.OperationalError("T2"))
+    assert _delete_one(retention, db_path, "stale-a",
+                       wrap=failing).settlement == "settle_failed"
+    assert retention.settling_marker(_raw_at(db_path, retention))
+    later = NOW + dt.timedelta(hours=1)
+    result = _delete_one(retention, db_path, "stale-b", now=later)
+    assert result.settlement == "unchanged"
+    assert not retention.settling_marker(_raw_at(db_path, retention))
+    # The reclaim-after-crash case.
+    assert _delete_one(retention, db_path, "stale-c", now=later,
+                       wrap=failing).settlement == "settle_failed"
+    assert retention.settling_marker(_raw_at(db_path, retention))
+    reclaim = retention.open_reclaim_connection(db_path)
+    try:
+        chunk = retention.reclaim_chunk(
+            reclaim, now_utc=later + dt.timedelta(hours=1), pages=16)
+    finally:
+        reclaim.close()
+    assert chunk.outcome == "ok", chunk.as_phase_payload()
+    assert not retention.settling_marker(_raw_at(db_path, retention))
+
+
+def test_settle_failed_before_commit(tmp_path, monkeypatch):
+    """§4.5: T2's UPDATE fails before COMMIT; the strict re-read finds T1's
+    bytes, so the durable charge is R (`settle_failed`), the balance follows
+    R, and the exclusion spans min(X, R). Detects a receipt that reports the
+    intended C the store never committed."""
+    retention, db_path, reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    x = 64 * KiB
+    _measured_basis(monkeypatch, retention, x)
+    result = _delete_one(retention, db_path, "settle", wrap=lambda c: _Faulty(
+        c, update=sqlite3.OperationalError("T2")))
+    payload = result.as_phase_payload()
+    assert (payload["settlement"], payload["charge_basis"]) == (
+        "settle_failed", "measured")
+    assert result.charged_bytes == payload["reserved_bytes"] == reservation
+    raw = _raw_at(db_path, retention)
+    assert retention.settling_marker(raw)
+    assert _ledger_total(json.loads(raw)) == reservation
+    assert result.balance_after_bytes == 4 * MiB - reservation
+    assert [end - start for start, end in _marks()] == [min(x, reservation)]
+
+
+def test_settled_after_commit_exception(tmp_path, monkeypatch):
+    """§4.5: T2's COMMIT returns an error after it committed; the strict
+    re-read finds T2's bytes, so the settlement is `settled` and the durable
+    bytes are exactly the pre-operation state charged C. Detects a
+    resolution that trusts the exception rather than the store."""
+    retention, db_path, reservation, raw_before = _settle_env(
+        tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention, 64 * KiB)
+    result = _delete_one(retention, db_path, "settle",
+                         wrap=lambda c: _Faulty(c, commit_after=2))
+    payload = result.as_phase_payload()
+    assert payload["settlement"] == "settled", payload
+    charge = result.charged_bytes
+    assert charge < reservation and payload["charge_basis"] == "measured"
+    assert _raw_at(db_path, retention) == _expected_record(
+        retention, raw_before, charge)
+    assert result.balance_after_bytes == 4 * MiB - charge
+
+
+def test_settlement_record_changed_between_t1_and_t2(tmp_path, monkeypatch):
+    """§13.5: another writer changes only the record's padding between T1
+    and T2. T2 compares the exact stored bytes, so it writes nothing, the
+    charge is unknown (no publication, no mark) and the visit stops before
+    its next group and before reclaim. Detects a comparison of parsed JSON,
+    which would overwrite the other writer's record."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    for key in ("changed-1", "changed-2"):
+        _seed_claude(conn, key, 3)
+    _measured_basis(monkeypatch, retention)
+    real = retention._settle_deletion_charge
+    seen = {}
+
+    def settle(conn_, *, t1_stored, **kwargs):
+        body = t1_stored.rstrip(" ")
+        seen["other"] = body + " " * (len(t1_stored) - len(body) - 1)
+        other = sqlite3.connect(db_path)
+        try:
+            other.execute("UPDATE cache_meta SET value=? WHERE key=?",
+                          (seen["other"], retention.RECLAIM_PENDING_KEY))
+            other.commit()
+        finally:
+            other.close()
+        return real(conn_, t1_stored=t1_stored, **kwargs)
+
+    monkeypatch.setattr(retention, "_settle_deletion_charge", settle)
+    ops = []
+    stats = _visit(retention, conn, NOW, ops, force=True)
+    deletes = [p for kind, p in ops if kind == "delete"]
+    assert [p["settlement"] for p in deletes] == ["record_changed"]
+    assert deletes[0]["charged_bytes"] is None
+    assert deletes[0]["balance_after_bytes"] is None
+    assert (stats.stopped, stats.complete) == (True, False)
+    assert _raw_record(conn, retention) == seen["other"], "T2 wrote nothing"
+    assert _marks() == []
+    assert sorted(_claude_rows(conn, k) for k in ("changed-1", "changed-2")) \
+        == [0, 3]
+    conn.close()
+
+
+@pytest.mark.parametrize("x_case", ["x_equals_r", "x_unavailable"])
+def test_unchanged_clears_marker_only(tmp_path, monkeypatch, x_case):
+    """C = R: T2 still runs, leaves the charge as T1 recorded it and only
+    clears the marker, so the record is quiescent (`unchanged`)."""
+    retention, db_path, reservation, raw_before = _settle_env(
+        tmp_path, monkeypatch)
+    if x_case == "x_unavailable":
+        _reserved_basis()
+    else:
+        _measured_basis(monkeypatch, retention, reservation)
+    result = _delete_one(retention, db_path, "settle")
+    payload = result.as_phase_payload()
+    assert (payload["settlement"], payload["charge_basis"]) == (
+        "unchanged", "reserved" if x_case == "x_unavailable" else "measured")
+    assert result.charged_bytes == reservation
+    raw = _raw_at(db_path, retention)
+    assert not retention.settling_marker(raw)
+    assert raw == _expected_record(retention, raw_before, reservation)
+
+
+def test_x_above_r_lowers_balance(tmp_path, monkeypatch):
+    """§4.2: X above R raises the durable charge to X (C >= X), lowering the
+    balance below what R alone would leave, and the exclusion spans X."""
+    retention, db_path, reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    x = reservation + MiB
+    _measured_basis(monkeypatch, retention, x)
+    result = _delete_one(retention, db_path, "settle")
+    assert (result.settlement, result.charged_bytes) == ("settled", x)
+    assert result.balance_after_bytes == 4 * MiB - x < 4 * MiB - reservation
+    assert _ledger_total(json.loads(_raw_at(db_path, retention))) == x
+    assert [end - start for start, end in _marks()] == [x]
+
+
+@pytest.mark.parametrize("variant", ["whole", "budgeted"])
+@pytest.mark.parametrize("settlement",
+                         ["unresolved", "record_changed", "settle_failed"])
+def test_settlement_stop_blocks_deletion_and_reclaim(
+        tmp_path, monkeypatch, settlement, variant):
+    """§4.5: a deletion whose durable charge is unknown stops both visit
+    loops, then the visit's reclaim (`PruneStats.stopped`). Detects a stop
+    that is lost at a function boundary; `settle_failed` (charge known) is
+    the control that proceeds."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _eligible(monkeypatch, retention)
+    keys = [f"stop-{k}" for k in range(3)]
+    for key in keys:
+        _seed_claude(conn, key, 3)
+    _fill_and_free(conn)
+    _measured_basis(monkeypatch, retention)
+    monkeypatch.setattr(retention, "_settle_deletion_charge",
+                        lambda conn_, **kwargs: (settlement, None))
+    reclaims = []
+    monkeypatch.setattr(retention, "_run_reclaim_attempt",
+                        lambda *args, **kwargs: reclaims.append(kwargs))
+    extra = {"scan_budget_s": 30.0} if variant == "budgeted" else {}
+    stats = retention._maybe_prune_conversation_retention(
+        conn, now_utc=NOW, retention_days=DAYS, force=True,
+        clock=lambda: 0.0, **extra)
+    left = [_claude_rows(conn, key) for key in keys]
+    if settlement == "settle_failed":
+        assert stats.stopped is False and len(reclaims) == 1
+    else:
+        assert (stats.stopped, stats.complete) == (True, False)
+        assert sorted(left) == [0, 3, 3], "exactly one group deleted"
+        assert reclaims == [] and _stamp(conn) is None
+    conn.close()
+
+
+def test_settlement_lands_in_start_bucket_across_hour(tmp_path, monkeypatch):
+    """§13.8: an operation that starts at 12:59:59 and settles after 13:00
+    replaces T1's charge in the 12:00 bucket; nothing lands in 13:00 and R
+    is not left beside C."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _seed_claude(conn, "late", 5)
+    _measured_basis(monkeypatch, retention)
+    late = NOW.replace(minute=59, second=59)
+    ops = []
+    _visit(retention, conn, late, ops, force=True, clock=_step_clock(0.4))
+    deletes = [p for kind, p in ops if kind == "delete"]
+    assert [p["settlement"] for p in deletes] == ["settled"]
+    record = retention.read_reclaim_pending(conn)
+    assert record["ledger"] == [{"hour": "2026-07-17T12:00:00Z",
+                                 "charged": deletes[0]["charged_bytes"],
+                                 "largest": deletes[0]["charged_bytes"]}]
+    conn.close()
+
+
+@pytest.mark.parametrize("path", ["settled", "settle_failed", "raises"])
+def test_settlement_interval_unmarked_and_closed(tmp_path, monkeypatch, path):
+    """§4.5, review focus 7: T2's maintenance interval ends on every path
+    (also when a non-SQLite exception re-raises) and is never marked; the
+    one exclusion is T1's interval."""
+    retention, db_path, _reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention)
+    wio = importlib.import_module("_lib_write_io")
+    begun, ended, marked = [], [], []
+    real_begin, real_end, real_mark = (wio.begin_interval, wio.end_interval,
+                                       wio.mark_deletion)
+
+    def begin(kind):
+        interval = real_begin(kind)
+        begun.append(interval.token)
+        return interval
+
+    def end(interval):
+        observation = real_end(interval)
+        ended.append((interval.token, observation))
+        return observation
+
+    def mark(observation, **kwargs):
+        marked.append(observation)
+        return real_mark(observation, **kwargs)
+
+    monkeypatch.setattr(wio, "begin_interval", begin)
+    monkeypatch.setattr(wio, "end_interval", end)
+    monkeypatch.setattr(wio, "mark_deletion", mark)
+    wrap = None
+    if path == "settle_failed":
+        wrap = lambda c: _Faulty(c, update=sqlite3.OperationalError("T2"))
+    elif path == "raises":
+        wrap = lambda c: _Faulty(c, update=RuntimeError("T2"))
+    if path == "raises":
+        with pytest.raises(RuntimeError):
+            _delete_one(retention, db_path, "settle", wrap=wrap)
+    else:
+        _delete_one(retention, db_path, "settle", wrap=wrap)
+    assert len(begun) == 2 and sorted(t for t, _ in ended) == sorted(begun)
+    assert wio._STATE.open == {}
+    t1 = dict(ended)[begun[0]]
+    assert marked == ([] if path == "raises" else [t1])
+
+
+def test_live_steady_between_commit_and_resolution_subtracts_nothing(
+        tmp_path, monkeypatch):
+    """§13.4: between T1's COMMIT and the resolution no exclusion exists, so
+    a live steady read subtracts nothing; the record is published before the
+    mark, so when the mark appears the published ledger already shows the
+    durable charge."""
+    retention, db_path, _reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention, 64 * KiB)
+    wio = importlib.import_module("_lib_write_io")
+    seen = {}
+    real_settle, real_mark = retention._settle_deletion_charge, \
+        wio.mark_deletion
+
+    def settle(*args, **kwargs):
+        seen["marks_at_t2"] = _marks()
+        return real_settle(*args, **kwargs)
+
+    def mark(observation, **kwargs):
+        seen["ledger_at_mark"] = wio.maintenance_ledger()
+        return real_mark(observation, **kwargs)
+
+    monkeypatch.setattr(retention, "_settle_deletion_charge", settle)
+    monkeypatch.setattr(wio, "mark_deletion", mark)
+    result = _delete_one(retention, db_path, "settle")
+    assert seen["marks_at_t2"] == []
+    assert sum(b["charged"] for b in seen["ledger_at_mark"]) == \
+        result.charged_bytes
+
+
+def test_ring_guard_stops_visit_before_eviction(tmp_path, monkeypatch):
+    """§13.9: on the injected write-io clock, a visit stops while the
+    exclusion ring still has `EXCLUSION_ROOM_MIN` free slots, so no mark a
+    five-minute window can still subtract is evicted; once the window has
+    passed, the next visit continues. Detects cheap measured deletions
+    evicting their own exclusions (a steady statistic that then counts
+    them)."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    wio = importlib.import_module("_lib_write_io")
+    clock_ns = [10 ** 12]
+    _measured_basis(monkeypatch, retention, clock_ns=lambda: clock_ns[0])
+    keys = [f"ring-{k:02d}" for k in range(wio.EXCLUSION_CAPACITY)]
+    for key in keys:
+        _seed_claude(conn, key, 1)
+    # A deletion starts only with at least EXCLUSION_ROOM_MIN free slots and
+    # takes one, so the last one leaves EXCLUSION_ROOM_MIN - 1 free.
+    room = wio.EXCLUSION_CAPACITY - retention.EXCLUSION_ROOM_MIN + 1
+    stats = _visit(retention, conn, NOW, force=True)
+    assert stats.complete is False
+    marks = _marks()
+    assert len(marks) == room < wio.EXCLUSION_CAPACITY
+    assert marks[0][0] == 0, "the visit's first exclusion is still held"
+    assert sum(_claude_rows(conn, key) == 0 for key in keys) == room
+    clock_ns[0] += 306 * 10 ** 9
+    stats = _visit(retention, conn, NOW + dt.timedelta(minutes=1))
+    assert stats.complete is True
+    assert all(_claude_rows(conn, key) == 0 for key in keys)
+    conn.close()
+
+
+def test_strict_gate_read_error_rolls_back_and_absence_gives_credit(
+        tmp_path, monkeypatch):
+    """§13.5: a read error at T1's gate rolls T1 back (rows, record and
+    interval untouched) rather than reading as an absent record; an absent
+    record is full credit."""
+    retention, db_path, _reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM cache_meta WHERE key=?",
+                 (retention.RECLAIM_PENDING_KEY,))
+    conn.commit()
+    conn.close()
+    _measured_basis(monkeypatch, retention)
+    wio = importlib.import_module("_lib_write_io")
+    real = retention._read_record_strict
+    calls = []
+
+    def failing(conn_):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("injected read error")
+        return real(conn_)
+
+    monkeypatch.setattr(retention, "_read_record_strict", failing)
+    with pytest.raises(sqlite3.OperationalError):
+        _delete_one(retention, db_path, "settle")
+    conn = sqlite3.connect(db_path)
+    try:
+        assert _claude_rows(conn, "settle") == 20
+        assert _raw_record(conn, retention) is None
+    finally:
+        conn.close()
+    assert wio._STATE.open == {} and _marks() == []
+    result = _delete_one(retention, db_path, "settle")
+    assert result.balance_before_bytes == 4 * MiB
+    assert result.settlement == "settled"
+
+
+def _spy_operation_starts(monkeypatch, retention):
+    starts = []
+    phase = ["delete"]
+    real_start, real_chunk = retention._operation_start, retention.reclaim_chunk
+
+    def start(*args, **kwargs):
+        value = real_start(*args, **kwargs)
+        starts.append((phase[0], value))
+        return value
+
+    def chunk(*args, **kwargs):
+        phase[0] = "reclaim"
+        return real_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_operation_start", start)
+    monkeypatch.setattr(retention, "reclaim_chunk", chunk)
+    return starts
+
+
+def test_visit_crossing_hour_uses_operation_start_clock(tmp_path, monkeypatch):
+    """§13.8: each deletion of a visit that crosses an hour books its charge
+    in the bucket of its own start, the visit instant plus the visit clock's
+    elapsed time from one anchor."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    for key in ("hour-1", "hour-2", "hour-3", "hour-4"):
+        _seed_claude(conn, key, 1)
+    _measured_basis(monkeypatch, retention)
+    starts = _spy_operation_starts(monkeypatch, retention)
+    late = NOW.replace(minute=59, second=59)
+    workload = _load_workload()
+    start_snap = workload.endpoint(retention.read_reclaim_pending(conn) or {},
+                                   quiescent=True)
+    ops = []
+    _visit(retention, conn, late, ops, force=True, clock=_step_clock(0.5))
+    charges = [p["charged_bytes"] for kind, p in ops if kind == "delete"]
+    assert len(charges) == len(starts) == 4
+    values = [value for _phase, value in starts]
+    assert values == sorted(values) and values[0] >= late
+    expected = {}
+    for value, charge in zip(values, charges):
+        hour = retention._budget.iso_z(value.replace(minute=0, second=0,
+                                                     microsecond=0))
+        expected[hour] = expected.get(hour, 0) + charge
+    assert len(expected) == 2, "the visit crossed the hour"
+    record = retention.read_reclaim_pending(conn)
+    assert {b["hour"]: b["charged"] for b in record["ledger"]} == expected
+    # Review F2: the receipts replay offline as the product booked them:
+    # the bracket finds each bucket's growth in the receipts that started
+    # in its hour, and each deletion's exclusion spans its own interval.
+    receipts = [p for kind, p in ops if kind == "delete"]
+    end_snap = workload.endpoint(record, quiescent=True)
+    assert workload.bracket_problems(receipts, start_snap, end_snap) == []
+    spans = []
+    for p in receipts:
+        began = dt.datetime.fromisoformat(
+            p["started_at"].replace("Z", "+00:00")).timestamp()
+        spans.append(workload.exclusion_replay(
+            {**p, "began": began, "ended": began + p["duration_s"]}))
+    assert all(span is not None for span in spans)
+    for (_s0, end0, _b0), (start1, _e1, _b1) in zip(spans, spans[1:]):
+        assert end0 <= start1, "each window subtracts its own deletion only"
+    assert [p["started_at"] for p in receipts] == [_iso_us(v) for v in values]
+    conn.close()
+
+
+def _load_workload():
+    import importlib.util
+    path = _BIN.parent / "bench" / "write-attribution" / "workload.py"
+    spec = importlib.util.spec_from_file_location("wa_workload_pacing", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_reclaim_after_deletion_books_no_earlier(tmp_path, monkeypatch):
+    """§13.8: a visit's reclaim chunk starts from the same anchor as its
+    deletions, so it is booked no earlier than the deletion before it."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _eligible(monkeypatch, retention)
+    _floor_planner_budget(monkeypatch, retention)
+    _seed_claude(conn, "before-reclaim", 3)
+    _fill_and_free(conn)
+    _measured_basis(monkeypatch, retention)
+    starts = _spy_operation_starts(monkeypatch, retention)
+    ops = []
+    _visit(retention, conn, NOW, ops, force=True, clock=_step_clock(0.001))
+    kinds = [kind for kind, p in ops if p.get("outcome") == "ok"]
+    assert kinds[:2] == ["delete", "reclaim"], ops
+    deletion = [v for phase, v in starts if phase == "delete"][-1]
+    reclaim = [v for phase, v in starts if phase == "reclaim"][0]
+    assert reclaim > deletion >= NOW
+    # Review F2: a reclaim chunk's receipt carries its own start too.
+    first_chunk = [p for kind, p in ops if kind == "reclaim"][0]
+    assert first_chunk["started_at"] == _iso_us(reclaim)
+    conn.close()
+
+
+@pytest.mark.parametrize("basis", ["measured", "reserved"])
+def test_funded_deletions_stop_at_first_negative_final_balance(
+        tmp_path, monkeypatch, basis):
+    """§4.5: the visit's in-debt stop reads the FINAL (settled) balance.
+    Each group's R alone exceeds the allowance: measured charges leave the
+    balance non-negative and every group is deleted in one visit; charged R
+    the visit stops after the first."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    keys = [f"funded-{k}" for k in range(3)]
+    for key in keys:
+        _seed_claude(conn, key, 400)
+    assert _reservation_rows(conn, 400) > 4 * MiB
+    if basis == "reserved":
+        _reserved_basis()
+    else:
+        _measured_basis(monkeypatch, retention)
+    ops = []
+    stats = _visit(retention, conn, NOW, ops, force=True)
+    deletes = [p for kind, p in ops if kind == "delete"]
+    left = [_claude_rows(conn, key) for key in keys]
+    if basis == "measured":
+        assert stats.complete is True and left == [0, 0, 0]
+        assert all(p["balance_after_bytes"] >= 0 for p in deletes)
+    else:
+        assert stats.complete is False and sorted(left) == [0, 400, 400]
+        assert [p["balance_after_bytes"] < 0 for p in deletes] == [True]
+    conn.close()
+
+
+# ── #1136 revision 5 (spec §14) ───────────────────────────────────────────
+
+
+def _store_raw_record(db_path, retention, text):
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (retention.RECLAIM_PENDING_KEY, text))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _paced(retention, **overrides):
+    record = retention.PacingState.from_record(None, NOW).to_record()
+    record.update(overrides)
+    return record
+
+
+def _padded(retention, record):
+    text = json.dumps(record, sort_keys=True)
+    return text + " " * (retention.RECLAIM_RECORD_LENGTH - len(text))
+
+
+#: One invalid value per validated paced field (§14.1).
+_INVALID_PACED = {"balance_bytes": "lots", "as_of": "not-a-time",
+                  "ledger": "garbage", "op_seq": -1}
+
+
+@pytest.mark.parametrize("caller", ["gate", "reclaim", "normalize"])
+def test_invalid_paced_record_fails_closed(tmp_path, monkeypatch, caller):
+    """§14.1: a present paced record whose balance, as_of, ledger or op_seq
+    fails validation raises `RecordInvalid` at T1's gate, at the reclaim
+    gate and in normalization, before any deletion, reclaim or rewrite.
+    Detects the P2-9 hole: an invalid record read as full credit (4 MiB),
+    which funds work the durable ledger never allowed."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _floor_planner_budget(monkeypatch, retention)
+    _seed_claude(conn, "invalid", 5)
+    free = _fill_and_free(conn) if caller == "reclaim" else None
+    conn.close()
+    field = {"gate": "balance_bytes", "reclaim": "as_of",
+             "normalize": "ledger"}[caller]
+    invalid = _paced(retention, **{field: _INVALID_PACED[field]})
+    # Normalization writes only a record of another length.
+    text = (json.dumps(invalid, sort_keys=True) if caller == "normalize"
+            else _padded(retention, invalid))
+    _store_raw_record(db_path, retention, text)
+    _measured_basis(monkeypatch, retention)
+    wio = importlib.import_module("_lib_write_io")
+    with pytest.raises(sqlite3.Error) as raised:
+        if caller == "gate":
+            _delete_one(retention, db_path, "invalid")
+        elif caller == "reclaim":
+            reclaim = retention.open_reclaim_connection(db_path)
+            try:
+                retention.reclaim_chunk(reclaim, now_utc=NOW, pages=16)
+            finally:
+                reclaim.close()
+        else:
+            other = retention.open_deletion_connection(db_path)
+            try:
+                retention.normalize_reclaim_record(other, NOW)
+            finally:
+                other.close()
+    assert isinstance(raised.value, retention.RecordInvalid)
+    assert _raw_at(db_path, retention) == text, "nothing was rewritten"
+    check = sqlite3.connect(db_path)
+    try:
+        assert _claude_rows(check, "invalid") == 5
+        if free is not None:
+            assert int(check.execute(
+                "PRAGMA freelist_count").fetchone()[0]) == free
+        # The reader itself, over every validated field and the valid forms.
+        for key, value in _INVALID_PACED.items():
+            _store_raw_record(db_path, retention, _padded(
+                retention, _paced(retention, **{key: value})))
+            with pytest.raises(retention.RecordInvalid):
+                retention._read_record_strict(check)
+        valid = _paced(retention)
+        _store_raw_record(db_path, retention, _padded(retention, valid))
+        assert retention._read_record_strict(check) == valid
+        legacy = {"freelist_count": 5, "unreclaimed_bytes": 20480,
+                  "made_progress": True}
+        _store_raw_record(db_path, retention, json.dumps(legacy))
+        assert retention._read_record_strict(check) == legacy
+        _store_raw_record(db_path, retention, "{not json")
+        with pytest.raises(retention.RecordInvalid):
+            retention._read_record_strict(check)
+        check.execute("DELETE FROM cache_meta WHERE key=?",
+                      (retention.RECLAIM_PENDING_KEY,))
+        check.commit()
+        assert retention._read_record_strict(check) is None
+    finally:
+        check.close()
+    assert wio._STATE.open == {} and _marks() == []
+
+
+def test_publish_failure_skips_mark(tmp_path, monkeypatch):
+    """§14.2: the deletion is marked only after the durable record was
+    accepted for publication. Detects a mark (bytes subtracted from the
+    steady statistic) while the published ledger does not yet show the
+    charge that covers them."""
+    retention, db_path, _reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention, 64 * KiB)
+    wio = importlib.import_module("_lib_write_io")
+
+    def refuse(record):
+        raise RuntimeError("publication refused")
+
+    monkeypatch.setattr(wio, "set_maintenance_record", refuse)
+    result = _delete_one(retention, db_path, "settle")
+    payload = result.as_phase_payload()
+    assert payload["settlement"] == "settled", payload
+    assert _marks() == []
+    assert payload.get("excluded_bytes", "missing") is None
+
+
+class _FailingRecordReads:
+    """The visit's own connection: once armed, every read of the #780 record
+    through it fails with a SQLite error; everything else delegates."""
+
+    def __init__(self, conn, retention):
+        self._conn = conn
+        self._key = retention.RECLAIM_PENDING_KEY
+        self.armed = False
+
+    def execute(self, sql, *args):
+        if (self.armed and "FROM cache_meta" in sql and args
+                and tuple(args[0]) == (self._key,)):
+            raise sqlite3.OperationalError("injected record read failure")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_visit_end_read_failure_keeps_last_ledger(tmp_path, monkeypatch):
+    """§14.2: when the visit-end read of the record fails, the last verified
+    published ledger (the deletion's durable record) stays; no empty ledger
+    replaces it. Detects a failed read published as "no charges", which
+    would let the maintenance statistic report an unspent allowance."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _seed_claude(conn, "ledger-kept", 5)
+    _measured_basis(monkeypatch, retention, 64 * KiB)
+    wio = importlib.import_module("_lib_write_io")
+    visit_conn = _FailingRecordReads(conn, retention)
+    seen = {}
+
+    def record_phase(kind, payload):
+        if kind == "delete":
+            seen["charged"] = payload["charged_bytes"]
+            visit_conn.armed = True
+
+    retention._maybe_prune_conversation_retention(
+        visit_conn, now_utc=NOW, retention_days=DAYS, force=True,
+        record_phase=record_phase, clock=lambda: 0.0)
+    assert seen["charged"] > 0
+    ledger = wio.maintenance_ledger()
+    assert sum(b["charged"] for b in ledger) == seen["charged"], ledger
+    conn.close()
+
+
+@pytest.mark.parametrize("case", ["settled", "settle_failed", "reserved"])
+def test_receipt_carries_excluded_bytes(tmp_path, monkeypatch, case):
+    """§14.5: every deletion receipt carries E = min(X, durable charge), the
+    exact span it marked, or None when nothing was marked, so offline tools
+    replay the capped exclusion instead of rebuilding it from X."""
+    retention, db_path, reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    wrap = None
+    if case == "reserved":
+        _reserved_basis()
+        x = None
+    elif case == "settled":
+        x = 64 * KiB
+        _measured_basis(monkeypatch, retention, x)
+    else:
+        x = reservation + MiB
+        _measured_basis(monkeypatch, retention, x)
+        wrap = lambda c: _Faulty(c, update=sqlite3.OperationalError("T2"))
+    result = _delete_one(retention, db_path, "settle", wrap=wrap)
+    payload = result.as_phase_payload()
+    assert payload["settlement"] == ("unchanged" if case == "reserved"
+                                     else case), payload
+    marks = [end - start for start, end in _marks()]
+    if case == "reserved":
+        assert payload.get("excluded_bytes", "missing") is None
+        assert marks == []
+    else:
+        expected = min(x, result.charged_bytes)
+        assert payload.get("excluded_bytes") == expected == marks[0]
+        assert result.excluded_bytes == expected
+
+
+# ── #1136 fix round (complete-diff review F1, F2, F7, F9) ─────────────────
+
+
+def _unparseable(retention):
+    text = "{not json"
+    return text + " " * (retention.RECLAIM_RECORD_LENGTH - len(text))
+
+
+#: F1: the two invalid forms a failure path used to rewrite as full credit,
+#: both stored at length L so normalization leaves them to the chunk's gate.
+_LAUNDERED = {
+    "unparseable": _unparseable,
+    "invalid_as_of": lambda retention: _padded(retention, _paced(
+        retention, as_of="not-a-time", eligible=True)),
+}
+
+
+@pytest.mark.parametrize("record", sorted(_LAUNDERED))
+@pytest.mark.parametrize("driver", ["attempt", "visit", "unavailable"])
+def test_invalid_record_is_never_laundered_by_a_failure_path(
+        tmp_path, monkeypatch, driver, record):
+    """§14.1 (review F1): an invalid record fails the reclaim attempt and
+    the visit, with the stored bytes untouched. Detects the reclaim gate's
+    `RecordInvalid` caught as a `sqlite3.Error` and the failure recorded by
+    a non-strict read-modify-write, which rewrote an unparseable record as
+    `PacingState.from_record({})` (full credit) and kept an invalid paced
+    one alive with a new `last_failure`; the same for the connection-refused
+    path. The visit's deletion is not due, so the reclaim is its only work."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    _floor_planner_budget(monkeypatch, retention)
+    free = _fill_and_free(conn)
+    retention._stamp_retention_prune(conn, NOW)
+    conn.commit()
+    _eligible(monkeypatch, retention)
+    text = _LAUNDERED[record](retention)
+    _store_raw_record(db_path, retention, text)
+    if driver == "unavailable":
+        def refused(_db_path):
+            raise retention.ReclaimUnavailable(
+                "connection_settings_unavailable")
+        monkeypatch.setattr(retention, "_open_reclaim_connection", refused)
+    with pytest.raises(retention.RecordInvalid):
+        if driver == "visit":
+            _visit(retention, conn, NOW)
+        else:
+            retention._run_reclaim_attempt(db_path, now=NOW, record_phase=None,
+                                           clock=time.monotonic)
+    assert _raw_at(db_path, retention) == text, "nothing was rewritten"
+    assert int(conn.execute("PRAGMA freelist_count").fetchone()[0]) == free
+    assert importlib.import_module("_lib_write_io")._STATE.open == {}
+    conn.close()
+
+
+@pytest.mark.parametrize("case", ["episode_end", "stamp"])
+def test_invalid_record_fails_the_episode_end_and_the_stamp(
+        tmp_path, monkeypatch, case):
+    """§14.1 (review F1): the two other record rewrites of a visit, the
+    reclaim episode's end and the completion stamp's continuation clear,
+    read the record strictly: an invalid paced record fails the visit with
+    its bytes unchanged. Detects a non-strict read that rewrote it (with
+    `eligible` or `continuation_cutoff` changed) instead of failing."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    if case == "episode_end":
+        # Eligible, but the store is far below the stop thresholds.
+        retention._stamp_retention_prune(conn, NOW)
+        conn.commit()
+        invalid = _paced(retention, as_of="not-a-time", eligible=True)
+    else:
+        # A continuation with nothing left to delete completes and stamps.
+        invalid = _paced(retention, as_of="not-a-time",
+                         continuation_cutoff=_cutoff(retention))
+    text = _padded(retention, invalid)
+    _store_raw_record(db_path, retention, text)
+    with pytest.raises(retention.RecordInvalid):
+        _visit(retention, conn, NOW)
+    assert _raw_at(db_path, retention) == text, "nothing was rewritten"
+    conn.close()
+
+
+def _iso_us(value):
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def test_each_receipt_carries_its_own_operation_start(tmp_path, monkeypatch):
+    """§13.8 (review F2): each deletion receipt's `started_at` is the
+    instant its own operation gated, accrued and booked at, the visit
+    instant plus the elapsed visit clock, exactly. Detects every receipt
+    stamped with the visit instant, which places each deletion after the
+    first at the visit's start in every offline replay."""
+    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
+    for key in ("own-1", "own-2"):
+        _seed_claude(conn, key, 1)
+    _measured_basis(monkeypatch, retention)
+    starts = _spy_operation_starts(monkeypatch, retention)
+    ops = []
+    _visit(retention, conn, NOW, ops, force=True, clock=_step_clock(0.25))
+    deletes = [p for kind, p in ops if kind == "delete"]
+    assert len(deletes) == len(starts) == 2
+    stamped = [p["started_at"] for p in deletes]
+    assert stamped == [_iso_us(value) for _phase, value in starts]
+    assert stamped[1] > stamped[0] > _iso_us(NOW)
+    conn.close()
+
+
+def _filename_admission(monkeypatch, retention):
+    seen = []
+    real = retention.settlement_admission
+
+    def spy(**kwargs):
+        seen.append(kwargs["filename_ok"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(retention, "settlement_admission", spy)
+    return seen
+
+
+@pytest.mark.parametrize("target", ["symlink", "other_file"])
+def test_settlement_filename_check_resolves_both_sides(
+        tmp_path, monkeypatch, target):
+    """§4.3 (review F7): the handle's filename and the store path are
+    compared by their real paths. Detects an unresolved symlink to the same
+    file refused (every deletion then charged without the measured bound);
+    a genuinely different file is still refused."""
+    retention, db_path, _reservation, _raw = _settle_env(tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention)
+    if target == "symlink":
+        path = tmp_path / "link-to-store.db"
+        path.symlink_to(db_path)
+    else:
+        path = tmp_path / "other.db"
+        path.write_bytes(b"")
+    monkeypatch.setattr(retention._wal, "handle_filename",
+                        lambda conn: str(path))
+    seen = _filename_admission(monkeypatch, retention)
+    _delete_one(retention, db_path, "settle")
+    assert seen == [target == "symlink"]
+
+
+def test_failure_before_t1_closes_the_interval(tmp_path, monkeypatch):
+    """§4.1 (review F9): an exception in the handle checks before T1's
+    BEGIN propagates with the operation's write interval closed and nothing
+    deleted. Detects an interval left open, which the write statistic then
+    treats as a deletion still running."""
+    retention, db_path, _reservation, raw_before = _settle_env(
+        tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention)
+
+    def armed(conn):
+        raise RuntimeError("injected before T1")
+
+    monkeypatch.setattr(retention._wal, "armed", armed)
+    with pytest.raises(RuntimeError, match="before T1"):
+        _delete_one(retention, db_path, "settle")
+    wio = importlib.import_module("_lib_write_io")
+    assert wio._STATE.open == {} and _marks() == []
+    assert _raw_at(db_path, retention) == raw_before
+    check = sqlite3.connect(db_path)
+    try:
+        assert _claude_rows(check, "settle") == 20
+    finally:
+        check.close()
+
+
+@pytest.mark.parametrize("step", ["read_cache_writes", "settlement_admission"])
+def test_failure_after_t1_commit_still_runs_t2(tmp_path, monkeypatch, step):
+    """§13.2 (review F9): T2 always runs after a committed T1. An exception
+    between T1's COMMIT and T2 (before or after the interval ends) still
+    settles the record to R with the `reserved` basis, clears the settling
+    marker and closes the interval, marks nothing, and then propagates.
+    Detects the marker left durable (every later bracket non-quiescent)
+    and an interval left open."""
+    retention, db_path, reservation, raw_before = _settle_env(
+        tmp_path, monkeypatch)
+    _measured_basis(monkeypatch, retention, 64 * KiB)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"injected in {step}")
+
+    target = retention._wal if step == "read_cache_writes" else retention
+    monkeypatch.setattr(target, step, boom)
+    with pytest.raises(RuntimeError, match=step):
+        _delete_one(retention, db_path, "settle")
+    wio = importlib.import_module("_lib_write_io")
+    assert wio._STATE.open == {} and _marks() == []
+    raw = _raw_at(db_path, retention)
+    assert not retention.settling_marker(raw)
+    assert raw == _expected_record(retention, raw_before, reservation)
+    check = sqlite3.connect(db_path)
+    try:
+        assert _claude_rows(check, "settle") == 0
+    finally:
+        check.close()

@@ -147,7 +147,7 @@ def test_compute_block_totals_still_returns_the_legacy_dict_shape(monkeypatch):
     out = rec._compute_block_totals(
         dt.datetime(2026, 8, 1, tzinfo=UTC),
         dt.datetime(2026, 8, 1, 5, tzinfo=UTC),
-        owner_key=1,
+        owner_key=1, population="historical",
         windows=[_owned_window(
             ns, 1,
             dt.datetime(2026, 8, 1, tzinfo=UTC),
@@ -183,7 +183,7 @@ def test_compute_block_totals_keeps_its_closed_interval_loader(monkeypatch):
     start = dt.datetime(2026, 8, 1, tzinfo=UTC)
     end = dt.datetime(2026, 8, 1, 5, tzinfo=UTC)
     rec._compute_block_totals(
-        start, end, skip_sync=True,
+        start, end, skip_sync=True, population="historical",
         owner_key=1, windows=[_owned_window(ns, 1, start, end)],
     )
     assert seen["args"][0] == start
@@ -287,6 +287,7 @@ def test_installed_engine_answers_compute_block_totals(monkeypatch):
     try:
         out = rec._compute_block_totals(
             start, end, owner_key=1, windows=iter([window]),
+            population="historical",
             skip_sync=True, pricing_evidence=evidence, owned_entries=owned)
     finally:
         assert rec.swap_block_totals_engine(previous) is stub
@@ -313,7 +314,7 @@ def test_owner_check_runs_before_the_engine():
     try:
         with pytest.raises(ValueError, match="absent from"):
             rec._compute_block_totals(
-                start, end, owner_key=2,
+                start, end, owner_key=2, population="historical",
                 windows=[_owned_window(ns, 1, start, end)])
     finally:
         rec.swap_block_totals_engine(previous)

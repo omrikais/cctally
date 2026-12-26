@@ -50,6 +50,7 @@ function recordHistory(args: {
   // "same panel, different source" rows stay distinct server-side.
   source: DashboardSelection;
   account?: string | null;
+  claude_account?: string | null;
 }): void {
   void appendHistory({
     panel: args.panel,
@@ -64,6 +65,7 @@ function recordHistory(args: {
     destination: args.destination,
     source: args.source,
     account: args.account,
+    claude_account: args.claude_account,
   }).catch(() => { /* non-fatal — see comment above */ });
 }
 
@@ -82,6 +84,8 @@ interface Props {
   source?: DashboardSelection;
   // #346 — captured account qualifier; null stays absent on the wire.
   account?: string | null;
+  // #960 — captured Claude account of a Current Week share, sent beside it.
+  claudeAccount?: string | null;
   templateId: string | null;
   options: ShareOptions;
   onOptionsChange: (next: ShareOptions) => void;
@@ -134,7 +138,7 @@ function triggerDownload(filename: string, blob: Blob): void {
 }
 
 export function ActionBar({
-  panel, source = 'claude', account = null, templateId, options, onOptionsChange,
+  panel, source = 'claude', account = null, claudeAccount = null, templateId, options, onOptionsChange,
   previewFailed = false,
 }: Props) {
   const [busy, setBusy] = useState<null | 'copy' | 'download' | 'open' | 'basket' | 'png' | 'print'>(null);
@@ -207,6 +211,7 @@ export function ActionBar({
       options,
       source,
       account,
+      claude_account: claudeAccount,
     });
     return { body: resp.body, format: options.format };
   };
@@ -222,7 +227,7 @@ export function ActionBar({
       }
       await navigator.clipboard.writeText(body);
       showToast('Copied');
-      recordHistory({ panel, template_id: templateId, options, destination: 'copy', source, account });
+      recordHistory({ panel, template_id: templateId, options, destination: 'copy', source, account, claude_account: claudeAccount });
     } catch (err: unknown) {
       const msg =
         err instanceof ShareApiError
@@ -243,7 +248,7 @@ export function ActionBar({
       const blob = new Blob([body], { type: mimeFor(format) });
       triggerDownload(shareFilename(panel, format), blob);
       showToast('Downloaded');
-      recordHistory({ panel, template_id: templateId, options, destination: 'download', source, account });
+      recordHistory({ panel, template_id: templateId, options, destination: 'download', source, account, claude_account: claudeAccount });
     } catch (err: unknown) {
       const msg =
         err instanceof ShareApiError
@@ -280,6 +285,7 @@ export function ActionBar({
         options,
         source,
         account,
+        claude_account: claudeAccount,
       });
       const item = makeBasketItem({
         panel,
@@ -295,6 +301,7 @@ export function ActionBar({
         label_hint: sharePanelLabel(panel),
         source,
         account,
+        claude_account: claudeAccount,
       });
       dispatch({ type: 'BASKET_ADD', item });
       // BASKET_ADD can be rejected when the basket is already at the
@@ -341,7 +348,7 @@ export function ActionBar({
       tab.navigate(new Blob([body], { type: mimeFor(format) }));
       showToast('Opened');
       // Only now: the tab exists and holds the document.
-      recordHistory({ panel, template_id: templateId, options, destination: 'open', source, account });
+      recordHistory({ panel, template_id: templateId, options, destination: 'open', source, account, claude_account: claudeAccount });
     } catch (err: unknown) {
       // A render failure leaves a blank reserved tab; close it rather than
       // stranding the user on about:blank.
@@ -373,7 +380,7 @@ export function ActionBar({
       // keep the `cctally-<panel>-<utcdate>.png` shape from spec §6.5.
       triggerDownload(shareFilename(panel, 'svg').replace(/\.svg$/, '.png'), png);
       showToast('PNG downloaded');
-      recordHistory({ panel, template_id: templateId, options, destination: 'png', source, account });
+      recordHistory({ panel, template_id: templateId, options, destination: 'png', source, account, claude_account: claudeAccount });
     } catch (err: unknown) {
       const msg =
         err instanceof ShareApiError
@@ -401,7 +408,7 @@ export function ActionBar({
       // print that did not happen.
       printPdf(body);
       showToast('Print dialog opened');
-      recordHistory({ panel, template_id: templateId, options, destination: 'print', source, account });
+      recordHistory({ panel, template_id: templateId, options, destination: 'print', source, account, claude_account: claudeAccount });
     } catch (err: unknown) {
       const msg =
         err instanceof ShareApiError

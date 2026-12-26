@@ -96,13 +96,14 @@ five-hour credit confirmation state), #769 S11 to 1015
 (`five_hour_blocks.pricing_provenance_json`), #901 to 1017 (read indexes),
 #825/#832 to 1018 (the account-bound journal fence), #797/#823/#840 to 1019
 (its revision 2), #1019/#1014 to 1020 (its revision 3), #943 to 1021, #1015 to
-1022, #948 to 1023 and the #1018 twin to 1024.
+1022, #948 to 1023, the #1018 twin to 1024, #1145 S2 to 1025
+and #876 to 1026.
 """
 from __future__ import annotations
 
 import _cctally_core
 
-REVIEWED_STATS_INDEX_EPOCH = 1024
+REVIEWED_STATS_INDEX_EPOCH = 1026
 
 
 def test_the_stats_index_epoch_is_the_reviewed_value():

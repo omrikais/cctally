@@ -83,6 +83,20 @@ FRONTIER_MAX_BYTES = 16 * 1024 * 1024
 # tail advances its own conversation's accounting directly, so this bound is
 # the safety net for surfaces nobody is watching, not the interactive path.
 FRONTIER_CERTIFICATE_MAX_AGE_SECONDS = 120.0
+#: #1218. Both consumers walk the whole Codex tree when their certificate
+#: expires, and two certificates seeded together expire together: the two
+#: walks then share one CPU burst and one another's pauses, every 120 s.
+#: While theirs were seeded within ``FRONTIER_WALK_MIN_GAP_SECONDS`` of each
+#: other, an ACTIVE accounting consumer adds one walk this long before the
+#: conversation certificate expires, after its tick's own pass committed
+#: (`DashboardIngestFrontier.separated_walk_plan`). It only ever renews
+#: EARLY, so no certificate stands longer than
+#: ``FRONTIER_CERTIFICATE_MAX_AGE_SECONDS``, and once apart both keep their
+#: own full interval. Scheduling only: neither walk may rely on the other
+#: having run first.
+FRONTIER_WALK_LEAD_SECONDS = 30.0
+FRONTIER_WALK_MIN_GAP_SECONDS = 15.0
+CERTIFICATE_SEPARATED_REASON = "certificate_separated"
 CODEX_FULL_WALK_COMPLETE_KEY = "dashboard_codex_full_walk_complete"
 _COMPLETE_KEYS = {
     "claude": "claude_ingest_walk_complete",
@@ -1172,7 +1186,10 @@ def _counted_plan(owner, body, provider, conn, **kwargs):
     if plan.mode == "full":
         _bump_counter(f"full_walks.{consumer}.{provider}")
         debt_walks = getattr(owner, "_debt_walks", None)
-        if provider == "codex" and debt_walks is not None:
+        if (provider == "codex" and debt_walks is not None
+                and plan.reason != CERTIFICATE_SEPARATED_REASON):
+            # An early walk (#1218) starts no hold: the certificate it would
+            # have replaced still stands (`_early_walk_left_debt`).
             # Review N3: the debt-only token this full plan saw, when, and
             # the activity marker's extent at that moment.
             debt_walks[provider] = (
@@ -1338,7 +1355,21 @@ RESCAN_REASONS = frozenset({
     "root_membership", "access_changed", "alias", "directory_overflow",
     "directory_changed", "subdirs", "mount", "no_history", "replay_budget",
     "producer_stall", "no_watermark",
+    # #1195 6.3: a refused Claude accounting walk whose verdict markers
+    # could not be confirmed withdrawn. Accounting-only: both conversation
+    # planner routes skip it (`accounting_only_record`).
+    "interrupted",
 })
+
+
+def accounting_only_record(provider, kind, reason) -> bool:
+    """Whether a ledger record is for the accounting consumer alone (#1195
+    6.3): a refused Claude accounting walk changes nothing a conversation
+    consumer reads, so its ``rescan``/``interrupted`` record must not make a
+    transcripts plan ``full`` and hide that plan's own decisions (a
+    ``full``/``source_replaced`` plan rebuilds; a plain ``full`` does not)."""
+    return (provider == "claude" and kind == "rescan"
+            and reason == "interrupted")
 #: Every reason that keeps a provider out of coverage after a walk or a
 #: mount check (spec §5.3). Closed.
 #: ``alias`` is read only (an older binary's entry, cleared by the next full
@@ -2123,6 +2154,8 @@ class _ProviderState:
     # the normalized configured root set it was minted over.
     evidence_generation: "str | None" = None
     root_membership: tuple[str, ...] = ()
+    # #1218: this certificate already spent its one early renewal.
+    separation_tried: bool = False
 
 
 def _frontier_memory_stats(owner):
@@ -2150,7 +2183,7 @@ def _admit_frontier_state(owner, provider: str, state: _ProviderState) -> bool:
     candidate[provider] = state
     if retained_size_bytes(candidate, stop_after=FRONTIER_MAX_BYTES) > (
             FRONTIER_MAX_BYTES):
-        owner._states.pop(provider, None)
+        _discard_certificate(owner, provider)
         owner._fallback_count += 1
         owner.last_seed_failure[provider] = "memory_budget"
         return False
@@ -2184,6 +2217,50 @@ def _issue_generation_for(owner, provider: str, conn) -> "str | None":
     generation = owner._generations.issue(provider, owner.CONSUMER)
     _write_generation_stamp(conn, provider, generation)
     return generation
+
+
+def _discard_certificate(owner, provider: str) -> None:
+    """Drop one consumer's certificate and the seed time its peer plans by
+    (#1218). The consumer stays registered: `FrontierGenerations.drop` is the
+    stronger form for one that stops acknowledging."""
+    owner._states.pop(provider, None)
+    owner._generations.clear_certificate(provider, owner.CONSUMER)
+
+
+def _separated_walk_due(owner, plan: FrontierPlan, state) -> bool:
+    """Whether the accounting consumer adds an early walk of the Codex tree
+    after ``plan``, so that its next walk does not fall on the conversation
+    consumer's (#1218).
+
+    Only after a targeted pass that hook activity gave work to, so an idle
+    dashboard walks no more than before, and every reason that asks for a
+    stronger pass was answered first. The conversation certificate must be
+    old enough that this walk is the early one and young enough that it stays
+    clear of that certificate's own expiry; without one there is nothing to
+    stay clear of. One attempt per certificate: an early walk that could not
+    certify is not repeated."""
+    if (plan.provider != "codex" or plan.mode != "targeted"
+            or plan.reason != "activity" or state.separation_tried):
+        return False
+    peer = owner._generations.certificate_seeded_at(
+        plan.provider, ConversationSyncFrontier.CONSUMER)
+    if peer is None or (
+            abs(peer - state.seeded_at) >= FRONTIER_WALK_MIN_GAP_SECONDS):
+        return False
+    remaining = FRONTIER_CERTIFICATE_MAX_AGE_SECONDS - (_now() - peer)
+    return (FRONTIER_WALK_MIN_GAP_SECONDS < remaining
+            <= FRONTIER_WALK_LEAD_SECONDS)
+
+
+def _early_walk_left_debt(owner, state, conn) -> bool:
+    """Whether the store reads incomplete only because this certificate's
+    early walk found prune debt (#1218). That walk read every source and
+    left the certificate standing, so planning goes on from it as if the
+    walk had not run: tickets, recent growth and the certificate's own
+    expiry, whose walk then starts the debt hold. A cleared debt ends it."""
+    return (state.separation_tried
+            and _debt_only_token(owner, conn) is not None
+            and _prune_debt_present(owner, conn) is True)
 
 
 class FrontierGenerations:
@@ -2228,6 +2305,8 @@ class FrontierGenerations:
         # sequences inside one ledger generation, and the reconciliation below
         # judges only the generation.
         self._ledger_acks: dict[str, dict[str, tuple]] = {}
+        # When each consumer's standing certificate was seeded (#1218).
+        self._seeded: dict[str, dict[str, float]] = {}
 
     def _register_locked(self, provider: str, consumer: str) -> None:
         """Registration is by PARTICIPATION — see this class's docstring.
@@ -2249,6 +2328,23 @@ class FrontierGenerations:
             self._register_locked(provider, consumer)
             self._ledger_acks.setdefault(provider, {})[consumer] = (
                 str(epoch), int(sequence))
+
+    def record_certificate(
+        self, provider: str, consumer: str, seeded_at: float,
+    ) -> None:
+        """Publish when this consumer's certificate was seeded (#1218)."""
+        with self._lock:
+            self._seeded.setdefault(provider, {})[consumer] = seeded_at
+
+    def clear_certificate(self, provider: str, consumer: str) -> None:
+        with self._lock:
+            self._seeded.get(provider, {}).pop(consumer, None)
+
+    def certificate_seeded_at(
+        self, provider: str, consumer: str,
+    ) -> "float | None":
+        with self._lock:
+            return self._seeded.get(provider, {}).get(consumer)
 
     def peer_ledger_acknowledgements(self, provider: str, consumer: str):
         """Every OTHER consumer's ledger acknowledgement, as a tuple."""
@@ -2366,6 +2462,7 @@ class FrontierGenerations:
             # left behind would force exhaustive recovery over a claim nobody
             # is making any more.
             self._ledger_acks.get(provider, {}).pop(consumer, None)
+            self._seeded.get(provider, {}).pop(consumer, None)
 
     def retired(self, provider: str, generation) -> bool:
         with self._lock:
@@ -2783,7 +2880,7 @@ def _read_marker(marker: pathlib.Path, offset: int):
 
 def _decode_marker_records(raw: bytes):
     """Decode a ledger slice into ``(provider, path, epoch, sequence, cfg,
-    kind)``.
+    kind, reason)``.
 
     A record written before the continuity protocol carries neither an epoch
     nor a sequence, and it decodes to ``(provider, path, None, None)`` rather
@@ -2793,7 +2890,8 @@ def _decode_marker_records(raw: bytes):
     walk that then consumes them.
 
     ``kind`` is ``None`` for a hook ticket and the record's ``kind`` for a
-    format-2 discovery record (``change``, ``rescan``). Every record counts
+    format-2 discovery record (``change``, ``rescan``); ``reason`` is a
+    rescan record's reason (#1195), else ``None``. Every record counts
     for sequence continuity; a Codex discovery record is not evidence
     (`_planner_evidence`, #789 fix13/fix14).
     """
@@ -2823,9 +2921,17 @@ def _decode_marker_records(raw: bytes):
         generation = value.get("cfg")
         if generation is not None and not isinstance(generation, str):
             raise ValueError("malformed")
+        reason = value.get("reason")
         records.append((value["provider"], path, epoch, sequence, generation,
-                        value.get("kind")))
+                        value.get("kind"),
+                        reason if isinstance(reason, str) else None))
     return records
+
+
+def _record_kind_reason(record):
+    """``(provider, kind, reason)`` of a decoded ledger record (#1195)."""
+    return (record[0], record[5] if len(record) > 5 else None,
+            record[6] if len(record) > 6 else None)
 
 
 def _planner_evidence(records):
@@ -3114,35 +3220,35 @@ class DashboardIngestFrontier:
             raise ValueError("unknown provider")
         if not trusted:
             self.last_seed_failure[provider] = "untrusted_hook_configuration"
-            self._states.pop(provider, None)
+            _discard_certificate(self, provider)
             return False
         marker = activity_marker_path(self.app_dir)
         try:
             boundary = cutoff if cutoff is not None else self.capture_cutoff()
             if not isinstance(boundary, MarkerCutoff):
                 self.last_seed_failure[provider] = "cutoff_capture_failed"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             st = marker.stat()
             marker_identity = (st.st_dev, st.st_ino)
             if marker_identity != boundary.identity or st.st_size < boundary.end:
                 self.last_seed_failure[provider] = "activity_marker_changed"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             _validate_marker_prefix(marker, boundary)
             pending_identity = _pending_identity(conn)
             if pending_identity:
                 self.last_seed_failure[provider] = "maintenance_pending"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             if not _provider_complete(conn, provider):
                 self.last_seed_failure[provider] = "incomplete_store"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             generation = self._issue_generation(provider, conn)
             if generation is None:
                 self.last_seed_failure[provider] = "generation_disagreement"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             candidate = _ProviderState(
                 marker_identity=marker_identity,
@@ -3170,11 +3276,13 @@ class DashboardIngestFrontier:
             self._generations.record_ledger_acknowledgement(
                 provider, self.CONSUMER,
                 boundary.ledger_epoch, boundary.ledger_sequence)
+            self._generations.record_certificate(
+                provider, self.CONSUMER, candidate.seeded_at)
             self.last_seed_failure[provider] = ""
             return True
         except (OSError, ValueError) as exc:
             self.last_seed_failure[provider] = f"{type(exc).__name__}:{exc}"
-            self._states.pop(provider, None)
+            _discard_certificate(self, provider)
             return False
 
     def plan_provider(
@@ -3206,7 +3314,8 @@ class DashboardIngestFrontier:
                 raise ValueError("database_replaced")
             if _schema_identity(conn) != state.schema_identity:
                 raise ValueError("schema_changed")
-            if not _provider_complete(conn, provider):
+            if (not _provider_complete(conn, provider)
+                    and not _early_walk_left_debt(self, state, conn)):
                 raise ValueError("incomplete_store")
             if _pending_identity(conn) != state.pending_identity:
                 raise ValueError("maintenance_changed")
@@ -3251,6 +3360,22 @@ class DashboardIngestFrontier:
             paths=paths, marker_end=marker_end, ledger_epoch=ledger_epoch,
             ledger_sequence=ledger_sequence, roots=roots,
         )
+
+    def separated_walk_plan(
+        self, plan: FrontierPlan, conn,
+    ) -> "FrontierPlan | None":
+        """The early walk to run after ``plan`` was committed, or None
+        (#1218, `_separated_walk_due`). The caller has already run and
+        committed the tick's own pass, so nothing that pass owed waits for
+        this walk."""
+        state = self._states.get(plan.provider)
+        if state is None or not _separated_walk_due(self, plan, state):
+            return None
+        state.separation_tried = True
+        return _counted_plan(
+            self, lambda owner, provider, conn: FrontierPlan(
+                provider, "full", reason=CERTIFICATE_SEPARATED_REASON),
+            plan.provider, conn)
 
     def commit_provider(
         self, plan: FrontierPlan, conn, *, roots, guard_paths=(), trusted=True,
@@ -3653,7 +3778,7 @@ class ConversationSyncFrontier:
             raise ValueError("unknown provider")
         if not trusted:
             self.last_seed_failure[provider] = "untrusted_hook_configuration"
-            self._states.pop(provider, None)
+            _discard_certificate(self, provider)
             return False
         marker = activity_marker_path(self.app_dir)
         try:
@@ -3674,7 +3799,7 @@ class ConversationSyncFrontier:
                 # `except`, whose handler prefixes the exception type: this is
                 # a named refusal, not an unexpected error.
                 self.last_seed_failure[provider] = "generation_disagreement"
-                self._states.pop(provider, None)
+                _discard_certificate(self, provider)
                 return False
             candidate = _ProviderState(
                 marker_identity=marker_identity,
@@ -3701,11 +3826,13 @@ class ConversationSyncFrontier:
             self._generations.record_ledger_acknowledgement(
                 provider, self.CONSUMER,
                 boundary.ledger_epoch, boundary.ledger_sequence)
+            self._generations.record_certificate(
+                provider, self.CONSUMER, candidate.seeded_at)
             self.last_seed_failure[provider] = ""
             return True
         except (OSError, ValueError) as exc:
             self.last_seed_failure[provider] = f"{type(exc).__name__}:{exc}"
-            self._states.pop(provider, None)
+            _discard_certificate(self, provider)
             return False
 
     def plan_provider(
@@ -3770,7 +3897,12 @@ class ConversationSyncFrontier:
             self, provider, state, records)
         if reason is not None:
             return FrontierPlan(provider, "full", reason=reason)
-        evidence = _planner_evidence(records)
+        # #1195 6.3: a refused Claude accounting walk's rescan record is the
+        # accounting consumer's alone; this route keeps evaluating the slice
+        # (its replacement decisions included) instead of planning a full walk
+        # on the record's empty path (`ambiguous_activity`).
+        evidence = [record for record in _planner_evidence(records)
+                    if not accounting_only_record(*_record_kind_reason(record))]
         reason = _configuration_generation_reason(
             self, provider, evidence, guard_paths, configuration_generation)
         if reason is not None:
@@ -3944,6 +4076,12 @@ def _meta_put(conn, key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
+def _is_busy(exc: BaseException) -> bool:
+    """`_cctally_db._is_sqlite_busy_error`, imported lazily (#1195 6.7)."""
+    import _cctally_db
+    return _cctally_db._is_sqlite_busy_error(exc)
+
+
 def rotate_population(conn, provider: str) -> str:
     """Rotate ``discovery_population_<provider>`` inside the caller's reset
     transaction (spec §5.5 "Invalidation"); returns the new token, or ``""``
@@ -4018,12 +4156,19 @@ def _outstanding_value(outstanding) -> "frozenset[str] | str":
     return paths
 
 
-def read_durable_ack(conn, provider: str) -> "DurableAck | None":
+def read_durable_ack(conn, provider: str, *,
+                     propagate_busy: bool = False) -> "DurableAck | None":
     """The store's ack for ``provider``, or ``None`` when absent or not a
-    well-formed ack (which then reads as no baseline)."""
+    well-formed ack (which then reads as no baseline).
+
+    ``propagate_busy`` (#1195 6.7, the Claude accounting adapter's
+    correctness reads): an exhausted busy wait raises instead of reading as
+    absence. Diagnostic readers keep the default."""
     try:
         raw = _meta_value(conn, discovery_ack_key(provider))
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if propagate_busy and _is_busy(exc):
+            raise
         return None
     if not raw:
         return None
@@ -4074,15 +4219,18 @@ DISCOVERY_ACK_REFRESH_SECONDS = 24 * 3600
 def _ack_unchanged(conn, provider: str, *, app_dir, epoch: str,
                    sequence: int, population: str, store, roots: str,
                    outstanding, orphans, polled=(),
-                   residual=frozenset()) -> bool:
+                   residual=frozenset(),
+                   propagate_busy: bool = False) -> bool:
     """Whether the stored ack already says exactly what a new one would:
     the same position, outstanding set, population, store, schema and
     roots, the same sidecar epoch, every orphan candidate already noted,
     and written less than `DISCOVERY_ACK_REFRESH_SECONDS` ago. An idle
     covered ``caught_up`` plan then writes nothing: no transaction, no
-    ``pub`` bump and no discovery-file rewrite (#789 CR3)."""
+    ``pub`` bump and no discovery-file rewrite (#789 CR3). With
+    ``propagate_busy`` (#1195 6.7) a classified busy raises."""
     try:
-        stored = read_durable_ack(conn, provider)
+        stored = read_durable_ack(conn, provider,
+                                  propagate_busy=propagate_busy)
         if stored is None:
             return False
         if (stored.epoch, stored.sequence, stored.population, stored.store,
@@ -4111,7 +4259,9 @@ def _ack_unchanged(conn, provider: str, *, app_dir, epoch: str,
                     "SELECT 1 FROM main.discovery_orphan_candidates "
                     "WHERE path=?", (str(path),)).fetchone() is None:
                 return False
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        if propagate_busy and _is_busy(exc):
+            raise
         return False
     return True
 
@@ -4130,7 +4280,8 @@ def write_durable_ack(conn, provider: str, *, app_dir, cutoff,
                       roots: str, outstanding, full_walk: bool,
                       store: str = "cache", orphans=(), polled=(),
                       residual=frozenset(), planned=None,
-                      resolved=frozenset()) -> bool:
+                      resolved=frozenset(),
+                      propagate_busy: bool = False) -> bool:
     """Write one acknowledgement in its own ``BEGIN IMMEDIATE`` (spec §5.5).
 
     Inside it: the population token and store identity must still equal the
@@ -4149,7 +4300,9 @@ def write_durable_ack(conn, provider: str, *, app_dir, cutoff,
     this sequence or below; unless this completion read it (``resolved``)
     it stays outstanding, and residual where it was, so a delayed writer
     never drops another process's unfinished work. Accounting and
-    transcript acks share this path."""
+    transcript acks share this path. ``propagate_busy`` (#1195 6.7) makes
+    the unchanged check and the transactional re-read raise a classified
+    busy instead of reading it as absence."""
     app_dir = pathlib.Path(app_dir)
     epoch, sequence = str(cutoff[0]), int(cutoff[1])
     if conn.in_transaction:
@@ -4158,7 +4311,8 @@ def write_durable_ack(conn, provider: str, *, app_dir, cutoff,
                       sequence=sequence, population=captured_population,
                       store=captured_store, roots=roots,
                       outstanding=_outstanding_value(outstanding),
-                      orphans=orphans, polled=polled, residual=residual):
+                      orphans=orphans, polled=polled, residual=residual,
+                      propagate_busy=propagate_busy):
         return True
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -4167,7 +4321,8 @@ def write_durable_ack(conn, provider: str, *, app_dir, cutoff,
                 or _database_identity(conn) != tuple(captured_store)):
             conn.rollback()
             return False
-        stored = read_durable_ack(conn, provider)
+        stored = read_durable_ack(conn, provider,
+                                  propagate_busy=propagate_busy)
         ledger = read_ledger_state(app_dir)
         if full_walk and (ledger is None or ledger.epoch != epoch):
             conn.rollback()
@@ -4393,7 +4548,7 @@ def live_coverage(app_dir, specs, *, wall=time.time):
 
 
 def coverage_proven(owner, provider: str, conn, *, coverage, ack,
-                    specs) -> "tuple[bool, str]":
+                    specs, propagate_busy: bool = False) -> "tuple[bool, str]":
     """Conditions (a)–(e) of spec §5.5 for one plan. The reason names the
     first failed condition; ``unseeded`` (and the ledger reasons) mean a
     baseline exists but no longer describes the store, which plans full."""
@@ -4420,7 +4575,10 @@ def coverage_proven(owner, provider: str, conn, *, coverage, ack,
                 or _schema_identity(conn) != ack.schema
                 or roots_digest(specs, provider) != ack.roots):
             return False, "unseeded"
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        # #1195 6.7: a busy store is not a baseline that stopped matching.
+        if propagate_busy and _is_busy(exc):
+            raise
         return False, "unseeded"
     ledger = read_ledger_state(app_dir)
     if ledger is None:
@@ -4559,6 +4717,11 @@ def plan_covered(owner, provider: str, conn, *, coverage, ack, roots=(),
         if record.get("provider") != provider:
             continue
         if record.get("kind") == "rescan":
+            if (owner.CONSUMER != "accounting" and accounting_only_record(
+                    provider, "rescan", record.get("reason"))):
+                # #1195 6.3: the accounting consumer's record; the
+                # conversation consumer keeps evaluating its slice.
+                continue
             return FrontierPlan(
                 provider, "full",
                 reason=f"discovery_rescan:{record.get('reason') or 'other'}",
@@ -4632,7 +4795,8 @@ def plan_covered(owner, provider: str, conn, *, coverage, ack, roots=(),
 
 
 def plan_discovery(owner, provider: str, conn, *, coverage, specs, roots=(),
-                   spellings=(), fallback=None, recheck_generation=None):
+                   spellings=(), fallback=None, recheck_generation=None,
+                   propagate_busy: bool = False):
     """One plan for a discovery consumer (spec §5.5): covered when
     `coverage_proven` holds, ``full`` (``unseeded`` or a ledger reason) when
     a baseline exists but no longer describes the store, otherwise the
@@ -4653,9 +4817,10 @@ def plan_discovery(owner, provider: str, conn, *, coverage, specs, roots=(),
     store_name = _DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache")
     population = ensure_population(conn, provider)
     republish_ack(conn, provider, app_dir=app_dir, store=store_name)
-    ack = read_durable_ack(conn, provider)
+    ack = read_durable_ack(conn, provider, propagate_busy=propagate_busy)
     proven, reason = coverage_proven(owner, provider, conn,
-                                     coverage=coverage, ack=ack, specs=specs)
+                                     coverage=coverage, ack=ack, specs=specs,
+                                     propagate_busy=propagate_busy)
     hold = _debt_hold_plan(owner, provider, conn)
     if hold is not None and owner.CONSUMER == "accounting":
         return hold
@@ -4717,7 +4882,8 @@ def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
                        complete: bool, outstanding_paths=frozenset(),
                        orphans=(), truncated: bool = False,
                        clock=time.monotonic, polled=None,
-                       residual_paths=frozenset()) -> bool:
+                       residual_paths=frozenset(),
+                       propagate_busy: bool = False) -> bool:
     """Completion before acknowledgement (spec §5.5) for one plan's result.
 
     A certified covered targeted or caught-up result acknowledges the slice
@@ -4771,6 +4937,7 @@ def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
             captured_store=context.store, roots=context.roots,
             outstanding=remaining, full_walk=False, polled=observed,
             residual=residual, planned=context.planned, resolved=planned,
+            propagate_busy=propagate_busy,
             store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
             orphans=(context.orphans | frozenset(orphans)
                      if owner.CONSUMER == "accounting"
@@ -4788,7 +4955,7 @@ def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
         captured_store=context.store, roots=context.roots,
         outstanding=outstanding, full_walk=True,
         polled=_polled_after(polled, outstanding, frozenset(residual_paths)),
-        residual=frozenset(residual_paths),
+        residual=frozenset(residual_paths), propagate_busy=propagate_busy,
         store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
         orphans=(frozenset(orphans) if owner.CONSUMER == "accounting"
                  and provider == "claude" else ()))

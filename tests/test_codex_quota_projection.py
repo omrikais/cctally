@@ -113,6 +113,46 @@ def _projection_rows(ns, table: str):
         conn.close()
 
 
+@pytest.mark.parametrize("names", [
+    (None, "GPT-5.3-Codex-Spark"), ("GPT-5.3-Codex-Spark", None)])
+def test_1074_a_block_stores_the_name_its_latest_reading_carries(
+    tmp_path, monkeypatch, names,
+):
+    """Detects one 5-hour window classified two ways: the stored block kept
+    the first reading's label while the quota summary reads the latest one,
+    so a pool named late was account usage in every stored-row reader."""
+    import _fixture_builders
+    import _lib_jsonl
+
+    ns, _quota = _load(tmp_path, monkeypatch)
+    conn = ns["open_cache_db"]()
+    try:
+        _fixture_builders.seed_codex_source_root(
+            conn, source_root_key="root-a", canonical_root_path="/codex/root-a")
+        for offset, name in enumerate(names):
+            _fixture_builders.seed_codex_quota_snapshot(
+                conn, source_root_key="root-a", source_path="/codex/root-a/r",
+                line_offset=offset, captured_at_utc=_iso(11, offset),
+                logical_limit_key=_lib_jsonl._codex_logical_limit_key(
+                    "root-a", "codex_bengalfox", "primary", 300),
+                limit_id="codex_bengalfox", limit_name=name,
+                window_minutes=300, used_percent=36.0, resets_at_utc=RESET)
+        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    ns["reconcile_codex_quota_projection"](
+        now=dt.datetime(2026, 7, 15, 12, tzinfo=UTC))
+    stats = ns["open_db"]()
+    try:
+        stored = stats.execute(
+            "SELECT limit_name, current_percent FROM quota_window_blocks"
+        ).fetchall()
+    finally:
+        stats.close()
+    assert [tuple(row) for row in stored] == [(names[-1], 36.0)]
+
+
 def _stage_real_s1_codex_root(tmp_path, monkeypatch):
     provider_root = tmp_path / "fake-codex-home"
     rollout = provider_root / "sessions" / "2026" / "07" / "15" / "rollout-s1.jsonl"
@@ -1014,6 +1054,7 @@ def test_breakdown_correlates_root_qualified_physical_tuples_and_reprices_at_rea
                 ("/codex/root-b/rollout.jsonl", 15, _iso(10), "root-b"),
             ],
         )
+        cache.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE line_offset=15")
         cache.commit()
     finally:
         cache.close()
@@ -1034,14 +1075,22 @@ def test_breakdown_correlates_root_qualified_physical_tuples_and_reprices_at_rea
     )
     standard = quota.codex_quota_breakdown(identity, RESET, speed="standard")
     fast = quota.codex_quota_breakdown(identity, RESET, speed="fast")
-    monkeypatch.setattr(sys.modules["cctally"], "_resolve_codex_speed", lambda value: "fast")
     automatic = quota.codex_quota_breakdown(identity, RESET, speed="auto")
 
     assert [row.percent for row in standard] == [11, 12]
     assert standard[-1].total_tokens == 2200
     assert standard[-1].cost_usd > 0
     assert fast[-1].cost_usd != standard[-1].cost_usd
-    assert automatic[-1].cost_usd == fast[-1].cost_usd
+    assert automatic[-1].cost_usd == pytest.approx(0.00675)
+    cache = ns["open_cache_db"]()
+    try:
+        cache.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+        with pytest.raises(ns["CodexHistoryUnavailable"]):
+            quota.codex_quota_breakdown(identity, RESET, cache_conn=cache)
+        assert quota.codex_quota_breakdown(
+            identity, RESET, speed="fast", cache_conn=cache) == fast
+    finally:
+        cache.close()
 
 
 
@@ -1690,12 +1739,80 @@ def test_historic_roots_get_completion_rows(tmp_path, monkeypatch):
     try:
         certificate = quota.load_codex_quota_projection_certificate(cache)
         assert certificate is not None
-        assert set(certificate[1]) == {ROOT_KEY}, "signatures stay active-only"
+        # #973 C16: every projection writer projects the configured roots
+        # plus the roots holding counted quota rows, so the certificate signs
+        # the historic root too; active-root readers keep their verdict.
+        assert set(certificate[1]) == {ROOT_KEY, "root-gone"}
         assert quota._stats_projection_signatures_match(
             stats, {ROOT_KEY}, certificate[1])
     finally:
         cache.close()
         stats.close()
+
+
+def test_hook_and_sync_publish_one_certificate_root_set(tmp_path, monkeypatch):
+    """#973 C16 (pass-3 P2): the hook's projector and an explicit sync use
+    one root population, and a publication that changes nothing writes
+    nothing. Detects the hook (scoped to its configured roots) rewriting
+    `codex_quota_projection_certificate` without a retired root that still
+    holds counted quota rows, an explicit sync restoring it, and both
+    rewriting an identical value on every run: every hook tick then wrote
+    cache.db, and the next sync's certificate gate saw a missing root and
+    re-ran a whole projection pass."""
+    from helpers.quota_projection_dump import (
+        ROOT_KEY, build_codex_quota_store, store_as_of,
+    )
+    ns, quota = _load(tmp_path, monkeypatch)
+    build_codex_quota_store(ns, closed_windows=2, observations_per_window=5)
+    build_codex_quota_store(
+        ns, closed_windows=2, observations_per_window=5, root_key="root-gone")
+    now = store_as_of(ns)
+    quota.reconcile_codex_quota_projection(now=now)
+    conn = ns["open_cache_db"]()
+    try:
+        # The retired root: no longer registered, its counted rows retained.
+        conn.execute(
+            "DELETE FROM codex_source_roots WHERE source_root_key='root-gone'")
+        conn.execute("CREATE TABLE test_cert_writes (n INTEGER)")
+        for event in ("INSERT", "UPDATE"):
+            conn.execute(
+                f"CREATE TRIGGER test_cert_{event.lower()} AFTER {event} "
+                "ON cache_meta "
+                "WHEN new.key = 'codex_quota_projection_certificate' "
+                "BEGIN INSERT INTO test_cert_writes VALUES (1); END")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def hook():
+        # The hook's shape: scoped to the configured roots, alert-eligible,
+        # whole-history work deferred.
+        return quota.reconcile_codex_quota_projection(
+            source_root_keys={ROOT_KEY}, alert_eligible_root_keys={ROOT_KEY},
+            now=now, full_pass="defer")
+
+    def sync():
+        return quota.reconcile_codex_quota_projection(now=now)
+
+    def state():
+        cache = ns["open_cache_db"]()
+        try:
+            certificate = quota.load_codex_quota_projection_certificate(cache)
+            writes = cache.execute(
+                "SELECT COUNT(*) FROM test_cert_writes").fetchone()[0]
+            return (None if certificate is None else set(certificate[1]),
+                    quota._projection_root_keys(cache), writes)
+        finally:
+            cache.close()
+
+    for step in (hook, sync, hook):
+        step()
+        roots, population, writes = state()
+        assert population == {ROOT_KEY, "root-gone"}
+        assert roots == population, (step.__name__, roots)
+        # The store is unchanged since the first publication, so no run
+        # rewrites the certificate.
+        assert writes == 0, (step.__name__, writes)
 
 
 def _bump_attribution(conn):
@@ -1862,6 +1979,53 @@ def test_finalization_runs_after_the_commit_and_the_after_commit_seam(
     assert _ledger_count(ns) == 0
 
 
+def test_the_certificate_commits_under_the_cache_store_policy(
+    tmp_path, monkeypatch,
+):
+    """Detects a certificate writer that commits with SQLite's default
+    ``synchronous=FULL`` instead of the cache.db store policy (#1187 S2
+    AM-13). In WAL mode FULL syncs the WAL inside the commit, while the writer
+    lock is held, so the certificate paid for every frame the bulk pass's
+    NORMAL writers had left unsynced: on W-C t1187-wc-20261217T1834Z phase U
+    it ran 3 ms of statements and a 98.7 ms commit holding the lock. The spy
+    reads the setting at each commit of the certificate's own connection,
+    reached through the real publication."""
+    import _cctally_store
+    ns, quota, now = _store_with_owed_work(tmp_path, monkeypatch)
+    seen: list = []
+    inside: list = []
+    real_connect = sqlite3.connect
+
+    class _Spy(sqlite3.Connection):
+        def commit(self):
+            seen.append(int(self.execute("PRAGMA synchronous").fetchone()[0]))
+            return super().commit()
+
+    def connect(*args, **kwargs):
+        if inside:
+            kwargs.setdefault("factory", _Spy)
+        return real_connect(*args, **kwargs)
+
+    original = quota._store_codex_quota_projection_certificate
+
+    def store(**kwargs):
+        inside.append(True)
+        try:
+            return original(**kwargs)
+        finally:
+            inside.pop()
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(
+        quota, "_store_codex_quota_projection_certificate", store)
+    result = quota.reconcile_codex_quota_projection(now=now)
+    assert result.status == "published", result
+    assert _certificate_present(ns)
+    want = {"OFF": 0, "NORMAL": 1, "FULL": 2}[
+        _cctally_store.STORE_POLICY["cache"].synchronous]
+    assert seen and all(level == want for level in seen), (seen, want)
+
+
 def test_a_pre_commit_failure_finalizes_nothing(tmp_path, monkeypatch):
     """Preservation: a raise before the stats commit rolls the publication
     back, so nothing is pruned or certified."""
@@ -1918,3 +2082,112 @@ def test_a_nested_reconcile_returns_contended_before_any_work(
             quota.reconcile_codex_quota_projection(
                 now=now, _alert_activation_roots=frozenset())
     assert calls == [], calls
+
+
+# ── #1218 §5.1: the quota roots are sought by name, never scanned ──────────
+
+
+def _quota_root_store(ns, rows_per_root: int) -> list:
+    """Codex rows under four roots, one of them empty, beside Claude rows
+    under a root of their own and without a root."""
+    roots = ["", "root-a", "root-b", "root-c"]
+    rows = [("codex", root, f"/r/{root or 'empty'}.jsonl", offset)
+            for root in roots for offset in range(rows_per_root)]
+    rows += [("claude", "root-claude", "/r/claude.jsonl", 1),
+             ("claude", None, "/r/claude-none.jsonl", 1)]
+    conn = ns["open_cache_db"]()
+    try:
+        conn.executemany(
+            "INSERT INTO quota_window_snapshots (source, source_root_key,"
+            " source_path, line_offset, captured_at_utc, observed_slot,"
+            " logical_limit_key, window_minutes, used_percent, resets_at_utc)"
+            f" VALUES (?, ?, ?, ?, '{_iso(10)}', 'primary', 'limit-primary',"
+            f" 300, 5.0, '{RESET}')", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return roots
+
+
+def _quota_root_steps(ns, quota) -> "tuple[set, int, list]":
+    """The roots, the SQLite VM steps the read took, and its query plan."""
+    conn = ns["open_cache_db"]()
+    steps, statements = [0], []
+
+    def tick():
+        steps[0] += 1
+        return 0
+
+    try:
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        conn.set_progress_handler(tick, 1)
+        conn.set_trace_callback(statements.append)
+        try:
+            found = quota._counted_quota_root_keys(conn)
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.set_trace_callback(None)
+        plan = [str(row[3]) for sql in statements
+                for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    finally:
+        conn.close()
+    return found, steps[0], plan
+
+
+def test_quota_roots_are_sought_and_never_scan_the_history(
+        tmp_path, monkeypatch):
+    """#1218. Detects the whole-history scan returning: without statistics
+    the planner reads every Codex quota row once per root (3.1 s of CPU per
+    exhaustive walk over 1.83 M rows, the dashboard's 113 % peak). And a
+    dropped or invented root, against a plain DISTINCT."""
+    steps = {}
+    for rows in (20, 200):
+        ns, quota = _load(tmp_path / str(rows), monkeypatch)
+        roots = _quota_root_store(ns, rows)
+        found, steps[rows], plan = _quota_root_steps(ns, quota)
+        assert found == set(roots)
+        reads = [line for line in plan if "quota_window_snapshots" in line]
+        assert reads and all("idx_qws_physical_group" in line
+                             for line in reads), plan
+    # The same four roots: ten times the history costs no more work.
+    assert steps[200] <= steps[20] + steps[20] // 10, steps
+
+
+@pytest.mark.parametrize("index", ["absent", "unusable"])
+def test_quota_roots_answer_without_a_usable_index(
+        tmp_path, monkeypatch, index):
+    """#1218. Guards an equality with the replaced statement: a store whose
+    group index is missing, or is not the partial one the named statement
+    needs, still names every root. Detects a root population read as empty
+    there, whose dirty quota groups would then be swept unloaded."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    roots = _quota_root_store(ns, 3)
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute("DROP INDEX idx_qws_physical_group")
+        if index == "unusable":
+            conn.execute(
+                "CREATE INDEX idx_qws_physical_group ON "
+                "quota_window_snapshots(source_root_key) "
+                "WHERE source='claude'")
+        assert quota._counted_quota_root_keys(conn) == set(roots)
+    finally:
+        conn.close()
+
+
+def test_an_unrelated_quota_root_failure_is_not_retried():
+    """#1218. Guards an equality with the replaced code: a failure that is
+    not about the index (a locked or damaged store) answers with the empty
+    set at once. Detects a second, unhinted statement that would scan the
+    whole history on a store that just refused the first."""
+    load_script()
+    quota = importlib.import_module("_cctally_quota")
+    calls = []
+
+    class _Locked:
+        def execute(self, sql, *_params):
+            calls.append(sql)
+            raise sqlite3.OperationalError("database is locked")
+
+    assert quota._counted_quota_root_keys(_Locked()) == set()
+    assert len(calls) == 1

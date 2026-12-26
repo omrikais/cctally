@@ -3162,6 +3162,7 @@ def _five_hour_blocks_to_json(
             "status":                  "active" if d["__is_active"] else "closed",
             "finalFiveHourPercent":    round(pct, 1),
             "totalCost":               round(cost, 9),
+            "costBasis":               d["__cost_basis"],
             "dollarsPerPercent":       dollar_per_pct,
             "inputTokens":             d["total_input_tokens"],
             "outputTokens":            d["total_output_tokens"],
@@ -3229,7 +3230,9 @@ def _render_five_hour_blocks_table(
     · Δ7d. Crossed-reset rows are marked with a ``⚡ `` prefix on the Block
     Start cell (mirroring the ``~`` heuristic-anchor convention used by
     ``cctally blocks``). Footer summarizes block count + total cost; the
-    ⚡ legend appears when at least one row crossed the weekly reset.
+    ⚡ legend appears when at least one row crossed the weekly reset. A cost
+    that stops at the last reading carries ``†``, and a block whose final cost
+    is not settled yet reads ``pending`` (#876), each with its own legend line.
     """
     if not block_dicts:
         print("No 5h blocks recorded.")
@@ -3241,6 +3244,9 @@ def _render_five_hour_blocks_table(
     rows: list[list[str]] = []
     total_cost = 0.0
     has_crossed = False
+    states = {d["__partial_cost"] for d in block_dicts}
+    # An unmarked cost keeps the marker's column, so the digits align.
+    unmarked = " " if "cutoff" in states else ""
     for d in block_dicts:
         crossed = bool(d.get("crossed_seven_day_reset"))
         has_crossed = has_crossed or crossed
@@ -3274,9 +3280,12 @@ def _render_five_hour_blocks_table(
             formatted_start = f"{formatted_start} ⚡ credited {deltas}"
         rows.append([
             formatted_start,
-            "ACTIVE" if d["__is_active"] else "closed",
+            ("ACTIVE" if d["__is_active"]
+             else "pending" if d["__partial_cost"] == "pending"
+             else "closed"),
             f"{pct:.1f}%",
-            f"${cost:.2f}",
+            f"${cost:.2f}"
+            + ("†" if d["__partial_cost"] == "cutoff" else unmarked),
             ("—" if dpp is None else f"${dpp:.2f}"),
             (
                 f"{p_start:.1f}→{p_end:.1f}"
@@ -3295,10 +3304,14 @@ def _render_five_hour_blocks_table(
                 f"  └ {label}",
                 "",
                 "",
-                f"${child['cost_usd']:.2f}",
+                f"${child['cost_usd']:.2f}{unmarked}",
                 "", "", "",
             ])
 
     print(_boxed_table(headers, rows, aligns, compact=args.compact))
     glyph = " · ⚡ = block crossed weekly reset" if has_crossed else ""
     print(f"\n{len(block_dicts)} blocks · cost: ${total_cost:.2f}{glyph}")
+    if "cutoff" in states:
+        print("† = cost counted only up to the last usage reading")
+    if "pending" in states:
+        print("pending = final cost not settled yet")

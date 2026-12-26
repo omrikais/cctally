@@ -1023,31 +1023,68 @@ def test_the_doctor_leg_warns_when_the_derived_index_is_behind_the_journal(
         "is exactly what the cursor is reporting")
 
 
+def _split_group_rows(store):
+    lo = _z(reset_at(SPLIT_GROUP) - dt.timedelta(hours=2))
+    hi = _z(reset_at(SPLIT_GROUP) + dt.timedelta(hours=2))
+    conn = store._cache()
+    try:
+        return conn.execute(
+            "SELECT source_path, line_offset, resets_at_utc, "
+            "canonical_resets_at_utc, account_key FROM quota_window_snapshots "
+            "WHERE source='codex' AND resets_at_utc BETWEEN ? AND ? "
+            "ORDER BY resets_at_utc", (lo, hi)).fetchall()
+    finally:
+        conn.close()
+
+
 def test_the_doctor_leg_warns_on_a_split_assertion(store):
-    """AC10's fourth condition, reached through the real anchor derivation.
+    """AC10's fourth condition: an assertion whose witness set now meets two
+    current groups is reported as SPLIT.
 
     ``SPLIT_GROUP`` carries three raw spellings at +0s, +500s and +1,000s. All
     three exist at assertion time, each adjacent pair is inside the 600s
     tolerance, and the union is transitive, so the assertion records one group
-    and three witnesses. Re-ingesting the rollout WITHOUT the +500s bridge
-    leaves two survivors 1,000s apart, which re-derive as two components and
-    therefore two stored anchors — two current groups, each intersecting the
-    assertion's witness set, which is the SPLIT the resolver reports.
+    and three witnesses.
 
-    Deleting a snapshot row alone cannot produce this: the group key is built
-    from the STORED ``canonical_resets_at_utc``, so the survivors of a delete
-    keep the anchor they were written with and stay one group.
+    Before #973 a rollout rewritten WITHOUT the +500s bridge, re-ingested by
+    ``cache-sync --rebuild``, re-derived the two survivors 1,000s apart as two
+    components. Since #973 (spec 5.6 "Destructive clear", 5.8 "Components
+    never split") the rebuild recovers every journaled reading, the bridge
+    included, so that rewrite keeps one group and the assertion stays clean:
+    the first half pins that (detects a rebuild that loses journaled quota
+    history and splits an attributed window). No ingest path can split a
+    component any longer, so the second half reaches the SPLIT state the
+    doctor leg must still report by re-stamping the far survivor's stored
+    canonical anchor, which is what the group key is built from.
     """
     since, until = _selector((SPLIT_GROUP,))
     assert store.attribute("--since", since, "--until", until,
                            "--yes").returncode == 0
     rows = store.attribution_rows()
     assert len(rows) == 1, rows
+    before = _split_group_rows(store)
+    assert len(before) == 3 and len({r[3] for r in before}) == 1, before
 
     _write_rollout(store.home, "rollout-main.jsonl",
                    _main_records(drop_split_bridge=True))
     proc = store.cli("cache-sync", "--rebuild", "--source", "codex")
     assert proc.returncode == 0, proc.stderr
+    assert _split_group_rows(store) == before
+    payload = json.loads(store.cli("doctor", "--json").stdout)
+    check = _doctor_check(payload, "accounts.codex_window_attribution")
+    assert check["details"]["split"] == 0, check["details"]
+    assert check["severity"] == "ok", check
+
+    far = before[-1]
+    conn = store._cache()
+    try:
+        conn.execute(
+            "UPDATE quota_window_snapshots SET canonical_resets_at_utc = ? "
+            "WHERE source='codex' AND source_path = ? AND line_offset = ?",
+            (far[2], far[0], far[1]))
+        conn.commit()
+    finally:
+        conn.close()
 
     payload = json.loads(store.cli("doctor", "--json").stdout)
     check = _doctor_check(payload, "accounts.codex_window_attribution")

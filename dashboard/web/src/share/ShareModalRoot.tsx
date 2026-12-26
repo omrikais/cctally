@@ -108,11 +108,12 @@ export function ShareModalRoot() {
           <ShareModal
             panel={slot.panel}
             source={slot.source}
-            // Only Codex currently publishes the per-panel `account_scopes`
-            // read model. Claude focus decorates the hero but its panels are
-            // explicitly unfiltered, so qualifying those bodies would assert
-            // a false scope. Keep them account-agnostic until the data plane
-            // exposes equivalent children.
+            // `account` names a Codex account: only Codex publishes the
+            // per-panel `account_scopes` read model. Claude's panels are
+            // unfiltered under a focus, so qualifying their bodies would
+            // assert a false scope. Its Current Week is the exception (#960):
+            // the server scopes that one report, through `claudeAccount`, and
+            // refuses the field on every other panel.
             //
             // #556 S5 §5.12 — `all` joins Codex here. The server's All share
             // builder can scope its Codex half when given an account, and the
@@ -121,6 +122,7 @@ export function ShareModalRoot() {
             // all-account data from a focused view is classified as a privacy
             // problem in this project, not a follow-up.
             account={slot.source === 'claude' ? null : slot.account}
+            claudeAccount={slot.panel === 'current-week' ? slot.claude_account ?? null : null}
             initialParams={slot.params}
             onClose={close}
           />

@@ -32,6 +32,14 @@ def ns(monkeypatch, tmp_path):
     return ns
 
 
+def _plant_antigravity(conn):
+    """#1145 S2 §8: an Antigravity population beside the Codex fixture."""
+    import test_antigravity_accounting as acc
+    assert acc.plant_antigravity_population(conn) > 0
+    assert conn.execute("SELECT COUNT(*) FROM quota_threshold_events "
+                        "WHERE source = 'antigravity'").fetchone()[0] == 2
+
+
 def _seed_block(conn, *, key, slot, window, reset, start, pct, limit_id, limit_name):
     conn.execute(
         "INSERT INTO quota_window_blocks "
@@ -67,9 +75,14 @@ class _Boundary:
         self.resets_at = resets_at
 
 
-def test_cycle_index_excludes_the_foreign_pool_and_keeps_the_real_boundary(ns):
+@pytest.mark.parametrize("antigravity", [False, True],
+                         ids=["alone", "beside_antigravity"])
+def test_cycle_index_excludes_the_foreign_pool_and_keeps_the_real_boundary(
+        ns, antigravity):
     import _cctally_milestone_history as mh
     conn = ns["open_db"]()
+    if antigravity:  # #1145 S2 §8 (#1074 held path)
+        _plant_antigravity(conn)
     _seed_incident(conn)
     conn.commit()
     # Positive precondition: the foreign row really is in the fixture.
@@ -194,8 +207,17 @@ def _quota_read_model(ns, observations, now):
     return ds._quota_read_model(context, observations, decorated=False)
 
 
-def test_model_scoped_row_is_listed_but_excluded_from_account_aggregates(ns):
+@pytest.mark.parametrize("antigravity", [False, True],
+                         ids=["alone", "beside_antigravity"])
+def test_model_scoped_row_is_listed_but_excluded_from_account_aggregates(
+        ns, antigravity):
     now = dt.datetime(2026, 7, 25, 20, 0, tzinfo=dt.timezone.utc)
+    if antigravity:  # #1145 S2 §8 (#1074 held path)
+        conn = ns["open_db"]()
+        try:
+            _plant_antigravity(conn)
+        finally:
+            conn.close()
     quota = _quota_read_model(ns, _stale_spark_pair(now), now)
     labels = {h["label"]: h for h in quota["histories"]}
     # Positive preconditions.
@@ -325,6 +347,63 @@ def test_account_five_hour_percent_ignores_a_foreign_pool(ns):
     assert list(by_account.values()) == [12.0]   # NOT 95.0
 
 
+def _cycle_of(conn, cache_conn):
+    """The live incident week's index entry and rendered 5-hour blocks."""
+    import _cctally_milestone_history as mh
+    boundary = _Boundary(dt.datetime(2026, 7, 28, 17, 2, 32, tzinfo=dt.timezone.utc))
+    now = dt.datetime(2026, 7, 23, 12, 0, tzinfo=dt.timezone.utc)
+    (entry,) = mh.build_codex_cycle_index(
+        conn, identity=boundary, now_utc=now, cache_conn=cache_conn,
+        speed="standard")
+    detail = mh.build_codex_cycle_detail(
+        conn, cache_conn, identity=boundary, key=entry["key"],
+        speed="standard", now_utc=now)
+    assert detail["detail_stamp"] == entry["detail_stamp"]
+    assert entry["block_count"] == len(detail["blocks"])
+    return entry, [
+        (b["block_start_at"], b["final_five_hour_percent"])
+        for b in detail["blocks"]]
+
+
+@pytest.mark.parametrize("spark_key, spark_name", [
+    (POOLED_5H_KEY, None), (SPARK_5H_KEY, SPARK_LABEL)])
+def test_1074_the_current_cycle_lists_account_blocks_only(
+        ns, spark_key, spark_name):
+    """#1074. Detects a model pool's 5-hour block in the Current Cycle
+    navigator: standing in for the account block of a shared window because
+    it is hotter, listed on its own as account usage, or moving the stamp of
+    a detail it is not part of."""
+    conn, cache_conn = ns["open_db"](), ns["open_cache_db"]()
+    _seed_block(conn, key=STD_KEY, slot="primary", window=10080,
+                start="2026-07-21T17:02:32+00:00", reset="2026-07-28T17:02:32+00:00",
+                pct=28.0, limit_id="codex", limit_name=None)
+    for start, reset in (("2026-07-22T10:00:00+00:00", "2026-07-22T15:00:00+00:00"),
+                         ("2026-07-23T02:00:00+00:00", "2026-07-23T07:00:00+00:00")):
+        _seed_block(conn, key=spark_key, slot="primary", window=300,
+                    start=start, reset=reset, pct=36.0, limit_id="codex",
+                    limit_name=spark_name)
+    conn.commit()
+    _entry, blocks = _cycle_of(conn, cache_conn)
+    assert blocks == [], "a cycle with only model windows lists no account block"
+
+    _seed_block(conn, key=STD_5H_KEY, slot="primary", window=300,
+                start="2026-07-22T10:00:00+00:00", reset="2026-07-22T15:00:00+00:00",
+                pct=9.0, limit_id="codex", limit_name=None)
+    conn.commit()
+    before, blocks = _cycle_of(conn, cache_conn)
+    assert blocks == [("2026-07-22T10:00:00Z", 9.0)]
+
+    def stamp_after(key):
+        conn.execute("UPDATE quota_window_blocks SET current_percent="
+                     "current_percent + 1 WHERE window_minutes=300 AND "
+                     "logical_limit_key=?", (key,))
+        conn.commit()
+        return _cycle_of(conn, cache_conn)[0]["detail_stamp"]
+
+    assert stamp_after(spark_key) == before["detail_stamp"]
+    assert stamp_after(STD_5H_KEY) != before["detail_stamp"]
+
+
 def _weekly_identity(*, key, limit_id, limit_name):
     from _lib_quota import QuotaWindowIdentity
     return QuotaWindowIdentity(
@@ -379,6 +458,46 @@ def test_five_hour_correlation_never_borrows_a_foreign_pools_percent(
     assert q.codex_five_hour_percent_at_crossing(
         spark_weekly, crossing, (standard, foreign),
     ) == 95.0
+
+
+def test_1222_the_readings_kept_for_crossings_give_every_percent_unchanged(ns):
+    """#1222: the dashboard keeps only the readings its crossings use. Detects a
+    kept set that changes a percent: it loses the last live reading behind an
+    expired one, breaks a capture tie another way, or lets a foreign pool in."""
+    import _cctally_quota as q
+
+    start = dt.datetime(2026, 3, 5, tzinfo=dt.timezone.utc)
+
+    def reading(minute, resets, pct, line, name=None):
+        return _five_hour_observation(
+            key=STD_5H_KEY, limit_id="codex", limit_name=name,
+            captured_at=start + dt.timedelta(minutes=minute),
+            resets_at=start + dt.timedelta(minutes=resets),
+            pct=pct, line_offset=line)
+
+    readings = (
+        reading(10, 300, 5.0, 1), reading(20, 60, 90.0, 2),
+        reading(20, 300, 7.0, 3), reading(50, 300, 9.0, 4),
+        reading(51, 300, 95.0, 5, SPARK_LABEL), reading(100, 110, 50.0, 6),
+        reading(310, 600, 1.0, 7))
+    weekly = _weekly_identity(key=STD_KEY, limit_id="codex", limit_name=None)
+    crossings = [start + dt.timedelta(minutes=m)
+                 for m in (5, 15, 30, 55, 200, 305, 320, 700)]
+    kept = q.codex_five_hour_readings_at_crossings(weekly, crossings, readings)
+
+    def percents(observations):
+        return [q.codex_five_hour_percent_at_crossing(weekly, at, observations)
+                for at in crossings]
+
+    assert percents(readings) == [None, 5.0, 7.0, 9.0, 9.0, None, 1.0, None]
+    assert percents(kept) == percents(readings)
+    assert percents(kept[::-1]) == percents(readings)
+    # One crossing at a time, so none leans on a reading another one kept.
+    assert [
+        q.codex_five_hour_percent_at_crossing(
+            weekly, at, q.codex_five_hour_readings_at_crossings(
+                weekly, [at], readings))
+        for at in crossings] == percents(readings)
 
 
 def test_cli_percent_breakdown_default_selection_is_not_ambiguous(ns, monkeypatch, capsys):

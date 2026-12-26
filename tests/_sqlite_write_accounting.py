@@ -7,8 +7,10 @@ Python callback that opens the file through the original (inner) VFS,
 classifies it by its open flags, and swaps in a copy of the inner I/O-method
 table whose `xWrite` is a Python callback. That callback adds the bytes it
 passes to the inner `xWrite`, repeated writes at one offset included, to the
-file's class. Every other method is the inner C function itself. What it
-measures is logical SQLite write traffic, not physical SSD traffic.
+file's class. Its `xSync` is a Python callback too, which calls the inner
+`xSync` unless `fail_sync` armed a failure (#1136 §7). Every other method is
+the inner C function itself. What it measures is logical SQLite write
+traffic, not physical SSD traffic.
 
 TEMP is the union, counted once per write, of the TEMP_DB, TEMP_JOURNAL,
 SUBJOURNAL and TRANSIENT_DB classes and of unnamed and delete-on-close files.
@@ -56,6 +58,7 @@ WRAPPER_NAME = "cctally-write-accounting"
 SQLITE_OK = 0
 SQLITE_CANTOPEN = 14
 SQLITE_IOERR_WRITE = 10 | (3 << 8)
+SQLITE_IOERR_FSYNC = 10 | (4 << 8)
 SQLITE_FCNTL_VFS_POINTER = 27
 
 OPEN_READONLY = 0x00000001
@@ -163,6 +166,7 @@ _XOPEN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
 _XWRITE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                            ctypes.c_int, ctypes.c_int64)
 _XCLOSE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+_XSYNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
 _XFILESIZE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
                               ctypes.POINTER(ctypes.c_int64))
 
@@ -199,10 +203,19 @@ class _State:
         self.vfs.pNext = None
         self._open_cb = _XOPEN(self._open)
         self._write_cb = _XWRITE(self._write)
+        self._sync_cb = _XSYNC(self._sync)
         self.vfs.xOpen = ctypes.cast(self._open_cb, ctypes.c_void_p).value
         self.addr = ctypes.addressof(self.vfs)
         self.methods = {}   # inner io_methods address -> (copy, inner xWrite)
         self.files = {}     # sqlite3_file address -> (class, temp, inner xWrite)
+        # #1136 §7: the inner xSync of each copied method table, the
+        # optional per-write log, the cumulative bytes and the injected sync
+        # failures ({file class: remaining failures}).
+        self.syncs = {}     # copied io_methods address -> inner xSync
+        self.log = None
+        self.bytes_total = 0
+        self.sync_failures = {}
+        self.sync_failed = 0
         self.counts = dict.fromkeys(_COUNTERS, 0)
         self.errors = []
         self.owner = None   # thread ident of the open interval
@@ -221,6 +234,9 @@ class _State:
         cls, temp, _inner = record
         counts = self.counts
         counts["WRITES"] += 1
+        self.bytes_total += n
+        if self.log is not None:
+            self.log.append((cls or UNTYPED, int(offset), int(n)))
         counts[cls or UNTYPED] += n
         if temp:
             counts["TEMP"] += n
@@ -253,6 +269,8 @@ class _State:
         copy.iVersion = src.iVersion
         inner_write = _XWRITE(src.xWrite)
         copy.xWrite = ctypes.cast(self._write_cb, ctypes.c_void_p).value
+        self.syncs[ctypes.addressof(copy)] = _XSYNC(src.xSync)
+        copy.xSync = ctypes.cast(self._sync_cb, ctypes.c_void_p).value
         entry = (copy, inner_write)
         self.methods[inner_methods] = entry
         return entry
@@ -294,6 +312,22 @@ class _State:
             self.counts["IO_ERRORS"] += 1
         return rc
 
+    def _sync(self, pfile, flags):
+        """The inner xSync, unless `fail_sync` armed a failure for this
+        file's class: then SQLITE_IOERR_FSYNC without syncing."""
+        try:
+            cls = self.files[pfile][0]
+            remaining = self.sync_failures.get(cls, 0)
+            if remaining > 0:
+                self.sync_failures[cls] = remaining - 1
+                self.sync_failed += 1
+                return SQLITE_IOERR_FSYNC
+            inner = self.syncs[_File.from_address(pfile).pMethods]
+            return inner(pfile, flags)
+        except BaseException as exc:  # noqa: BLE001 - never reach ctypes
+            self._latch("xSync", exc)
+            return SQLITE_IOERR_FSYNC
+
     def snapshot(self):
         return dict(self.counts), len(self.errors)
 
@@ -304,6 +338,8 @@ class _State:
         self.vfs.xOpen = ctypes.cast(self._inner_open, ctypes.c_void_p).value
         for copy, inner_write in self.methods.values():
             copy.xWrite = ctypes.cast(inner_write, ctypes.c_void_p).value
+            copy.xSync = ctypes.cast(self.syncs[ctypes.addressof(copy)],
+                                     ctypes.c_void_p).value
 
 
 def _library():
@@ -829,3 +865,112 @@ def child_writes(record, label):
         raise NotAttributed("%s: the connection bypasses the write accounting "
                             "VFS" % label)
     return writes
+
+
+# -- the offset log, the WAL classifier, X and xSync failures (#1136 §7) -------
+
+@contextlib.contextmanager
+def write_log():
+    """Log every counted write as (file class, offset, length) while the
+    block runs; yields the list. Not nestable."""
+    state = _require_state("write_log")
+    if state.log is not None:
+        raise MeasurementInvalid("write_log is already open")
+    log = []
+    state.log = log
+    try:
+        yield log
+    finally:
+        state.log = None
+
+
+#: The WAL header and frame-header sizes (wal.c WAL_HDRSIZE,
+#: WAL_FRAME_HDRSIZE).
+WAL_HEADER_BYTES = 32
+WAL_FRAME_HEADER_BYTES = 24
+
+
+def classify_wal_writes(log, page_size):
+    """Classify the WAL entries of a `write_log` by offset and length: the
+    32-byte WAL header at offset 0; a 24-byte frame header or a P-byte frame
+    data write at its frame's offsets, each the first time its offset is
+    written (`frame_header`, `frame_data`) or again (`header_rewrite`,
+    `data_overwrite`); anything else is `other`. `wal_bytes` sums every WAL
+    write."""
+    page = int(page_size)
+    frame = WAL_FRAME_HEADER_BYTES + page
+    out = dict.fromkeys(("header", "frame_header", "frame_data",
+                         "header_rewrite", "data_overwrite", "other"), 0)
+    out["wal_bytes"] = 0
+    seen = set()
+    for cls, offset, length in log:
+        if cls != "WAL":
+            continue
+        out["wal_bytes"] += length
+        if offset == 0 and length == WAL_HEADER_BYTES:
+            out["header"] += 1
+            continue
+        within = (offset - WAL_HEADER_BYTES) % frame
+        if offset < WAL_HEADER_BYTES:
+            kind = None
+        elif within == 0 and length == WAL_FRAME_HEADER_BYTES:
+            kind = ("frame_header", "header_rewrite")
+        elif within == WAL_FRAME_HEADER_BYTES and length == page:
+            kind = ("frame_data", "data_overwrite")
+        else:
+            kind = None
+        if kind is None:
+            out["other"] += 1
+            continue
+        out[kind[1] if offset in seen else kind[0]] += 1
+        seen.add(offset)
+    return out
+
+
+class _VfsProcessCounter:
+    """A `_lib_write_io` process-counter stand-in reading the wrapper's
+    cumulative bytes over every file: an X that is independent of the kernel
+    counter and exactly known."""
+
+    source = "sqlite-write-accounting"
+
+    def __init__(self, accounting):
+        self._accounting = accounting
+
+    def read(self):
+        state = self._accounting._require_state("vfs_process_counter")
+        import _lib_write_io
+
+        return _lib_write_io.CounterReading(int(state.bytes_total), "ok",
+                                            self.source)
+
+
+def vfs_process_counter(accounting=None):
+    """The process counter `_lib_write_io.reset_for_tests(counter=...)`
+    accepts, reporting this wrapper's cumulative bytes."""
+    return _VfsProcessCounter(accounting or sys.modules[__name__])
+
+
+class _SyncFailures:
+    def __init__(self, state):
+        self._state = state
+        self._start = state.sync_failed
+
+    @property
+    def count(self):
+        return self._state.sync_failed - self._start
+
+
+@contextlib.contextmanager
+def fail_sync(file_class="MAIN_DB", *, times=1):
+    """Fail the next `times` xSync calls on files of `file_class` with
+    SQLITE_IOERR_FSYNC while the block runs; yields the failure count."""
+    state = _require_state("fail_sync")
+    if file_class not in CLASS_FLAG:
+        raise ValueError(file_class)
+    failures = _SyncFailures(state)
+    state.sync_failures[file_class] = int(times)
+    try:
+        yield failures
+    finally:
+        state.sync_failures.pop(file_class, None)

@@ -132,7 +132,7 @@ function focusedHero(
   accountKey: string,
 ): CodexHero {
   const cycle = (parent.cycles ?? []).find((c) => c.accountKey === accountKey) ?? null;
-  const stale = child.quota.summary.freshness === 'stale';
+  const stale = card?.cycleFreshness === 'stale';
   return {
     // #769 S6 / #753. `?? 0` reconstructed a spend of zero whenever the card
     // was absent, and beside a `SPENT THIS WEEK` label a zero is a claim: it
@@ -150,8 +150,9 @@ function focusedHero(
       start_at: cycle.start_at,
       resets_at: cycle.resets_at,
     },
-    // Per-card staleness, surfaced independently of `cycles_all[0]`: the child's
-    // own quota freshness, not the aggregate's disclosure.
+    // Per-card staleness, surfaced independently of `cycles_all[0]`. The card's
+    // own field, which describes the resolved cycle: the child's summary turns
+    // stale for ANY stale live window of the account (#1222).
     ...(cycle != null && stale ? { cycle_freshness: 'stale' as const } : {}),
     quota: child.quota.summary,
     budget: child.budget.status,

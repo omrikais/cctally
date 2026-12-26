@@ -567,6 +567,52 @@ def test_doctor_memo_recomputes_on_runtime_bind_change():
     assert calls["n"] == 2 and p2["bind"] == "0.0.0.0"
 
 
+def test_doctor_memo_recomputes_on_dependency_change():
+    """#973 spec 5.9: the payload also keys on the Codex quota conflict
+    revision, so a new conflict reaches the chip inside the TTL; an unchanged
+    dependency still serves the memo."""
+    import _lib_snapshot_cache as sc
+
+    sc.reset_doctor_memo()
+    compute, calls = _make_compute()
+    sc.doctor_payload_memo(_T0, "127.0.0.1", ttl_s=30, compute=compute,
+                           dependency=("cache", 1))
+    sc.doctor_payload_memo(_T0, "127.0.0.1", ttl_s=30, compute=compute,
+                           dependency=("cache", 1))
+    assert calls["n"] == 1
+    p3 = sc.doctor_payload_memo(_T0, "127.0.0.1", ttl_s=30, compute=compute,
+                                dependency=("cache", 2))
+    assert calls["n"] == 2 and p3["n"] == 2
+
+
+def test_doctor_memo_unreadable_dependency_does_not_invalidate():
+    """#973 I8: a dependency that cannot be read (``None``: a live cache
+    repair marker, maintenance, no session) is not a change. Detects the
+    dashboard re-gathering Doctor inside its TTL every tick a repair marker
+    is held. The last known value is kept, so a real change once the
+    dependency reads again still recomputes, and an unchanged one does not."""
+    import _lib_snapshot_cache as sc
+
+    sc.reset_doctor_memo()
+    compute, calls = _make_compute()
+    sc.doctor_payload_memo(_T0, "127.0.0.1", ttl_s=30, compute=compute,
+                           dependency=("cache", 1))
+    sc.doctor_payload_memo(_T0 + dt.timedelta(seconds=5), "127.0.0.1",
+                           ttl_s=30, compute=compute, dependency=None)
+    assert calls["n"] == 1, "an unreadable dependency invalidated the memo"
+    # The TTL still expires under an unreadable dependency; the recompute
+    # keeps the last known value rather than recording `None`.
+    sc.doctor_payload_memo(_T0 + dt.timedelta(seconds=31), "127.0.0.1",
+                           ttl_s=30, compute=compute, dependency=None)
+    assert calls["n"] == 2
+    sc.doctor_payload_memo(_T0 + dt.timedelta(seconds=32), "127.0.0.1",
+                           ttl_s=30, compute=compute, dependency=("cache", 1))
+    assert calls["n"] == 2, "readable again and unchanged: the memo serves"
+    sc.doctor_payload_memo(_T0 + dt.timedelta(seconds=33), "127.0.0.1",
+                           ttl_s=30, compute=compute, dependency=("cache", 2))
+    assert calls["n"] == 3, "a real revision change still invalidates"
+
+
 def test_doctor_memo_recomputes_on_clock_regression():
     import _lib_snapshot_cache as sc
 

@@ -1,15 +1,17 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { DailyPanel } from './DailyPanel';
 import { WeeklyPanel } from './WeeklyPanel';
 import { MonthlyPanel } from './MonthlyPanel';
 import { SessionsPanel } from './SessionsPanel';
 import { ProjectsPanel } from './ProjectsPanel';
 import { BlocksPanel } from './BlocksPanel';
+import { TrendPanel } from './TrendPanel';
+import { ForecastPanel } from './ForecastPanel';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
-import { makeSourceEnvelope } from '../test-utils/sourceEnvelope';
+import { FALSE_EMPTY, makeSourceEnvelope, readerText } from '../test-utils/sourceEnvelope';
 import fixture from '../../__tests__/fixtures/envelope.json';
-import type { Envelope } from '../types/envelope';
+import type { DashboardSelection, Envelope, PanelReadFailures } from '../types/envelope';
 
 beforeEach(() => {
   localStorage.clear();
@@ -217,5 +219,149 @@ describe('availability chrome (§5.5 Layer 3)', () => {
     expect(projects.container.querySelector('.panel-degraded-chip')).toHaveAccessibleName(
       'Degraded: Project metadata is incomplete.',
     );
+  });
+});
+
+// #1179 — each case renders a list the server could not read and proves the
+// reader is not told it is empty.
+describe('a panel whose read failed (#1179)', () => {
+  function show(
+    source: DashboardSelection,
+    failures: PanelReadFailures | undefined,
+    mut: (env: Envelope) => void,
+  ) {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    env.panel_read_failures = failures;
+    mut(env);
+    act(() => {
+      updateSnapshot(env);
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    });
+  }
+  const failure = (root: Element) => root.querySelector('[data-read-failure]');
+
+  // Detects the All footer summing one provider and calling it the combined cost.
+  it('states a failed provider inside its own Weekly group and marks the total partial', () => {
+    show('all', { claude: { retrying: true, source: ['weekly'] } }, (env) => {
+      env.sources!.claude.data!.periods.weekly.rows = [];
+    });
+    const { container } = render(<WeeklyPanel />);
+    const claude = container.querySelector('[data-provider-section="claude"]')!;
+    const codex = container.querySelector('[data-provider-section="codex"]')!;
+    expect(failure(claude)).toHaveTextContent(
+      "Couldn't read Claude weekly usage. Retrying automatically.",
+    );
+    expect(claude).toHaveTextContent('unavailable');
+    expect(failure(codex)).toBeNull();
+    expect(codex.querySelector('.period')).not.toBeNull();
+    const foot = container.querySelector('.panel-foot')!;
+    expect(foot).toHaveTextContent('Claude unavailable');
+    expect(foot).toHaveTextContent('partial cost');
+    expect(foot).not.toHaveTextContent('combined cost');
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects a skeleton outranking a failure, and a failure outliving its frame.
+  it('shows the failure while hydrating and the empty copy once the read recovers', () => {
+    const empty = (hydrating: boolean) => (env: Envelope) => {
+      env.monthly!.rows = [];
+      env.hydrating = hydrating;
+    };
+    show('claude', { claude: { retrying: false, legacy: ['monthly'] } }, empty(true));
+    const { container } = render(<MonthlyPanel />);
+    expect(failure(container)).toHaveTextContent(
+      "Couldn't read Claude monthly usage. Press Sync now (r) to try again.",
+    );
+    show('claude', undefined, empty(false));
+    expect(failure(container)).toBeNull();
+    expect(container).toHaveTextContent('No usage history yet.');
+  });
+
+  // Detects Weekly rows shown under the Trend heading, and a zero cycle count.
+  it('gives a failed Claude Trend no count, no chart and no substitute rows', () => {
+    show('all', { claude: { retrying: true, legacy: ['trend', 'trend-history'] } }, (env) => {
+      env.trend = null;
+    });
+    const { container } = render(<TrendPanel />);
+    expect(container.querySelector('.panel-range-note'))
+      .toHaveTextContent(/Claude unavailable · Codex \d+c/);
+    const claude = container.querySelector('[data-provider-section="claude"]')!;
+    expect(failure(claude)).toHaveTextContent("Couldn't read Claude $/1% trend.");
+    expect(claude.querySelector('tbody tr')).toBeNull();
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects "(0 total)", "0 / 0" and "nothing to open yet" for an unread list.
+  it('gives a failed Sessions list no zero count, search count or empty button', () => {
+    show('claude', { claude: { retrying: true, legacy: ['sessions'] } }, (env) => {
+      env.sessions = { ...env.sessions!, total: 0, rows: [] };
+    });
+    act(() => { dispatch({ type: 'SET_SEARCH', text: 'x' }); });
+    const { container } = render(<SessionsPanel />);
+    expect(container.querySelector('h2')).toHaveTextContent('(unavailable)');
+    expect(failure(container)).toHaveTextContent("Couldn't read Claude sessions.");
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects a filter that hides every row being mistaken for an unread list.
+  it('calls a failed Sessions refresh a refresh when a filter hides the rows', () => {
+    show('claude', { claude: { retrying: true, legacy: ['sessions'] } }, () => {});
+    act(() => { dispatch({ type: 'SET_FILTER', text: 'matches-no-session' }); });
+    const { container } = render(<SessionsPanel />);
+    expect(failure(container)).toHaveTextContent("Couldn't refresh Claude sessions.");
+    expect(container).not.toHaveTextContent('No sessions yet.');
+  });
+
+  // Detects an interleaved list that drops the failure because rows exist.
+  it('states a failed provider above the other provider\'s Blocks', () => {
+    show('all', { claude: { retrying: true, source: ['blocks'] } }, (env) => {
+      env.sources!.claude.data!.quota.blocks = [];
+      env.sources!.codex.data!.quota.blocks[0] = {
+        ...env.sources!.codex.data!.quota.blocks[0],
+        window_minutes: 300, cost_usd: 12.3,
+      };
+    });
+    const { container } = render(<BlocksPanel />);
+    const line = failure(container)!;
+    const row = container.querySelector('.blocks-row')!;
+    expect(line).toHaveTextContent("Couldn't read Claude activity blocks.");
+    expect(line.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(container.querySelector('.panel-foot')).toHaveTextContent(/partial cost.*Claude unavailable/);
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects a calendar of $0 days, or "No usage history yet.", for a dead source.
+  it('states a failed Codex source in Daily', () => {
+    show('codex', undefined, (env) => {
+      env.sources!.codex = {
+        ...env.sources!.codex, availability: 'unavailable', data: null,
+        warnings: [{ code: 'source_build_failed', message: 'Source data could not be built.' }],
+      };
+    });
+    const { container } = render(<DailyPanel />);
+    expect(failure(container)).toHaveTextContent("Couldn't read Codex daily usage.");
+    expect(container.querySelector('.daily-cal-grid')).toBeNull();
+    expect(readerText(container)).not.toMatch(FALSE_EMPTY);
+  });
+
+  // Detects "Claude forecast is unavailable." standing for both an empty and a
+  // failed forecast, and a retained projection losing its refresh line.
+  it('tells a failed Forecast from an absent and from a retained one', () => {
+    const drop = (env: Envelope) => { env.forecast = null; };
+    show('all', { claude: { retrying: true, legacy: ['forecast'] } }, drop);
+    const { container } = render(<ForecastPanel />);
+    const claude = container.querySelector('[data-provider-section="claude"]') as HTMLElement;
+    expect(within(claude).getByRole('status')).toHaveTextContent("Couldn't read Claude forecast.");
+    expect(claude).not.toHaveTextContent('Claude forecast is unavailable.');
+
+    show('claude', { claude: { retrying: true, legacy: ['forecast'] } }, (env) => {
+      env.sources!.claude.data!.hero.forecast = env.forecast!;
+      env.forecast = null;
+    });
+    expect(failure(container)).toHaveTextContent("Couldn't refresh Claude forecast.");
+
+    show('claude', undefined, drop);
+    expect(failure(container)).toBeNull();
+    expect(container).toHaveTextContent('Claude forecast is unavailable.');
   });
 });

@@ -48,13 +48,19 @@ function cacheSet(key: string, payload: WeekDetailPayload): void {
  * step land on the current entry and return null — while `canNewer` was
  * already false — disabling BOTH nav buttons and the ArrowUp/ArrowDown
  * handlers that route through here.
+ *
+ * #960: `hasCurrent = false` states that the account HAS no current cycle, so
+ * `null` is an extra position in front of the whole index. Its older step is
+ * then the newest past cycle itself, which the default reading would skip.
  */
 export function stepWeek(
   index: WeekIndexEntry[],
   currentKey: string | null,
   dir: 1 | -1,
+  hasCurrent = true,
 ): string | null {
   if (!index.length) return null;
+  if (!hasCurrent && currentKey == null) return dir === 1 ? index[0].key : null;
   // Newer than the current cycle is unreachable by contract (spec §6 Q4). This
   // must be explicit rather than falling through: deriving it from currentPos
   // would return index[0] — the foreign newer entry — and break that rule.

@@ -1345,7 +1345,7 @@ def _build_five_hour_blocks_snapshot(
     ``total_cost_usd``, ``final_five_hour_percent``,
     ``crossed_seven_day_reset`` (0/1 int),
     ``seven_day_pct_at_block_start``, ``seven_day_pct_at_block_end``,
-    plus the synthetic ``__is_active`` flag.
+    plus the synthetic ``__is_active`` flag and ``__partial_cost`` state.
 
     Deviations from the plan sketch (which assumed dict rows with keys
     `block_start` / `cost_usd` / `used_pct_5h` / `top_model` /
@@ -1479,6 +1479,11 @@ def _build_five_hour_blocks_snapshot(
         notes = (
             "▲ / ⚡ marks blocks that crossed the weekly reset boundary.",
         )
+    import _lib_five_hour_close
+    cost_note = _lib_five_hour_close.partial_cost_note(
+        r["__partial_cost"] for r in rows)
+    if cost_note:
+        notes += (cost_note,)
     if rows:
         title = f"5-hour blocks — last {len(rows)} blocks"
     else:

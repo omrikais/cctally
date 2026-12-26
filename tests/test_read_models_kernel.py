@@ -263,7 +263,7 @@ def test_claude_retained_raw_cost_wins_in_auto(raw):
 
 
 CODEX_ROW = {
-    "id": 7, "source_root_key": "root-a", "source_path": "rel/x.jsonl",
+    "id": 7, "source_root_key": "root-a", "service_tier": None, "source_path": "rel/x.jsonl",
     "line_offset": 3, "conversation_key": "conv-1", "session_id": "s",
     "account_key": "acct", "timestamp_utc": "2026-03-01T00:00:00+00:00",
     "model": "gpt-5", "input_tokens": 100, "cached_input_tokens": 150,
@@ -280,6 +280,19 @@ def test_codex_cache_split_is_per_entry(cached, clamped, uncached):
     assert m.tokens["uncached"] == uncached
     assert m.tokens["cached_input"] == cached
     assert m.tokens["reported_total"] == 105
+
+
+def test_mixed_tiers_share_one_group_but_save_and_spend_at_each_request_rate():
+    pricing = rm.default_pricing()
+    row = dict(CODEX_ROW, input_tokens=100000, cached_input_tokens=40000,
+               output_tokens=20000, total_tokens=120000)
+    key, first = rm.codex_contrib(dict(row, service_tier="standard"), pricing)
+    other, last = rm.codex_contrib(dict(row, id=8, service_tier="fast"), pricing)
+    assert key == other
+    amounts = first.plus(last).money
+    for lane, scale in (("standard", 2), ("auto", 3), ("fast", 4)):
+        assert amounts[lane].value("fsum") == pytest.approx(0.28 * scale)
+        assert amounts[f"cache_saved_{lane}"].value("fsum") == pytest.approx(0.045 * scale)
 
 
 def test_codex_contrib_key_and_lanes():

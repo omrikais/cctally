@@ -457,6 +457,9 @@ export const LIVE_WEEK_MISMATCH_REASON =
   'The live week on this dashboard is not the week this alert describes, so it '
   + 'is not opened here.';
 
+export const OTHER_ACCOUNT_REASON =
+  'This alert belongs to another account. Focus that account to open its cycle.';
+
 export const NO_PROJECT_IDENTITY_REASON =
   'This alert retains no project identity, so its project cannot be opened.';
 
@@ -519,13 +522,39 @@ function liveWeekEndMs(env: Envelope | null): number | null {
   return parseInstantMs(env?.current_week?.reset_at_utc ?? null);
 }
 
+/** #960 — the Claude week a followed link will actually show: the Claude tab's,
+ * under the account focused there. The envelope's own `current_week` belongs to
+ * the account that reported last, so with several accounts it is not evidence
+ * about the destination. `store/claudeWeek.ts` derives this; the kernel only
+ * compares it. */
+export type DisplayedClaudeWeek = {
+  available: boolean;
+  endAtUtc: string | null;
+  accountKey: string | null;
+};
+
 function weekTarget(
   scope: AlertScope,
   env: Envelope | null,
   source: SourceName,
   label: string,
+  displayed: DisplayedClaudeWeek | null,
 ): AlertNavigation {
-  const liveEnd = liveWeekEndMs(env);
+  const claudeWeek = source === 'claude' ? displayed : null;
+  if (claudeWeek != null) {
+    // The account first: two accounts' weeks can end at the same instant, and
+    // it is the one refusal the reader can act on. An alert that names no
+    // account (budget and forecast links, a vendor-wide row) is judged on the
+    // end instant alone.
+    if (scope.accountKey != null && scope.accountKey !== VENDOR_WIDE_KEY
+      && claudeWeek.accountKey != null && claudeWeek.accountKey !== scope.accountKey) {
+      return navWithheld(OTHER_ACCOUNT_REASON);
+    }
+    if (!claudeWeek.available) return navWithheld(LIVE_WEEK_MISMATCH_REASON);
+  }
+  const liveEnd = claudeWeek != null
+    ? parseInstantMs(claudeWeek.endAtUtc)
+    : liveWeekEndMs(env);
   if (liveEnd != null && scope.windowEndMs != null) {
     // A whole minute of tolerance: the reset instant is normalised to the hour
     // on the way in, and the two legs can round a stored second differently.
@@ -541,6 +570,7 @@ function budgetTarget(
   env: Envelope | null,
   entry: AlertEntry,
   source: SourceName,
+  displayed: DisplayedClaudeWeek | null,
 ): AlertNavigation {
   const period = entry.context.period
     ?? (source === 'claude' ? 'subscription-week' : undefined);
@@ -550,7 +580,7 @@ function budgetTarget(
     // navigator's "Older cycle". A button reading "week" here would name a
     // Claude concept over the cycle it actually opens.
     const label = source === 'codex' ? 'Open this cycle' : 'Open this week';
-    return weekTarget(scope, env, source, label);
+    return weekTarget(scope, env, source, label, displayed);
   }
   if (period === 'calendar-month') {
     // `presentationPeriodRows(env, source, 'monthly')` is calendar months for
@@ -570,15 +600,18 @@ function budgetTarget(
  * Where one dashboard alert row leads, or why it leads nowhere.
  *
  * `now` is passed rather than read, so the liveness question has one visible
- * anchor at every call site (`envelopeNow(env)` in production).
+ * anchor at every call site (`envelopeNow(env)` in production). `displayed` is
+ * the week the Claude tab would show; without it a Claude week link is judged
+ * against the envelope's own live week.
  */
 export function alertNavigation(
   entry: AlertEntry,
   env: Envelope | null,
   now: Date,
+  displayed: DisplayedClaudeWeek | null = null,
 ): AlertNavigation {
   const scope = deriveScope(entry);
-  return withAlertContext(_targetFor(entry, env, now, scope), entry, scope);
+  return withAlertContext(_targetFor(entry, env, now, scope, displayed), entry, scope);
 }
 
 /** Attach the scope-derived fields every target carries (#620 S2).
@@ -637,6 +670,7 @@ function _targetFor(
   env: Envelope | null,
   now: Date,
   scope: AlertScope,
+  displayed: DisplayedClaudeWeek | null,
 ): AlertNavigation {
   if (!scope.available) {
     return navWithheld(scope.withheldReason ?? CLOSED_WINDOW_REASON);
@@ -662,13 +696,13 @@ function _targetFor(
   if (!isWindowLive(scope, now)) return navWithheld(CLOSED_WINDOW_REASON);
 
   if (entry.axis === 'weekly') {
-    return weekTarget(scope, env, 'claude', 'Open this week');
+    return weekTarget(scope, env, 'claude', 'Open this week', displayed);
   }
   if (entry.axis === 'budget') {
-    return budgetTarget(scope, env, entry, 'claude');
+    return budgetTarget(scope, env, entry, 'claude', displayed);
   }
   if (entry.axis === 'codex_budget') {
-    return budgetTarget(scope, env, entry, 'codex');
+    return budgetTarget(scope, env, entry, 'codex', displayed);
   }
   if (entry.axis === 'projected') {
     return navTo({

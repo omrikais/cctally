@@ -85,6 +85,14 @@ describe('CurrentWeekModal — projection gap wording (#753 QA P2)', () => {
     expect(container.querySelector('.mcw-mini')!.textContent).toContain('$12.30');
   });
 
+  it('drops the stale note, whose "this spend is current" is then untrue (#1222)', () => {
+    const env = reconcilingEnv();
+    env.sources!.codex.data!.hero.cycle_freshness = 'stale';
+    const { container } = renderFor('codex', env);
+    expect(container.querySelector('[data-testid="codex-hero-reconciling-note"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="codex-cycle-stale-note"]')).toBeNull();
+  });
+
   it('does not repeat the note inside the embedded All variant', () => {
     // The embedded Codex section already prints the reason above it, exactly as
     // the stale-cycle note is suppressed there (spec §3.7).

@@ -1,0 +1,97 @@
+cctally doctor — 2026-05-13 14:22:31 UTC
+
+Install
+  ✓ Mode                     installed
+  ✓ Update channel           stable
+  ⚠ Symlinks                 0/16 available; missing/broken cctally, cctally-alerts, cctally-budget, cctally-dashboard, cctally-dollar-per-percent, cctally-explain, cctally-five-hour-blocks, cctally-five-hour-breakdown, cctally-forecast, cctally-project, cctally-refresh-usage, cctally-statusline, cctally-sync-week, cctally-transcript, cctally-tui, cctally-update
+      → Run `cctally setup`
+  ⚠ PATH                     cctally not reachable on $PATH
+      → Append `export PATH="$HOME/.local/bin:$PATH"` to your shell rc, or run `cctally setup`
+  ✓ Legacy status-line snippet not detected
+  ✓ Legacy bespoke hooks     not detected
+Hooks
+  ✓ Hook entries installed   not applicable (no Claude Code install)
+  ✓ statusLine refreshInterval not applicable (no Claude Code install)
+  ✓ Recent activity (24h)    not applicable (no Claude Code install)
+  ✓ Last hook fire           not applicable (no Claude Code install)
+  ✓ Codex hooks installed    not applicable
+  ✓ Codex recent activity    not applicable
+  ✓ Codex hook liveness (7d) not applicable
+  ✓ Antigravity status line  installed
+Auth
+  ✓ OAuth token              not applicable (no Claude Code install)
+Database
+  ✓ stats.db                 version 1026 / 13 known
+  ⚠ cache.db                 absent (fresh install)
+  ✓ Integrity                quick_check ok
+  ✓ Version ahead            none ahead
+  ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
+  ✓ Migrations               13/75 applied
+  ⚠ Pending migrations       62 pending
+      → Run any cctally command — opens the DB and applies pending migrations
+  ✓ Locks                    free
+  ✓ cache.db WAL size        within limit
+  ✓ conversations.db WAL size within limit
+  ✓ Reclaimable cache space  below threshold
+  ✓ Reclaimable transcript space below threshold
+  ✓ Retained evidence        0 B retained, within policy
+Journal
+  ✓ Journal                  1 segment(s), writable
+  ✓ Journal integrity        no malformed lines
+  ✓ Journal index            index caught up
+  ✓ Auto-heal                no auto-heal incidents
+  ✓ Stats writer guard       no unsanctioned stats.db writes recorded
+  ✓ Journal conflicts        no quarantined events
+  ✓ Journal protocol         no protocol violations
+  ✓ Legacy writer            no legacy writes since the account-bound cutover
+  ✓ Quota projection         not applicable
+Data
+  ✓ Latest snapshot          not applicable (no Claude Code install)
+  ✓ Statusline pipeline      not applicable (no Claude Code install)
+  ✓ Claude cache             0 entries (no JSONL corpus)
+  ✓ Codex cache              none (no Codex session JSONL found)
+  ✓ Codex project metadata   qualified
+  ✓ Codex orphan pruning     no refused prune
+  ✓ Compressed Codex rollouts All compressed Codex rollouts are readable and verified.
+  ✓ Codex transcript replay  none pending
+  ✓ Codex ingest backlog     no Codex ingest backlog
+  ✓ Codex quota              not applicable
+  ✓ Codex quota verification no hand-off in the last 24h
+  ✓ Ingest parse health      no parse-health data yet (pre-first-sync)
+  ✓ Forked week buckets      none
+  ✓ Post-credit milestones   no credited weeks
+  ✓ Conversation rollup      no data
+  ✓ Antigravity quota        current (last reading 1m ago)
+  ✓ Antigravity store formats 1 not examined yet
+Accounts
+  ✓ Account identity source  not applicable (no Claude Code install)
+  ✓ Codex account identity   no deferred Codex ingest
+  ✓ Account registry         1 account(s) known
+  ✓ Account attribution freshness most recent account activity 1m ago
+  ✓ Account attribution      usage attribution healthy
+  ✓ Claude cost attribution  Claude cost decided in the last 7 days was attributed from write-time account evidence (0 rows)
+  ✓ Codex reset anchors      Codex reset anchors complete
+  ✓ Codex window attribution no operator window attribution recorded
+Accounting
+  ✓ Outcome quarantine       no legacy write or spool change since the upgrade
+Pricing
+  ✓ Coverage                 all observed models priced
+  ✓ Rollup writer            no refused pricing write recorded
+Quota
+  ✓ Metering rate            not assessed
+      → Run `cctally quota` for the current assessment.
+  ✓ Calibration              no calibration fitted yet
+Safety
+  ✓ Dashboard bind           config: loopback
+  ✓ Backup/sync              cctally data excluded from Time Machine
+  ✓ config.json              absent or parses cleanly
+  ⚠ update-state.json        absent (first run)
+      → Run `cctally update --check` to populate
+  ✓ update-suppress.json     parses cleanly
+  ✓ Update available         no
+Telemetry
+  ✓ State                    enabled (enabled)
+Performance
+  ✓ Dashboard disk writes    No dashboard is running.
+
+Summary: 70 OK · 5 WARN · 0 FAIL

@@ -29,12 +29,21 @@ import {
   ACCOUNT_A,
   ACCOUNT_B,
   ACCOUNT_EMPTY,
+  CLAUDE_ACCOUNT_ALT,
+  CLAUDE_ACCOUNT_MAIN,
+  makeAllSourceEntry,
+  makeClaudeCurrentWeeks,
+  makeClaudeSourceEntry,
+  makeClaudeWeek,
+  makeCodexSourceEntry,
+  makeDecoratedClaudeSourceData,
   makeDecoratedCodexSourceData,
   makeSourceEnvelope,
   withSharedRootWeeklyWindows,
+  withTwoLiveWeeklyWindows,
 } from '../test-utils/sourceEnvelope';
 import type {
-  CacheReportEnvelope, CodexSourceData, Envelope,
+  CacheReportEnvelope, ClaudeAccountWeekEnvelope, CodexSourceData, Envelope, SourcesMap,
 } from '../types/envelope';
 
 function decoratedEnv(
@@ -333,5 +342,120 @@ describe('The Current Cycle modal qualifies a bounded fallback total', () => {
     const miniRows = [...container.querySelectorAll('.mcw-mini .s')];
     const spendRow = miniRows.find((row) => row.textContent?.startsWith('spent'));
     expect(spendRow?.querySelector('.k')?.textContent).toBe('spent');
+  });
+});
+
+// #960 — the All modal holds two navigators and a combined figure, each with
+// its own scope. The failures detected: the Claude section follows the owner,
+// the Claude tab's slot or the Codex focus; or a Claude focus moves Codex or
+// the combined statement.
+describe('The All modal scopes each provider section to its own All focus', () => {
+  function bothEnv(weeks?: Record<string, ClaudeAccountWeekEnvelope>): Envelope {
+    const claude = makeClaudeSourceEntry({ data: makeDecoratedClaudeSourceData() });
+    const codex = makeCodexSourceEntry({ data: makeDecoratedCodexSourceData() });
+    return {
+      header: { week_label: 'owner week', used_pct: 64 },
+      current_week: makeClaudeWeek({
+        account_key: CLAUDE_ACCOUNT_MAIN, account_label: 'claude-main', used_pct: 64,
+      }).current_week,
+      claude_current_weeks: makeClaudeCurrentWeeks(weeks),
+      ...makeSourceEnvelope({
+        sources: { claude, codex, all: makeAllSourceEntry(claude, codex) } as unknown as SourcesMap,
+      }),
+    } as unknown as Envelope;
+  }
+  const focus = (source: 'claude' | 'codex', slot: 'provider' | 'all', account: string) =>
+    act(() => dispatch({ type: 'SET_ACCOUNT_FOCUS', source, slot, account }));
+  function openAll(env: Envelope): (section: string) => string {
+    act(() => {
+      updateSnapshot(env);
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+      dispatch({ type: 'OPEN_MODAL', kind: 'current-week' } as never);
+    });
+    render(<CurrentWeekModal />);
+    return (section) =>
+      document.querySelector(`[data-provider-section="${section}"]`)!.textContent ?? '';
+  }
+
+  it('moves only the Claude section with the Claude All focus', () => {
+    const section = openAll(bothEnv());
+    expect(section('claude')).toContain('64.0%');
+    const codex = section('codex');
+    const ranges = document.querySelector('[data-testid="all-account-cycle-ranges"]')!.textContent;
+
+    focus('claude', 'provider', CLAUDE_ACCOUNT_MAIN);
+    expect(section('claude')).toContain('64.0%');
+    focus('claude', 'all', CLAUDE_ACCOUNT_ALT);
+    expect(section('claude')).toContain('claude-alt');
+    expect(section('claude')).toContain('23.0%');
+    expect(section('claude')).not.toContain('64.0%');
+    expect(section('codex')).toBe(codex);
+    expect(document.querySelector('[data-testid="all-account-cycle-ranges"]')!.textContent).toBe(ranges);
+
+    const claude = section('claude');
+    focus('codex', 'all', ACCOUNT_A);
+    expect(section('codex')).not.toBe(codex);
+    expect(section('claude')).toBe(claude);
+  });
+
+  it('keeps both sections when the tab changes underneath it', () => {
+    const section = openAll(bothEnv());
+    focus('claude', 'all', CLAUDE_ACCOUNT_ALT);
+    focus('codex', 'all', ACCOUNT_A);
+    const before = [section('claude'), section('codex')];
+    act(() => dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' }));
+    expect([section('claude'), section('codex')]).toEqual(before);
+  });
+
+  it('takes the unavailable reason from the focused account, once', () => {
+    const section = openAll(bothEnv({
+      [CLAUDE_ACCOUNT_ALT]: {
+        state: 'build_failed', account_label: 'claude-alt', week_label: null, current_week: null,
+      },
+    }));
+    expect(document.querySelector('[data-share-panel]')).not.toBeNull();
+    focus('claude', 'all', CLAUDE_ACCOUNT_ALT);
+    expect(section('claude').split("Couldn't load claude-alt's current cycle.")).toHaveLength(2);
+    expect(section('claude')).not.toContain('64.0%');
+    expect(document.querySelector('[data-share-panel]')).toBeNull();
+  });
+});
+
+// #1222 — an account with two live weekly windows. The failure detected: the
+// view opened from a card reading 25% shows the losing window's 80%.
+describe('The current-cycle modal shows the weekly window the server resolved', () => {
+  const pair = (resolved = true) => withTwoLiveWeeklyWindows(
+    makeDecoratedCodexSourceData(), { account: ACCOUNT_A, resolved });
+
+  it('in the per-account table, and blank when none resolved', () => {
+    const cells = (data: CodexSourceData) => {
+      openScoped('current-week', null, data);
+      const { container } = render(<CurrentWeekModal />);
+      const row = container.querySelector(`tr[data-account-key="${ACCOUNT_A}"]`)!;
+      return [...row.querySelectorAll('td')].slice(1, 3).map((td) => td.textContent);
+    };
+    expect(cells(pair())[0]).toBe('25.0%');
+    cleanup();
+    expect(cells(pair(false))).toEqual(['—', '—']);
+  });
+
+  it('in the focused view, and blank with no milestones when none resolved', () => {
+    const open = (data: CodexSourceData) => {
+      openScoped('current-week', ACCOUNT_A, data);
+      return render(<CurrentWeekModal />).container;
+    };
+    expect(open(pair()).querySelector('.mcw-bignum')!.textContent).toContain('25');
+    cleanup();
+    // A crossing with no window of its own must not match "no window".
+    const none = pair(false);
+    none.account_scopes![ACCOUNT_A].quota.milestones = [{
+      key: 'quota_milestone:keyless', source: 'codex', block_key: 'block:keyless',
+      window_minutes: 10_080, resets_at: '2026-04-30T00:00:00Z', percent: 77,
+      captured_at: '2026-04-24T12:45:00Z',
+    }];
+    const container = open(none);
+    expect(container.querySelector('.mcw-bignum')!.textContent).toBe('—');
+    expect(container.querySelector('[data-p="77"]')).toBeNull();
+    expect(container.textContent).not.toContain('77%');
   });
 });

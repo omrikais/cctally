@@ -30,6 +30,7 @@ from conftest import load_script, redirect_paths
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 7, 20, 12, tzinfo=UTC)
 R1, R2, R3, R4, R5 = ("1" * 32, "2" * 32, "3" * 32, "4" * 32, "5" * 32)
+R6, R7, R8, R9 = ("6" * 32, "7" * 32, "8" * 32, "9" * 32)
 ACCOUNT_A = "a" * 32
 ACCOUNT_B = "b" * 32
 UNATTRIBUTED = "unattributed"
@@ -750,6 +751,12 @@ def test_claude_week_refs_are_identical_and_stream(ns, tmp_path):
 
 
 # ── Items 4 and 5: historic root keys and root group pairs ───────────────────
+#
+# Since #1145 S2 `_historic_root_keys` reads only Codex rows of the three
+# source-bearing tables (`WHERE source = 'codex'`). Those three reads are now
+# covering SEARCHes on `source`, not reads of the #901 root indexes, so the
+# test pins that plan shape rather than an index name; `_root_group_pairs`
+# still reads its #901 index.
 
 
 def _quota_milestone(conn, *, root, threshold=5, orphaned=None,
@@ -764,22 +771,31 @@ def _quota_milestone(conn, *, root, threshold=5, orphaned=None,
         (source, root, threshold, threshold, orphaned))
 
 
-def _threshold_event(conn, *, root, orphaned=None):
+def _threshold_event(conn, *, root, orphaned=None, source="codex"):
     conn.execute(
         "INSERT INTO quota_threshold_events (source, source_root_key,"
         " logical_limit_key, observed_slot, window_minutes, resets_at_utc,"
         " threshold, qualifying_kind, qualifying_percent, projected_percent,"
         " severity, created_at_utc, disposition, alerted_at, suppressed_at,"
-        " orphaned_at, account_key) VALUES ('codex',?,'codex','secondary',"
+        " orphaned_at, account_key) VALUES (?,?,'codex','secondary',"
         " 10080,'2026-07-21T12:00:00Z',90,'actual',91.0,NULL,'warn',"
         " '2026-07-15T00:00:00Z','alerted','2026-07-15T00:00:00Z',NULL,?,"
         " 'unattributed')",
-        (root, orphaned))
+        (source, root, orphaned))
 
 
 def _seed_roots(conn):
-    # R1: only orphaned blocks. R2: milestones only. R3: threshold events only.
-    # R4: projection state only. R5: a non-Codex block.
+    # Single-relation roots, so dropping one read of `_historic_root_keys`
+    # loses exactly its own root. Positive (a historic root): R1 orphaned Codex
+    # blocks only, R4 projection state only, R8 one orphaned Codex milestone
+    # only, R9 one orphaned Codex threshold event only. Negative (never a
+    # historic root, since #1145 S2): R5 a `claude` block only, R6 an
+    # `antigravity` threshold event only (the production case: the journal
+    # fold writes these), R7 an `antigravity` milestone only. Production
+    # writes no non-Codex block or milestone, so R5 and R7 exist only to check
+    # those two defensive filters. R2 (Codex milestones) and R3 (a Codex threshold event) also carry Codex
+    # blocks below for the group-pair cases, so each reaches the root set
+    # through two relations and pins neither one alone.
     _block(conn, root=R1, resets="2026-07-21T12:00:00Z", percent=1.0,
            orphaned="2026-07-15T00:00:00Z", group="g1", digest="d1")
     _quota_milestone(conn, root=R2)
@@ -792,6 +808,10 @@ def _seed_roots(conn):
         " VALUES (?, 'unattributed', 'g', 's', '2026-07-15T00:00:00Z')", (R4,))
     _block(conn, root=R5, resets="2026-07-21T12:00:00Z", percent=1.0,
            source="claude")
+    _quota_milestone(conn, root=R8, orphaned="2026-07-15T00:00:00Z")
+    _threshold_event(conn, root=R9, orphaned="2026-07-15T00:00:00Z")
+    _threshold_event(conn, root=R6, source="antigravity")
+    _quota_milestone(conn, root=R7, source="antigravity")
     # Group pairs for R2/R3: duplicates across accounts, two digests for one
     # group key, NULL group/digest rows, orphaned rows, other sources.
     for account in (UNATTRIBUTED, ACCOUNT_A, ACCOUNT_B):
@@ -834,16 +854,29 @@ def test_historic_roots_and_group_pairs_are_identical_and_stream(ns, tmp_path):
         finally:
             conn.close()
     assert observed[1] == observed[0]
-    assert observed[1][0] == {R1, R2, R3, R4, R5}
+    assert observed[1][0] == {R1, R2, R3, R4, R8, R9}
     assert observed[1][1][R2] == [
         ("g-5h", "d-5h-new"), ("g-5h", "d-5h-old"), ("g-week", "d-week")]
     roots = _plans(quota._historic_root_keys, _cctally_core.DB_PATH,
                    "_cctally_quota._historic_root_keys")
     assert len(roots) == 4
     assert _temp_free(roots) == []
-    for index in ("idx_quota_blocks_root_group_pairs", "idx_quota_milestones_root",
-                  "idx_quota_threshold_events_root"):
-        assert _uses(roots, index), index
+    for table in ("quota_window_blocks", "quota_percent_milestones",
+                  "quota_threshold_events", "quota_projection_state"):
+        matched = [statement for statement in roots
+                   if table in statement.sql.split()]
+        assert len(matched) == 1, (table, [s.sql for s in roots])
+        statement = matched[0]
+        assert statement.plan, statement.sql
+        assert not guard.explain_failed(statement), statement.plan
+        if table == "quota_projection_state":
+            continue
+        # One plan line: a covering-index SEARCH on `source`, so the DISTINCT
+        # streams in index order and never visits another provider's rows.
+        assert len(statement.plan) == 1, statement.plan
+        assert statement.plan[0].startswith(
+            f"SEARCH {table} USING COVERING INDEX "), statement.plan
+        assert statement.plan[0].endswith("(source=?)"), statement.plan
     pairs = _plans(lambda conn: quota._root_group_pairs(conn, R2),
                    _cctally_core.DB_PATH, "_cctally_quota._root_group_pairs")
     assert len(pairs) == 1

@@ -112,8 +112,47 @@ def _real(request, fence):
     return result
 
 
+#: #1196: names the failure the production Codex accounting walk meets in a
+#: dashboard tick's child, whose request carries no ``mode`` of its own.
+WALK_FAILURE_ENV = "CCTALLY_TEST_BULK_WALK_FAILURE"
+
+
+def _failing_walk(request, fence):
+    """#1196: the production Codex accounting walk, one file per batch, whose
+    ``<kind>:<n>`` failure (``WALK_FAILURE_ENV``) fails the n-th batch write:
+    ``busy`` with a busy-coded SQLite error (the parent re-raises it),
+    ``runtime`` with a non-SQLite error (the parent gets a failed ``Routed``),
+    ``split`` with a lost split transaction (the walk returns its statistics
+    with ``walk_aborted``, which the reply carries to the parent)."""
+    import _lib_bulk_operations  # noqa: F401 — registers the operations
+    import _cctally_cache as cache
+    kind, _, nth = os.environ[WALK_FAILURE_ENV].partition(":")
+    real_batch = cache._write_codex_file_batch
+    calls = []
+
+    def failing_batch(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == int(nth or 2):
+            if kind == "busy":
+                busy = sqlite3.OperationalError("database is locked")
+                busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise busy
+            if kind == "split":
+                # The walk aborts and returns normally (`walk_aborted`).
+                raise cache._CodexSplitTransactionLost(
+                    "an injected lost split transaction")
+            raise RuntimeError("an injected Codex walk failure")
+        return real_batch(*args, **kwargs)
+
+    cache.CODEX_ACCOUNTING_BATCH_FILES = 1
+    cache._write_codex_file_batch = failing_batch
+    return bp._REGISTRY["codex-accounting"](request, fence)
+
+
 def operation(request, fence):
     args = request.args
+    if "mode" not in args and os.environ.get(WALK_FAILURE_ENV):
+        return _failing_walk(request, fence)
     mode = args["mode"]
     if mode.startswith("real-"):
         return _real(request, fence)

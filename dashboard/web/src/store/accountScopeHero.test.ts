@@ -70,6 +70,17 @@ describe('focusedHero (#753)', () => {
     expect(focusedCodexHero(env, ACCOUNT_A)?.update_state).toBe('updating');
   });
 
+  it('takes staleness from the card, not from any live window (#1222)', () => {
+    // A stale window the cycle did not resolve to makes the child's summary
+    // stale while the card, which describes the resolved cycle, is fresh.
+    const env = decoratedCodexEnv((data) => {
+      data.account_scopes![ACCOUNT_A].quota.summary.freshness = 'stale';
+      data.accounts!.find((row) => row.accountKey === ACCOUNT_B)!.cycleFreshness = 'stale';
+    });
+    expect(focusedCodexHero(env, ACCOUNT_A)?.cycle_freshness).toBeUndefined();
+    expect(focusedCodexHero(env, ACCOUNT_B)?.cycle_freshness).toBe('stale');
+  });
+
   it('omits the marker entirely on a coherent generation', () => {
     const env = decoratedCodexEnv();
     expect(focusedCodexHero(env, ACCOUNT_A)?.update_state).toBeUndefined();

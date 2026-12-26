@@ -34,6 +34,7 @@
     "lastEndedAt": null,
     "operations": 0
   },
+  "exclusionEvictions": 0,
   "instanceId": "0123456789abcdef",
   "maintenance": {
     "allowanceBytes": 6431965184,

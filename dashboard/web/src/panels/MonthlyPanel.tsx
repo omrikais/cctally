@@ -1,7 +1,8 @@
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailure, PanelReadFailures } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { ModelLegend } from '../components/ModelLegend';
@@ -13,7 +14,12 @@ import { useReducedMotion } from '../hooks/useReducedMotion';
 import { BoardModeContext } from '../lib/boardModeContext';
 import { summarize } from '../lib/summaryWindow';
 import { cardRegionClick } from '../lib/cardRegion';
-import { presentationPeriodRows, presentationProviders } from '../lib/dashboardPresentation';
+import {
+  failedSources,
+  panelReadState,
+  presentationPeriodRows,
+  presentationProviders,
+} from '../lib/dashboardPresentation';
 import type { PeriodRow } from '../types/envelope';
 import { modelChipStyle } from '../lib/model';
 import { monthLabelSpan, providerLegs } from '../lib/periodFooter';
@@ -66,6 +72,9 @@ export function MonthlyPanel() {
   const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const allRows = presentationPeriodRows(env, activeSource, 'monthly');
+  const { accountKey } = useAccountScope(activeSource, scopeProviderFor(activeSource));
+  const reads = panelReadState(env, activeSource, 'monthly', accountKey);
+  const failed = failedSources(reads);
   const mode = useContext(BoardModeContext);
   // #556 S2 §5.1 — Monthly is unmerged, so under All it renders one section
   // per provider, the treatment `WeeklyPanel` already implements. Kept LOCAL
@@ -74,7 +83,9 @@ export function MonthlyPanel() {
   const providerGroups = activeSource === 'all'
     ? (['claude', 'codex'] as const).map((source) => {
         const rows = allRows.filter((row) => row.source === source);
-        return { source, rows, ...summarize(rows, mode) };
+        return {
+          source, rows, read: reads.find((read) => read.source === source)!, ...summarize(rows, mode),
+        };
       })
     : null;
   const singleSummary = summarize(allRows, mode);
@@ -91,7 +102,9 @@ export function MonthlyPanel() {
   // the current-month read ends at `now_utc` rather than at the month's end,
   // so exact dates would assert a boundary the data does not carry. The
   // difference from Weekly is deliberate.
-  const legs = activeSource === 'all' ? providerLegs(allRows) : null;
+  const legs = activeSource === 'all' ? providerLegs(allRows, failed) : null;
+  // A failed provider without rows leaves the sum short of a combined cost.
+  const partial = legs?.some((leg) => leg.cost == null) ?? false;
   const span = activeSource === 'all' ? monthLabelSpan(allRows) : null;
   // Under All the row count is PROVIDER-months, not calendar months: Monthly
   // is unmerged, so one calendar month contributes a row per provider. "10mo
@@ -154,8 +167,9 @@ export function MonthlyPanel() {
         <div className="panel-range-note">by provider</div>
       )}
       <div className="panel-body">
-        {allRows.length === 0 ? (
-          hydrating ? (
+        {!providerGroups && <PanelReadFailures reads={reads} noun="monthly usage" rows={allRows} />}
+        {allRows.length === 0 && failed.length === 0 ? (
+          hydrating || reads.some((read) => read.status === 'loading') ? (
             <PanelSkeleton />
           ) : (
             <div className="panel-empty">No usage history yet.</div>
@@ -179,11 +193,24 @@ export function MonthlyPanel() {
                     {group.source === 'claude' ? 'Claude' : 'Codex'}
                   </span>
                   <span className="provider-summary-label">
-                    {group.rows.length} {group.rows.length === 1 ? 'month' : 'months'}
+                    {group.rows.length === 0 && group.read.status !== 'ok'
+                      ? group.read.status === 'failed' ? 'unavailable' : 'loading'
+                      : `${group.rows.length} ${group.rows.length === 1 ? 'month' : 'months'}`}
                   </span>
                 </div>
+                {group.read.status === 'failed' && (
+                  <PanelReadFailure
+                    source={group.source}
+                    noun="monthly usage"
+                    retrying={group.read.retrying}
+                    hasRows={group.rows.length > 0}
+                    className="panel-source-empty"
+                  />
+                )}
                 {group.visible.length === 0 ? (
-                  <div className="panel-source-empty">No monthly history yet.</div>
+                  group.read.status === 'failed' ? null
+                    : group.read.status === 'loading' ? <PanelSkeleton lines={2} />
+                      : <div className="panel-source-empty">No monthly history yet.</div>
                 ) : group.visible.map((r) => (
                   <Row
                     key={keyOf(r, 'month')}
@@ -229,14 +256,14 @@ export function MonthlyPanel() {
                 +{hiddenCount} more
               </button>
               <span className="sep" aria-hidden="true"> · </span>
-              <span className="total">{fmt.usd2(total)}</span>
+              <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : ''}</span>
             </span>
           ) : (
             <span>
               {totalLabel} total
               <span className="sep" aria-hidden="true"> · </span>
               <span className="total">
-                {fmt.usd2(total)}{activeSource === 'all' ? ' combined cost' : ''}
+                {fmt.usd2(total)}{partial ? ' partial cost' : activeSource === 'all' ? ' combined cost' : ''}
               </span>
             </span>
           )}
@@ -251,7 +278,7 @@ export function MonthlyPanel() {
               {legs.map((leg, index) => (
                 <span key={leg.source} className="period-foot-leg">
                   {index > 0 && <span className="sep" aria-hidden="true"> · </span>}
-                  {leg.label} {fmt.usd2(leg.cost)}
+                  {leg.label} {leg.cost == null ? 'unavailable' : fmt.usd2(leg.cost)}
                 </span>
               ))}
             </span>

@@ -24,6 +24,7 @@ import json
 import pathlib
 import sqlite3
 import sys
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -235,6 +236,35 @@ def test_timestamp_moving_finalization_records_min(ingest):
         "SELECT timestamp_utc, mutation_min_ts FROM session_entries").fetchone()
     assert ts_now != early_stored, "timestamp_utc is overwritten to the later value"
     assert min_ts == early_stored, "mutation_min_ts keeps the earliest event time"
+
+
+def test_displacement_rewrites_the_slot_in_place(ingest):
+    """#1172 spec 4.4 (T8). Detects: a displacement the incremental consumers
+    cannot see: the slot deleted or re-inserted (its ``id`` gone, MAX(id)
+    regressing), the new key or timestamp not stored, an unbumped
+    ``mutation_seq``, or a ``mutation_min_ts`` that does not reach the old
+    record's earlier bucket (the Group A watermark then misses it)."""
+    _, conn, jsonl, sync = ingest
+    jsonl.write_text(_assistant_line("m1", "r1", out_tokens=11,
+                                     ts="2026-06-14T12:00:00Z"))
+    sync()
+    id1, seq1, ts1 = conn.execute(
+        "SELECT id, mutation_seq, timestamp_utc FROM session_entries"
+    ).fetchone()
+    # A same-length in-place rewrite: a different key, two days later.
+    jsonl.write_text(_assistant_line("m2", "r2", out_tokens=22,
+                                     ts="2026-06-16T12:00:00Z"))
+    sync()
+    rows = conn.execute(
+        "SELECT id, msg_id, req_id, output_tokens, timestamp_utc,"
+        " mutation_seq, mutation_min_ts FROM session_entries").fetchall()
+    assert len(rows) == 1
+    id2, msg, req, out, ts2, seq2, min_ts = rows[0]
+    assert (id2, msg, req, out) == (id1, "m2", "r2", 22)
+    assert ts2 > ts1 and ts2.startswith("2026-06-16")
+    assert seq2 > seq1
+    assert min_ts == ts1
+    assert _sc.changed_min_timestamp(conn, seq1) == _utc_iso(ts1)
 
 
 def test_speed_tiebreak_upsert_stamps(ingest):
@@ -823,3 +853,121 @@ def test_projects_current_week_insert_path_appends_incrementally():
     assert spy["all"] == 1, "a fresh insert must append, NOT cold-refold"
     fresh, fresh_total = _proj_fresh(conn)
     assert warm == fresh and abs(warm_total - fresh_total) < 1e-12
+
+
+# ---- #1172 T8: warm builds after a displacement ---------------------------
+
+_T8_NOW = dt.datetime(2026, 7, 4, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def _t8_line(msg, ts, *, session):
+    """One keyed assistant record; equal-width ids and timestamps keep a
+    replacement the same length."""
+    obj = {"type": "assistant", "timestamp": ts, "requestId": "r" + msg[1:],
+           "cwd": "/Users/u/proj",
+           "message": {"id": msg, "model": "claude-opus-4-8", "usage": {
+               "input_tokens": 100, "output_tokens": 40,
+               "cache_creation_input_tokens": 0,
+               "cache_read_input_tokens": 0}}}
+    if session is not None:
+        obj["sessionId"] = session
+    return json.dumps(obj) + "\n"
+
+
+@pytest.mark.parametrize("case", [
+    "left_window", "fallback_missing", "fallback_null"])
+def test_displacement_warm_builds_equal_cold(tmp_path, monkeypatch, case):
+    """#1172 spec 4.4 (T8). Warm Sessions, Group A daily and range
+    accumulator builds primed before an in-place displacement equal cold
+    builds after it, across a bucket boundary. Detects: a session whose only
+    in-window row was replaced by an out-of-window record kept by the warm
+    Sessions cache (``left_window``); a filename-fallback sibling of an
+    affected session (no ``session_files`` row, or a NULL ``session_id``)
+    dropped from its warm re-aggregate; and a displacement the Group A
+    buckets or the range accumulator cannot see."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    import _lib_snapshot_cache as sc
+    tui = sys.modules["_cctally_tui"]
+    dash = sys.modules["_cctally_dashboard"]
+    monkeypatch.setattr(tui, "_SESSION_CACHE_ENABLED", True)
+    monkeypatch.setattr(dash, "_GROUP_A_CACHE_ENABLED", True)
+    projects = tmp_path / ".claude" / "projects"
+    proj, other = projects / "-Users-u-proj", projects / "-Users-u-other"
+    proj.mkdir(parents=True)
+    other.mkdir(parents=True)
+    sibling = None
+    if case == "left_window":
+        target = proj / "sess-a.jsonl"
+        before = [_t8_line("m-a1", "2026-07-01T09:00:00Z", session="sess-a")]
+        after = [_t8_line("m-a2", "2025-01-01T09:00:00Z", session="sess-a")]
+        (proj / "sess-c.jsonl").write_text(
+            _t8_line("m-c1", "2026-07-02T09:00:00Z", session="sess-c"))
+    else:
+        target = proj / "x1.jsonl"
+        before = [_t8_line("m-b1", "2026-07-02T09:00:00Z", session="sess-b"),
+                  _t8_line("m-b2", "2026-07-03T09:00:00Z", session="sess-b")]
+        after = [_t8_line("m-b9", "2026-07-03T08:00:00Z", session="sess-b"),
+                 before[1]]
+        sibling = other / "sess-b.jsonl"
+        sibling.write_text(
+            _t8_line("m-f1", "2026-07-03T10:00:00Z", session=None))
+    target.write_text("".join(before))
+
+    def sync(*, fallback):
+        conn = ns["open_cache_db"]()
+        try:
+            ns["sync_cache"](conn)
+            # A sync backfills the sibling's identity from its stem (and a
+            # backfill marks its rows changed), so the fallback shape is put
+            # in place after the displacing sync, as the warm build meets it.
+            if not fallback:
+                pass
+            elif case == "fallback_missing":
+                conn.execute("DELETE FROM session_files WHERE path=?",
+                             (str(sibling),))
+            elif case == "fallback_null":
+                conn.execute("UPDATE session_files SET session_id=NULL"
+                             " WHERE path=?", (str(sibling),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def builds(*, warm):
+        if not warm:
+            sc.reset_session_cache_state()
+            sc.reset_group_a_state()
+            dash.reset_claude_range_aggregate_memo()
+        stats, cache = ns["open_db"](), ns["open_cache_db"]()
+        try:
+            return (
+                ns["_tui_build_sessions"](_T8_NOW, skip_sync=True,
+                                          use_session_cache=True),
+                ns["_dashboard_build_daily_panel"](
+                    stats, _T8_NOW, n=30, skip_sync=True,
+                    use_group_a_cache=True),
+                dash.build_cached_claude_range_aggregates(
+                    cache, shared_start=_T8_NOW - dt.timedelta(days=30),
+                    shared_end_exclusive=_T8_NOW + dt.timedelta(
+                        microseconds=1),
+                    now_utc=_T8_NOW, display_tz=ZoneInfo("Etc/UTC"),
+                    legacy_labels={}),
+            )
+        finally:
+            stats.close()
+            cache.close()
+
+    sync(fallback=False)
+    primed = builds(warm=False)
+    target.write_text("".join(after))   # in place, same length
+    sync(fallback=True)
+    warm = builds(warm=True)
+    cold = builds(warm=False)
+    assert warm[0] == cold[0], "warm Sessions must equal a cold build"
+    assert warm[1] == cold[1], "warm Group A daily must equal a cold build"
+    assert warm[2] == cold[2], "the warm range accumulator must equal cold"
+    # Non-vacuity: the displacement changed what every reader serves.
+    assert primed[0] != cold[0] and primed[1] != cold[1]
+    assert primed[2] != cold[2], "the range accumulator must change too"
+    if case == "left_window":
+        assert "sess-a" not in [s.session_id for s in cold[0]]

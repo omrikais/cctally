@@ -16,7 +16,25 @@ import {
   sourceIsDecorated,
   storedFocusFor,
 } from './accountFocus';
-import type { AccountCard, Envelope, SourceEntry } from '../types/envelope';
+import { claudeWeekReason, selectClaudeAccountWeek, selectClaudeWeek } from './claudeWeek';
+import {
+  CLAUDE_ACCOUNT_ALT,
+  CLAUDE_ACCOUNT_MAIN,
+  makeClaudeCurrentWeeks,
+  makeClaudeSourceEntry,
+  makeClaudeWeek,
+  makeDecoratedClaudeSourceData,
+  makeHydratingEntry,
+  makeSourceEnvelope,
+  makeSourcesMap,
+} from '../test-utils/sourceEnvelope';
+import type {
+  AccountCard,
+  ClaudeAccountWeekEnvelope,
+  CurrentWeekEnvelope,
+  Envelope,
+  SourceEntry,
+} from '../types/envelope';
 
 const A = 'a'.repeat(32);
 const B = 'b'.repeat(32);
@@ -191,5 +209,133 @@ describe('nextAccountFocus cycle order (All → a → b → All)', () => {
     expect(nextAccountFocus(accounts, B)).toBe(ALL_ACCOUNTS);
     // No accounts → always All (a no-op cycle).
     expect(nextAccountFocus(null, A)).toBe(ALL_ACCOUNTS);
+  });
+});
+
+// #960 §5.1. Each row names the failure it detects: a focused account shown
+// another account's cycle (the owner's card below is always at 77%), or a
+// stored focus dropped by a frame that says nothing about the account.
+describe('selectClaudeWeek', () => {
+  const FOCUS = {
+    provider: { claude: CLAUDE_ACCOUNT_ALT, codex: ALL_ACCOUNTS },
+    all: { claude: CLAUDE_ACCOUNT_MAIN, codex: ALL_ACCOUNTS },
+  };
+  const NO_FOCUS = {
+    provider: { claude: ALL_ACCOUNTS, codex: ALL_ACCOUNTS },
+    all: { claude: ALL_ACCOUNTS, codex: ALL_ACCOUNTS },
+  };
+  const owner = (decorated: boolean): CurrentWeekEnvelope => {
+    const child = makeClaudeWeek({
+      account_key: CLAUDE_ACCOUNT_MAIN, account_label: 'claude-main', used_pct: 77,
+    }).current_week!;
+    if (!decorated) {
+      delete child.account_key;
+      delete child.account_label;
+    }
+    return child;
+  };
+  function decorated(over: Record<string, unknown> = {}): Envelope {
+    const claude = makeClaudeSourceEntry({ data: makeDecoratedClaudeSourceData() });
+    return {
+      header: { used_pct: 77, week_label: 'owner week' },
+      current_week: owner(true),
+      claude_current_weeks: makeClaudeCurrentWeeks(),
+      ...makeSourceEnvelope({ sources: makeSourcesMap({ claude }) }),
+      ...over,
+    } as unknown as Envelope;
+  }
+  const single = (over: Record<string, unknown> = {}): Envelope => ({
+    header: { used_pct: 77, week_label: 'owner week' },
+    current_week: owner(false),
+    ...makeSourceEnvelope(),
+    ...over,
+  } as unknown as Envelope);
+
+  it('reads the owner card when nothing is focused', () => {
+    const sel = selectClaudeWeek(decorated(), 'claude', NO_FOCUS);
+    expect(sel).toMatchObject({ focused: false, weekLabel: 'owner week' });
+    expect(sel.currentWeek?.used_pct).toBe(77);
+  });
+
+  it('reads each view from its own focus slot', () => {
+    const env = decorated();
+    expect(selectClaudeWeek(env, 'claude', FOCUS)).toMatchObject({
+      focused: true, accountKey: CLAUDE_ACCOUNT_ALT, accountLabel: 'claude-alt',
+      state: 'available', weekLabel: 'Apr 21–Apr 28', currentWeek: { used_pct: 23 },
+    });
+    expect(selectClaudeWeek(env, 'all', FOCUS)).toMatchObject({
+      focused: true, accountKey: CLAUDE_ACCOUNT_MAIN, currentWeek: { used_pct: 51 },
+    });
+    expect(selectClaudeWeek(env, 'codex', FOCUS).focused).toBe(false);
+  });
+
+  it('drops a focus the roster no longer lists', () => {
+    const gone = { ...FOCUS, provider: { ...FOCUS.provider, claude: 'f'.repeat(32) } };
+    expect(selectClaudeWeek(decorated(), 'claude', gone).focused).toBe(false);
+  });
+
+  it.each<[string, () => Envelope]>([
+    ['a proven single-account frame', () => single()],
+    ['a server without sources', () => ({ header: {}, current_week: null } as unknown as Envelope)],
+  ])('drops the focus on %s', (_name, env) => {
+    expect(selectClaudeWeek(env(), 'claude', FOCUS).focused).toBe(false);
+  });
+
+  it.each<[string, () => Envelope | null]>([
+    ['no frame at all', () => null],
+    ['a hydrating frame', () => single({ hydrating: true })],
+    ['an unavailable Claude source', () => single(makeSourceEnvelope({
+      sources: makeSourcesMap({ claude: makeHydratingEntry() as never }),
+    }) as unknown as Record<string, unknown>)],
+    ['a null card', () => single({ current_week: null })],
+    ['a decorated card without a roster', () => single({ current_week: owner(true) })],
+  ])('keeps the focus as missing on %s', (_name, env) => {
+    expect(selectClaudeWeek(env(), 'claude', FOCUS)).toMatchObject({
+      focused: true, accountKey: CLAUDE_ACCOUNT_ALT, state: 'missing', currentWeek: null,
+    });
+  });
+
+  it('answers from the map when only the roster is absent', () => {
+    expect(selectClaudeWeek(
+      single({ claude_current_weeks: makeClaudeCurrentWeeks() }), 'claude', FOCUS,
+    )).toMatchObject({ focused: true, state: 'available', currentWeek: { used_pct: 23 } });
+  });
+
+  const past = [{ key: '2026-04-14', is_current: false }];
+  it.each<[string, Partial<ClaudeAccountWeekEnvelope> | null, string]>([
+    ['no current reading', { state: 'no_current_reading', current_week: null, week_index: past as never }, 'no_current_reading'],
+    ['a failed build', { state: 'build_failed', current_week: null }, 'failed'],
+    ['the unattributed bucket', { state: 'unattributed', current_week: null }, 'unattributed'],
+    ['a state this client does not know', { state: 'paused' as never }, 'missing'],
+    ['an available entry without a card', { current_week: null }, 'missing'],
+    ['a card that names another account', { current_week: owner(true) }, 'missing'],
+    ['an absent entry', null, 'missing'],
+  ])('maps %s and never carries a card for it', (_name, over, state) => {
+    const weeks = makeClaudeCurrentWeeks();
+    if (over == null) delete weeks[CLAUDE_ACCOUNT_ALT];
+    else weeks[CLAUDE_ACCOUNT_ALT] = { ...weeks[CLAUDE_ACCOUNT_ALT], ...over };
+    const sel = selectClaudeWeek(decorated({ claude_current_weeks: weeks }), 'claude', FOCUS);
+    expect(sel).toMatchObject({
+      focused: true, state, currentWeek: null, accountLabel: 'claude-alt',
+      pastIndex: state === 'no_current_reading' ? past : [],
+    });
+  });
+
+  it('states why a focused account has no cycle to show', () => {
+    const reason = (over: Partial<ClaudeAccountWeekEnvelope>): string | null =>
+      claudeWeekReason(selectClaudeAccountWeek({
+        claude_current_weeks: {
+          x: { state: 'available', account_label: 'work', week_label: null, current_week: null, ...over },
+        },
+      } as unknown as Envelope, 'x'));
+    expect(reason({ state: 'no_current_reading' })).toBe('No current reading for work.');
+    expect(reason({ state: 'no_current_reading', week_index: past as never }))
+      .toBe('No current reading for work. Past cycles are still available.');
+    expect(reason({ state: 'build_failed' })).toBe("Couldn't load work's current cycle.");
+    expect(reason({ state: 'unattributed' })).toBe('Unattributed usage has no quota cycle.');
+    expect(reason({})).toBe("work's current cycle isn't available yet.");
+    expect(claudeWeekReason(selectClaudeAccountWeek(null, 'x')))
+      .toBe("the selected account's current cycle isn't available yet.");
+    expect(claudeWeekReason(selectClaudeWeek(decorated(), 'claude', FOCUS))).toBeNull();
   });
 });

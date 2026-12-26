@@ -1,0 +1,36 @@
+{
+    "antigravity": {
+        "coverage": [],
+        "coverageComplete": false,
+        "drift": [
+            {
+                "field": "input",
+                "model": "gemini-4-neon",
+                "ours": 3e-06,
+                "theirs": 3.5e-06
+            }
+        ],
+        "shape": [],
+        "snapshotDate": "2026-12-06",
+        "status": "ok"
+    },
+    "coverage": [],
+    "degraded_components": [],
+    "drift": {
+        "ahead_of_litellm": [
+            "<normalized: non-empty, informational, not pinned>"
+        ],
+        "missing_from_us": [],
+        "value_drift": []
+    },
+    "existence": {
+        "status": "ok",
+        "unpriced_vendor_models": []
+    },
+    "expiredSuppressions": [],
+    "litellmSource": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "schemaVersion": 1,
+    "snapshotDate": "2026-12-26",
+    "staleSuppressions": [],
+    "status": "ok"
+}

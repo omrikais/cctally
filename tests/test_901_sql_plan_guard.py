@@ -51,13 +51,16 @@ REQUIRED_SITES = (
      DASHBOARD_PHASES,
      "_cctally_dashboard_sources._codex_conversation_metadata",
      r"codex_session_entries"),
+    # The unit's read, not its writer: a sync whose writer hold passes its 50 ms
+    # budget reads the unit before the transaction (#1187 6.7), so on a loaded
+    # machine the writer's own frame is not on the stack.
     ("W3a spend adoption on the dashboard ingest",
      ("dashboard-full-cold", "dashboard-full-delta"),
-     "_cctally_cache.apply_codex_window_spend_adoption_unit",
+     "_cctally_cache._codex_adoption_unit_read",
      r"FROM quota_window_snapshots"),
     ("W3a spend adoption on the foreground Codex hook (I3)",
      ("hook-codex",),
-     "_cctally_cache.apply_codex_window_spend_adoption_unit",
+     "_cctally_cache._codex_adoption_unit_read",
      r"FROM quota_window_snapshots"),
     ("W3b quota breakdown evidence",
      DASHBOARD_PHASES,
@@ -74,7 +77,8 @@ REQUIRED_SITES = (
     ("W3b pricing observed models",
      DASHBOARD_PHASES + ("doctor-cli",),
      "_cctally_pricing_check._pricing_observed_models",
-     r"GROUP BY model"),
+     # #1216 §5.4: doctor's 30-day window reads the per-model seeks.
+     r"^WITH RECURSIVE m\(model\)"),
     ("#1046 calibration-basis relations read in Python order",
      ("dashboard-full-cold",),
      "_lib_dashboard_sources._stats_relation_rows",
@@ -855,3 +859,99 @@ def test_the_weekly_reading_selector_runs_on_full_and_idle_ticks(
                        for detail in statement.plan), statement.plan
             assert not any(marker in detail for detail in statement.plan
                            for marker in guard.TEMP_MARKERS), statement.plan
+
+
+# ── #1216 §5.3 / §5.4: the doctor's credited weeks and windowed pricing ──────
+
+
+def _seed_credited_weeks(conn, weeks: int) -> None:
+    conn.executemany(
+        "INSERT INTO week_reset_events (detected_at_utc, old_week_end_at,"
+        " new_week_end_at, effective_reset_at_utc) VALUES (?, ?, ?, ?)",
+        [("2026-08-01T00:00:00Z", f"old-{w}", f"2026-08-{1 + w % 28:02d}"
+          f"T{w % 24:02d}:00:00Z#{w}", "2026-08-01T00:00:00Z")
+         for w in range(weeks)])
+    conn.executemany(
+        "INSERT INTO weekly_usage_snapshots (captured_at_utc,"
+        " week_start_date, week_end_date, week_end_at, weekly_percent,"
+        " payload_json) VALUES (?, ?, '2026-08-08', ?, ?, '{}')",
+        [(f"2026-08-0{1 + n}T00:00:00Z", f"ws-{w}",
+          f"2026-08-{1 + w % 28:02d}T{w % 24:02d}:00:00Z#{w}", float(n))
+         for w in range(weeks) for n in range(3)])
+    conn.commit()
+
+
+@pytest.mark.parametrize("weeks", [3, 501])
+def test_credited_weeks_read_one_snapshot_pass_per_chunk(
+    tmp_path, monkeypatch, weeks,
+):
+    """#1216 §5.3 (failure: one snapshot-table scan per past-effective reset
+    event on every doctor gather, because no index leads with
+    `week_end_at`). The streamed lookup makes one pass per nonempty chunk of
+    500 weeks, runs no per-event lookup and builds no sort."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    doctor = importlib.import_module("_cctally_doctor")
+    conn = ns["open_db"]()
+    try:
+        _seed_credited_weeks(conn, weeks)
+    finally:
+        conn.close()
+    with guard.capture_sql_plans() as recorder:
+        conn = ns["open_db"]()
+        try:
+            rows = conn.execute(
+                "SELECT id, new_week_end_at, effective_reset_at_utc"
+                " FROM week_reset_events").fetchall()
+            out: list = []
+            doctor._collect_credited_weeks(conn, rows, out)
+        finally:
+            conn.close()
+    assert len(out) == weeks
+    lookups = [s for s in recorder.statements
+               if "FROM weekly_usage_snapshots" in s.sql]
+    assert len(lookups) == (weeks + 499) // 500, [s.sql for s in lookups]
+    for statement in lookups:
+        assert "week_end_at IN (" in statement.sql, statement.sql
+        assert not guard.explain_failed(statement), statement.plan
+        assert not any(marker in detail for detail in statement.plan
+                       for marker in guard.TEMP_MARKERS), statement.plan
+
+
+def test_the_windowed_pricing_scan_does_not_grow_with_history(
+    tmp_path, monkeypatch,
+):
+    """#1216 §5.4 (failure: doctor's 30-day pricing scan reads every row of
+    the covering index, so each refresh costs history-sized work). With the
+    window's population fixed, the windowed statement's VM steps do not
+    grow with the history before the window."""
+    ns = load_script()
+    pricing = importlib.import_module("_cctally_pricing_check")
+    steps = {}
+    for history in (10, 4000):
+        redirect_paths(ns, monkeypatch, tmp_path / f"data-{history}")
+        conn = ns["open_cache_db"]()
+        try:
+            conn.executemany(
+                "INSERT INTO session_entries (source_path, line_offset,"
+                " timestamp_utc, model, input_tokens) VALUES (?, ?, ?, ?, 1)",
+                [("/p/recent.jsonl", i, "2026-09-09T00:00:00Z",
+                  ("model-a", "model-b")[i % 2]) for i in range(20)]
+                + [("/p/old.jsonl", i, "2025-01-01T00:00:00Z",
+                    ("model-a", "model-b")[i % 2]) for i in range(history)])
+            conn.commit()
+            counter = [0]
+
+            def tick(counter=counter):
+                counter[0] += 1
+                return 0
+
+            conn.set_progress_handler(tick, 1)
+            rows = conn.execute(pricing._WINDOWED_CLAUDE_MODELS_SQL,
+                                ("2026-09-01T00:00:00Z",)).fetchall()
+            conn.set_progress_handler(None, 0)
+        finally:
+            conn.close()
+        assert rows == [("model-a", 10, 10), ("model-b", 10, 10)]
+        steps[history] = counter[0]
+    assert steps[4000] <= steps[10] + 8, steps

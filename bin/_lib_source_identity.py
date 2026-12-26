@@ -11,7 +11,10 @@ import re
 
 
 IDENTITY_VERSION = 1
-_SOURCES = frozenset(("claude", "codex"))
+#: Providers whose keys IdentityV1 can mint (#1144 S1 spec §6.1). Minting is
+#: not reading: every resolver and transcript dispatch keeps its own explicit
+#: admission set.
+_SOURCES = frozenset(("claude", "codex", "antigravity"))
 _SOURCE_ROOT_KEY_RE = re.compile(r"[0-9a-f]{32}\Z")
 _IDENTITY_PATH_ALIAS = contextvars.ContextVar(
     "cctally_identity_path_alias", default=None,

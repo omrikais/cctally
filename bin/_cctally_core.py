@@ -20,6 +20,7 @@ import os
 import pathlib
 import re
 import sqlite3
+import stat
 import sys
 import traceback
 from dataclasses import dataclass
@@ -65,6 +66,7 @@ def _init_paths_from_env() -> None:
     global APP_DIR, LEGACY_APP_DIR, LOG_DIR, DEV_MODE
     global DB_PATH, CACHE_DB_PATH, CONVERSATIONS_DB_PATH
     global CACHE_LOCK_PATH, CACHE_LOCK_CODEX_PATH, CACHE_LOCK_MAINTENANCE_PATH
+    global CACHE_LOCK_ANTIGRAVITY_PATH
     global CONVERSATIONS_LOCK_PATH, CONVERSATIONS_LOCK_CODEX_PATH
     global CONVERSATIONS_LOCK_MAINTENANCE_PATH
     global STATS_LOCK_MAINTENANCE_PATH
@@ -118,6 +120,9 @@ def _init_paths_from_env() -> None:
 
     CACHE_LOCK_PATH = APP_DIR / "cache.db.lock"
     CACHE_LOCK_CODEX_PATH = APP_DIR / "cache.db.codex.lock"
+    # #1144 S1 spec §6.7: the Antigravity provider flock, after the global
+    # writer flock (an Antigravity writer skips the Codex slot).
+    CACHE_LOCK_ANTIGRAVITY_PATH = APP_DIR / "cache.db.antigravity.lock"
     # #313 P3 (F7): dedicated maintenance flock serializing the transcript
     # retention prune across processes, held ABOVE the two provider flocks so a
     # rebuild/reingest cannot land between candidate selection and deletion.
@@ -609,8 +614,27 @@ _init_paths_from_env()
 # lookup, so an index built without them is not current. The index
 # population and `captured_at_utc` are unchanged. No numbered migration;
 # `DERIVATION_FRONTIER_EPOCH` is unchanged.
+# 1024 -> 1025 (#1145 S2 spec 6.6): the Antigravity quota fold. New
+# journal-truth projections `antigravity_quota_frames`,
+# `antigravity_quota_readings` and `antigravity_quota_fold_diagnostics`
+# with their three indexes, and the Claude budget digest's partial index
+# `idx_budget_milestones_alert_digest` now selects `vendor = 'claude'`, so an
+# index built without them holds no folded receipt. No numbered migration;
+# `DERIVATION_FRONTIER_EPOCH` is unchanged.
+# Amendment A1 (same unreleased epoch, no bump): `reset_ms` on the readings,
+# their two indexes partial on usable readings, the frame coordinate index,
+# and the derived cache `antigravity_quota_pairs` /
+# `antigravity_quota_intervals` with `idx_antigravity_quota_intervals_end`.
+# A development store stamped 1025 before the amendment is rebuilt from its
+# journal (`cctally db rebuild --db stats`).
+# 1025 -> 1026 (#876 spec 4.1, 4.5): a five-hour block closes at its window's
+# end. New journal-truth projections `five_hour_close_rule` (the observation
+# that dates the rule change) and `five_hour_block_members` (the requests each
+# close counted), so an index built without them would close by the old rule
+# or count a request twice. No numbered migration;
+# `DERIVATION_FRONTIER_EPOCH` is unchanged.
 # Bump checklist (partners, regenerate commands, tripwires): tests/test_stats_index_epoch_pin.py.
-STATS_INDEX_EPOCH = 1024
+STATS_INDEX_EPOCH = 1026
 LEGACY_STATS_HEAD = 13
 
 
@@ -943,7 +967,31 @@ def compute_week_bounds(anchor_dt: dt.datetime, week_start_name: str) -> tuple[d
 # === Path primitive =================================================
 
 
+def _is_private_owned_dir(target) -> bool:
+    """True when one following ``os.stat`` shows ``target`` is a directory
+    with mode exactly 0700 (no special bit) owned by the effective user.
+    #1216 §5.8: `open_cache_db`'s `_path_mode_state` rule; it follows
+    symlinks as ``mkdir`` and ``chmod`` do, so a symlinked data directory is
+    judged by its target. A stat failure is False."""
+    try:
+        st = os.stat(target)
+    except OSError:
+        return False
+    return (stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700
+            and st.st_uid == os.geteuid())
+
+
 def ensure_dirs() -> None:
+    # #1216 §5.8: `load_config()` reaches here on every sync tick. When both
+    # directories are already private and the user's, nothing is created or
+    # hardened; the only AD20 duty left is retiring a stale access record,
+    # which a private directory never carries. It never re-stats and mints
+    # a record: a record follows only an actual chmod attempt (revision 20).
+    # Every other state (a stat failure, a special bit, a non-directory, a
+    # foreign owner) takes the path below unchanged.
+    if _is_private_owned_dir(APP_DIR) and _is_private_owned_dir(LOG_DIR):
+        _retire_data_dir_access_record()
+        return
     APP_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     # cache.db holds plaintext conversation prose at rest (Plan 2, spec §5), so
@@ -1000,6 +1048,18 @@ def _record_data_dir_access_after_chmod(chmod_error: "OSError | None") -> None:
         _record_data_dir_access()
 
 
+def _retire_data_dir_access_record() -> None:
+    """Remove a stale `data-dir-access.json` from a private data directory
+    (AD20); best-effort like the chmod that precedes it."""
+    record = data_dir_access_record_path()
+    try:
+        record.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        eprint(f"[core] could not remove {record.name} ({exc}); continuing")
+
+
 def _record_data_dir_access() -> None:
     """The owner half of the AD20 access policy, run by `ensure_dirs()` after
     its ``chmod(0o700)`` returned success or raised ``EPERM``, ``ENOTSUP`` or
@@ -1024,13 +1084,7 @@ def _record_data_dir_access() -> None:
     if st.st_uid != os.geteuid():
         return
     if (st.st_mode & 0o077) == 0:
-        try:
-            record.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            eprint(f"[core] could not remove {record.name} ({exc}); "
-                   "continuing")
+        _retire_data_dir_access_record()
         return
     payload = {name: getattr(st, name) for name in _DATA_DIR_ACCESS_FIELDS}
     try:
@@ -1249,7 +1303,8 @@ _STATS_INTERRUPTED_RECOVERY_SUPPRESSED = contextvars.ContextVar(
 )
 #: #1005: the active diagnostic maintenance-wait allowance, or None outside a
 #: `_cctally_store.bounded_diagnostic_waits` scope. The value is a mutable
-#: record with one attribute, `remaining_s`, shared by every nested scope and
+#: record shared by every nested scope: `remaining_s`, and Doctor's separate
+#: `cache_gate_remaining_s` (#1219), which no stats wait reads. Both are
 #: charged by `_cctally_store.diagnostic_flock`. Kept here for the same reason
 #: as the two above: a store-owned ContextVar would be replaced by an empty one
 #: when `load_script()` reloads the siblings, and a scope entered before the
@@ -1439,6 +1494,9 @@ class StoreUnavailable(sqlite3.DatabaseError):
 
     store: str = "unknown"
     reason: str = "unavailable"
+    #: #1199: a read-only stats.db handle met a hot journal, which only an
+    #: owner's read-write open rolls back.
+    rollback_required: bool = False
 
     def __init__(self, message: str = "", *, store: "str | None" = None,
                  reason: "str | None" = None):
@@ -1497,6 +1555,20 @@ class QueryAuthorityViolation(BaseException):
         self.entry = entry
         self.capability = capability
         self.authority = authority
+
+
+class StatsReadInterrupted(BaseException):
+    """A snapshot build's stats.db read was refused (#1199): the build ends.
+
+    ``refusal`` is the typed `StoreUnavailable`. A BaseException, like
+    `QueryAuthorityViolation`, because build readers catch `sqlite3.Error`
+    and answer as if a table were absent: a refusal they swallowed would
+    publish a frame that mixes fresh panels with emptied ones. Raised only
+    inside `_cctally_store_access.stats_beside_writer` with an allowance."""
+
+    def __init__(self, refusal: "StoreUnavailable"):
+        super().__init__(str(refusal))
+        self.refusal = refusal
 
 
 @dataclass(frozen=True)
@@ -2536,6 +2608,10 @@ _BUDGET_CONFIG_VALID_KEYS = {
     "project_alerts_enabled",
     "accounts",
     "codex",
+    # #1145 S2 §6.11: validated on its own by `_get_antigravity_budget_config`
+    # (containment: a malformed Antigravity block never fails the Claude and
+    # Codex legs) and never added to this block's defaults-filled output.
+    "antigravity",
 }
 
 
@@ -2815,6 +2891,89 @@ def _validate_codex_budget_block(v: object) -> "dict | None":
         )
 
     return out
+
+
+#: `budget.antigravity` (#1145 S2 §6.11): its leaves, its periods (the
+#: calendar periods, reusing Codex's validator values) and P4's defaults.
+ANTIGRAVITY_BUDGET_LEAVES = ("amount_usd", "period", "alerts_enabled",
+                             "alert_thresholds")
+ANTIGRAVITY_BUDGET_REFUSED_LEAVES = ("accounts", "projected_enabled")
+ANTIGRAVITY_BUDGET_VENDOR_WIDE = (
+    "Antigravity budgets are vendor-wide: Antigravity spend has no account evidence."
+)
+
+
+def _validate_antigravity_budget_block(v: object) -> "dict | None":
+    """Validate ``budget.antigravity`` (#1145 S2 §6.11).
+
+    ``None`` is the no-budget sentinel. When set: a finite ``amount_usd`` > 0
+    (required), a calendar ``period`` (default ``calendar-month``),
+    ``alerts_enabled`` (default ``true``, P4) and ``alert_thresholds``
+    (default ``[90, 100]``). ``accounts`` and ``projected_enabled`` are
+    refused: Antigravity spend carries no account evidence and the budget
+    has no projection. Unknown keys warn and are ignored, as for Codex."""
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        raise _BudgetConfigError(
+            f"budget.antigravity must be an object or null, got {type(v).__name__}",
+            field="budget.antigravity",
+        )
+    for refused in ANTIGRAVITY_BUDGET_REFUSED_LEAVES:
+        if refused in v:
+            raise _BudgetConfigError(
+                ANTIGRAVITY_BUDGET_VENDOR_WIDE, field=f"budget.antigravity.{refused}")
+    for k in v.keys():
+        if k not in ANTIGRAVITY_BUDGET_LEAVES:
+            print(
+                f"warning: ignoring unknown budget.antigravity config key: {k}",
+                file=sys.stderr,
+            )
+    if v.get("amount_usd") is None:
+        raise _BudgetConfigError(
+            "budget.antigravity.amount_usd is required",
+            field="budget.antigravity.amount_usd",
+        )
+    out: "dict" = {
+        "amount_usd": _validate_positive_budget_amount(
+            v["amount_usd"], "budget.antigravity.amount_usd"),
+        "period": "calendar-month",
+        "alerts_enabled": True,
+        "alert_thresholds": [90, 100],
+    }
+    if "period" in v:
+        p = v["period"]
+        if not isinstance(p, str) or p not in CODEX_BUDGET_PERIODS:
+            raise _BudgetConfigError(
+                "budget.antigravity.period must be one of "
+                f"{', '.join(CODEX_BUDGET_PERIODS)}, got {p!r}",
+                field="budget.antigravity.period",
+            )
+        out["period"] = p
+    if "alerts_enabled" in v:
+        ae = v["alerts_enabled"]
+        if not isinstance(ae, bool):
+            raise _BudgetConfigError(
+                "budget.antigravity.alerts_enabled must be a boolean",
+                field="budget.antigravity.alerts_enabled",
+            )
+        out["alerts_enabled"] = ae
+    if "alert_thresholds" in v:
+        out["alert_thresholds"] = _validate_budget_thresholds(
+            v["alert_thresholds"], "budget.antigravity.alert_thresholds"
+        )
+    return out
+
+
+def _get_antigravity_budget_config(cfg: object) -> "dict | None":
+    """The validated ``budget.antigravity`` block, or ``None`` when no
+    Antigravity budget is configured. Raises ``_BudgetConfigError`` for a
+    malformed block — the Antigravity reader's error only, never the Claude
+    and Codex legs'."""
+    block = cfg.get("budget") if isinstance(cfg, dict) else None
+    if not isinstance(block, dict):
+        return None
+    return _validate_antigravity_budget_block(block.get("antigravity"))
 
 
 def _budget_alerts_active(budget_cfg: dict) -> bool:
@@ -3218,7 +3377,7 @@ _STATS_READ_INDEX_DDL: "tuple[tuple[str, tuple[str, ...], str], ...]" = (
      "CREATE INDEX IF NOT EXISTS idx_budget_milestones_alert_digest "
      "ON budget_milestones(vendor, period_start_at, period, threshold, "
      "account_key, budget_usd, spent_usd, consumption_pct, crossed_at_utc, "
-     "alerted_at) WHERE vendor <> 'codex' AND alerted_at IS NOT NULL"),
+     "alerted_at) WHERE vendor = 'claude' AND alerted_at IS NOT NULL"),
     ("projected_milestones",
      ("week_start_at", "period", "metric", "threshold", "account_key",
       "projected_value", "denominator", "crossed_at_utc", "alerted_at"),
@@ -3371,6 +3530,26 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
     _reconcile_durable_applied_migration_errors = (
         c._reconcile_durable_applied_migration_errors
     )
+    _is_sqlite_busy_error = c._is_sqlite_busy_error
+    StatsDbBusyError = c.StatsDbBusyError
+
+    def _raise_if_busy(_conn, _exc):
+        """#1199: a lock another connection outlasted this open's wait with is
+        not corruption: no heal and no repair advice. Closes ``_conn``."""
+        if _is_sqlite_busy_error(_exc):
+            _conn.close()
+            raise StatsDbBusyError() from _exc
+
+    @contextlib.contextmanager
+    def _live_busy_boundary(_conn):
+        """`_raise_if_busy` over the live open's epoch read and
+        reconciliation, which run after the corruption probe."""
+        try:
+            yield
+        except sqlite3.OperationalError as _exc:
+            if _target_path is None:
+                _raise_if_busy(_conn, _exc)
+            raise
 
     def _reconcile_incomplete_quota_projection(_conn):
         """#496 S5b §4.7's open-time gate, reached only on the steady-state path.
@@ -3455,6 +3634,10 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
         and _cctally_store.stats_epoch_rebuild_pending(db_path)
     ):
         require_capability("LAUNCH", entry="open_db")
+        # #1220: a repair marker or a pending record blocks the worker too,
+        # so a deferral beside one would never end.
+        importlib.import_module("_cctally_db").refuse_active_stats_controls(
+            db_path)
         outcome = _cctally_store.defer_stats_epoch_rebuild()
         raise c.StatsEpochRebuildDeferred(outcome)
     # #386: the opener half of the physical-replacement protocol. This replaces
@@ -3492,6 +3675,7 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
         # materialized during the transition is included in family hardening.
         _cctally_store._harden_stats_family(db_path)
     except sqlite3.DatabaseError as exc:
+        _raise_if_busy(conn, exc)
         try:
             conn.close()
         except Exception:
@@ -3505,7 +3689,7 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
         # then preserves that family and atomically publishes the replacement.
         # A single retry of the connect+probe then runs against the fresh index;
         # a second failure surfaces loudly. HEAL returns False (declined) for a
-        # non-corruption ``DatabaseError`` (BUSY, disk-full, permissions), the
+        # non-corruption ``DatabaseError`` (disk-full, permissions), the
         # dev-checkout-on-prod guard, or when a concurrent healer already fixed
         # it — all of which fall through to the original guided
         # StatsDbCorruptError so the manual path still applies.
@@ -3531,6 +3715,7 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
                 conn.execute("SELECT 1").fetchone()
                 _cctally_store._harden_stats_family(db_path)
             except sqlite3.DatabaseError as exc2:
+                _raise_if_busy(conn, exc2)
                 try:
                     conn.close()
                 except Exception:
@@ -3562,22 +3747,26 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
     # the legacy dispatcher path with no cutover.
     _epoch_engaged = _cctally_store.stats_epoch_enabled()
     if _epoch_engaged:
-        _uv = conn.execute("PRAGMA user_version").fetchone()[0]
+        with _live_busy_boundary(conn):
+            _uv = conn.execute("PRAGMA user_version").fetchone()[0]
         if _uv == STATS_INDEX_EPOCH:
             # STEADY STATE — zero schema work (spec §6.2/§7.1). Applies to a
             # ``_target_path`` open too: a rebuilt/scratch index is stamped at the
             # epoch, so opening it must be a pure connect + PRAGMA + version read.
             # Only the live path owns the live migration-error sentinel: a
             # scratch rebuild must not clear it before validated publication.
-            if _target_path is None:
-                _reconcile_durable_applied_migration_errors(
-                    conn, _STATS_MIGRATIONS, "stats.db"
-                )
-                _reconcile_incomplete_quota_projection(conn)
-            # #1050 §4.3: a `current` store costs two reads and no lock; an
-            # index published by an older binary (or never installed) gets
-            # its content-revision objects here, without an epoch bump.
-            _ensure_stats_content_revision(conn, live=_target_path is None)
+            with _live_busy_boundary(conn):
+                if _target_path is None:
+                    _reconcile_durable_applied_migration_errors(
+                        conn, _STATS_MIGRATIONS, "stats.db"
+                    )
+                    _reconcile_incomplete_quota_projection(conn)
+                # #1050 §4.3: a `current` store costs two reads and no lock;
+                # an index published by an older binary (or never installed)
+                # gets its content-revision objects here, without an epoch
+                # bump.
+                _ensure_stats_content_revision(
+                    conn, live=_target_path is None)
             require_capability("WRITE", entry="open_db")
             return conn
         if _target_path is None:
@@ -3635,15 +3824,19 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
         # acting on that stale legacy/fresh decision; otherwise the loser enters
         # the frozen migration dispatcher with user_version=1006 and reports a
         # false downgrade against legacy head 13.
-        if _epoch_engaged and conn.execute(
-            "PRAGMA user_version"
-        ).fetchone()[0] == STATS_INDEX_EPOCH:
-            if _target_path is None:
-                _reconcile_durable_applied_migration_errors(
-                    conn, _STATS_MIGRATIONS, "stats.db"
-                )
-            _ensure_stats_content_revision(conn, live=_target_path is None)
-            return conn
+        # #1199: the winner's writer may hold the index this recheck meets.
+        if _epoch_engaged:
+            with _live_busy_boundary(conn):
+                if conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0] == STATS_INDEX_EPOCH:
+                    if _target_path is None:
+                        _reconcile_durable_applied_migration_errors(
+                            conn, _STATS_MIGRATIONS, "stats.db"
+                        )
+                    _ensure_stats_content_revision(
+                        conn, live=_target_path is None)
+                    return conn
         # PR-3: everything below is pending schema, migration or cutover work;
         # it sorts under FILE, and the writer temp store is selected again
         # before the connection is returned.
@@ -4224,6 +4417,36 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
                 weekly_basis_captured_at_utc  TEXT,
                 journal_id                    TEXT,
                 UNIQUE(account_key, five_hour_window_key)
+            )
+            """
+        )
+
+        # ── five_hour_close_rule (#876 spec 4.1, epoch 1026) ──
+        # One row: the journal's first observation marked with the window-end
+        # close policy. The new rule applies from it on.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS five_hour_close_rule (
+                id              INTEGER PRIMARY KEY CHECK (id = 1),
+                observation_id  TEXT    NOT NULL
+            )
+            """
+        )
+
+        # ── five_hour_block_members (#876 spec 4.5, epoch 1026) ──
+        # The requests a window-end close counted, decoded from the close's
+        # own `_pricing.members`: `requests` is the sorted digests, `width`
+        # bytes each; `count` is how many keyed requests the close counted.
+        # `fingerprint` names `requests`, so a reader knows a membership it
+        # has read before without reading it again.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS five_hour_block_members (
+                block_id     INTEGER PRIMARY KEY,
+                width        INTEGER NOT NULL,
+                count        INTEGER NOT NULL,
+                fingerprint  BLOB    NOT NULL,
+                requests     BLOB    NOT NULL
             )
             """
         )
@@ -4956,6 +5179,120 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
             "witness_key TEXT, "
             "PRIMARY KEY (generation, account_key, axis))"
         )
+        # #1145 S2 epoch 1025 (spec 6.6): the Antigravity quota fold. One
+        # frame per journaled `antigravity_quota_receipt` (the first physical
+        # coordinate wins), its four bucket readings, and the per-kind count
+        # of receipts the fold refused (`receipt_invalid`) or the semantic
+        # admission check excluded (`excluded_contradictory`). Journal-derived
+        # and rebuilt from the journal; never Claude content, so no
+        # content-revision trigger tracks them.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_frames ("
+            "receipt_id TEXT PRIMARY KEY, "
+            "journal_segment TEXT NOT NULL, "
+            "journal_offset INTEGER NOT NULL, "
+            "captured_at_utc TEXT NOT NULL, "
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "plan TEXT NOT NULL, "
+            "alert_gates TEXT NOT NULL, "
+            "alert_rules TEXT, "
+            "agy_version TEXT, "
+            "frame_state TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_frames_identity "
+            "ON antigravity_quota_frames "
+            "(profile_key, account_key, captured_at_utc)"
+        )
+        # #1145 S2 amendment A1: settlement seeks `[settled_through,
+        # applied_through)` by journal coordinate.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_frames_coordinate "
+            "ON antigravity_quota_frames (journal_segment, journal_offset)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_readings ("
+            "receipt_id TEXT NOT NULL, "
+            "bucket_id TEXT NOT NULL, "
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "pool_id TEXT NOT NULL, "
+            "window_minutes INTEGER NOT NULL, "
+            "state TEXT NOT NULL, "
+            "reason TEXT, "
+            "used_percent REAL, "
+            "reset_raw TEXT, "
+            "resets_at_utc TEXT, "
+            "captured_at_utc TEXT NOT NULL, "
+            "reset_ms INTEGER, "
+            "PRIMARY KEY (receipt_id, bucket_id))"
+        )
+        # #1145 S2 amendment A1: both reading indexes are partial on usable
+        # readings, the only ones a cycle or a freshness read consults.
+        # `reset_ms` is `resets_at_utc` in integer UTC milliseconds (NULL
+        # unless usable): the reset key of a component's members.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_readings_reset "
+            "ON antigravity_quota_readings "
+            "(profile_key, account_key, bucket_id, reset_ms, captured_at_utc) "
+            "WHERE state = 'usable'"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_readings_latest "
+            "ON antigravity_quota_readings "
+            "(profile_key, account_key, bucket_id, captured_at_utc, receipt_id) "
+            "WHERE state = 'usable'"
+        )
+        # #1145 S2 amendment A1: the derived quota cache, maintained by
+        # `fold_antigravity_receipt` in the frame's own transaction (live
+        # ingest and rebuild alike) and checked by the recovery shortcut.
+        # One pair row per (profile, account) with the earliest and newest
+        # capture over every frame; one interval row per tolerance-connected
+        # component of an identity's usable raw resets over ALL folded
+        # evidence. Reset geometry is integer UTC milliseconds. The anchor's
+        # winning (captured_at, receipt_id) is the interval's first physical
+        # key; `diff_*` is the last physical key whose percent differs from
+        # the final physical value (NULL when none does). Never Claude
+        # content, so no content-revision trigger tracks either.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_pairs ("
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "first_captured_at_utc TEXT NOT NULL, "
+            "last_captured_at_utc TEXT NOT NULL, "
+            "PRIMARY KEY (profile_key, account_key))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_intervals ("
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "bucket_id TEXT NOT NULL, "
+            "lo_reset_ms INTEGER NOT NULL, "
+            "hi_reset_ms INTEGER NOT NULL, "
+            "anchor_reset_ms INTEGER NOT NULL, "
+            "first_captured_at_utc TEXT NOT NULL, "
+            "first_receipt_id TEXT NOT NULL, "
+            "first_used_percent REAL NOT NULL, "
+            "last_captured_at_utc TEXT NOT NULL, "
+            "last_receipt_id TEXT NOT NULL, "
+            "last_used_percent REAL NOT NULL, "
+            "max_used_percent REAL NOT NULL, "
+            "diff_captured_at_utc TEXT, "
+            "diff_receipt_id TEXT, "
+            "PRIMARY KEY (profile_key, account_key, bucket_id, lo_reset_ms))"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_intervals_end "
+            "ON antigravity_quota_intervals "
+            "(profile_key, account_key, bucket_id, hi_reset_ms)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_fold_diagnostics ("
+            "kind TEXT PRIMARY KEY, "
+            "count INTEGER NOT NULL, "
+            "last_at_utc TEXT)"
+        )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS journal_selector_batches ("
             "batch_id TEXT PRIMARY KEY, "
@@ -5610,7 +5947,7 @@ def reset_segment_bounds_memo() -> None:
 
 def segment_capture_bounds(
     conn: sqlite3.Connection, subweeks, *, account_key: "str | None",
-    memo_legs: "tuple | None" = None,
+    memo_legs: "tuple | None" = None, store: "str | None" = None,
 ) -> "dict[str, tuple[str | None, str | None]]":
     """``_segment_capture_bounds``, reused while ``memo_legs`` hold (#862).
 
@@ -5619,16 +5956,19 @@ def segment_capture_bounds(
     and Claude content revision (in-place rewrites) certify; ``memo_legs`` are
     those legs as the build read them, ``None`` (no reuse) otherwise. Keyed
     also by the store, the account and every segment's identity and bounds.
+    ``store`` is the main file of ``conn`` when the caller already read it
+    (#1218); a reuse then reads nothing.
     """
     segments = list(subweeks)
     if memo_legs is None:
         return _segment_capture_bounds(conn, segments,
                                        account_key=account_key)
-    try:
-        store = next((str(row[2]) for row in conn.execute(
-            "PRAGMA database_list") if row[1] == "main"), None)
-    except sqlite3.Error:
-        store = None
+    if not store:
+        try:
+            store = next((str(row[2]) for row in conn.execute(
+                "PRAGMA database_list") if row[1] == "main"), None)
+        except sqlite3.Error:
+            store = None
     if not store:
         return _segment_capture_bounds(conn, segments,
                                        account_key=account_key)
@@ -5761,7 +6101,7 @@ def latest_usage_by_segment(
     account_key: "str | None" = None,
     as_of_utc: "str | None" = None,
     rows=None,
-    memo_legs: "tuple | None" = None,
+    bounds: "dict[str, tuple[str | None, str | None]] | None" = None,
 ) -> "dict[str, float | None]":
     """``{SubWeek.segment_key -> the latest weekly_percent in that cycle}``.
 
@@ -5786,12 +6126,15 @@ def latest_usage_by_segment(
     hand them over as ``(segment_key, captured_at_utc, row_id,
     weekly_percent)`` tuples; the bound and latest-wins decisions still happen
     here, so the two consumers share them rather than each reimplementing.
+    ``bounds`` (#1218) is ``segment_capture_bounds`` for these segments and
+    this account when the caller already read it; ``None`` reads it here.
     """
     segments = list(subweeks)
     if not segments:
         return {}
-    bounds = segment_capture_bounds(
-        conn, segments, account_key=account_key, memo_legs=memo_legs)
+    if bounds is None:
+        bounds = segment_capture_bounds(
+            conn, segments, account_key=account_key)
     by_date: dict = {}
     for sw in segments:
         by_date.setdefault(sw.start_date.isoformat(), []).append(sw)

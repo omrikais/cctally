@@ -671,7 +671,7 @@
     "codex",
     "all"
   ],
-  "source_schema_version": 13,
+  "source_schema_version": 14,
   "sources": {
     "all": {
       "availability": "partial",
@@ -2193,7 +2193,7 @@
               "cycle_index": [
                 {
                   "block_count": 0,
-                  "detail_stamp": "44c125dccf4ac244",
+                  "detail_stamp": "005644fb57f01ee3",
                   "end_at_utc": "2026-04-19T14:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:yaw1xmeyvJ-oL2yynxjibzXT2Kwe5T-sLfm1PCHQ00U",
@@ -2555,7 +2555,7 @@
               "cycle_index": [
                 {
                   "block_count": 0,
-                  "detail_stamp": "0f3f1eb34d67e94e",
+                  "detail_stamp": "e4c8642e4eb1f88e",
                   "end_at_utc": "2026-04-19T14:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:yaw1xmeyvJ-oL2yynxjibzXT2Kwe5T-sLfm1PCHQ00U",

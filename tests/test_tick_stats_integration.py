@@ -2400,6 +2400,374 @@ def test_failed_hook_ticket_publishes_same_file_append_on_first_normal_tick(
         assert ref.get().last_sync_error is None
 
 
+class _LeadWindow:
+    """A dashboard whose two Codex certificates were seeded together and are
+    now 90 s old, so an early accounting walk is due (#1218).
+
+    The closures are the ones `cmd_dashboard` builds. ``calls`` holds each
+    Codex sync's target set and the appended file's committed rows, as another
+    connection saw them when that sync began.
+    """
+
+    def __init__(self, cctally, corpus, bbf, monkeypatch, *, prepare=None):
+        import _lib_ingest_frontier as frontier
+        from test_dashboard_doctor_precompute import _dashboard_sync_closures
+
+        self.frontier = frontier
+        self.tui = tui = cctally._cctally_tui
+        self.database = pathlib.Path(corpus) / "cache.db"
+        self.clock = _FrozenClock()
+        monkeypatch.setattr(frontier, "_now", self.clock)
+        self.calls, self.extensions, self.plans = [], [], []
+        self.fail_walks = False
+        self.tokens = 10_000_000
+        conn = cctally.open_cache_db()
+        try:
+            self.path = conn.execute(
+                "SELECT path FROM codex_session_files WHERE path LIKE '/%' "
+                "ORDER BY path LIMIT 1").fetchone()[0]
+            if prepare is not None:
+                prepare(conn)
+        finally:
+            conn.close()
+        real_plan = frontier.DashboardIngestFrontier.plan_provider
+
+        def plan_provider(state, provider, *args, **kwargs):
+            plan = real_plan(state, provider, *args, **kwargs)
+            if provider == "codex":
+                self.plans.append((plan.mode, plan.reason, dict(
+                    state.last_seed_failure)))
+            return plan
+
+        monkeypatch.setattr(frontier.DashboardIngestFrontier,
+                            "plan_provider", plan_provider)
+        real_sync = tui.sync_codex_cache
+
+        def sync(conn, **kwargs):
+            self.calls.append((kwargs.get("only_paths"), self.rows()))
+            if self.fail_walks and kwargs.get("only_paths") is None:
+                raise RuntimeError("the early walk failed")
+            return real_sync(conn, **kwargs)
+
+        monkeypatch.setattr(tui, "sync_codex_cache", sync)
+        monkeypatch.setattr(
+            tui._lib_cpu_pacer, "extend_walk_unit",
+            lambda: self.extensions.append(self.clock.value) or False)
+        self.built = _dashboard_sync_closures(vars(cctally), monkeypatch)
+        # A requested refresh holds its own accounting certificate and a
+        # settings change shares the periodic one: both stand from here.
+        self.requested()
+        self.periodic()
+        context = cctally._load_sibling(
+            "_cctally_dashboard")._conversation_frontier_context()[1]
+        roots, guards, trusted = context["codex"]
+        self.configuration = cctally._load_sibling(
+            "_lib_codex_hooks"
+        ).codex_configuration_generation_for_guard_paths(guards)
+        transcripts = frontier.ConversationSyncFrontier(
+            tui._cctally_core.APP_DIR)
+        store = cctally.open_conversations_db()
+        try:
+            assert transcripts.seed_provider(
+                "codex", store, roots=roots, guard_paths=guards,
+                trusted=trusted), _seed_detail(transcripts)
+        finally:
+            store.close()
+        self.clock.advance(90)
+        self.calls.clear()
+        self.extensions.clear()
+
+    def rows(self):
+        conn = sqlite3.connect(str(self.database))
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM codex_session_entries "
+                "WHERE source_path=?", (self.path,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def append(self):
+        self.tokens += 102
+        record = json.loads(_codex_append_record("issue-1218", "lead"))
+        record["payload"]["info"]["total_token_usage"] = {
+            "total_tokens": self.tokens}
+        with pathlib.Path(self.path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+        assert self.frontier.record_activity(
+            self.tui._cctally_core.APP_DIR, "codex", self.path,
+            configuration_generation=self.configuration)
+
+    def periodic(self):
+        self.built["periodic"](skip_sync=False)
+        return self.built["ref"].get()
+
+    def requested(self):
+        with self.built["lock"]:
+            self.built["requested"](skip_sync=False)
+
+    def settings(self):
+        self.built["settings"]()
+
+    def targets(self):
+        return [only for only, _rows in self.calls]
+
+
+def test_the_early_codex_walk_runs_after_the_ticks_own_rows_are_committed(
+        private_corpus, monkeypatch):
+    """#1218. Detects a new tail that waits for the exhaustive walk instead of
+    being committed before it; an early walk that takes the pacer's extension
+    for an expired certificate; and a settings change or a manual refresh that
+    walks the whole tree, or spends the walk the periodic loop is due."""
+    bbf = _load_build_bench()
+    corpus = private_corpus("small")
+    with _corpus_env(corpus, bbf) as cctally:
+        lead = _LeadWindow(cctally, corpus, bbf, monkeypatch)
+        for request in (lead.settings, lead.requested):
+            lead.append()
+            request()
+        assert lead.targets() == [{lead.path}] * 2, lead.plans
+        lead.calls.clear()
+        before = lead.rows()
+        lead.append()
+        frame = lead.periodic()
+        assert lead.calls == [({lead.path}, before), (None, before + 1)]
+        assert frame.last_sync_error is None
+        assert lead.extensions == []
+        # The control: a certificate that expires does ask for the extension.
+        lead.clock.advance(120)
+        lead.periodic()
+        assert lead.targets()[2:] == [None]
+        assert lead.extensions
+
+
+def test_an_early_codex_walk_that_raises_keeps_the_ticks_rows(
+        private_corpus, monkeypatch):
+    """#1218. Detects an early walk whose failure is not reported, or one that
+    takes the already committed rows of its tick down with it. The walk is not
+    repeated for that certificate, and the next clean tick recovers."""
+    bbf = _load_build_bench()
+    corpus = private_corpus("small")
+    with _corpus_env(corpus, bbf) as cctally:
+        serving = cctally._load_sibling("_cctally_read_model_serving")
+        lead = _LeadWindow(cctally, corpus, bbf, monkeypatch)
+        before = lead.rows()
+        lead.append()
+        lead.fail_walks = True
+        frame = lead.periodic()
+        assert lead.targets() == [{lead.path}, None], lead.plans
+        assert frame.last_sync_error
+        assert serving.failed_providers() == {"codex"}
+        assert lead.rows() == before + 1
+        lead.append()
+        frame = lead.periodic()
+        assert lead.targets()[2:] == [{lead.path}]
+        assert frame.last_sync_error is None
+        assert serving.failed_providers() == frozenset()
+
+
+def test_the_build_after_an_early_codex_walk_reads_the_roots_it_found(
+        private_corpus, monkeypatch):
+    """#1218. Detects an early walk whose discovery does not reach the build of
+    its own tick: a configured root that became recognizable, with the
+    configured and the candidate roots unchanged, would be read under the
+    previous tick's evidence."""
+    bbf = _load_build_bench()
+    corpus = private_corpus("small")
+    homes = sorted(pathlib.Path(corpus).parent.glob("codex-*"))
+    home = homes[0].with_name("codex-9")
+    late = home / "sessions" / "2026" / "09" / "10" / (
+        "rollout-2026-09-10T10-00-00-0199aaaa-bbbb-7ccc-8ddd-eeeeffff1218"
+        ".jsonl")
+    late.parent.mkdir(parents=True)
+    shutil.copy2(homes[0] / "hooks.json", home / "hooks.json")
+    bbf.stamp_codex_hook_trust(home)
+
+    def retire_a_root(conn):
+        # A registered root outside the configured ones: without one the
+        # build resolves no scope at all.
+        conn.execute(
+            "INSERT INTO codex_source_roots (source_root_key, "
+            "canonical_root_path, first_seen_utc, last_seen_utc) VALUES "
+            "('retired-root', '/retired', '2026-09-01T00:00:00Z', "
+            "'2026-09-01T00:00:00Z')")
+        conn.commit()
+
+    with _corpus_env(corpus, bbf) as cctally:
+        lead = _LeadWindow(cctally, corpus, bbf, monkeypatch,
+                           prepare=retire_a_root)
+        owner = lead.built["periodic"]._locked_owner._codex_read_scope_owner
+        held = owner.retained
+        configured = held.scope.configured_root_keys
+        assert len(configured - held.scope.recognized_root_keys) == 1, (
+            "non-vacuity: the new root is already recognized")
+        # Its first rollout, in a directory no tracked file or root names, so
+        # only a walk finds it.
+        late.write_text(_codex_append_record("issue-1218", "recognized"),
+                        encoding="utf-8")
+        lead.append()
+        lead.periodic()
+        assert [only is None for only in lead.targets()] == [False, True], (
+            lead.plans)
+        now = owner.retained
+        assert now.configured_root_keys == held.configured_root_keys
+        assert now.candidate_root_keys == held.candidate_root_keys
+        assert now.scope.recognized_root_keys == configured
+
+
+class _PostReleaseUnits:
+    """The cache.db read units a build opens after its cut handle's release
+    (#1218), over the closures `cmd_dashboard` builds, once they idle."""
+
+    def __init__(self, cctally, monkeypatch):
+        from test_dashboard_doctor_precompute import _dashboard_sync_closures
+
+        self.tui = tui = cctally._cctally_tui
+        self.query = tui._cctally_read_model_query
+        self.cctally = cctally
+        self.built = _dashboard_sync_closures(vars(cctally), monkeypatch)
+        for _ in range(3):
+            self.tick()
+        self.units, self.attempts = [], 0
+        self.released = False
+        self.at_release = None
+        real_open, real_release, real_once = (
+            tui._tui_open_cache_read, tui._tui_release_cut_handle,
+            tui._tui_build_snapshot_once)
+
+        def opened():
+            conn = real_open()
+            if self.released:
+                self.units.append(conn)
+            return conn
+
+        def release(phase):
+            held = self.query.held_connection() is not None
+            if held and self.at_release is not None:
+                action, self.at_release = self.at_release, None
+                action()
+            real_release(phase)
+            self.released = self.released or held
+
+        def once(**kwargs):
+            assert self.open() == [], "an attempt left its read unit open"
+            self.attempts += 1
+            self.released = False
+            return real_once(**kwargs)
+
+        monkeypatch.setattr(tui, "_tui_open_cache_read", opened)
+        monkeypatch.setattr(tui, "_tui_release_cut_handle", release)
+        monkeypatch.setattr(tui, "_tui_build_snapshot_once", once)
+
+    def tick(self):
+        self.built["periodic"](skip_sync=False)
+        return self.built["ref"].get()
+
+    def open(self):
+        """The recorded units a statement still runs on."""
+        live = []
+        for conn in self.units:
+            try:
+                conn.execute("SELECT 1").fetchone()
+            except sqlite3.ProgrammingError:
+                continue
+            live.append(conn)
+        return live
+
+    def commit(self, action):
+        conn = sqlite3.connect(str(self.tui._cctally_core.CACHE_DB_PATH),
+                               timeout=10)
+        try:
+            action(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def test_an_idle_tick_opens_one_session_after_its_cut_is_released(
+        private_corpus, monkeypatch):
+    """#1218. Detects the lease check and the readiness bracket each parsing
+    the whole cache.db schema again, on every tick of an idle dashboard, and a
+    shared unit that outlives its build and pins the WAL."""
+    import _lib_tick_stats as ts
+    bbf = _load_build_bench()
+    with _corpus_env(private_corpus("small"), bbf) as cctally:
+        ts.reset_for_tests()
+        build = _PostReleaseUnits(cctally, monkeypatch)
+        frame = build.tick()
+        assert ts.snapshot().records[-1].dispatch == "idle"
+        assert build.attempts == 1 and frame.last_sync_error is None
+        assert build.released, "non-vacuity: the build held no cut"
+        assert len(build.units) == 1
+        assert build.open() == []
+
+
+@pytest.mark.parametrize("case", [
+    "lease_lost", "lease_unreadable", "rebuild_begins", "rebuild_straddled"])
+def test_a_refused_check_ends_the_shared_read_unit(
+        private_corpus, monkeypatch, case):
+    """#1218. Detects the unit that both checks after the release share
+    staying open once one of them refuses: a second attempt, or the titles of
+    a frozen provider, would run with a read snapshot pinned. The outcomes are
+    those of two separate units, which passed this too: the kept or frozen
+    rows stay published, and a rebuild that began while the build read is
+    seen."""
+    bbf = _load_build_bench()
+    with _corpus_env(private_corpus("small"), bbf) as cctally:
+        build = _PostReleaseUnits(cctally, monkeypatch)
+        owner = cctally._load_sibling("_cctally_read_model_owner")
+        serving = cctally._load_sibling("_cctally_read_model_serving")
+        cache = cctally._load_sibling("_cctally_cache")
+        db = cctally._load_sibling("_cctally_db")
+        prior = build.built["ref"].get()
+        assert prior.sessions
+        titles, refused = [], []
+        real_titles = cache.read_session_titles_bounded
+
+        def read_titles(*args, **kwargs):
+            titles.append(build.open())
+            return real_titles(*args, **kwargs)
+
+        def lose_the_lease():
+            refused.append(case)
+            build.commit(lambda conn: conn.execute(
+                "DELETE FROM read_model_generation_leases WHERE holder = ?",
+                (owner.process_holder(),)))
+
+        def unreadable(*_args, **_kwargs):
+            monkeypatch.setattr(owner, "reader_leases_held", real_leases)
+            refused.append(case)
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def rebuild():
+            refused.append(case)
+            tokens = []
+            build.commit(lambda conn: tokens.append(
+                db.accounting_rebuild_transition(conn, "claude")))
+            if case == "rebuild_straddled":
+                build.commit(lambda conn: db.accounting_complete_rebuild(
+                    conn, "claude", tokens[0]))
+
+        real_leases = owner.reader_leases_held
+        if case == "lease_unreadable":
+            monkeypatch.setattr(owner, "reader_leases_held", unreadable)
+        else:
+            build.at_release = (
+                lose_the_lease if case == "lease_lost" else rebuild)
+        monkeypatch.setattr(cache, "read_session_titles_bounded", read_titles)
+        frame = build.tick()
+        assert refused == [case]
+        assert build.units and build.open() == []
+        assert frame.last_sync_error is None
+        assert ([row.session_id for row in frame.sessions]
+                == [row.session_id for row in prior.sessions])
+        if case.startswith("lease"):
+            assert build.attempts == 2
+        else:
+            assert build.attempts == 1
+            assert titles and not any(titles)
+            assert ("claude" in serving._FROZEN) == (case == "rebuild_begins")
+
+
 def test_dashboard_recovery_promotes_both_caught_up_providers_to_full(
     private_corpus, monkeypatch,
 ):
@@ -2482,21 +2850,34 @@ def test_dashboard_recovery_promotes_both_caught_up_providers_to_full(
 
         # A later recovered full pass that reports any dirty provider result
         # must retain the last complete publication.  It may surface the error,
-        # but it cannot replace visible data with a partially rebuilt family.
-        prior = ref.get()
+        # but it cannot replace visible data with a partially rebuilt family,
+        # nor repeat the status that publication carried (#1199): a stats.db
+        # that was busy a tick ago is not this tick's failure. A deferral
+        # stays: its rebuild may still be running.
+        busy = tui.SyncFailureAttribution(
+            leg="stats-read", database="stats", corruption=False,
+            refusal="busy")
+        deferral = tui._tui_deferral_attribution(
+            cctally.StatsEpochRebuildDeferred("spawned"))
         force_dirty_codex["value"] = True
-        calls = {"claude": [], "codex": []}
-        locked(False)
-        after = ref.get()
-        assert calls == {"claude": [None], "codex": [None]}
-        assert after.sessions == prior.sessions
-        assert after.trend == prior.trend
-        assert after.current_week == prior.current_week
-        assert after.last_sync_at == prior.last_sync_at
-        assert after.last_sync_error == (
-            "sync-cache: replacement cache ingest incomplete; "
-            "retaining the prior snapshot"
-        )
+        for carried, kept in ((busy, ()), (deferral, (deferral,))):
+            ref.set(dataclasses.replace(
+                ref.get(), last_sync_error="stats-read: database is locked",
+                sync_failures=(carried,)))
+            prior = ref.get()
+            calls = {"claude": [], "codex": []}
+            locked(False)
+            after = ref.get()
+            assert calls == {"claude": [None], "codex": [None]}
+            assert after.sessions == prior.sessions
+            assert after.trend == prior.trend
+            assert after.current_week == prior.current_week
+            assert after.last_sync_at == prior.last_sync_at
+            assert after.last_sync_error == (
+                "sync-cache: replacement cache ingest incomplete; "
+                "retaining the prior snapshot"
+            )
+            assert after.sync_failures == kept
 
 
 @pytest.mark.parametrize("family_after_retry", ["readable", "unreadable"])

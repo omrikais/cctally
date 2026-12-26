@@ -340,6 +340,13 @@ def _measure(retention, db_path, kind, units, variant, monkeypatch, wio):
                     "reclaim" if kind == "reclaim" else "delete", units)
             writes = interval.writes
             assert result.outcome == "ok", result
+            if kind != "reclaim":
+                # #1136: the charge covers T1, the deletion's own
+                # transaction, with its own `CACHE_WRITE` count; T2's
+                # settlement write is an ordinary unmarked maintenance write
+                # the steady statistic counts.
+                frames_written = result.frames_written
+                assert isinstance(frames_written, int), result
         pages, page_size = _wal_pages(db_path)
         if reader is not None:
             reader.rollback()
@@ -374,6 +381,114 @@ def _measure(retention, db_path, kind, units, variant, monkeypatch, wio):
 
 def _valid(measurement) -> bool:
     return measurement["frames"] >= 1
+
+
+# ── #1136 §4.2/§4.3: the final charge and its admission ─────────────────
+# A wrong basis maximum, or an admission that let L stand where it is not a
+# proven bound, would settle a charge below the bytes the deletion wrote.
+
+def _retention():
+    return importlib.import_module("_lib_conversation_retention")
+
+
+def test_final_charge_takes_its_basis_maximum():
+    final = _retention().final_charge
+    assert final(reserved=100, bound=50, interval_write_bytes=70) == (
+        70, "measured")
+    assert final(reserved=100, bound=80, interval_write_bytes=70) == (
+        80, "measured")
+    assert final(reserved=100, bound=None, interval_write_bytes=70) == (
+        100, "bounded")
+    assert final(reserved=100, bound=None, interval_write_bytes=170) == (
+        170, "bounded")
+    for bound in (None, 10, 10 ** 9):
+        assert final(reserved=100, bound=bound,
+                     interval_write_bytes=None) == (100, "reserved")
+
+
+def _admission_inputs(retention, **overrides):
+    kw = dict(
+        mode="spill_free", sqlite_version=(3, 45, 0),
+        settings=retention.SettlementSettings(
+            journal_mode="wal", synchronous=1, databases=("main", "temp"),
+            temp_store=2, compile_options=("THREADSAFE=1",)),
+        counter_admitted=True, filename_ok=True, reset_ok=True,
+        counter_owned=False, vfs_name="unix", handle_changes=7,
+        conn_changes=7, frames=3, t1_seconds=0.5)
+    kw.update(overrides)
+    return kw
+
+
+def _settings(retention, **overrides):
+    base = dict(journal_mode="wal", synchronous=1, databases=("main", "temp"),
+                temp_store=2, compile_options=("THREADSAFE=1",))
+    base.update(overrides)
+    return retention.SettlementSettings(**base)
+
+
+def test_settlement_admission_reports_the_first_failing_reason(monkeypatch):
+    retention = _retention()
+    monkeypatch.setattr(retention._planner, "sqlite_audited",
+                        lambda version: version != (3, 1, 0))
+    admit = retention.settlement_admission
+    assert admit(**_admission_inputs(retention)) is None
+    singles = {
+        "fallback": dict(mode="fallback"),
+        "unaudited_sqlite": dict(sqlite_version=(3, 1, 0)),
+        "counter_unavailable": dict(counter_admitted=False),
+        "counter_owned": dict(counter_owned=True),
+        "unaudited_vfs": dict(vfs_name="unix-dotfile"),
+        "sync_mode": dict(settings=_settings(retention, synchronous=2)),
+        "attached": dict(settings=_settings(
+            retention, databases=("main", "temp", "aux"))),
+        "temp_not_memory": dict(settings=_settings(retention, temp_store=1)),
+        "counter_range": dict(frames=0),
+    }
+    assert tuple(singles) == retention.SETTLEMENT_REASONS
+    for reason, change in singles.items():
+        assert admit(**_admission_inputs(retention, **change)) == reason
+    every = {}
+    for change in singles.values():
+        every.update(change)
+    assert admit(**_admission_inputs(retention, **every)) == "fallback"
+    for change in (dict(filename_ok=False), dict(reset_ok=False),
+                   dict(handle_changes=None), dict(handle_changes=6),
+                   dict(handle_changes=0, conn_changes=0)):
+        assert admit(**_admission_inputs(retention, **change)) == \
+            "counter_unavailable", change
+    for change in (dict(settings=None),
+                   dict(settings=_settings(retention, journal_mode="delete")),
+                   dict(settings=_settings(retention, synchronous=3))):
+        assert admit(**_admission_inputs(retention, **change)) == \
+            "sync_mode", change
+    for change in (dict(frames=None), dict(t1_seconds=10.001)):
+        assert admit(**_admission_inputs(retention, **change)) == \
+            "counter_range", change
+    assert admit(**_admission_inputs(retention, t1_seconds=10.0)) is None
+
+
+@pytest.mark.parametrize("options, temp_store, admitted", [
+    (("THREADSAFE=1",), 2, True),
+    (("THREADSAFE=1",), 0, False),
+    ((), 2, False),
+    (("OMIT_MEMORYDB", "TEMP_STORE=3"), 2, False),
+    (("TEMP_STORE=3",), 1, True),
+    (("TEMP_STORE=2",), 0, True),
+    (("TEMP_STORE=2",), 1, False),
+    (("TEMP_STORE=1",), 2, True),
+    (("TEMP_STORE=1",), 0, False),
+    (("TEMP_STORE=0",), 2, False),
+])
+def test_temp_admission_is_the_in_memory_truth_table(
+        options, temp_store, admitted, monkeypatch):
+    retention = _retention()
+    monkeypatch.setattr(retention._planner, "sqlite_audited",
+                        lambda version: True)
+    reason = retention.settlement_admission(**_admission_inputs(
+        retention,
+        settings=_settings(retention, compile_options=options,
+                           temp_store=temp_store)))
+    assert (reason is None) is admitted, reason
 
 
 VARIANTS = ("base", "pinned", "no-counter", "crash")
@@ -429,20 +544,41 @@ def test_the_charge_covers_every_attributable_write(
         assert measurement["attributable"] <= measurement["charge"], (
             "coverage: raise the failing reservation part per §5.4",
             json.dumps(measurement, sort_keys=True))
-    charges = {m["charge"] for m in results}
-    assert len(charges) == 1, ("the charge is identical in every variant",
-                               results)
     if kind == "reclaim":
         # Q9: the charge is the chunk's planned reservation, recomputed from
-        # the operation record of the run that kept its result.
+        # the operation record of the run that kept its result, identical in
+        # every variant.
         [payload] = [m["payload"] for m in results if m.get("payload")][:1]
         expected = retention.recompute_charge({"phase": "reclaim", **payload})
-    else:
-        page_size, page_count = _geometry(template)
-        expected = retention.deletion_reservation(
-            units, page_count=page_count, usable_size=page_size,
-            page_size=page_size)
-    assert charges == {expected}
+        assert {m["charge"] for m in results} == {expected}
+        return
+    # #1136: a deletion settles to its basis. The crash child exits at T1's
+    # COMMIT, so R stays durable; without X the basis is `reserved` (R); with
+    # X it is `measured` (max(L, X)) spill-free and `bounded` (max(R, X)) in
+    # the fallback mode. Each charge is recomputable from its own receipt.
+    page_size, page_count = _geometry(template)
+    reserved = retention.deletion_reservation(
+        units, page_count=page_count, usable_size=page_size,
+        page_size=page_size)
+    for m in results:
+        if m["variant"] == "crash":
+            assert m["charge"] == reserved, m
+            continue
+        payload = m["payload"]
+        assert payload["reserved_bytes"] == reserved, m
+        assert payload["charged_bytes"] == m["charge"] == \
+            retention.recompute_charge({"phase": "delete", **payload}), m
+        if payload["interval_write_bytes"] is None:
+            basis = "reserved"
+        else:
+            basis = "bounded" if kind == "delete-fallback" else "measured"
+        if m["variant"] == "no-counter":
+            assert payload["interval_write_bytes"] is None, m
+        assert payload["charge_basis"] == basis, m
+        assert payload["settlement"] == (
+            "unchanged" if m["charge"] == reserved else "settled"), m
+        assert payload["settlement_reason"] == (
+            "fallback" if kind == "delete-fallback" else None), m
 
 
 def _geometry(db_path):
@@ -543,11 +679,15 @@ def _q8(tmp_path, monkeypatch, *, required, deletion_actual=None,
                     conn, retention.ExpiredGroup("codex", False,
                                                  geometry["key"]),
                     now_utc=NOW, cutoff_iso=CUTOFF)
-                written = fx.cache_writes(conn)
+                # #1136: T1's own `CACHE_WRITE` count; T2's settlement
+                # frame follows T1's frames in the WAL.
+                written = result.frames_written
+                assert isinstance(written, int), result
             finally:
                 conn.close()
         _wal_page_size, frames = fx.wal_frames(db_path)
-        pages = [pgno for _offset, pgno, _commit in frames]
+        all_pages = [pgno for _offset, pgno, _commit in frames]
+        pages = all_pages[:written]
         reader.rollback()
     finally:
         reader.close()
@@ -564,7 +704,7 @@ def _q8(tmp_path, monkeypatch, *, required, deletion_actual=None,
     # Temp-file bytes, counted directly in this process and in the foreign
     # checkpointer, are charged to the operation as well (#940 revision 7j).
     temp = interval.writes.temp + checkpoint.temp
-    attributable = wal_bytes + len(set(pages)) * page_size + temp
+    attributable = wal_bytes + len(set(all_pages)) * page_size + temp
     charge = _ledger_total(db_path, retention) - charged_before
     measurement = {"module": "charge_coverage", "builder": builder.__name__,
                    "required": required, "rows": rows,
@@ -899,3 +1039,480 @@ def test_the_completion_merge_stays_within_its_page_budget(
     assert added <= budget, (
         "the merge's measured pages exceed the eight-page budget",
         json.dumps(record, sort_keys=True))
+
+
+# ── #1136 §7.1 / §13.10: the settled charge against the offset log ───────
+# Every expected value comes from the VFS oracle's per-write log, never from
+# SQLite's own counter; X comes from the VFS-backed process counter, so it is
+# exactly the bytes the oracle saw inside T1's interval.
+
+class _Wrapped:
+    """A deletion connection whose `execute` and `commit` a test can fault;
+    everything else (and `_conn`, which the counter readers unwrap)
+    delegates."""
+
+    def __init__(self, conn, *, fail_update=False):
+        self._conn = conn
+        self._fail_update = fail_update
+
+    def execute(self, sql, *args):
+        if self._fail_update and sql.startswith("UPDATE cache_meta SET value=?"):
+            self._fail_update = False
+            raise sqlite3.OperationalError("injected T2 failure")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _settle(monkeypatch, retention, wio, db_path, group, *, counter="vfs",
+            hook=None, autocheckpoint=None, pin=False, wrap=None):
+    """One `delete_group` on a fresh deletion connection, the write log open
+    around it; then the remaining copies by a TRUNCATE checkpoint, logged
+    apart. Returns the log split at T2's start (`t1`), the copies, the
+    receipt and the durable ledger delta."""
+    if counter == "vfs":
+        wio.reset_for_tests(counter=fx.vfs_process_counter())
+    else:
+        wio.reset_for_tests(counter=wio.ProcessWriteCounter(platform="win32"))
+    out = {}
+    real = retention._settle_deletion_charge
+
+    def settle(*args, **kwargs):
+        out["t1_end"] = len(out["log"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_settle_deletion_charge", settle)
+    charged_before = _ledger_total(db_path, retention)
+    holder = sqlite3.connect(db_path)
+    reader = None
+    try:
+        holder.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        if pin:
+            reader = sqlite3.connect(db_path)
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        conn = retention.open_deletion_connection(db_path)
+        try:
+            fx.require_attributed(conn, "deletion connection")
+            if autocheckpoint is not None:
+                conn.execute(f"PRAGMA wal_autocheckpoint = {autocheckpoint}")
+            if hook is not None:
+                hook(conn)
+            target = conn if wrap is None else wrap(conn)
+            with fx.write_log() as log:
+                out["log"] = log
+                result = retention.delete_group(target, group, now_utc=NOW,
+                                                cutoff_iso=CUTOFF)
+        finally:
+            conn.close()
+        if reader is not None:
+            reader.rollback()
+            reader.close()
+            reader = None
+        with fx.write_log() as copies:
+            _truncate(db_path)
+    finally:
+        if reader is not None:
+            reader.close()
+        holder.close()
+    assert result.outcome == "ok", result
+    page_size = result.page_size
+    t1 = out["log"][:out["t1_end"]]
+    out.update(
+        result=result, payload=result.as_phase_payload(), t1=t1,
+        t1_wal=fx.classify_wal_writes(t1, page_size),
+        t1_copies=fx.class_bytes(t1, "MAIN_DB"),
+        t1_bytes=sum(n for _cls, _offset, n in t1),
+        later_copies=fx.class_bytes(copies, "MAIN_DB"),
+        charge=_ledger_total(db_path, retention) - charged_before,
+        page_size=page_size)
+    return out
+
+
+def _claude_store(tmp_path, monkeypatch, sizes):
+    ns, conn, retention, wio, db_path = _store(tmp_path, monkeypatch)
+    try:
+        _seed_groups(conn, sizes)
+    finally:
+        conn.close()
+    _truncate(db_path)
+    return retention, wio, db_path
+
+
+def _group(retention, units):
+    return retention.ExpiredGroup("claude", False, f"g-{units}")
+
+
+@pytest.mark.parametrize("case", [
+    "claude-50", "claude-300", "claude-300-pinned", "group-cache-fallback",
+    "codex-1k-page", "applied-cutoff"])
+def test_l_covers_t1_bytes(tmp_path, monkeypatch, case):
+    """§7.1 L covers: T1's own WAL bytes from the offset log plus the copy
+    of every page it wrote never exceed L = f(2P + 48) + 32. Detects an L
+    that misses a byte class (the basis is `measured`, so L is what the
+    charge would fall to whenever X is smaller)."""
+    if case == "codex-1k-page":
+        retention, db_path, geometry, _built = _scatter_store(
+            tmp_path, monkeypatch, secure_delete=0,
+            builder=fx.build_scattered_codex_group)
+        wio = importlib.import_module("_lib_write_io")
+        _truncate(db_path)
+        group = retention.ExpiredGroup("codex", False, geometry["key"])
+    else:
+        units = 50 if case in ("claude-50", "applied-cutoff") else 300
+        retention, wio, db_path = _claude_store(tmp_path, monkeypatch,
+                                                [units])
+        group = _group(retention, units)
+        if case == "group-cache-fallback":
+            monkeypatch.setattr(retention, "DELETION_GROUP_CACHE_KIB",
+                                retention.DELETION_GROUP_CACHE_FALLBACK_KIB)
+        if case == "applied-cutoff":
+            conn = sqlite3.connect(db_path)
+            conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, ?)",
+                         (_APPLIED, _LOWER))
+            conn.commit()
+            conn.close()
+            _truncate(db_path)
+    run = _settle(monkeypatch, retention, wio, db_path, group,
+                  pin=case.endswith("pinned"))
+    payload, wal = run["payload"], run["t1_wal"]
+    frames = payload["frames_written"]
+    bound = retention.settled_charge_bound(frames, run["page_size"])
+    assert (payload["charge_basis"], payload["settlement_reason"]) == (
+        "measured", None), payload
+    assert wal["other"] == 0 and wal["header"] <= 1, wal
+    assert run["t1_copies"] == 0, "no checkpoint ran inside T1"
+    attributable = wal["wal_bytes"] + run["later_copies"]
+    assert 0 < attributable <= bound, (run["t1_wal"], run["later_copies"],
+                                       bound, payload)
+    assert run["charge"] == payload["charged_bytes"] == max(
+        bound, payload["interval_write_bytes"])
+    assert payload["interval_write_bytes"] == run["t1_bytes"], (
+        "X is exactly the oracle's bytes inside T1's interval")
+
+
+def test_forced_overwrite_needs_48(tmp_path, monkeypatch):
+    """§7.1: a cache smaller than the group spills pages mid-transaction;
+    a spilled page dirtied again is rewritten in place and the commit
+    rewrites the checksum of every later frame. L still covers, and L' = f(2P + 24) + 32 does not.
+    Proves the 48 is necessary (revision 1's defect)."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch,
+                                            [_SPILL_UNITS])
+    fx.force_spills(monkeypatch, retention)
+    run = _settle(monkeypatch, retention, wio, db_path,
+                  _group(retention, _SPILL_UNITS), pin=True)
+    payload, wal = run["payload"], run["t1_wal"]
+    page = run["page_size"]
+    assert wal["data_overwrite"] >= 1 and wal["header_rewrite"] >= 1, wal
+    assert wal["other"] == 0, wal
+    frames = payload["frames_written"]
+    attributable = wal["wal_bytes"] + run["later_copies"]
+    assert attributable <= retention.settled_charge_bound(frames, page)
+    assert attributable > frames * (2 * page + 24) + 32, (wal, frames)
+    assert payload["charge_basis"] == "measured", payload
+
+
+@pytest.mark.parametrize("arm", ["base", "foreign-frames", "repeated-copy"])
+def test_charge_covers_interval_bytes(tmp_path, monkeypatch, arm):
+    """§7.1 X is charged: the durable ledger delta covers every byte the
+    oracle saw inside T1's interval, including foreign frames T1's automatic
+    checkpoint copies and frames copied a second time after a failed
+    checkpoint sync left them un-backfilled. Detects a charge based on L
+    alone, which misses both arms."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    holder = sqlite3.connect(db_path)
+    try:
+        holder.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        if arm != "base":
+            assert fx.foreign_backlog(db_path, 1200) >= 1000
+        if arm == "repeated-copy":
+            # A foreign checkpoint copies the backlog, then its database
+            # sync fails: nBackfill stays, so T1's checkpoint copies it again.
+            ckpt = sqlite3.connect(db_path)
+            try:
+                with fx.write_log() as first, fx.fail_sync("MAIN_DB") as failed:
+                    with pytest.raises(sqlite3.Error):
+                        ckpt.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            finally:
+                ckpt.close()
+            assert failed.count == 1 and fx.class_bytes(first, "MAIN_DB") > 0
+        run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 50))
+    finally:
+        holder.close()
+    payload = run["payload"]
+    assert payload["interval_write_bytes"] == run["t1_bytes"]
+    assert run["charge"] == payload["charged_bytes"] >= run["t1_bytes"]
+    if arm != "base":
+        assert run["t1_copies"] >= 1000 * run["page_size"], (
+            "T1's automatic checkpoint copied the backlog", run["t1_copies"])
+        assert run["charge"] == run["t1_bytes"] > payload["reserved_bytes"]
+
+
+@pytest.mark.parametrize("basis", ["measured", "bounded"])
+def test_forced_x_charges_x(tmp_path, monkeypatch, basis):
+    """§13.10 forced X: a foreign backlog larger than max(R, L) copied inside
+    T1's interval makes the durable charge exactly X, for both bases."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    if basis == "bounded":
+        monkeypatch.setattr(retention, "DELETION_FALLBACK_ROW_THRESHOLD", 10)
+    holder = sqlite3.connect(db_path)
+    try:
+        holder.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        fx.foreign_backlog(db_path, 1500)
+        run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 50))
+    finally:
+        holder.close()
+    payload = run["payload"]
+    x = payload["interval_write_bytes"]
+    bound = retention.settled_charge_bound(payload["frames_written"],
+                                           run["page_size"])
+    assert x > max(payload["reserved_bytes"], bound), payload
+    assert payload["charge_basis"] == basis, payload
+    assert payload["settlement"] == "settled"
+    assert run["charge"] == payload["charged_bytes"] == x == run["t1_bytes"]
+
+
+def test_failed_settlement_truncates_exclusion_to_reserved(
+        tmp_path, monkeypatch):
+    """§13.10 repeated copy with T2 failure: X > R and T2 fails. The durable
+    charge is R, the published exclusion spans exactly R bytes from its
+    start, so the steady statistic still counts X - R of the interval."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    holder = sqlite3.connect(db_path)
+    try:
+        holder.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
+        fx.foreign_backlog(db_path, 1500)
+        run = _settle(monkeypatch, retention, wio, db_path,
+                      _group(retention, 50),
+                      wrap=lambda conn: _Wrapped(conn, fail_update=True))
+    finally:
+        holder.close()
+    payload = run["payload"]
+    reserved, x = payload["reserved_bytes"], payload["interval_write_bytes"]
+    assert x > reserved, payload
+    assert (payload["settlement"], payload["charged_bytes"], run["charge"]) == (
+        "settle_failed", reserved, reserved)
+    starts, ends = list(wio._STATE.ex[2]), list(wio._STATE.ex[3])
+    assert len(starts) == 1 and ends[0] - starts[0] == reserved
+    assert x - (ends[0] - starts[0]) == x - reserved > 0
+    conn = sqlite3.connect(db_path)
+    try:
+        raw = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                           (retention.RECLAIM_PENDING_KEY,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert retention.settling_marker(raw), "T1's record stays durable"
+
+
+def test_file_temp_control_refused(tmp_path, monkeypatch):
+    """§7.1 FILE temp control: with `temp_store = FILE` the statement journal
+    of a large deletion spills to a temp file. The oracle sees TEMP bytes,
+    and L is refused for them: `bounded`, `temp_not_memory`, max(R, X)."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [300])
+    real_guard = retention._fts_integrity.install_conversation_fts_guard
+
+    def guard(conn):
+        conn.execute("PRAGMA temp_store = FILE")
+        return real_guard(conn)
+
+    monkeypatch.setattr(retention._fts_integrity,
+                        "install_conversation_fts_guard", guard)
+    run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 300))
+    payload = run["payload"]
+    temp = sum(n for cls, _offset, n in run["t1"]
+               if cls in fx.acct.TEMP_CLASSES or cls == fx.acct.UNTYPED)
+    assert temp > 0, "the oracle sees the statement journal's temp bytes"
+    assert (payload["charge_basis"], payload["settlement_reason"]) == (
+        "bounded", "temp_not_memory"), payload
+    assert run["charge"] == max(payload["reserved_bytes"],
+                                payload["interval_write_bytes"])
+
+
+#: A group large enough that `fx.force_spills`' cache spills late (#1136
+#: §7.1; measured on the runner: a=3477, r=3281, o=10 at 4 KiB pages).
+_SPILL_UNITS = 6000
+
+
+def _tightness_run(tmp_path, monkeypatch, spills):
+    units = _SPILL_UNITS if spills else 300
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [units])
+    if spills:
+        fx.force_spills(monkeypatch, retention)
+    return retention, _settle(monkeypatch, retention, wio, db_path,
+                              _group(retention, units), autocheckpoint=1)
+
+
+@pytest.mark.parametrize("spills", [False, True], ids=["plain", "overwrite"])
+def test_tightness_exact_slack(tmp_path, monkeypatch, spills):
+    """§13.10 tightness identity: with T1's own automatic checkpoint copying
+    exactly its a pages, L - attributable = 24(a - r) + (P + 48)o + 32(1 - h)
+    from the offset log, and the basis is `measured`. Detects a settlement
+    that fell back to R and a formula that drifts."""
+    retention, run = _tightness_run(tmp_path, monkeypatch, spills)
+    payload, wal, page = run["payload"], run["t1_wal"], run["page_size"]
+    a, r, o, h = (wal["frame_header"], wal["header_rewrite"],
+                  wal["data_overwrite"], wal["header"])
+    assert run["t1_copies"] == a * page, "the checkpoint copied exactly a pages"
+    if spills:
+        assert o >= 1 and r >= 1, wal
+    attributable = wal["wal_bytes"] + run["t1_copies"]
+    bound = retention.settled_charge_bound(payload["frames_written"], page)
+    assert bound - attributable == (24 * (a - r) + (page + 48) * o
+                                    + 32 * (1 - h)), (wal, payload)
+    assert payload["charge_basis"] == "measured", payload
+
+
+@pytest.mark.parametrize("spills", [False, True], ids=["plain", "spills"])
+def test_counter_identity(tmp_path, monkeypatch, spills):
+    """§7.1: f equals T1's appended frames from the offset log, plus its
+    in-place overwrites when the cache spills. Detects a code path whose page
+    writes the counter does not see (§5.2's premise)."""
+    retention, run = _tightness_run(tmp_path, monkeypatch, spills)
+    wal = run["t1_wal"]
+    assert run["payload"]["frames_written"] == (
+        wal["frame_header"] + wal["data_overwrite"]), wal
+    if not spills:
+        assert wal["data_overwrite"] == 0, wal
+
+
+def _set_t1_clock(monkeypatch, retention, seconds):
+    ticks = iter((0.0, float(seconds)))
+    monkeypatch.setattr(retention, "_t1_clock", lambda: next(ticks))
+
+
+_REFUSALS = {
+    "counter_unavailable": lambda m, r, tmp: m.setattr(
+        r._wal, "cache_write_reader_admitted", lambda: False),
+    "counter_unavailable-filename": lambda m, r, tmp: m.setattr(
+        r._wal, "handle_filename", lambda conn: "/not/the/store.db"),
+    "counter_unavailable-changes": lambda m, r, tmp: m.setattr(
+        r._wal, "handle_total_changes", lambda conn: -1),
+    "counter_owned": "PRAGMA wal_autocheckpoint = 0",
+    "unaudited_vfs": lambda m, r, tmp: m.setattr(
+        r._wal, "handle_vfs_name", lambda conn: "unix-none"),
+    "sync_mode": "PRAGMA synchronous = FULL",
+    "temp_not_memory": "temp-file",
+    "unaudited_sqlite": lambda m, r, tmp: m.setattr(
+        r, "_sqlite_version_info", lambda: (3, 0, 0)),
+    "counter_range": lambda m, r, tmp: _set_t1_clock(m, r, 10.001),
+    "attached": "attach",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_REFUSALS))
+def test_refusal(tmp_path, monkeypatch, case):
+    """§7.1 refusals: every §4.3 reason a fixture can force reports
+    `bounded` with that reason and leaves max(R, X) durable, so L never
+    stands where its premise does not hold."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    setup = _REFUSALS[case]
+    hook = None
+    if setup == "temp-file":
+        real_guard = retention._fts_integrity.install_conversation_fts_guard
+
+        def guard(conn):
+            conn.execute("PRAGMA temp_store = FILE")
+            return real_guard(conn)
+
+        monkeypatch.setattr(retention._fts_integrity,
+                            "install_conversation_fts_guard", guard)
+    elif setup == "attach":
+        hook = lambda conn: fx.attach_database(conn, tmp_path / "aux.db")
+    elif isinstance(setup, str):
+        hook = lambda conn: conn.execute(setup)
+    else:
+        setup(monkeypatch, retention, tmp_path)
+    run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 50),
+                  hook=hook)
+    payload = run["payload"]
+    reason = case.split("-")[0]
+    assert (payload["charge_basis"], payload["settlement_reason"]) == (
+        "bounded", reason), payload
+    assert run["charge"] == payload["charged_bytes"] == max(
+        payload["reserved_bytes"], payload["interval_write_bytes"])
+
+
+def test_fallback_bounded(tmp_path, monkeypatch):
+    """The Q5 fallback mode never admits L: `bounded`/`fallback`, max(R, X)."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    monkeypatch.setattr(retention, "DELETION_FALLBACK_ROW_THRESHOLD", 10)
+    run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 50))
+    payload = run["payload"]
+    assert (payload["mode"], payload["charge_basis"],
+            payload["settlement_reason"]) == ("fallback", "bounded",
+                                              "fallback"), payload
+    assert run["charge"] == max(payload["reserved_bytes"],
+                                payload["interval_write_bytes"])
+
+
+def test_t2_bytes_counted_by_i2_on_1k_pages(tmp_path, monkeypatch):
+    """#1136 §14.6: on a 1 KiB-page store the 3,968-byte record overflows.
+    Every byte T2 writes, whatever its form (the VFS oracle's log after T1,
+    on the VFS-backed process counter), stays in the steady statistic: no
+    exclusion's byte span reaches into T2's, so I2 counts it. Detects a mark
+    that spans T2's interval, which would hide T2's writes from I2 without
+    their being in any durable charge. (Observed: T2 rewrites one 1 KiB
+    frame, because only the record's local JSON prefix changes and SQLite
+    skips overflow pages whose content is unchanged; §14.6 makes no
+    one-page rule, so the test asserts at least one frame.)"""
+    retention, db_path, geometry, _built = _scatter_store(
+        tmp_path, monkeypatch, secure_delete=0,
+        builder=fx.build_scattered_codex_group)
+    wio = importlib.import_module("_lib_write_io")
+    _truncate(db_path)
+    assert not retention.record_fits_locally(geometry["page_size"])
+    positions = {}
+    real = retention._settle_deletion_charge
+
+    def settle(*args, **kwargs):
+        positions["t2_start"] = wio._STATE.counter.read().value
+        try:
+            return real(*args, **kwargs)
+        finally:
+            positions["t2_end"] = wio._STATE.counter.read().value
+
+    monkeypatch.setattr(retention, "_settle_deletion_charge", settle)
+    group = retention.ExpiredGroup("codex", False, geometry["key"])
+    run = _settle(monkeypatch, retention, wio, db_path, group)
+    payload, page = run["payload"], run["page_size"]
+    assert page == 1024 and payload["settlement"] == "settled", payload
+    t2_log = run["log"][run["t1_end"]:]
+    t2_bytes = sum(n for _cls, _offset, n in t2_log)
+    assert positions["t2_end"] - positions["t2_start"] == t2_bytes
+    assert t2_bytes >= page + 24, ("T2 wrote a frame", t2_bytes, t2_log)
+    starts, ends = list(wio._STATE.ex[2]), list(wio._STATE.ex[3])
+    assert len(starts) == 1 and ends[0] <= positions["t2_start"]
+    assert ends[0] - starts[0] == payload["excluded_bytes"]
+    # The statistic over a window that holds the whole operation subtracts
+    # the marked span only: T2's bytes all stay written.
+    total = positions["t2_end"] - starts[0]
+    base_ns = int(wio._STATE.ex[0][0]) - 1
+    samples = [wio._budget.CounterSample(base_ns - k * 5 * 10 ** 9,
+                                         starts[0], 0) for k in range(60, 0, -1)]
+    samples += [wio._budget.CounterSample(base_ns, starts[0], 0),
+                wio._budget.CounterSample(base_ns + 10 ** 9,
+                                          positions["t2_end"], 1)]
+    now_ns = base_ns + 10 ** 9
+    with wio._LOCK:
+        deletions = wio._deletions_locked(now_ns)
+    stat = wio._budget.steady_statistic(samples, deletions, now_ns=now_ns,
+                                        warm_admitted_ns=0)
+    assert stat.excluded_bytes == payload["excluded_bytes"]
+    assert stat.bytes_written == total - payload["excluded_bytes"] >= t2_bytes
+
+
+@pytest.mark.parametrize("seconds, reason", [(10.0, None),
+                                             (10.001, "counter_range")],
+                         ids=["10.0", "10.001"])
+def test_counter_range_boundary(tmp_path, monkeypatch, seconds, reason):
+    """#1136 §14.7: `counter_range` admits a T1 of exactly 10.0 s and refuses
+    10.0 s plus 1 ms. Detects an off-by-one comparison at the threshold."""
+    retention, wio, db_path = _claude_store(tmp_path, monkeypatch, [50])
+    _set_t1_clock(monkeypatch, retention, seconds)
+    run = _settle(monkeypatch, retention, wio, db_path, _group(retention, 50))
+    payload = run["payload"]
+    assert payload["t1_seconds"] == seconds
+    assert payload["settlement_reason"] == reason, payload
+    assert payload["charge_basis"] == ("measured" if reason is None
+                                       else "bounded"), payload

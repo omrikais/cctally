@@ -697,8 +697,13 @@ def _dumps(doc) -> str:
     return json.dumps(doc, sort_keys=True, separators=(",", ":"))
 
 
-def persist_state(conn, state: Q.QuarantineState) -> None:
-    """Write only what changed (inside the caller's transaction)."""
+#: #1145 S2 amendment A1: a rebuild spills its queued trigger rows to the
+#: scratch in ordered batches of this many, so stamp-excluded records cost
+#: no memory per record.
+TRIGGER_SPILL_BATCH = 512
+
+
+def _write_new_triggers(conn, state: Q.QuarantineState) -> None:
     for trig in state.new_triggers:
         conn.execute(
             "INSERT INTO outcome_quarantine_triggers "
@@ -707,6 +712,31 @@ def persist_state(conn, state: Q.QuarantineState) -> None:
             (trig.seq, trig.segment, trig.offset, trig.kind, trig.reason,
              trig.at),
         )
+    state.new_triggers = []
+
+
+def spill_triggers(conn, state: Q.QuarantineState) -> None:
+    """Write the queued trigger rows now, in their own transaction, and
+    forget them; everything else stays in memory for `persist_state`. Only
+    a rebuild's scratch uses this: nothing reads the triggers before the
+    scratch is published, and a failed rebuild discards the scratch."""
+    if len(state.new_triggers) < TRIGGER_SPILL_BATCH:
+        return
+    if conn.in_transaction:
+        _write_new_triggers(conn, state)
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _write_new_triggers(conn, state)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def persist_state(conn, state: Q.QuarantineState) -> None:
+    """Write only what changed (inside the caller's transaction)."""
+    _write_new_triggers(conn, state)
     for episode in state.episodes:
         if episode.key not in state.dirty_episodes:
             continue
@@ -760,7 +790,6 @@ def persist_state(conn, state: Q.QuarantineState) -> None:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (state.generation, account_key, axis,
                      *Q.axis_row(state, account_key, axis)))
-    state.new_triggers = []
     state.dirty_episodes = set()
     state.dirty_bounds = set()
     state.dirty_accounts = set()

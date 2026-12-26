@@ -31,9 +31,21 @@ import pytest
 
 from conftest import load_script, redirect_paths
 from tests._doctor_maintenance_helpers import (
+    CACHE_CHECK_IDS as _CACHE_CHECK_IDS,
+    CACHE_DEPENDENT_ROW as _CACHE_DEPENDENT_ROW,
+    MAINTENANCE_DEPENDENT_ROWS as _DEPENDENT_ROWS,
+    MAINTENANCE_FILE_ROWS as _FILE_ROWS,
+    STATS_AND_CACHE_CHECK_IDS as _STATS_AND_CACHE_CHECK_IDS,
+    STATS_CHECK_IDS as _STATS_CHECK_IDS,
+    STRANDED_CASES as _STRANDED_CASES,
+    assert_stranded_report as _assert_stranded_report,
     held_exclusive as _held_exclusive,
     move_stats_into_completed_incident as _move_stats_into_completed_incident,
+    pin_claude_present as _pin_claude_present,
     seed_real_store as _seed_real_store,
+    seed_stranded_store as _seed_stranded_store,
+    stats_only_results as _stats_only_results,
+    store_files as _store_files,
 )
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, shorten_sse_keepalive, start, stop
 
@@ -438,25 +450,160 @@ def _assert_maintenance_freshness(check):
     assert check["details"]["effective_freshness_age_s"] is None
 
 
+def _stats_fails(checks):
+    return [(i, checks[i]["summary"]) for i in _STATS_CHECK_IDS
+            if checks[i]["severity"] == "fail"]
+
+
 def test_api_doctor_reports_held_stats_maintenance_promptly(
         tmp_path, monkeypatch):
     """T1 (failure: the Doctor modal hangs ~40 s per open during stats
-    maintenance, one full 5 s opener wait per guarded stats read)."""
+    maintenance, one full 5 s opener wait per guarded stats read). #1053
+    test 2 (failure: the Doctor modal shows a FAIL and purge advice during
+    a rebuild): the same rows as the CLI, through the real handler."""
     ns = load_script()
     srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
+    _pin_claude_present(monkeypatch, tmp_path)
     try:
         import _cctally_core
         _seed_real_store()
+        _elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
+        assert _stats_fails(checks) == []
         with _held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
             elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
-            assert elapsed < 3.0, f"/api/doctor took {elapsed:.2f}s"
-            assert "stats.db maintenance is in progress" in (
-                checks["db.stats.file"]["summary"]), checks["db.stats.file"]
-            _assert_maintenance_freshness(checks["data.latest_snapshot_age"])
+        assert elapsed < 3.0, f"/api/doctor took {elapsed:.2f}s"
+        assert _stats_fails(checks) == []
+        stats_file = checks["db.stats.file"]
+        assert (stats_file["severity"], stats_file["summary"],
+                stats_file["remediation"]) == ("warn", *_FILE_ROWS["lock"])
+        assert stats_file["details"]["maintenance_kind"] == "lock"
+        assert stats_file["details"]["refusal"]["reason"] == "maintenance"
+        for check_id in ("data.forked_buckets", "data.post_credit_milestones",
+                         "db.migrations.applied", "journal.index_freshness"):
+            check = checks[check_id]
+            assert (check["severity"], check["summary"],
+                    check["remediation"]) == (
+                "warn", *_DEPENDENT_ROWS["lock"]), check
+        assert checks["db.integrity"]["summary"].startswith(
+            "not checked (fast gather"), checks["db.integrity"]
+        _assert_maintenance_freshness(checks["data.latest_snapshot_age"])
+        for check_id in _STATS_CHECK_IDS:
+            remediation = (checks[check_id].get("remediation") or "").lower()
+            assert not any(word in remediation for word in (
+                "restore", "purge", "repair", "rebuild")), (
+                check_id, remediation)
     finally:
         stop(srv, srv._test_thread)
 
 
+@pytest.mark.parametrize("kind, store", _STRANDED_CASES)
+def test_api_doctor_names_the_command_for_stranded_stats_evidence(
+        tmp_path, monkeypatch, kind, store):
+    """#1220 T1 through the handler (failures: the Doctor modal advises the
+    user to purge recoverable history, or calls a missing stats.db a fresh
+    install; the route cannot tell a dead owner and says to wait)."""
+    ns = load_script()
+    srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
+    _pin_claude_present(monkeypatch, tmp_path)
+    try:
+        _seed_stranded_store(kind, store)
+        before = _store_files()
+        _elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
+        _assert_stranded_report(checks, kind, deep=False)
+        assert _store_files() == before
+    finally:
+        stop(srv, srv._test_thread)
+
+
+def test_api_doctor_keeps_a_corrupt_stats_store_a_failure(
+        tmp_path, monkeypatch):
+    """#1053 test 4 through the handler (failure: the Doctor modal
+    downgrades a genuinely unreadable stats.db to a warning)."""
+    ns = load_script()
+    srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
+    _pin_claude_present(monkeypatch, tmp_path)
+    try:
+        import _cctally_core
+        _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+        _cctally_core.APP_DIR.chmod(0o700)
+        _cctally_core.STATS_LOCK_MAINTENANCE_PATH.touch()
+        _cctally_core.DB_PATH.write_bytes(
+            b"this is not a sqlite database at all")
+        _elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
+        stats_file = checks["db.stats.file"]
+        assert (stats_file["severity"], stats_file["summary"],
+                stats_file["remediation"]) == (
+            "fail", "could not open: file is not a database",
+            "Restore from backup, or `cctally setup --uninstall --purge` "
+            "+ re-record")
+        assert stats_file["details"]["refusal"]["reason"] == "corrupt"
+        assert "maintenance" not in stats_file["details"]
+    finally:
+        stop(srv, srv._test_thread)
+
+
+def test_api_doctor_reports_held_cache_maintenance_as_a_warning(
+        tmp_path, monkeypatch):
+    """#1053 §8 test 11 through the handler (failure: the Doctor modal shows
+    `db.cache.file` FAIL with rebuild advice during an eager cache migration
+    or cache repair, or a check whose cache.db read the hold skipped shows
+    data Doctor never read). The hold adds no FAIL to the report. #1219 T6
+    (failure: the wait for cache.db spends the time meant for stats.db): each
+    stats.db read of the unheld report is made again, cold, and completes."""
+    ns = load_script()
+    srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
+    _pin_claude_present(monkeypatch, tmp_path)
+    try:
+        import _cctally_core
+        import _cctally_store_access
+        _seed_real_store()
+        if not _cctally_core.CACHE_DB_PATH.exists():
+            ns["open_cache_db"]().close()
+        gathered = []
+        real_gather = sys.modules["cctally"].doctor_gather_state
+
+        def gather(**kwargs):
+            gathered.append(real_gather(**kwargs))
+            return gathered[-1]
+
+        monkeypatch.setattr(
+            sys.modules["cctally"], "doctor_gather_state", gather)
+        _elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
+        assert checks["db.cache.file"]["severity"] == "ok", (
+            checks["db.cache.file"])
+        baseline_fails = _fail_ids(checks)
+        stats_only = _stats_only_results(checks)
+        # Cold, as after a change of the file: the header is probed again.
+        _cctally_store_access._HEADER_CACHE.clear()
+        with _held_exclusive(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH):
+            elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
+        assert elapsed < 3.0, f"/api/doctor took {elapsed:.2f}s"
+        assert _fail_ids(checks) == baseline_fails
+        cache_file = checks["db.cache.file"]
+        assert (cache_file["severity"], cache_file["summary"],
+                cache_file["remediation"]) == (
+            "warn", "cache.db maintenance is in progress",
+            "Wait for maintenance to finish, then re-run Doctor."), cache_file
+        assert cache_file["details"]["maintenance"] is True
+        assert cache_file["details"]["maintenance_kind"] == "lock"
+        baseline, held = (state.stats_db_status["_reads"]
+                          for state in gathered)
+        assert set(baseline.values()) == {"ok"}, baseline
+        assert held == baseline
+        assert _stats_only_results(checks) == stats_only
+        for check_id in _CACHE_CHECK_IDS + _STATS_AND_CACHE_CHECK_IDS:
+            check = checks[check_id]
+            assert (check["severity"], check["summary"],
+                    check.get("remediation")) == (
+                "warn", *_CACHE_DEPENDENT_ROW), check
+            assert check["details"]["refused_store"] == "cache.db", check
+            assert check["details"]["maintenance_kind"] == "lock", check
+    finally:
+        stop(srv, srv._test_thread)
+
+
+def _fail_ids(checks):
+    return sorted(i for i, c in checks.items() if c["severity"] == "fail")
 
 
 @pytest.mark.parametrize("journal_lock", ["held", "absent"])
@@ -468,6 +615,7 @@ def test_api_doctor_reports_the_publication_window_promptly(
     their full waits)."""
     ns = load_script()
     srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
+    _pin_claude_present(monkeypatch, tmp_path)
     try:
         import _cctally_core
         _seed_real_store()
@@ -486,6 +634,16 @@ def test_api_doctor_reports_the_publication_window_promptly(
             assert (stats_file["severity"], stats_file["summary"]) == (
                 "warn", "stats.db rebuild is in progress"), stats_file
             _assert_maintenance_freshness(checks["data.latest_snapshot_age"])
+            # #1053 test 7 (failure: a rebuild's publication window FAILs
+            # the checks whose stats reads found the file absent).
+            for check_id in ("data.forked_buckets",
+                             "data.post_credit_milestones",
+                             "db.migrations.applied", "accounts.registry"):
+                check = checks[check_id]
+                assert (check["severity"], check["summary"],
+                        check["remediation"]) == (
+                    "warn", *_DEPENDENT_ROWS["live_rebuild"]), check
+                assert check["details"]["maintenance_kind"] == "live_rebuild"
             if journal_lock == "absent":
                 assert not journal_lock_path.exists()
     finally:

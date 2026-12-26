@@ -25,8 +25,10 @@ a `dynamic_shape` digest of what it executes (#825/#832 fix round C).
 from __future__ import annotations
 
 import ast
+import functools
 import pathlib
 import re
+import weakref
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
@@ -42,6 +44,25 @@ def module_paths(bin_dir=BIN):
 def input_paths():
     """Every real-tree source the collector reads: the modules and the entry."""
     return module_paths() + [ENTRY]
+
+
+def _per_node(compute):
+    """Memoize a pure function of ONE syntax node for that node's lifetime
+    (#1158). Every graph of a session shares the nodes it did not change, and
+    a mutation control deep-copies the node it changes before any graph reads
+    it, so an identity never stands for two contents. A value must not hold
+    the node itself, or the weak key could never expire, and no reader may
+    change a value: every later graph reads the same one."""
+    memo = weakref.WeakKeyDictionary()
+
+    @functools.wraps(compute)
+    def cached(node):
+        try:
+            return memo[node]
+        except KeyError:
+            value = memo[node] = compute(node)
+            return value
+    return cached
 
 
 def _modules(bin_dir=BIN):
@@ -235,12 +256,8 @@ def _alias_map(mod, scopes=(), shadowed=frozenset()) -> dict:
         if bound in mod.ambiguous:
             found[bound].add(None)
     for scope in scopes:
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.Import):
-                for alias in sub.names:
-                    if alias.name.startswith("_"):
-                        found.setdefault(alias.asname or alias.name,
-                                         set()).add(alias.name)
+        for bound, target in _sibling_imports(scope):
+            found.setdefault(bound, set()).add(target)
     return {bound: (next(iter(targets)) if len(targets) == 1 else None)
             for bound, targets in found.items()}
 
@@ -382,6 +399,88 @@ def normalize_sql(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+#: The base of a call or attribute read through the `cctally` namespace.
+_NAMESPACE = object()
+
+
+def _named_base(value):
+    """What an attribute is read from: a name, `_NAMESPACE`, or None."""
+    if isinstance(value, ast.Name):
+        return value.id
+    return _NAMESPACE if _is_namespace(value) else None
+
+
+@_per_node
+def _call_targets(node) -> tuple:
+    """``(base, name)`` for every call inside ``node``: ``base`` None for a
+    bare name, else `_named_base` of the attribute called."""
+    out = []
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        if isinstance(sub.func, ast.Name):
+            out.append((None, sub.func.id))
+        elif isinstance(sub.func, ast.Attribute):
+            base = _named_base(sub.func.value)
+            if base is not None:
+                out.append((base, sub.func.attr))
+    return tuple(out)
+
+
+@_per_node
+def _scope_imports(scope) -> tuple:
+    """``(aliases, from_imports, namespace names)`` that the sibling imports
+    and the `c = _cctally()` bindings anywhere inside ``scope`` make."""
+    aliases, from_imports, namespaces = {}, {}, set()
+    for sub in ast.walk(scope):
+        if isinstance(sub, ast.Import):
+            for alias in sub.names:
+                if alias.name.startswith("_"):
+                    aliases[alias.asname or alias.name] = alias.name
+        elif (isinstance(sub, ast.ImportFrom) and sub.module
+                and sub.module.startswith("_")):
+            for alias in sub.names:
+                from_imports[alias.asname or alias.name] = (
+                    sub.module, alias.name)
+        elif (isinstance(sub, ast.Assign) and len(sub.targets) == 1
+                and isinstance(sub.targets[0], ast.Name)
+                and isinstance(sub.value, ast.Call)
+                and isinstance(sub.value.func, ast.Name)
+                and sub.value.func.id == "_cctally"):
+            namespaces.add(sub.targets[0].id)
+    return aliases, from_imports, frozenset(namespaces)
+
+
+@_per_node
+def _sibling_imports(scope) -> tuple:
+    """``(bound name, sibling module)`` for every sibling `import` inside
+    ``scope``."""
+    return tuple((alias.asname or alias.name, alias.name)
+                 for sub in ast.walk(scope) if isinstance(sub, ast.Import)
+                 for alias in sub.names if alias.name.startswith("_"))
+
+
+@_per_node
+def _imported_names(scope) -> frozenset:
+    """Every name an `import` statement inside ``scope`` binds."""
+    return frozenset(alias.asname or alias.name.split(".")[0]
+                     for sub in ast.walk(scope)
+                     if isinstance(sub, ast.Import) for alias in sub.names)
+
+
+@_per_node
+def _attribute_reads(node) -> tuple:
+    """``(base, attribute)`` for every attribute ``node`` loads from a name
+    or the namespace, annotations apart."""
+    out = []
+    for sub in _value_nodes(node):
+        if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+            base = _named_base(sub.value)
+            if base is not None:
+                out.append((base, sub.attr))
+    return tuple(out)
+
+
 class CallGraph:
     def __init__(self, modules=None, entry=None):
         trees = modules if modules is not None else _modules()
@@ -424,50 +523,28 @@ class CallGraph:
         # its module bindings only, so a function's own `from` import of a
         # sibling name is read from the function itself.
         local_from = dict(mod.from_imports)
-        namespace_names = {"cctally"}
         cls = qualname.split(".")[0] if "." in qualname else None
-        for sub in ast.walk(scope if scope is not None else node):
-            if isinstance(sub, ast.Import):
-                for alias in sub.names:
-                    if alias.name.startswith("_"):
-                        local_aliases[alias.asname or alias.name] = alias.name
-            elif (isinstance(sub, ast.ImportFrom) and sub.module
-                    and sub.module.startswith("_")):
-                for alias in sub.names:
-                    local_from[alias.asname or alias.name] = (
-                        sub.module, alias.name)
-            elif isinstance(sub, ast.Assign) and len(sub.targets) == 1:
-                target, value = sub.targets[0], sub.value
-                if (isinstance(target, ast.Name) and isinstance(value, ast.Call)
-                        and isinstance(value.func, ast.Name)
-                        and value.func.id == "_cctally"):
-                    namespace_names.add(target.id)
+        aliases, from_imports, namespaces = _scope_imports(
+            scope if scope is not None else node)
+        local_aliases.update(aliases)
+        local_from.update(from_imports)
+        namespace_names = {"cctally", *namespaces}
         out = []
-        for sub in ast.walk(node):
-            if not isinstance(sub, ast.Call):
-                continue
-            func = sub.func
-            if isinstance(func, ast.Name):
-                if func.id in mod.functions:
-                    out.append(f"{module}:{func.id}")
-                elif func.id in local_from:
-                    src, name = local_from[func.id]
-                    out.append(f"{src}:{name}")
-            elif isinstance(func, ast.Attribute):
-                value = func.value
-                if isinstance(value, ast.Name):
-                    if value.id in local_aliases:
-                        out.append(f"{local_aliases[value.id]}:{func.attr}")
-                    elif value.id in namespace_names:
-                        target = self._namespace_target(func.attr)
-                        if target:
-                            out.append(target)
-                    elif value.id == "self" and cls:
-                        out.append(f"{module}:{cls}.{func.attr}")
-                elif _is_namespace(value):
-                    target = self._namespace_target(func.attr)
-                    if target:
-                        out.append(target)
+        for base, name in _call_targets(node):
+            if base is None:
+                if name in mod.functions:
+                    out.append(f"{module}:{name}")
+                elif name in local_from:
+                    src, imported = local_from[name]
+                    out.append(f"{src}:{imported}")
+            elif base is not _NAMESPACE and base in local_aliases:
+                out.append(f"{local_aliases[base]}:{name}")
+            elif base is _NAMESPACE or base in namespace_names:
+                target = self._namespace_target(name)
+                if target:
+                    out.append(target)
+            elif base == "self" and cls:
+                out.append(f"{module}:{cls}.{name}")
         return out
 
     def node(self, ref):
@@ -563,10 +640,11 @@ class CallGraph:
         """``(lines, unresolved)`` for one dynamic execute site: what its
         shape digests, and the names it depends on that nothing resolves."""
         lines = ["sql=" + _canonical(sql_node),
-                 f"producer {ref}=" + _canonical(node)]
+                 f"producer {ref}=" + _definition_text(node)]
         helpers = self._sql_helpers(ref, node, sql_node)
         for helper in helpers:
-            lines.append(f"helper {helper}=" + _canonical(self.node(helper)))
+            lines.append(f"helper {helper}="
+                         + _definition_text(self.node(helper)))
         deps = _BindingDependencies(self)
         # A helper's definition is already in the shape: it is not
         # fingerprinted a second time when a producer reaches it.
@@ -666,6 +744,12 @@ _MUTATING_METHODS = frozenset({
 })
 
 
+@_per_node
+def _definition_text(node) -> str:
+    """`_canonical` of a statement or definition, which many sites digest."""
+    return _canonical(node)
+
+
 def _canonical(node) -> str:
     if isinstance(node, ast.AST):
         parts = []
@@ -719,6 +803,7 @@ def _builtin_names() -> frozenset:
 _BUILTINS = _builtin_names()
 
 
+@_per_node
 def _function_locals(function_node) -> tuple:
     """``(locals, sibling_from_imports, global_names)`` of one function: the
     names it binds itself (parameters, assignments, loop, `with`, `except`
@@ -761,7 +846,7 @@ def _function_locals(function_node) -> tuple:
             names.add(sub.name)
     names -= declared_global
     names -= set(from_imports)
-    return names, from_imports, declared_global
+    return frozenset(names), from_imports, frozenset(declared_global)
 
 
 #: Nodes that open a lexical scope of their own (fix round J3, CD2-003).
@@ -853,6 +938,7 @@ def _walrus_targets(comprehension) -> set:
     return out
 
 
+@_per_node
 def _scope_bindings(scope) -> tuple:
     """``(locals, sibling_from_imports, global_names)`` that ONE scope binds
     itself, never a nested scope's: as `_function_locals`, but a nested
@@ -929,7 +1015,7 @@ def _scope_bindings(scope) -> tuple:
     names -= set(from_imports)
     for name in declared:
         from_imports.pop(name, None)
-    return names, from_imports, frozenset(declared_global)
+    return frozenset(names), from_imports, frozenset(declared_global)
 
 
 def _lookup(name, chain):
@@ -1004,6 +1090,23 @@ def _parameter_defaults(function_node, names) -> list:
     return out
 
 
+@_per_node
+def _all_loads(function_node) -> tuple:
+    """``(header, body)``: `_function_loads` of a whole function, split."""
+    body: list = []
+    bound: set = set()
+    _resolve_region([function_node], [], body, bound)
+    # `[function_node]` walked its header in the defining (empty) chain and
+    # its region in its own scope; split the two again.
+    header_ids = {id(sub) for part in _enclosing_parts(function_node)
+                  for sub in ast.walk(part)}
+    body = [item + (id(item[0]) in bound,) for item in body]
+    header = tuple(item[:2] + (True,) + item[2:] for item in body
+                   if id(item[0]) in header_ids)
+    return header, tuple(item[:2] + (False,) + item[2:] for item in body
+                         if id(item[0]) not in header_ids)
+
+
 def _function_loads(function_node, within=None) -> list:
     """``(name_node, resolution, in_header, class_bound)`` for what one
     function reads (fix round J3, 825-832-CD2-003). The body and every nested
@@ -1015,20 +1118,9 @@ def _function_loads(function_node, within=None) -> list:
     read. ``class_bound`` (fix round O6) marks a load in a class body nested
     in the function that resolves to that class's own binding, and so also
     to the module's (`_class_bound`)."""
-    body: list = []
-    bound: set = set()
-    _resolve_region([function_node], [], body, bound)
-    # `[function_node]` walked its header in the defining (empty) chain and
-    # its region in its own scope; split the two again.
-    header_ids = {id(sub) for part in _enclosing_parts(function_node)
-                  for sub in ast.walk(part)}
-    body = [item + (id(item[0]) in bound,) for item in body]
-    header = [item[:2] + (True,) + item[2:] for item in body
-              if id(item[0]) in header_ids]
-    body = [item[:2] + (False,) + item[2:] for item in body
-            if id(item[0]) not in header_ids]
+    header, body = _all_loads(function_node)
     if within is None:
-        return header + body
+        return [*header, *body]
     region = {id(sub) for scope in within for sub in _value_nodes(scope)}
     body = [item for item in body if id(item[0]) in region]
     read = {item[0].id for item in body}
@@ -1108,9 +1200,7 @@ class _BindingDependencies:
         binds, for a method)."""
         mod = self.modules[module]
         names, _from_imports, _globals = _function_locals(node)
-        imported_here = {alias.asname or alias.name.split(".")[0]
-                         for sub in ast.walk(node)
-                         if isinstance(sub, ast.Import) for alias in sub.names}
+        imported_here = _imported_names(node)
         # A module alias that this function rebinds as an ordinary local is
         # that local. Fix round K10 (825-832-CD2-003): the module's aliases
         # are its module bindings only (`_module_import_bindings`); one name
@@ -1120,16 +1210,7 @@ class _BindingDependencies:
             mod, [node], shadowed={bound for bound in mod.aliases
                                    if bound in names
                                    and bound not in imported_here})
-        namespaces = {"cctally"}
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Import):
-                continue
-            elif (isinstance(sub, ast.Assign) and len(sub.targets) == 1
-                    and isinstance(sub.targets[0], ast.Name)
-                    and isinstance(sub.value, ast.Call)
-                    and isinstance(sub.value.func, ast.Name)
-                    and sub.value.func.id == "_cctally"):
-                namespaces.add(sub.targets[0].id)
+        namespaces = {"cctally", *_scope_imports(node)[2]}
         scopes = [node] if within is None else list(within)
         followed: dict = {}
         free = set()
@@ -1170,31 +1251,26 @@ class _BindingDependencies:
 
     def _attributes(self, module, node, aliases, namespaces, local_names,
                     producer=False):
-        for sub in _value_nodes(node):
-            if not (isinstance(sub, ast.Attribute)
-                    and isinstance(sub.ctx, ast.Load)):
-                continue
-            value = sub.value
+        for base, attr in _attribute_reads(node):
             target = None
-            if isinstance(value, ast.Name):
-                if value.id in aliases:
-                    target = aliases[value.id]
-                    if target is None:
-                        # An alias bound to more than one sibling in the
-                        # scopes that reach this read (fix round K10).
-                        self.unresolved.add(f"{module}.{value.id}.{sub.attr}")
-                        continue
-                elif value.id in namespaces:
-                    target = self._namespace_module(sub.attr) or ""
-            elif _is_namespace(value):
-                target = self._namespace_module(sub.attr) or ""
+            if base is _NAMESPACE:
+                target = self._namespace_module(attr) or ""
+            elif base in aliases:
+                target = aliases[base]
+                if target is None:
+                    # An alias bound to more than one sibling in the
+                    # scopes that reach this read (fix round K10).
+                    self.unresolved.add(f"{module}.{base}.{attr}")
+                    continue
+            elif base in namespaces:
+                target = self._namespace_module(attr) or ""
             if target is None:
                 continue
             if target == "" or target not in self.modules:
                 if target == "":
-                    self.unresolved.add(f"cctally.{sub.attr}")
+                    self.unresolved.add(f"cctally.{attr}")
                 continue
-            self._module_attribute(target, sub.attr, producer)
+            self._module_attribute(target, attr, producer)
 
     def _module_attribute(self, module, name, producer=False) -> None:
         mod = self.modules[module]
@@ -1282,13 +1358,13 @@ class _BindingDependencies:
         mod = self.modules[module]
         for stmt in mod.bindings.get(name, ()):
             self.lines.append(f"binding {module}.{name} := "
-                              + _canonical(stmt))
+                              + _definition_text(stmt))
             self._value_names(module, stmt)
         for owner in mod.global_assigners.get(name, ()):
             # A runtime-initialized module name: its value is whatever the
             # assigning function (or bare declaration) states.
             self.lines.append(f"assigned {module}.{name} := "
-                              + _canonical(owner))
+                              + _definition_text(owner))
             if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.function(module, owner, producer=True)
             elif isinstance(owner, ast.ClassDef):
@@ -1311,7 +1387,7 @@ class _BindingDependencies:
         if node is None:
             node = mod.class_nodes[name]
         self.lines.append(f"computed-by {module}.{name} := "
-                          + _canonical(node))
+                          + _definition_text(node))
         if isinstance(node, ast.ClassDef):
             self._class(module, node)
             return

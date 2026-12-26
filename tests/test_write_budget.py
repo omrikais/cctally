@@ -278,14 +278,15 @@ def test_an_empty_ledger_reports_its_window_and_allowance():
     }
 
 
-@pytest.mark.parametrize("now, minutes", [
-    (dt.datetime(2026, 10, 3, 12, 0, tzinfo=UTC), 1440),
-    (dt.datetime(2026, 10, 3, 12, 30, tzinfo=UTC), 1470),
-    (dt.datetime(2026, 10, 3, 12, 59, 59, tzinfo=UTC), 1499),
+@pytest.mark.parametrize("now, minutes, seconds", [
+    (dt.datetime(2026, 10, 3, 12, 0, tzinfo=UTC), 1440, 0),
+    (dt.datetime(2026, 10, 3, 12, 30, tzinfo=UTC), 1470, 0),
+    # #1136 §4.7: the 59 seconds of the partial minute count (4 MiB x 59/60).
+    (dt.datetime(2026, 10, 3, 12, 59, 59, tzinfo=UTC), 1499, 59),
 ])
-def test_the_maintenance_limit_is_at_below_and_above(now, minutes):
+def test_the_maintenance_limit_is_at_below_and_above(now, minutes, seconds):
     largest = 100 * MiB
-    allowance = 4 * MiB * (minutes + 1) + largest
+    allowance = (4 * MiB * ((minutes + 1) * 60 + seconds)) // 60 + largest
     hour = "2026-10-03T05:00:00Z"
     at_limit = [{"hour": hour, "charged": allowance, "largest": largest}]
     above = [{"hour": hour, "charged": allowance + 1, "largest": largest}]
@@ -295,6 +296,41 @@ def test_the_maintenance_limit_is_at_below_and_above(now, minutes):
     over = wb.maintenance_statistic(above, now)
     assert over.verdict == "over"
     assert (over.window_minutes, over.allowance_bytes) == (minutes, allowance)
+
+
+def test_allowance_counts_partial_minute_seconds():
+    """#1136 §4.7: a charge settled to measured bytes may use the accrual of
+    a partial minute, so the statistic must count its seconds; a whole-minute
+    floor would call an operation inside the allowance `over`."""
+    now = dt.datetime(2026, 10, 3, 12, 0, 30, tzinfo=UTC)
+    largest = 3 * MiB
+    floor = 4 * MiB * (1440 * 60 + 30 + 60) // 60 + largest
+    assert floor == 4 * MiB * 1441 + 2 * MiB + largest
+    hour = "2026-10-03T05:00:00Z"
+    at = wb.maintenance_statistic(
+        [{"hour": hour, "charged": floor, "largest": largest}], now)
+    assert (at.allowance_bytes, at.verdict) == (floor, "ok")
+    above = wb.maintenance_statistic(
+        [{"hour": hour, "charged": floor + 1, "largest": largest}], now)
+    assert above.verdict == "over"
+    # The exact floor at a microsecond: 4 MiB x 1 us / 60 s is below a byte,
+    # so the allowance moves by one byte only every 14.3 us.
+    micro = wb.maintenance_statistic([], now + dt.timedelta(microseconds=15))
+    assert micro.allowance_bytes == (
+        4 * MiB * (1441 * 60_000_000 + 30_000_015) // 60_000_000)
+
+
+@pytest.mark.parametrize("now, minutes", [
+    (dt.datetime(2026, 10, 3, 12, 0, 0, 999_999, tzinfo=UTC), 1440),
+    (dt.datetime(2026, 10, 3, 12, 0, 59, 999_999, tzinfo=UTC), 1440),
+    (dt.datetime(2026, 10, 3, 12, 1, tzinfo=UTC), 1441),
+])
+def test_window_minutes_floored(now, minutes):
+    """The displayed window stays whole minutes while the allowance counts
+    the seconds."""
+    st = wb.maintenance_statistic([], now)
+    assert st.window_minutes == minutes
+    assert st.as_wire()["windowMinutes"] == minutes
 
 
 def test_ledger_buckets_follow_the_stated_window_boundaries():

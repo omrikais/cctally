@@ -512,6 +512,17 @@ describe('<CacheReportPanel /> #443 S1 hydrating vs failed', () => {
     expect(screen.queryByText(/\(loading\)/)).toBeNull();
   });
 
+  // Detects an endless "(loading)" over a read that already failed (#1179).
+  it('states a failed read while a rebuild nobody runs keeps the frame hydrating', () => {
+    const e = baseEnvelope();
+    e.hydrating = true;
+    e.panel_read_failures = { claude: { retrying: true, legacy: ['cache-report'] } };
+    updateSnapshot(e);
+    render(<CacheReportPanel />);
+    expect(screen.getByText(/could not be built/i)).toBeInTheDocument();
+    expect(screen.queryByText(/\(loading\)/)).toBeNull();
+  });
+
   it('uses warning failure chrome and an accessible failed-state label', () => {
     const e = baseEnvelope();
     e.hydrating = false;

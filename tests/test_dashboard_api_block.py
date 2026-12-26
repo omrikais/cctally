@@ -1,6 +1,8 @@
 """Tests for /api/block/:start_at — detail builder + HTTP handler."""
 import datetime as dt
 
+import pytest
+
 from conftest import load_script
 # `start` is aliased because this file also binds `start` as an ordinary
 # local in several tests, and a module-level name a function reassigns is a
@@ -994,11 +996,201 @@ def test_blocks_panel_serves_a_frozen_block_the_facts_the_modal_serves(
     assert abs(view.total_cost_usd - _FROZEN_COST) < 1e-9, view.total_cost_usd
 
 
+# ---- #876: what a retained block's cost covers ----
+
+
+@pytest.mark.parametrize("provenance,basis", [
+    (None, "lastObservation"),
+    ('{"version": 1, "costBasis": "windowEnd"}', "windowEnd"),
+    ('{"costBasis": "later"}', None)])
+def test_876_detail_and_panel_say_what_a_retained_cost_covers(
+    tmp_path, monkeypatch, provenance, basis,
+):
+    """Detects a retained cost shown without its cutoff, or a computed one
+    shown with one: the detail and the panel row carry the basis and the last
+    reading of the retained block only, and the source-qualified detail
+    passes them on."""
+    ns = load_script()
+    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
+    try:
+        encoded = urllib.parse.quote(_FROZEN_START, safe="")
+        computed = json.loads(
+            _raw_get(srv.server_address[1], f"/api/block/{encoded}")
+            .partition(b"\r\n\r\n")[2])
+        assert computed["facts_source"] == "computed", "non-vacuity"
+        assert (computed["cost_basis"], computed["last_observed_at"]) == (
+            None, None)
+        _freeze_block_facts(ns)
+        conn = ns["open_db"]()
+        try:
+            conn.execute("UPDATE five_hour_blocks "
+                         "SET pricing_provenance_json = ?", (provenance,))
+            conn.commit()
+            view = ns["_dashboard_build_blocks_view"](
+                conn,
+                dt.datetime(2026, 4, 22, 20, 0, tzinfo=dt.timezone.utc),
+                week_start_at=dt.datetime(2026, 4, 20, tzinfo=dt.timezone.utc),
+                week_end_at=dt.datetime(2026, 4, 27, tzinfo=dt.timezone.utc),
+                skip_sync=True,
+            )
+        finally:
+            conn.close()
+        body = json.loads(
+            _raw_get(srv.server_address[1], f"/api/block/{encoded}")
+            .partition(b"\r\n\r\n")[2])
+    finally:
+        stop(srv, srv._test_thread)
+    snap = ns["_empty_dashboard_snapshot"]()
+    snap.blocks_panel = list(view.rows)
+    rows = ns["snapshot_to_envelope"](
+        snap, now_utc=snap.generated_at)["blocks"]["rows"]
+    [row] = [r for r in rows if r["start_at"] == _FROZEN_START]
+    # The source-qualified detail passes on only the fields it lists.
+    qualified = ns["_cctally_dashboard"]._source_safe_claude_block_detail(
+        body, key="block")
+    for surface in (body, row, qualified):
+        assert surface["facts_source"] == "retained"
+        assert (surface["cost_basis"], surface["last_observed_at"]) == (
+            basis, "2026-04-22T18:55:00+00:00")
+
+
+def _second_account_block(ns, *, projects=()):
+    """A pending block of another account on the frozen block's interval."""
+    conn = ns["open_db"]()
+    try:
+        columns = [row[1] for row in conn.execute(
+            "PRAGMA table_info(five_hour_blocks)") if row[1] != "id"]
+        changed = {"account_key": "'other'", "is_closed": "0",
+                   "journal_id": "NULL", "total_cost_usd": "9.0"}
+        conn.execute(
+            f"INSERT INTO five_hour_blocks ({', '.join(columns)}) SELECT "
+            + ", ".join(changed.get(name, name) for name in columns)
+            + " FROM five_hour_blocks")
+        for account, project, cost in projects:
+            conn.execute(
+                "INSERT INTO five_hour_block_projects (block_id, "
+                "five_hour_window_key, project_path, cost_usd, entry_count) "
+                "SELECT id, five_hour_window_key, ?, ?, 1 "
+                "FROM five_hour_blocks WHERE account_key = ?",
+                (project, cost, account))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_876_a_pending_block_beside_a_closed_one_makes_the_interval_ambiguous(
+    tmp_path, monkeypatch,
+):
+    """Detects one account's closed block served as the interval's whole cost
+    while another account's block of the same interval is still pending."""
+    ns = load_script()
+    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
+    try:
+        _freeze_block_facts(ns)
+        _second_account_block(ns)
+        encoded = urllib.parse.quote(_FROZEN_START, safe="")
+        body = json.loads(
+            _raw_get(srv.server_address[1], f"/api/block/{encoded}")
+            .partition(b"\r\n\r\n")[2])
+    finally:
+        stop(srv, srv._test_thread)
+    assert body["facts_source"] == "computed"
+    assert body["cost_usd"] != _FROZEN_COST
+
+
+def test_876_the_blocks_share_never_adds_two_accounts_stored_projects(
+    tmp_path, monkeypatch,
+):
+    """Detects a shared project breakdown that sums the stored rows of two
+    accounts' blocks on one interval, of which one is still provisional,
+    under a total that is computed: such an interval is attributed by
+    ownership, and an interval with one block keeps its stored rows."""
+    ns = load_script()
+    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
+    try:
+        _freeze_block_facts(ns)
+        conn = ns["open_db"]()
+        account = conn.execute(
+            "SELECT account_key FROM five_hour_blocks").fetchone()[0]
+        conn.execute(
+            "INSERT INTO five_hour_block_projects (block_id, "
+            "five_hour_window_key, project_path, cost_usd, entry_count) "
+            "SELECT id, five_hour_window_key, '/stored', 4.5, 1 "
+            "FROM five_hour_blocks")
+        conn.commit()
+        conn.close()
+        recent = [{"start_at": _FROZEN_START, "cost_usd": 1.0}]
+        assert ns["_share_per_block_per_project"](recent) == {
+            _FROZEN_START: {"/stored": 4.5}}
+        _second_account_block(ns, projects=[("other", "/stored-other", 9.0)])
+        assert account != "other"
+        owned = ns["_share_per_block_per_project"](recent)[_FROZEN_START]
+    finally:
+        stop(srv, srv._test_thread)
+    assert owned and not {"/stored", "/stored-other"} & set(owned), owned
+
+
+@pytest.mark.parametrize("state", [
+    "complete", "cutoff", "pending", "replaced", "current"])
+def test_876_the_dashboard_blocks_share_notes_a_partial_cost(
+    tmp_path, monkeypatch, state,
+):
+    """Detects a shared blocks artifact whose costs stop at a last reading, or
+    are not final yet, without saying so, in every template: also those of an
+    open block whose window a new one replaced before its reset, and not those
+    of the current block."""
+    from test_five_hour_blocks_json import make_current
+    ns = load_script()
+    if state in ("replaced", "current"):
+        monkeypatch.setenv("CCTALLY_AS_OF", "2026-04-22T18:30:00Z")
+    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
+    try:
+        _freeze_block_facts(ns)
+        conn = ns["open_db"]()
+        if state in ("pending", "replaced", "current"):
+            reset = "2026-04-22T19:00:00+00:00"
+            conn.execute(
+                "UPDATE five_hour_blocks SET is_closed = 0, "
+                "five_hour_window_key = ?", (ns["_canonical_5h_window_key"](
+                    int(dt.datetime.fromisoformat(reset).timestamp())),))
+            conn.commit()
+            make_current(
+                ns, reset if state == "current" else
+                "2026-04-22T23:10:00+00:00", "2026-04-22T18:20:00Z")
+        elif state == "complete":
+            conn.execute(
+                "UPDATE five_hour_blocks SET pricing_provenance_json = ?",
+                ('{"version": 1, "costBasis": "windowEnd"}',))
+        conn.commit()
+        view = ns["_dashboard_build_blocks_view"](
+            conn, dt.datetime(2026, 4, 22, 20, 0, tzinfo=dt.timezone.utc),
+            week_start_at=dt.datetime(2026, 4, 20, tzinfo=dt.timezone.utc),
+            week_end_at=dt.datetime(2026, 4, 27, tzinfo=dt.timezone.utc),
+            skip_sync=True)
+        conn.close()
+        snap = ns["_empty_dashboard_snapshot"]()
+        snap.blocks_panel = list(view.rows)
+        data = ns["_build_blocks_share_panel_data"]({}, snap)
+    finally:
+        stop(srv, srv._test_thread)
+    import _lib_share_templates as templates
+    for template in templates.SHARE_TEMPLATES:
+        if template.panel != "blocks":
+            continue
+        notes = template.builder(panel_data=data, options={}).notes
+        assert len(notes) == (state not in ("complete", "current")), (
+            template.id, notes)
+        text = " ".join(notes)
+        assert ("only up to the last usage reading" in text) is (
+            state == "cutoff")
+        assert ("not settled yet" in text) is (
+            state in ("pending", "replaced"))
+
+
 # ── #787 / #861 I3b: block detail is a query read with no sync (AD10) ───────
 
 import fcntl
 
-import pytest
 
 
 @pytest.mark.parametrize("state", ["retained", "maintenance", "live_repair",

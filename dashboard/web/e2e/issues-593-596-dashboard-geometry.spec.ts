@@ -186,6 +186,18 @@ test('#773 — independently bounded Claude account spend does not claim one cur
       { ...base, accountKey: 'b'.repeat(32), label: 'personal', spendUsd: 2.10,
         spendWindow: { kind: 'subscription-week', startAt: '2026-04-13T14:00:00Z', endAt: '2026-04-16T09:00:00Z' } },
     ];
+    // #960 — `work` reported last and has a live cycle; `personal`'s ended.
+    envelope.current_week.account_key = 'a'.repeat(32);
+    envelope.claude_current_weeks = {
+      ['a'.repeat(32)]: {
+        state: 'available', account_label: 'work', week_label: envelope.header.week_label,
+        current_week: envelope.current_week,
+      },
+      ['b'.repeat(32)]: {
+        state: 'no_current_reading', account_label: 'personal', week_label: null,
+        current_week: null, week_index: [],
+      },
+    };
   });
   await page.setViewportSize({ width: 390, height: 900 });
   await page.goto('/');
@@ -195,8 +207,12 @@ test('#773 — independently bounded Claude account spend does not claim one cur
   await expect(hero.locator('.hero-spent')).toHaveAttribute('aria-label', 'Spent across latest account cycles');
   await hero.screenshot({ path: e2eRuntimePath('issue-773-evidence/390-merged-account-hero.png') });
   await page.getByRole('radio', { name: /personal/ }).click();
-  await expect(hero.locator('.hs-label')).toHaveText('SPENT · ACCOUNT CYCLE');
-  await expect(hero.locator('.hero-spent')).toHaveAttribute('aria-label', 'Spent over latest account cycle');
+  // The ended cycle's $2.10 is not this cycle's spend, and neither is `work`'s.
+  await expect(hero.locator('.hs-label')).toHaveText('SPENT THIS CYCLE');
+  await expect(hero.locator('.hero-spent')).toHaveAttribute('aria-label', 'Spent this cycle');
+  await expect(hero.locator('.hero-spent')).toContainText('—');
+  await expect(hero.locator('.hero-spent')).not.toContainText('$');
+  await expect(hero.getByText('no current reading')).toBeVisible();
   await hero.screenshot({ path: e2eRuntimePath('issue-773-evidence/390-focused-account-hero.png') });
 });
 

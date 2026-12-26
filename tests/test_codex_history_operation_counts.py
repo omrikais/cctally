@@ -218,11 +218,15 @@ _P1, _PA, _P2, _P3, _PB = (f"/h/{name}.jsonl" for name in (
     "a-001", "b-002", "b-003", "c-004", "d-005"))
 
 
-def _qrec(path, offset, raw):
-    return {"t": "obs", "provider": "codex", "account": None, "payload": {
+def _qrec(path, offset, raw, captured="2026-07-20T10:00:00Z"):
+    # Journal-shaped: a record id and the observation kind, which every
+    # appended record carries and #973's placement keys each occurrence on.
+    return {"t": "obs", "provider": "codex", "account": None,
+            "id": f"975-{path}-{offset}-{raw}-{captured}", "payload": {
+        "kind": "quota_window_snapshot",
         "source": "codex", "source_root_key": _SEED_ROOT,
         "source_path": path, "line_offset": offset,
-        "captured_at_utc": "2026-07-20T10:00:00Z", "observed_slot": "secondary",
+        "captured_at_utc": captured, "observed_slot": "secondary",
         "logical_limit_key": _SEED_LIMIT, "limit_id": None, "limit_name": None,
         "window_minutes": 10080, "used_percent": 10.0, "resets_at_utc": raw,
         "plan_type": None, "individual_limit_json": None, "reached_type": None,
@@ -230,13 +234,16 @@ def _qrec(path, offset, raw):
 
 
 def _store_rows(ns, *rows):
-    """Commit quota rows directly, as another writer would."""
+    """Commit quota rows as another writer would: each its own applied
+    journal-shaped observation, so under #973 placement the stored row is a
+    counted occurrence (a row no occurrence carries cannot exist once 062
+    has applied), and its raw reset is the row's committed evidence."""
     journal = sys.modules["_cctally_journal"]
     conn = ns["open_cache_db"]()
     try:
         for path, offset, raw in rows:
-            conn.execute(journal._QUOTA_SNAPSHOT_INSERT, journal._quota_snapshot_values(
-                _qrec(path, offset, raw), raw))
+            journal._apply_quota_records(
+                conn, [_qrec(path, offset, raw)], quiet=True)
         conn.commit()
     finally:
         conn.close()
@@ -304,14 +311,18 @@ def _seed_reads(monkeypatch):
 
 
 def test_provenance_seed_isolates_declined_evidence(env):
-    """A's observation is declined by `INSERT OR IGNORE` (its natural key is
-    already stored with R1), yet resolving it unions R1 and R3 in A's
-    resolver. That union must stay private to A: B's stored anchor equals the
-    new-resolver-per-call oracle (R3), not R1."""
+    """A's observation is declined (its natural key is already stored with
+    R1; under #973 placement it ranks below the stored reading there), yet
+    resolving it could union R1 and R3 in A's resolver. That union must stay
+    private to A: B's stored anchor equals the new-resolver-per-call oracle
+    (R3), not R1."""
     ns = env[0]
     _store_rows(ns, (_P1, 0, _R1), (_P3, 0, _R3), (_PA, 0, _R1))
     share = _cache()._CodexWalkShare()
-    assert _identity(share, _PA, [_qrec(_PA, 0, _R2)]) == (True, True)
+    # #973: A's reading at the stored key is captured later, so it ranks
+    # below the stored one there (spec 5.2) and is not counted.
+    assert _identity(share, _PA, [
+        _qrec(_PA, 0, _R2, captured="2026-07-20T10:05:00Z")]) == (True, True)
     assert _anchor(ns, _PA) == [_R1]          # declined: the stored row stands
     b_records = [_qrec(_PB, 0, _RB)]
     oracle = _oracle_anchor(ns, b_records, _PB)

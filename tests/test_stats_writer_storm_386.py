@@ -619,12 +619,17 @@ def test_stats_open_respects_quarantine_pending_record(tmp_path):
 
 
 def _doctor_stats_file_refused(res: subprocess.CompletedProcess) -> bool:
-    """`doctor --json` reports the stats.db file check as a failed open.
+    """`doctor --json` reports the stats.db file check as declined by the
+    pending quarantine record.
 
     Keyed on the exact check (`db.stats.file`) rather than on a substring of the
     whole payload: a healthy doctor report already contains the word
     "maintenance" elsewhere, so a blanket text match is a false positive — which
     is how the first draft of this helper failed its own control run.
+
+    #1053: a valid pending record is confirmed maintenance, so the check is a
+    WARN naming the pending recovery and how to retry it, not a failed open
+    (failure: Doctor tells the user to restore or purge a healthy store).
     """
     try:
         payload = json.loads(res.stdout)
@@ -634,8 +639,14 @@ def _doctor_stats_file_refused(res: subprocess.CompletedProcess) -> bool:
         for check in category.get("checks", []):
             if check.get("id") == "db.stats.file":
                 return (
-                    check.get("severity") == "fail"
-                    and "could not open" in (check.get("summary") or "")
+                    check.get("severity") == "warn"
+                    and check.get("summary")
+                    == "an interrupted stats.db recovery is pending"
+                    and check.get("remediation")
+                    == ("Start or restart `cctally dashboard` to retry it, "
+                        "then re-run Doctor.")
+                    and (check.get("details") or {}).get("maintenance_kind")
+                    == "pending_quarantine"
                 )
     return False
 

@@ -64,8 +64,8 @@ for _name, _value in (
 # The shell half is deliberately unchanged: its harnesses passed on all three
 # legs, and bin/_lib-fixture-harness.sh already pins NO_COLOR=1 on the
 # commands it runs.
-for _name in ("CODEX_HOME", "DO_NOT_TRACK", "CCTALLY_DISABLE_TELEMETRY",
-              "CI", "FORCE_COLOR", "NO_COLOR"):
+for _name in ("CODEX_HOME", "ANTIGRAVITY_DATA_DIR", "DO_NOT_TRACK",
+              "CCTALLY_DISABLE_TELEMETRY", "CI", "FORCE_COLOR", "NO_COLOR"):
     os.environ.pop(_name, None)
 
 
@@ -163,6 +163,14 @@ _owner_env.scrub_owner_env(os.environ)
 _REAL_PROD_MIGRATION_LOG = (
     pathlib.Path.home() / ".local" / "share" / "cctally" / "logs" / "migration-errors.log"
 )
+
+# #1144 S1: no test reads the developer's real Antigravity profile. The
+# discovery kernel refuses any root at or below this path (inherited by every
+# child process); the account database names the real home, not $HOME.
+import pwd as _pwd  # noqa: E402
+
+os.environ["CCTALLY_TEST_FORBID_ANTIGRAVITY_ROOT"] = os.path.realpath(
+    os.path.join(_pwd.getpwuid(os.getuid()).pw_dir, ".gemini"))
 
 
 # --- the fail-closed production-write detector (#529 S4) -------------------
@@ -871,6 +879,11 @@ def reset_snapshot_cache_test_state() -> None:
         # Before the identity reset: it can collapse pending Codex forced
         # paths into codex_requalify_all, which the identity reset clears.
         "reset_codex_accounting_cache_state",
+        # #888 S2 §5.8: the consumed record and the consumed token live
+        # outside the carrier, so no carrier reset clears them; a token an
+        # earlier test consumed would otherwise certify a later test's empty
+        # carrier. The allocator is not rewound.
+        "reset_codex_accounting_consumption_for_tests",
         "reset_doctor_memo",
         # #1124: every root of _snapshot_accelerator_roots() is cleared, so
         # an exact-money test's leftover entries never reach a later test.
@@ -887,6 +900,18 @@ def reset_snapshot_cache_test_state() -> None:
         "reset_project_identity_state",
     ):
         getattr(_sc, _name)()
+    # #888 S2 §5.8: the projected provenance record and the TUI's
+    # quota-identity diagnostic latch are process-local too. Only an already
+    # loaded module is reset; importing one here would load the CLI's
+    # siblings early; a test's stand-in module without the hook is skipped.
+    for _module, _hook in (
+        ("_cctally_dashboard_sources",
+         "reset_codex_projected_provenance_for_tests"),
+        ("_cctally_tui", "_tui_reset_quota_identity_diagnostics_for_tests"),
+    ):
+        _reset = getattr(sys.modules.get(_module), _hook, None)
+        if _reset is not None:
+            _reset()
     # #1124: only after every clear returned, back to "no accelerator filled
     # yet". Left at an exact-money test's True, a later non-exact test's
     # first guard call clears that test's own seeds (broad run #1123); False
@@ -896,11 +921,14 @@ def reset_snapshot_cache_test_state() -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_snapshot_dispatch_state():
-    """Clear process-global rebuild state before each test.
+    """Clear process-global state before each test.
 
     The ``_lib_snapshot_cache`` part is ``reset_snapshot_cache_test_state``.
-    The dashboard-source caches and the milestone-history memo are reset
-    here, after it, each guarded.
+    The dashboard-source caches, the milestone-history memo, the read-model
+    failed-walk record (#1196) and the owner-attention coalescing map
+    (#1210) are reset here, after it, each guarded: the dashboard-source
+    caches inside a try, the others only when their module is already
+    loaded.
     """
     reset_snapshot_cache_test_state()
     try:
@@ -917,6 +945,25 @@ def _reset_snapshot_dispatch_state():
             _mh.reset_codex_cycle_inputs_memo()
         except Exception:
             pass
+    # #1196: the failed-walk record is process-wide by design, so a test
+    # whose refresh walk failed would otherwise hold that provider degraded
+    # in every later test on its worker (the landing gate's
+    # test_the_published_envelope_is_unchanged_by_the_recorder).
+    _serving = sys.modules.get("_cctally_read_model_serving")
+    if _serving is not None:
+        _serving.forget_failed()
+    # #1210: notify_owner drops a notification whose (store, readable,
+    # reason, obligations) key already fired within
+    # _OWNER_ATTENTION_COALESCE_S (0.25 s), and its timestamp map is
+    # process-wide. A test that sent the same notification moments earlier
+    # would swallow the next test's, whose callback then sees nothing:
+    # test_codex_request_entry_dispositions silenced
+    # test_codex_request_on_a_busy_store_reports_busy_pending 0.18 s later
+    # whenever tests/test_store_authority_787.py ran whole.
+    _core = sys.modules.get("_cctally_core")
+    _owner_attention_last = getattr(_core, "_OWNER_ATTENTION_LAST", None)
+    if isinstance(_owner_attention_last, dict):
+        _owner_attention_last.clear()
     yield
 
 
@@ -1285,6 +1332,7 @@ def redirect_paths(ns, monkeypatch, tmp_path):
         "CONVERSATIONS_DB_PATH": share / "conversations.db",
         "CACHE_LOCK_PATH": share / "cache.db.lock",
         "CACHE_LOCK_CODEX_PATH": share / "cache.db.codex.lock",
+        "CACHE_LOCK_ANTIGRAVITY_PATH": share / "cache.db.antigravity.lock",
         "CACHE_LOCK_MAINTENANCE_PATH": share / "cache.db.maintenance.lock",
         "CONVERSATIONS_LOCK_PATH": share / "conversations.db.lock",
         "CONVERSATIONS_LOCK_CODEX_PATH": share / "conversations.db.codex.lock",

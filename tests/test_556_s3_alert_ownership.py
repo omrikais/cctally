@@ -53,3 +53,15 @@ def test_the_vendor_arms_keep_their_pre_s3_answers(axis):
 def test_codex_budget_is_codex_owned_whatever_its_vendor_field_says():
     assert tui.alert_row_owner("codex_budget", "codex", None) == "codex"
     assert tui.alert_row_owner("codex_budget", None, None) == "codex"
+
+
+@pytest.mark.parametrize("axis,vendor", [
+    ("antigravity_budget", "antigravity"),
+    ("budget", "antigravity"),
+    ("project_budget", "antigravity"),
+])
+def test_1145_antigravity_rows_are_never_claude_or_codex(axis, vendor):
+    """#1145 S2 §6.12: an Antigravity row that reached the legacy mapper
+    would otherwise render in the Claude tab (an absent or non-Codex vendor
+    reads as Claude)."""
+    assert tui.alert_row_owner(axis, vendor, None) == "antigravity"

@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'react';
-import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { Sparkline } from '../components/Sparkline';
 import { SortableHeader } from '../components/SortableHeader';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailure } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { cardRegionClick } from '../lib/cardRegion';
@@ -21,8 +22,11 @@ import { PeriodAccountChips } from '../components/PeriodAccountChips';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
 import {
+  failedSources,
+  panelReadState,
   presentationProviders,
   presentationTrend,
+  type ProviderReadState,
   type TrendProviderSection,
 } from '../lib/dashboardPresentation';
 
@@ -68,11 +72,27 @@ function TrendSection({
   section,
   trendOverride,
   composed,
+  read,
 }: {
   section: TrendProviderSection;
+  read: ProviderReadState | undefined;
   trendOverride: ReturnType<typeof getState>['prefs']['trendSortOverride'];
   composed: boolean;
 }) {
+  const failure = read?.status === 'failed' ? (
+    <PanelReadFailure
+      source={section.source}
+      noun="$/1% trend"
+      retrying={read.retrying}
+      hasRows={section.rows.length > 0}
+      // Half a column wide: the padded box would push the chart out of the card.
+      className={composed ? 'provider-section-reason' : undefined}
+    />
+  ) : null;
+  if (section.rows.length === 0) {
+    if (failure) return failure;
+    if (read?.status === 'loading') return <PanelSkeleton lines={composed ? 2 : 3} />;
+  }
   const data: TrendChartDatum[] = section.rows.map((row) => ({
     ...row,
     // #620 S1 — no `?? 0`. A withheld rate has no height, and `Sparkline`
@@ -94,6 +114,7 @@ function TrendSection({
   const sparkId = composed ? `trend-spark-${section.source}` : 'trend-spark';
   return (
     <>
+        {failure}
         {/* #265 B — the chart leads and stays pinned; the table scrolls beneath
             it (`.trend-table-wrap`), so a thin history no longer pushes the
             sparkline + legend below the S4 in-card fold. */}
@@ -161,15 +182,27 @@ export function TrendPanel() {
     () => getState().prefs.trendSortOverride,
   );
   const totalRows = presentation.sections.reduce((sum, section) => sum + section.rows.length, 0);
-  const hydratingEmpty = presentationProviders(env, activeSource).hydrating && totalRows === 0;
+  const { accountKey } = useAccountScope(activeSource, scopeProviderFor(activeSource));
+  const reads = panelReadState(env, activeSource, 'trend', accountKey);
+  const failed = failedSources(reads);
+  const readOf = (section: TrendProviderSection) => reads.find((read) => read.source === section.source);
+  const unread = (section: TrendProviderSection | undefined) =>
+    section != null && section.rows.length === 0 && failed.includes(section.source);
+  const hydratingEmpty = totalRows === 0 && failed.length === 0
+    && (presentationProviders(env, activeSource).hydrating
+      || reads.some((read) => read.status === 'loading'));
   const single = presentation.sections[0];
   const singleVocabulary = trendVocabulary(single?.source ?? 'claude');
   // #750 S4 §4.1: the composed subtitle goes through the vocabulary too. It
   // hardcoded `w` for Claude and `c` for Codex, which is the same
   // week-versus-cycle distinction that module no longer draws.
   const sub = activeSource === 'all'
-    ? `(Claude ${presentation.sections[0]?.rows.length ?? 0}c · Codex ${presentation.sections[1]?.rows.length ?? 0}c)`
-    : `(${trendUnitCount(single?.rows.length ?? 0, singleVocabulary)})`;
+    ? `(${presentation.sections
+        .map((section) => `${section.label} ${unread(section) ? 'unavailable' : `${section.rows.length}c`}`)
+        .join(' · ')})`
+    : unread(single)
+      ? '(unavailable)'
+      : `(${trendUnitCount(single?.rows.length ?? 0, singleVocabulary)})`;
 
   return (
     <section
@@ -218,7 +251,7 @@ export function TrendPanel() {
         <span className="sub">{hydratingEmpty ? '(loading)' : sub}</span>
       </div>
       <div className="panel-body">
-        {env?.hydrating && totalRows === 0 ? (
+        {env?.hydrating && totalRows === 0 && failed.length === 0 ? (
           <PanelSkeleton />
         ) : activeSource === 'all' ? (
           <div className="source-all-sections provider-composition trend-provider-composition">
@@ -238,15 +271,17 @@ export function TrendPanel() {
                   <span className="provider-summary-label">
                     {/* Routed through the vocabulary rather than branching on
                         the provider (#750 S4 §4.1). */}
-                    {trendUnitCount(section.rows.length, trendVocabulary(section.source))}
+                    {section.rows.length === 0 && readOf(section)?.status !== 'ok'
+                      ? unread(section) ? 'unavailable' : 'loading'
+                      : trendUnitCount(section.rows.length, trendVocabulary(section.source))}
                   </span>
                 </div>
-                <TrendSection section={section} trendOverride={trendOverride} composed />
+                <TrendSection section={section} trendOverride={trendOverride} composed read={readOf(section)} />
               </section>
             ))}
           </div>
         ) : single ? (
-          <TrendSection section={single} trendOverride={trendOverride} composed={false} />
+          <TrendSection section={single} trendOverride={trendOverride} composed={false} read={readOf(single)} />
         ) : null}
       </div>
     </section>

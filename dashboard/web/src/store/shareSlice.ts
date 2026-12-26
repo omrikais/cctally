@@ -29,6 +29,10 @@ export interface ShareModalState {
   // SET_ACCOUNT_FOCUS. `null` = All accounts (the whole-source snapshot). The
   // master store stamps it from the resolved focus of the captured source.
   account: string | null;
+  // #960 — the focused Claude account captured beside it. Only the Current Week
+  // share can be scoped to it, so `ShareModalRoot` passes it for that panel
+  // alone. Absent when no Claude account is focused.
+  claude_account?: string;
   // Element id captured when the share modal opens; <ShareModalRoot>
   // uses it to re-acquire the trigger element for focus restoration on
   // close (a11y: matches the existing panel-modal focus-restore pattern).
@@ -71,6 +75,8 @@ export type ShareAction =
       // #341 Task 4 — the focused account (accountKey) captured at OPEN_SHARE;
       // null (default) = All accounts.
       account?: string | null;
+      // #960 — the focused Claude account, captured the same way.
+      claude_account?: string | null;
     }
   | { type: 'CLOSE_SHARE' }
   | { type: 'OPEN_COMPOSER' }
@@ -85,9 +91,14 @@ export function shareReducer(state: ShareSlice, action: ShareAction): ShareSlice
       // discriminated-union checks downstream.
       const source: DashboardSelection = action.source ?? 'claude';
       const account: string | null = action.account ?? null;
-      const modal: ShareModalState = action.params !== undefined
-        ? { panel: action.panel, triggerId: action.triggerId, source, account, params: action.params }
-        : { panel: action.panel, triggerId: action.triggerId, source, account };
+      const modal: ShareModalState = {
+        panel: action.panel,
+        triggerId: action.triggerId,
+        source,
+        account,
+        ...(action.claude_account == null ? {} : { claude_account: action.claude_account }),
+        ...(action.params === undefined ? {} : { params: action.params }),
+      };
       return { ...state, shareModal: modal };
     }
     case 'CLOSE_SHARE':

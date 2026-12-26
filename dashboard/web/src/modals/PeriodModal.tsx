@@ -5,13 +5,17 @@ import { PeriodDetailCard } from './PeriodDetailCard';
 import { PeriodTable } from './PeriodTable';
 import { KeyHintFooter } from '../components/KeyHintFooter';
 import { ShareIcon } from '../components/ShareIcon';
-import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { PanelReadFailures } from '../components/PanelReadFailure';
+import { PanelSkeleton } from '../components/PanelSkeleton';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { useKeymap } from '../hooks/useKeymap';
 import { keyOf, stepPeriod, type PeriodVariant } from './periodNav';
 import { dailyToPeriodRow } from './historyData';
 import { dispatch, getState, subscribeStore, topmostStoreFocusLayer, type ModalKind } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
 import {
+  failedSources,
+  panelReadState,
   presentationDailyLegs,
   presentationDailyRows,
   presentationPeriodRows,
@@ -134,6 +138,8 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
   );
 
   const { rows: keyed, withheld } = buildKeyed(variant, env, source);
+  const { accountKey } = useAccountScope(source, scopeProviderFor(source));
+  const reads = panelReadState(env, source, DETAIL_VARIANT[variant], accountKey);
   const navRows = keyed.map((k) => k.nav);
   const periodRows = keyed.map((k) => k.period);
 
@@ -210,11 +216,18 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
 
   return (
     <Modal title={title} accentClass={accentClass} headerExtras={headerExtras} wide={wide} paneScroll={paneScroll} dataSource={source}>
+      <PanelReadFailures
+        reads={reads}
+        noun={`${DETAIL_VARIANT[variant]} usage`}
+        // Only the All view mixes providers, and its rows name theirs.
+        rows={periodRows.map((row) => ({ source: row.source ?? source }))}
+      />
       {withheld ? (
         <div className="panel-empty panel-withheld" data-withheld-code={withheld.code}>
           {withheldMessage(withheld, 'history')}
         </div>
-      ) : navRows.length === 0 ? (
+      ) : navRows.length === 0 ? failedSources(reads).length > 0 ? null
+        : reads.some((read) => read.status === 'loading') ? <PanelSkeleton /> : (
         <div className="panel-empty">No usage history yet.</div>
       ) : (
         <>

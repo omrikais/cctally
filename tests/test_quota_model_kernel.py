@@ -3565,6 +3565,27 @@ def test_55_families_normalise_to_themselves_with_general_participation():
         assert "operator-supplied in #978" in qm.FAMILY_PROVENANCE[name]
 
 
+@pytest.mark.parametrize("family", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_a_56_only_day_is_fitted_under_its_own_family(family):
+    # The operator confirmed on 2026-12-21 that both drain the general weekly
+    # meter as the 5.5 models do. Without the catalogue entries this day is
+    # withheld as `unsupported-composition`; aliasing either onto its 5.5
+    # predecessor would assert equal consumption and hide the substitution
+    # from the family axis (#704).
+    assert qm.normalize_family(family) == family
+    assert qm.family_participation(family) == "general"
+    assert "operator-supplied" in qm.FAMILY_PROVENANCE[family]
+    entry = qm.EntryRecord(at=_NEW_ERA_DAY.replace(hour=3), model=family,
+                           fresh=1000, output=0, cache_create_total=0,
+                           cache_1h=0, cache_read=0)
+    later = _NEW_ERA_DAY + dt.timedelta(days=2)
+    obs = qm.build_daily_series(
+        _one_day_segments(_NEW_ERA_DAY), [entry], now=later,
+        newest_entry_at=later, era=_era("opus-5-5"))
+    assert [o.cause for o in obs] == [None]
+    assert obs[0].family_shares == {family: pytest.approx(1.0)}
+
+
 def test_completed_55_only_day_is_not_unsupported_composition():
     obs = qm.build_daily_series(
         _one_day_segments(_NEW_ERA_DAY), _new_era_entries(_NEW_ERA_DAY),

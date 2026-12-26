@@ -650,11 +650,28 @@ def _publication_obs():
     return [r for r in _usage_obs() if r["payload"].get("publication_id")]
 
 
+def _plan_identity(plan, account):
+    """The identity a current plan is hashed under: everything frozen before
+    `publicationId` is computed."""
+    import _lib_statusline_candidates as candidates
+    frozen = {k: v for k, v in plan.items() if k not in (
+        "publicationId", "control", "journalHighWater", "intakeSequence")}
+    return hashlib.sha256(json.dumps(
+        {"protocolGeneration": candidates.PROTOCOL_GENERATION,
+         "account": account, **frozen},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+
+
 def _previous_release_plan(plan, account):
     """The same frozen plan as the previous release froze it: no fold-policy
-    revision, and the identity that release hashed without one."""
+    revision and no close policy, and the identity that release hashed
+    without them."""
     import _lib_statusline_candidates as candidates
     old = {k: v for k, v in plan.items() if k != "foldPolicy"}
+    old["provenance"] = {**plan["provenance"], "sevenDay": {
+        k: v for k, v in plan["provenance"]["sevenDay"].items()
+        if k != "fiveHourClosePolicy"}}
     frozen = {k: old[k] for k in ("capturedAt", "binding", "sevenDay", "fiveHour",
                                   "fiveHourWindowKey", "provenance")}
     old["publicationId"] = hashlib.sha256(json.dumps(
@@ -716,8 +733,12 @@ def test_42_a_frozen_plan_keeps_its_revision_payload_and_identity(
     if plan_era == "current":
         assert plan.get("foldPolicy") == 1, (
             f"a newly frozen plan carries no fold-policy revision: {sorted(plan)}")
+        # #876 spec 4.1: the close policy is frozen before the identity is.
+        assert plan["provenance"]["sevenDay"]["fiveHourClosePolicy"] == 1
+        assert plan["publicationId"] == _plan_identity(plan, account)
     else:
         assert "foldPolicy" not in plan
+        assert "fiveHourClosePolicy" not in plan["provenance"]["sevenDay"]
     appended = _publication_obs()
     assert len(appended) == (0 if boundary == "before_append" else 1)
     _identity("B")
@@ -731,6 +752,8 @@ def test_42_a_frozen_plan_keeps_its_revision_payload_and_identity(
     payload = records[0]["payload"]
     assert payload["publication_id"] == plan["publicationId"]
     assert payload.get("fold_policy") == plan.get("foldPolicy")
+    assert (payload.get("five_hour_close_policy")
+            == plan["provenance"]["sevenDay"].get("fiveHourClosePolicy"))
     assert records[0]["at"] == _iso(NOW)
     assert sl._read_transition(account, now_epoch=NOW + 100).publication is None
     assert len(_rows(app, account)) == 1

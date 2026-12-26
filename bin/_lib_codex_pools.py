@@ -9,6 +9,7 @@ Spec: docs/superpowers/specs/2026-07-25-373-codex-foreign-pool-phantom-week.md
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 
 
@@ -58,6 +59,46 @@ def codex_key_model_pool(logical_limit_key: object) -> str | None:
     if not isinstance(pool, str) or not pool.strip():
         return None
     return pool.strip().lower()
+
+
+def codex_quota_row_pool(
+    logical_limit_key: object, limit_name: object,
+) -> str | None:
+    """The model pool one quota window belongs to, ``None`` for the account's.
+
+    The name behind ``is_model_scoped_codex_quota``: the key's own ``modelPool``
+    first, else the pool its provider label names (#1074).
+    """
+    return (codex_key_model_pool(logical_limit_key)
+            or codex_model_scoped_quota_pool(limit_name))
+
+
+_ELECTION_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def codex_five_hour_election_key(
+    logical_limit_key: object, limit_name: object,
+    current_percent: float | None, last_observed_at: dt.datetime | None,
+) -> tuple:
+    """Rank one limit among those sharing a physical 5-hour window (#1074).
+
+    The representative is ``min(members, key=...)`` over the members in read
+    order, which keeps the first on a tie. An account-level limit always
+    outranks a model pool. Among account-level limits the highest percentage
+    wins, as the account card shows. Among a pool's spellings the NEWEST
+    reading wins, then the highest percentage: a limit can fall inside one
+    window, so an older spelling must not outrank the pool's newer reading.
+    ``last_observed_at`` is when the current value was first read: a repeat
+    does not renew it, because a session that has not refreshed repeats an old
+    value. An absent percentage or time ranks last.
+    """
+    by_percent = (current_percent is None, -float(current_percent or 0.0))
+    if codex_quota_row_pool(logical_limit_key, limit_name) is None:
+        return (0, *by_percent)
+    if last_observed_at is None:
+        return (1, True, 0, *by_percent)
+    age = (_ELECTION_EPOCH - last_observed_at) // dt.timedelta(microseconds=1)
+    return (1, False, age, *by_percent)
 
 
 def _key_has_model_pool(logical_limit_key: object) -> bool:

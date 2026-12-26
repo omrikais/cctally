@@ -1255,18 +1255,21 @@ def cmd_cache_report(args: argparse.Namespace) -> int:
             print("(no cache activity in window)")
         return 0
 
-    if mode == "session":
-        rows = _aggregate_cache_by_session(
-            since, until, project=args.project, account_key=acct_key)
-    else:
-        # Task A3: pass the resolved display_tz so day buckets match the
-        # ``--tz`` flag (closes the pre-existing minor bug where the
-        # window edges shifted but day buckets stayed on host-local —
-        # spec §1.6 / plan A3).
-        rows = _aggregate_cache_by_day(
-            since, until, project=args.project, display_tz=tz,
-            account_key=acct_key,
-        )
+    # #1195 6.9: the day and session loaders' sync refuses a cache.db busy
+    # (exit 3).
+    with c.claude_totals_boundary():
+        if mode == "session":
+            rows = _aggregate_cache_by_session(
+                since, until, project=args.project, account_key=acct_key)
+        else:
+            # Task A3: pass the resolved display_tz so day buckets match the
+            # ``--tz`` flag (closes the pre-existing minor bug where the
+            # window edges shifted but day buckets stayed on host-local —
+            # spec §1.6 / plan A3).
+            rows = _aggregate_cache_by_day(
+                since, until, project=args.project, display_tz=tz,
+                account_key=acct_key,
+            )
 
     if not rows:
         if args.json:

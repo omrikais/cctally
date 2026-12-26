@@ -12,6 +12,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
 
 import _cctally_cache as cache
 import _cctally_db as db
+from _fixture_builders import create_cache_db
 import _lib_codex_conversation as codex_kernel
 import _lib_codex_conversation_query as codex_query
 import _lib_conversation_query as claude_query
@@ -376,8 +377,8 @@ def _open_scoped_codex_fixture(
     scope: bool = True,
 ) -> sqlite3.Connection:
     cache_path = tmp_path / "cache-codex.db"
+    create_cache_db(cache_path)
     cache_conn = sqlite3.connect(cache_path)
-    db._apply_cache_schema(cache_conn)
     cache_conn.executemany(
         "INSERT INTO codex_session_entries "
         "(source_path,line_offset,timestamp_utc,session_id,model,input_tokens,"
@@ -1115,7 +1116,8 @@ def test_codex_conversation_replay_uses_durable_file_account_map(
             }) + "\n")
         # This is the account-scoped live-tail order: the accounting cursor and
         # durable file-range decision advance before transcript bytes consume
-        # that range. Reversing these two calls stamps the new B tail as A.
+        # that range. The reversed order gives the same label (#1234,
+        # `test_a_tail_read_before_accounting_takes_the_account_accounting_will`).
         accounting = ns["open_cache_db"]()
         try:
             ns["sync_codex_cache"](accounting, only_paths={str(rollout)})
@@ -3868,3 +3870,303 @@ def test_scoped_search_key_lookups_keep_key_indexes(tmp_path, account):
         assert "idx_conv_messages_account_session" not in plan, (sql, plan)
         assert ("idx_conv_session_uuid" in plan
                 or "INTEGER PRIMARY KEY" in plan), (sql, plan)
+
+
+def _tail_store(tmp_path, monkeypatch):
+    """One Codex root whose login a test switches, and its corpus rollout."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data-codex")
+    import _cctally_cache as live_cache     # the module `load_script` loaded
+    provider = tmp_path / "provider"
+    rollout = provider / "sessions" / "2026" / "08" / "04" / "rollout.jsonl"
+    rollout.parent.mkdir(parents=True)
+    corpus = (pathlib.Path(__file__).parent / "fixtures" / "codex-parity"
+              / "v1" / "rollouts" / "modern-full.jsonl")
+    rollout.write_bytes(corpus.read_bytes())
+    monkeypatch.setenv("CODEX_HOME", str(provider))
+    active = {"status": "identified", "key": ACCOUNT_A}
+    monkeypatch.setattr(
+        live_cache, "_resolve_codex_account_for_root",
+        lambda _root: live_cache._CodexRootAccount(
+            active["status"], active["key"],
+            {"account_key": active["key"], "natural_id": active["key"]}
+            if active["key"] else None))
+    return ns, live_cache, rollout, active
+
+
+def _tail_accounting(ns, paths=None):
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn, only_paths=paths)
+    finally:
+        conn.close()
+
+
+def _tail_append(rollout, text):
+    with rollout.open("a") as fh:
+        fh.write(json.dumps({
+            "type": "event_msg", "timestamp": "2026-08-04T10:20:00Z",
+            "payload": {"type": "user_message", "message": text,
+                        "text_elements": [{"text": text}], "images": [],
+                        "local_images": []}}) + "\n")
+
+
+def _tail_accounts(conn, text):
+    """The label of the message and of the raw event it came from."""
+    return (conn.execute(
+        "SELECT account_key FROM codex_conversation_messages WHERE text=?",
+        (text,)).fetchall(), conn.execute(
+        "SELECT account_key FROM codex_conversation_events"
+        " WHERE payload_json LIKE ? ORDER BY line_offset DESC LIMIT 1",
+        (f"%{text}%",)).fetchall())
+
+
+@pytest.mark.parametrize("before,after", [
+    (ACCOUNT_A, ACCOUNT_B), (ACCOUNT_B, ACCOUNT_A), (ACCOUNT_A, None)])
+def test_a_tail_read_before_accounting_takes_the_account_accounting_will(
+        tmp_path, monkeypatch, before, after):
+    """#1234: the transcript pass can reach bytes the accounting pass has not
+    decided. It labels them by accounting's own rule, not with the old range."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    active["key"] = before
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        active.update(key=after,
+                      status="identified" if after else "stably_absent")
+        _tail_append(rollout, "tail after the switch")
+        only = {str(rollout)}
+        live_cache.sync_codex_conversations(conn, only_paths=only)
+        early = _tail_accounts(conn, "tail after the switch")
+        _tail_accounting(ns, only)
+        live_cache.sync_codex_conversations(conn, only_paths=only)
+        live_cache.sync_codex_conversations(conn, rebuild=True)
+        assert _tail_accounts(conn, "tail after the switch") == (
+            [(after,)], [(after,)])
+        assert early == ([(after,)], [(after,)])
+        assert conn.execute(
+            "SELECT COUNT(*) FROM codex_conversation_messages"
+            " WHERE account_key=?", (before,)).fetchone()[0] > 0
+    finally:
+        conn.close()
+
+
+def test_a_tail_accounting_decides_during_the_lookup_takes_its_account(
+        tmp_path, monkeypatch):
+    """#1234: one record wakes both passes. Detects a lookup that reads the
+    decided ranges and accounting's cursor from two moments: with accounting's
+    commit between them it sees the old range and a cursor past the new line,
+    and stores the previous account for good."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    seen = set()
+
+    def commit_between_the_reads(sql):
+        for read in ("FROM cache_db.codex_file_accounts",
+                     "SELECT last_byte_offset,ingest_complete"):
+            if read in sql and read not in seen:
+                seen.add(read)
+                if len(seen) == 2:
+                    _tail_accounting(ns, {str(rollout)})
+
+    try:
+        live_cache.sync_codex_conversations(conn)
+        active["key"] = ACCOUNT_B
+        _tail_append(rollout, "tail accounted meanwhile")
+        conn.set_trace_callback(commit_between_the_reads)
+        live_cache.sync_codex_conversations(conn, only_paths={str(rollout)})
+        conn.set_trace_callback(None)
+        assert len(seen) == 2
+        cache = ns["open_cache_db"]()
+        try:    # sqlite3 hides what a trace callback raises
+            assert (ACCOUNT_B,) in cache.execute(
+                "SELECT account_key FROM codex_file_accounts").fetchall()
+        finally:
+            cache.close()
+        assert _tail_accounts(conn, "tail accounted meanwhile") == (
+            [(ACCOUNT_B,)], [(ACCOUNT_B,)])
+    finally:
+        conn.close()
+
+
+def test_a_login_that_changes_during_a_pass_labels_the_files_read_after_it(
+        tmp_path, monkeypatch):
+    """#1234: a whole-tree pass can run for seconds. Detects a login read once
+    for all of it, which labels a file the pass reaches after a switch with
+    the account used before it."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    other = rollout.with_name("rollout-other.jsonl")
+    other.write_text(rollout.read_text().replace(
+        json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
+        "01900000-0000-7000-8000-00000000f4e7"))
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    login = live_cache._resolve_codex_account_for_root
+
+    def switch_after_the_first_read(root):
+        answer = login(root)
+        active["key"] = ACCOUNT_B
+        return answer
+
+    try:
+        live_cache.sync_codex_conversations(conn)
+        _tail_append(rollout, "one tail")
+        _tail_append(other, "other tail")
+        monkeypatch.setattr(live_cache, "_resolve_codex_account_for_root",
+                            switch_after_the_first_read)
+        live_cache.sync_codex_conversations(conn)
+        labels = [_tail_accounts(conn, text)
+                  for text in ("one tail", "other tail")]
+        assert sorted(labels) == sorted(
+            ([(key,)], [(key,)]) for key in (ACCOUNT_A, ACCOUNT_B))
+    finally:
+        conn.close()
+
+
+def test_a_new_rollout_read_before_accounting_takes_the_live_login(
+        tmp_path, monkeypatch):
+    """#1234: a session the transcript pass sees first is not unlabelled."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        active["key"] = ACCOUNT_B
+        fresh = rollout.with_name("rollout-fresh.jsonl")
+        fresh.write_text(rollout.read_text().replace(
+            json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
+            "01900000-0000-7000-8000-00000000f4e5"))
+        live_cache.sync_codex_conversations(conn, only_paths={str(fresh)})
+        labels = "SELECT DISTINCT account_key FROM codex_conversation_events" \
+                 " WHERE source_path=?"
+        early = conn.execute(labels, (str(fresh),)).fetchall()
+        _tail_accounting(ns)
+        live_cache.sync_codex_conversations(conn, rebuild=True)
+        assert conn.execute(labels, (str(fresh),)).fetchall() == [(ACCOUNT_B,)]
+        assert early == [(ACCOUNT_B,)]
+    finally:
+        conn.close()
+
+
+def test_a_new_rollout_read_twice_before_accounting_keeps_the_live_login(
+        tmp_path, monkeypatch):
+    """#1234: a refresh can take longer than two transcript passes. Detects a
+    new session whose first lines carry the login and whose later ones, read
+    by the second pass before accounting has a cursor, stay unlabelled."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    active["key"] = ACCOUNT_B
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        _tail_append(rollout, "second read")
+        live_cache.sync_codex_conversations(conn, only_paths={str(rollout)})
+        early = _tail_accounts(conn, "second read")
+        _tail_accounting(ns)
+        live_cache.sync_codex_conversations(conn, rebuild=True)
+        assert _tail_accounts(conn, "second read") == (
+            [(ACCOUNT_B,)], [(ACCOUNT_B,)])
+        assert early == ([(ACCOUNT_B,)], [(ACCOUNT_B,)])
+    finally:
+        conn.close()
+
+
+def test_a_tail_a_budget_left_unread_keeps_the_decided_account(
+        tmp_path, monkeypatch):
+    """#1234. Guards an equality with the replaced lookup: accounting resumes
+    a read a budget stopped under the account it had decided, never the live
+    login. Detects such bytes labelled with an account whose usage they are
+    not when the login has changed since the stop."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        _tail_append(rollout, "tail behind the stop")
+        accounting = ns["open_cache_db"]()
+        try:
+            # What a hook leaves that saw the tail and read none of it.
+            accounting.execute(
+                "UPDATE codex_session_files SET size_bytes=?,"
+                " ingest_complete=0", (rollout.stat().st_size,))
+            accounting.commit()
+        finally:
+            accounting.close()
+        active["key"] = ACCOUNT_B
+        live_cache.sync_codex_conversations(conn, only_paths={str(rollout)})
+        early = _tail_accounts(conn, "tail behind the stop")
+        _tail_accounting(ns)
+        live_cache.sync_codex_conversations(conn, rebuild=True)
+        assert _tail_accounts(conn, "tail behind the stop") == early == (
+            [(ACCOUNT_A,)], [(ACCOUNT_A,)])
+    finally:
+        conn.close()
+
+
+def test_a_rollout_first_seen_in_the_archive_takes_no_login(
+        tmp_path, monkeypatch):
+    """#1234: Codex archived the thread before cctally saw it, so accounting
+    leaves it unattributed. Detects old history labelled with whoever is
+    logged in now. The archived half guards an equality with the replaced
+    lookup; its control, the active rollout, does not."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    provider = rollout.parents[4]
+    archived = provider / "archived_sessions" / (
+        "rollout-2026-08-04T10-00-00-01900000-0000-7000-8000-00000000f4e6"
+        ".jsonl")
+    archived.parent.mkdir()
+    archived.write_text(rollout.read_text().replace(
+        json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
+        "01900000-0000-7000-8000-00000000f4e6"))
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        assert conn.execute(
+            "SELECT DISTINCT account_key FROM codex_conversation_events"
+            " WHERE source_path LIKE '%f4e6.jsonl'").fetchall() == [(None,)]
+        # The control: the active rollout beside it does take the login.
+        assert conn.execute(
+            "SELECT DISTINCT account_key FROM codex_conversation_events"
+            " WHERE source_path=?", (str(rollout),)).fetchall() == [
+                (ACCOUNT_A,)]
+    finally:
+        conn.close()
+
+
+def test_a_tail_accounting_already_decided_ignores_the_live_login(
+        tmp_path, monkeypatch):
+    """#1234. Guards an equality with the replaced lookup: once accounting
+    has read the bytes its decision stands, even if the login changed again
+    before the transcript pass."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        _tail_append(rollout, "tail under A")
+        _tail_accounting(ns)
+        active["key"] = ACCOUNT_B
+        live_cache.sync_codex_conversations(conn, only_paths={str(rollout)})
+        assert _tail_accounts(conn, "tail under A") == (
+            [(ACCOUNT_A,)], [(ACCOUNT_A,)])
+    finally:
+        conn.close()
+
+
+def test_an_unreadable_login_never_holds_a_tail_back(tmp_path, monkeypatch):
+    """#1234. Guards an equality with the replaced lookup: a login file that
+    cannot be read decides nothing. The transcript still advances, under the
+    label the last decision gives."""
+    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
+    _tail_accounting(ns)
+    conn = ns["open_conversations_db"]()
+    try:
+        live_cache.sync_codex_conversations(conn)
+        active.update(status="torn", key=None)
+        _tail_append(rollout, "tail under a torn login")
+        live_cache.sync_codex_conversations(conn, only_paths={str(rollout)})
+        assert _tail_accounts(conn, "tail under a torn login") == (
+            [(ACCOUNT_A,)], [(ACCOUNT_A,)])
+    finally:
+        conn.close()

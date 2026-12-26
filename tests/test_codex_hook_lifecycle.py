@@ -7,6 +7,7 @@ import fcntl
 import json
 import multiprocessing as mp
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -1378,6 +1379,49 @@ def test_an_alert_work_pending_tick_stays_unacknowledged_and_requests_the_worker
         "result=noop" in line and "reason=alert_work_pending" in line
         and " blocks=3 " in line and " milestones=5 " in line
         and "projection=published" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_held_quota_recovery_obligation_requests_the_worker(
+    runtime, monkeypatch, held,
+):
+    """Detects (machine safety): a hook that runs the #973 recovery
+    obligation's whole-history replay and indexing inline (minutes of work
+    against Codex's 30-second hook timeout), or that never requests the
+    worker that completes it, so the obligation is held forever on a
+    hook-only install. The hook requests the verify worker, once, after
+    releasing its locks, and leaves the obligation to it."""
+    ns, _first, _second = runtime
+    import _cctally_cache
+    import _cctally_journal
+    import _cctally_quota
+
+    conn = ns["open_cache_db"]()
+    try:
+        if held:
+            conn.execute("BEGIN IMMEDIATE")
+            _cctally_cache.arm_codex_quota_obligation(conn, "upgrade")
+            conn.commit()
+    finally:
+        conn.close()
+    _stub_hook_legs(ns, monkeypatch, [_projection("published")])
+    requests: list = []
+    recoveries: list = []
+    monkeypatch.setattr(_cctally_quota, "_defer_codex_quota_verification",
+                        lambda: requests.append(1) or "spawned")
+    monkeypatch.setattr(
+        _cctally_journal, "recover_quota_cache_from_journal",
+        lambda *a, **k: recoveries.append(1) or {"complete": True})
+    assert ns["cmd_hook_tick"](_hook_args()) == 0
+    assert recoveries == [], "the hook ran the recovery inline"
+    assert requests == ([1] if held else [])
+    # Read raw: the stubbed legs replace `open_cache_db`.
+    conn = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH))
+    try:
+        assert (_cctally_cache.read_codex_quota_obligation(conn)
+                is not None) is held
+    finally:
+        conn.close()
 
 
 def test_concurrent_hooks_reserve_one_verify_spawn(runtime, monkeypatch):

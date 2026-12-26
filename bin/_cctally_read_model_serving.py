@@ -32,6 +32,14 @@ Lifecycle, per provider:
 An ``owner`` origin (armed without completion evidence) is not a refill:
 its base rows are complete, so it keeps today's cold path.
 
+A provider whose dashboard refresh walk failed (#1196 §6.2) is held the
+same way, in memory only: ``note_walk_failed`` records a ``failed`` freeze
+of the pre-tick frame (degraded with ``source_ingest_failed``, or
+unavailable with no genuine prior), ``with_failed`` makes it win over every
+other decision of every build, ``retain_failed`` re-applies it to every
+frame the dashboard reference holds, and ``note_walk_validated`` releases it
+once a validated walk's publication is accepted.
+
 The persisted payload is a typed JSON tree (``encode``/``decode``) whose
 classes are exactly the ones a published source result and the Claude panel
 inputs are built from (``FROZEN_CLASSES``); a value of any other class
@@ -42,11 +50,13 @@ names one is refused before anything is constructed.
 from __future__ import annotations
 
 import base64
+import contextvars
 import dataclasses
 import datetime as dt
 import enum
 import json
 import sys
+import threading
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Callable, NamedTuple
@@ -54,8 +64,10 @@ from typing import Any, Callable, NamedTuple
 import _cctally_db as db
 import _cctally_read_model_owner as owner
 from _lib_dashboard_sources import (
+    CURRENT_WEEK_DEPENDENT_READS,
     SourceDashboardWarning,
     compose_all_state,
+    degrade_source_state,
     unavailable_source_state,
 )
 
@@ -90,12 +102,35 @@ CLAUDE_FIELDS: "Mapping[str, Callable[[], object]]" = MappingProxyType({
     "forecast_view": lambda: None,
     "projects_envelope": lambda: None,
     "cache_report": lambda: None,
+    "claude_account_weeks": tuple,
+})
+
+#: #1179: panel read ID to the ``CLAUDE_FIELDS`` name holding its rows. A
+#: frozen panel's failure travels with its freeze; every other ID is the
+#: live build's.
+PANEL_READ_FIELDS: "Mapping[str, str]" = MappingProxyType({
+    "blocks": "blocks_panel",
+    "cache-report": "cache_report",
+    "current-week": "current_week",
+    "daily": "daily_panel",
+    "forecast": "forecast",
+    "monthly": "monthly_periods",
+    "projects": "projects_envelope",
+    "sessions": "sessions",
+    "trend": "trend",
+    "trend-history": "weekly_history",
+    "weekly": "weekly_periods",
 })
 
 #: The existing source-availability reason a provider without a freeze is
 #: published under while it rebuilds (§5.6: no new user-visible string).
 UNAVAILABLE_WARNING = SourceDashboardWarning(
     "source_ingest_contended", "Source ingest is in progress.", "ingest")
+
+#: The existing reason a provider whose refresh walk failed is published
+#: under, holding its prior generation (#1196 §6.2: no new string).
+FAILED_WARNING = SourceDashboardWarning(
+    "source_ingest_failed", "Source ingest failed.", "ingest")
 
 PAYLOAD_SCHEMA = 1
 
@@ -111,7 +146,9 @@ FROZEN_CLASSES = frozenset({
     "_cctally_dashboard_cache_report:CacheReportTodaySpotlight",
     "_cctally_forecast:ClaudeCycleScope",
     "_cctally_oauth_samples:WeeklyReadingScope",
+    "_cctally_tui:TuiClaudeAccountWeek",
     "_cctally_tui:TuiCurrentWeek",
+    "_cctally_tui:TuiPercentMilestone",
     "_lib_dashboard_sources:CapabilityRecord",
     "_lib_dashboard_sources:SourceDashboardState",
     "_lib_dashboard_sources:SourceDashboardWarning",
@@ -133,7 +170,9 @@ class Freeze:
     """One provider's served publication in place of what a build would
     read. ``kind`` ``rebuild``: frozen for one rebuild token (``token``);
     ``kept``: the last coherent publication kept because the build had no
-    coherent cut for the provider (``token`` ``kept``). ``state`` and
+    coherent cut for the provider (``token`` ``kept``); ``failed``: the
+    generation a failed refresh walk retains (``token`` ``failed``, never
+    persisted, #1196). ``state`` and
     ``panels`` both None: nothing coherent to serve, so the provider is
     unavailable. ``panels``: Claude's top-level panel values (None for
     Codex). ``legs``: the provider's legs of the top-level ``data_version``
@@ -167,10 +206,221 @@ _LIVE: "dict[str, Live]" = {}
 _FROZEN: "dict[str, Freeze]" = {}
 
 
+class Failed(NamedTuple):
+    """A provider whose refresh walk failed (#1196 §6.2): the generation it
+    is held at (a ``failed`` freeze of the pre-tick frame), the sync error
+    that failure recorded and the frame's ``last_sync_at`` before it."""
+
+    freeze: Freeze
+    sync_error: str
+    prior_sync_at: Any
+
+
+#: The failed providers, in registration order. Shared by both refresh
+#: closures (the periodic owner and ``POST /api/sync``) and read by every
+#: publication, so it is guarded by its own lock. In memory only: a restart
+#: walks again at startup (§8).
+_FAILED: "dict[str, Failed]" = {}
+_FAILED_LOCK = threading.Lock()
+
+#: The providers a refresh's final build reads fresh although their entry
+#: still stands (§6.1 two-phase release): the build and the guard skip
+#: them, and the entries drop only once that build is published normally.
+RELEASE_EXEMPT: "contextvars.ContextVar[frozenset[str]]" = (
+    contextvars.ContextVar("read_model_serving_release_exempt",
+                           default=frozenset()))
+
+#: True while an A2 progress build runs (§6.7): ``finish`` then records no
+#: live publication and no installed generation, so a progress frame never
+#: becomes a keep, rebuild or straddle source.
+PROVISIONAL: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "read_model_serving_provisional", default=False)
+
+
 def reset_process_state() -> None:
-    """Forget every live and frozen publication (a new process; tests)."""
+    """Forget every live, frozen and failed publication (a new process;
+    tests)."""
     _LIVE.clear()
     _FROZEN.clear()
+    forget_failed()
+
+
+def forget_failed() -> None:
+    """Drop every failed-walk entry (#1196). The record is process-wide, so
+    the test suite clears it at each test boundary: a test whose refresh
+    walk fails must not hold that provider degraded in the next test on its
+    worker."""
+    with _FAILED_LOCK:
+        _FAILED.clear()
+
+
+def _is_placeholder(state) -> bool:
+    """A bootstrap placeholder state (the hydrating seed's): nothing
+    coherent to retain or to replace."""
+    return (str(getattr(state, "data_version", "")).startswith("hydrating:")
+            and getattr(state, "data", None) is None)
+
+
+def _frame_panels(frame) -> "dict[str, object]":
+    """The frame's Claude panels, with the failed reads among them (#1179)
+    under the one key that is not a ``CLAUDE_FIELDS`` name."""
+    return {name: getattr(frame, name) for name in CLAUDE_FIELDS} | {
+        "panel_read_failures": tuple(
+            getattr(frame, "panel_read_failures", ()))}
+
+
+def _served_read_failures(snap, panels) -> "tuple[str, ...]":
+    """``snap``'s failed reads once ``panels`` replace its frozen ones: the
+    freeze's for those (none from an older binary's payload), the build's own
+    for the rest, and a frozen failed week's dependents."""
+    live = tuple(getattr(snap, "panel_read_failures", ()))
+    ids = {i for i in live if i not in PANEL_READ_FIELDS}
+    ids.update(i for i in panels.get("panel_read_failures") or ()
+               if i in PANEL_READ_FIELDS)
+    if "current-week" in ids:
+        ids.update(CURRENT_WEEK_DEPENDENT_READS)
+    served = tuple(sorted(ids))
+    return live if served == live else served
+
+
+def _failed_freeze(provider: str, frame, *, coherent: bool) -> Freeze:
+    """``provider``'s failed freeze from the pre-tick ``frame``: its state
+    degraded with ``FAILED_WARNING`` (and for Claude the frame's top-level
+    panels), or unavailable (Claude's panels at their defaults) when the
+    frame holds no genuine generation of it."""
+    bundle = getattr(frame, "source_bundle", None)
+    sources = (bundle.sources if bundle is not None
+               and isinstance(getattr(bundle, "sources", None), Mapping)
+               else None)
+    prior = sources.get(provider) if sources is not None else None
+    if not coherent or prior is None or _is_placeholder(prior):
+        state = unavailable_source_state(provider, FAILED_WARNING)
+        panels = ({name: make() for name, make in CLAUDE_FIELDS.items()}
+                  | {"panel_read_failures": tuple(PANEL_READ_FIELDS)}
+                  if provider == "claude" else None)
+    else:
+        state = degrade_source_state(prior, FAILED_WARNING)
+        panels = _frame_panels(frame) if provider == "claude" else None
+    observed = getattr(frame, "generated_at", None)
+    return Freeze(provider, "failed", state,
+                  None if panels is None else MappingProxyType(panels),
+                  _iso(observed) if observed is not None else "",
+                  persisted=True, legs=None, kind="failed")
+
+
+def note_walk_failed(provider: str, frame, *, sync_error: str,
+                     prior_sync_at, coherent: bool) -> None:
+    """Hold ``provider`` at its generation in the pre-tick ``frame``
+    (§6.2) until a validated walk's publication releases it. ``coherent``
+    is the caller's ``_tui_dashboard_frame_is_coherent(frame)``. A provider
+    already held keeps its entry unchanged, so a repeated failure keeps
+    the original generation."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"unknown provider {provider!r}")
+    with _FAILED_LOCK:
+        if provider in _FAILED:
+            return
+    entry = Failed(_failed_freeze(provider, frame, coherent=coherent),
+                   sync_error, prior_sync_at)
+    with _FAILED_LOCK:
+        _FAILED.setdefault(provider, entry)
+
+
+def note_walk_validated(provider: str) -> None:
+    """Release ``provider``'s failed entry (§6.1: after a normally built
+    frame of a validated walk, before it is published)."""
+    with _FAILED_LOCK:
+        _FAILED.pop(provider, None)
+
+
+def failed_providers() -> "frozenset[str]":
+    """The providers held at a failed walk's prior generation now."""
+    with _FAILED_LOCK:
+        return frozenset(_FAILED)
+
+
+def _failed_entries(exempt) -> "dict[str, Failed]":
+    """The standing entries less ``exempt`` (``RELEASE_EXEMPT`` when
+    None), in registration order."""
+    skip = RELEASE_EXEMPT.get() if exempt is None else exempt
+    with _FAILED_LOCK:
+        return {p: e for p, e in _FAILED.items() if p not in skip}
+
+
+def with_failed(decisions: "Decisions", *,
+                exempt: "frozenset[str] | None" = None) -> "Decisions":
+    """``decisions`` with each standing, non-exempt failed entry served in
+    place of whatever else was decided for its provider, a rebuild or kept
+    freeze included (§6.2: a failed entry always wins, so the build, the
+    memo and the reference guard agree). It is a freeze like any other:
+    ``identity()`` names it, ``frozen_states()`` serves its state (the
+    source bundle neither reads nor clocks it) and ``finish`` never records
+    it live. The input itself when no entry applies."""
+    entries = _failed_entries(exempt)
+    if not entries:
+        return decisions
+    return Decisions(decisions.readiness, {
+        **decisions.frozen,
+        **{provider: entry.freeze for provider, entry in entries.items()}})
+
+
+def _is_retained(state, held) -> bool:
+    """``state`` already is the failed generation ``held`` (a build served
+    it, its titles re-read)."""
+    return (getattr(state, "data_version", None) == held.data_version
+            and any(getattr(w, "code", None) == FAILED_WARNING.code
+                    for w in getattr(state, "warnings", ()) or ()))
+
+
+def retain_failed(snap, *, exempt: "frozenset[str] | None" = None):
+    """``snap`` with each standing, non-exempt failed provider held at its
+    retained generation (§6.2): the guard every frame the dashboard holds
+    or publishes passes. Pure: it re-reads nothing (no titles, no clock).
+
+    A provider state that already is the retained generation is left alone,
+    so a build's refreshed titles survive; a bootstrap placeholder is left
+    alone, so a hydrating seed stays recognizably hydrating. Otherwise the
+    entry's state is swapped in and ``sources["all"]`` recomposed. Claude's
+    top-level panels are swapped unless its state is already retained (a
+    frame with no source bundle gets them too). The frame carries the
+    earliest entry's ``last_sync_at`` and, when it records no error of its
+    own, the entries' sync errors. The input itself when no entry
+    applies."""
+    entries = _failed_entries(exempt)
+    if not entries or snap is None:
+        return snap
+    bundle = getattr(snap, "source_bundle", None)
+    sources = (dict(bundle.sources) if bundle is not None
+               and isinstance(getattr(bundle, "sources", None), Mapping)
+               else None)
+    changes: "dict[str, object]" = {}
+    swapped = False
+    for provider, entry in entries.items():
+        held = entry.freeze
+        state = sources.get(provider) if sources is not None else None
+        retained = state is not None and _is_retained(state, held.state)
+        if provider == "claude" and not retained and held.panels is not None:
+            changes.update(held.panels)
+            changes["panel_read_failures"] = _served_read_failures(
+                snap, held.panels)
+        if sources is None or retained or (
+                state is not None and _is_placeholder(state)):
+            continue
+        sources[provider] = held.state
+        swapped = True
+    if swapped:
+        sources["all"] = compose_all_state(sources["claude"], sources["codex"])
+        changes["source_bundle"] = dataclasses.replace(bundle, sources=sources)
+    if not getattr(snap, "last_sync_error", None):
+        changes["last_sync_error"] = "; ".join(
+            dict.fromkeys(e.sync_error for e in entries.values()
+                          if e.sync_error)) or None
+    changes["last_sync_at"] = next(iter(entries.values())).prior_sync_at
+    changes = {name: value for name, value in changes.items()
+               if getattr(snap, name, None) is not value}
+    if not changes:
+        return snap
+    return dataclasses.replace(snap, **changes)
 
 
 def _readiness(conn) -> "dict[str, tuple | None]":
@@ -195,11 +445,13 @@ def rebuilding_providers(conn) -> "frozenset[str]":
 
 class SourceRebuilding(Exception):
     """A request would read the accounting of a provider whose base rows are
-    being refilled (§5.6): the route answers ``rebuilding_body`` with a
-    retryable 503 instead of reading the partial refill."""
+    being refilled (§5.6), or of one a failed refresh walk holds at its
+    prior generation (#1196 §6.8): the route answers ``rebuilding_body`` of
+    ``warning`` with a retryable 503 instead of reading the store."""
 
-    def __init__(self, providers) -> None:
+    def __init__(self, providers, warning=UNAVAILABLE_WARNING) -> None:
         self.providers = frozenset(providers)
+        self.warning = warning
         super().__init__("source rebuilding: " + ",".join(
             sorted(self.providers)))
 
@@ -208,13 +460,21 @@ def refuse_rebuilding(providers) -> None:
     """Raise ``SourceRebuilding`` when any of ``providers`` (``all`` means
     both) is being refilled now; one short query session. A readiness that
     cannot be read refuses nothing: the route's own reads then answer the
-    store they cannot read, as before."""
+    store they cannot read, as before.
+
+    #1196 §6.8: a provider a failed refresh walk holds (a standing,
+    non-exempt entry) is refused first, with ``FAILED_WARNING`` and no
+    store read: the store holds what the failed walk left, not the
+    generation the dashboard serves."""
     wanted = set()
     for provider in providers:
         wanted.update(PROVIDERS if provider == "all" else (provider,))
     wanted &= set(PROVIDERS)
     if not wanted:
         return
+    failed = (failed_providers() - RELEASE_EXEMPT.get()) & wanted
+    if failed:
+        raise SourceRebuilding(failed, warning=FAILED_WARNING)
     import _cctally_store_access
     try:
         with _cctally_store_access.QueryService.session("cache") as session:
@@ -225,10 +485,10 @@ def refuse_rebuilding(providers) -> None:
         raise SourceRebuilding(found)
 
 
-def rebuilding_body() -> "dict[str, str]":
-    """The answer body: the existing source-availability reason."""
-    return {"code": UNAVAILABLE_WARNING.code,
-            "error": UNAVAILABLE_WARNING.message}
+def rebuilding_body(warning=UNAVAILABLE_WARNING) -> "dict[str, str]":
+    """The answer body: the existing source-availability reason, or the
+    refusal's own (``SourceRebuilding.warning``)."""
+    return {"code": warning.code, "error": warning.message}
 
 
 #: The ``SnapshotSignature`` fields of each provider's ``data_version`` legs
@@ -477,6 +737,10 @@ def _load(conn, provider, compat, token) -> "Freeze | None":
         return None
     if state is None and panels is None:
         return None
+    if provider == "codex" and state is not None:
+        # #888 S2 §5.8: an older payload's token never names a population
+        # this process consumed.
+        state = _strip_codex_provenance(state)
     return Freeze(provider, token, state, panels, result.observed_at,
                   persisted=True, legs=legs)
 
@@ -577,12 +841,21 @@ def finish(snap, decisions: Decisions, *, open_read, now_utc, sig=None,
     if (after is None or getattr(snap, "store_leg_failed", False)
             or getattr(snap, "panel_retry", None) is not None):
         return snap
+    # #1196 §6.7: an A2 progress build publishes a walk still in flight; it
+    # never becomes the live publication or the installed generation.
+    if PROVISIONAL.get():
+        return snap
     bundle = getattr(snap, "source_bundle", None)
     sources = (bundle.sources if bundle is not None
                and isinstance(getattr(bundle, "sources", None), Mapping)
                else None)
+    # #888 S2 §5.2: a provider this attempt served from the prior generation
+    # (a whole-bundle fallback, a degraded or a throttled partial) is not
+    # what the build validated: it never becomes the live publication, and
+    # its reader lease does not move.
+    retained = getattr(snap, "retained_providers", None) or frozenset()
     for provider in PROVIDERS:
-        if provider in frozen:
+        if provider in frozen or provider in retained:
             continue
         before_state = decisions.readiness.get(provider)
         now_state = after.get(provider)
@@ -596,8 +869,11 @@ def finish(snap, decisions: Decisions, *, open_read, now_utc, sig=None,
             continue
         if sources is None and provider != "claude":
             continue  # the TUI publishes no Codex source
-        panels = ({name: getattr(snap, name) for name in CLAUDE_FIELDS}
-                  if provider == "claude" else None)
+        if provider == "codex" and any(state.panel_read_failures):
+            # #1179: a failed read's empty rows are not a coherent generation
+            # to freeze; Claude's are refused above by its retry record.
+            continue
+        panels = _frame_panels(snap) if provider == "claude" else None
         observed = getattr(snap, "generated_at", None) or now_utc
         _LIVE[provider] = Live(state, panels, _iso(observed),
                                provider_legs(sig, retractions, provider))
@@ -618,13 +894,20 @@ def _apply(snap, frozen: "Mapping[str, Freeze]"):
     for provider, found in frozen.items():
         if provider == "claude":
             if found.panels is not None:
-                panels = dict(found.panels)
+                # A payload an older binary persisted lacks a field added
+                # since: it is served at its default, never the build's own.
+                panels = {name: make() for name, make
+                          in CLAUDE_FIELDS.items()} | dict(found.panels)
                 panels["sessions"] = _with_claude_titles(
                     panels.get("sessions"))
                 changes.update(panels)
+                changes["panel_read_failures"] = _served_read_failures(
+                    snap, panels)
             elif found.state is None or sources is None:
                 changes.update({name: make() for name, make
                                 in CLAUDE_FIELDS.items()})
+                changes["panel_read_failures"] = _served_read_failures(
+                    snap, {})
         if sources is None:
             continue
         if found.state is None:
@@ -666,12 +949,34 @@ def _with_claude_titles(rows):
 
 # ── the persisted payload ───────────────────────────────────────────────────
 
+def _strip_codex_provenance(state):
+    """``state`` without its accounting provenance token (#888 S2 §5.8).
+
+    The token names a population THIS process consumed and the allocator
+    restarts in every process, so a persisted one could equal a token a
+    later process mints for a different population. Dropped from every
+    capture kind's state; the decision deadline and every other clock leg
+    persist unchanged."""
+    import _lib_snapshot_cache as sc
+    clock_data = getattr(state, "clock_data", None)
+    key = sc.CODEX_ACCOUNTING_PROVENANCE_KEY
+    if not isinstance(clock_data, Mapping) or key not in clock_data:
+        return state
+    kept = {k: v for k, v in clock_data.items() if k != key}
+    return dataclasses.replace(
+        state, clock_data=(MappingProxyType(kept)
+                           if isinstance(clock_data, MappingProxyType)
+                           else kept))
+
+
 def _strip_titles(provider: str, state, panels):
     """The title-free copy that may be persisted: Claude session rows lose
     their transcript-derived ``title``; the Codex state loses its private
-    session labels (re-read from the task store at each install)."""
+    session labels (re-read from the task store at each install) and its
+    process-local accounting provenance token (#888 S2 §5.8)."""
     if provider == "codex":
         state = dataclasses.replace(state, private_session_labels=None)
+        state = _strip_codex_provenance(state)
     if panels is not None:
         panels = dict(panels)
         panels["sessions"] = [
@@ -684,8 +989,13 @@ def _strip_titles(provider: str, state, panels):
 def encode_payload(provider: str, state, panels, *, legs=None) -> bytes:
     state, panels = _strip_titles(provider, state, panels)
     tree = {"schema": PAYLOAD_SCHEMA, "provider": provider,
-            "state": encode(state), "panels": encode(panels),
             "legs": None if legs is None else [int(x) for x in legs]}
+    if panels is not None and "panel_read_failures" in panels:
+        # #1179: beside the panels, never among them. An older binary replaces
+        # its frame's fields with the panels by name and has no such field.
+        tree["panel_read_failures"] = encode(
+            panels.pop("panel_read_failures"))
+    tree["state"], tree["panels"] = encode(state), encode(panels)
     return json.dumps(tree, separators=(",", ":"), sort_keys=True,
                       allow_nan=False).encode("utf-8")
 
@@ -700,7 +1010,10 @@ def decode_payload(provider: str, payload: bytes):
                 and all(type(x) is int for x in legs)):
             raise ValueError("malformed frozen payload legs")
         legs = tuple(legs)
-    return decode(tree["state"]), decode(tree["panels"]), legs
+    panels = decode(tree["panels"])
+    if panels is not None and "panel_read_failures" in tree:
+        panels["panel_read_failures"] = decode(tree["panel_read_failures"])
+    return decode(tree["state"]), panels, legs
 
 
 def _class_name(cls) -> str:

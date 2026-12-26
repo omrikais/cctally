@@ -423,6 +423,298 @@ def test_846_a13_healthy_malformed_healthy_through_the_tick(ticks, monkeypatch):
         w.code for w in healthy_codex.warnings]
 
 
+def test_888_an_unchanged_malformed_generation_is_not_captured_every_tick(
+    ticks, monkeypatch,
+):
+    """#888 S2 item 2, cold (non-projected) path: a malformed-metadata
+    generation (non-retryable, live cycle, no cycle warning) over a store
+    that does not change. Every tick's source build is what the idle gate's
+    refusal routes a partial generation to in production. Detects the full
+    Codex capture each such tick pays because the capture leaves the
+    accounting cache reading as pending, which forces the rebuild before the
+    partial-retry kernel can throttle it: a correct implementation captures
+    at most once per retry interval."""
+    import math
+    from _lib_source_retry import PARTIAL_RETRY_INTERVAL
+
+    tui = ticks.tui
+    cache = ticks.cache
+    healthy = ticks.tick(prior=None)
+    assert healthy.sources["codex"].metadata_health["state"] == "healthy"
+    key = cache.execute(
+        "SELECT conversation_key FROM codex_conversation_threads "
+        "WHERE cwd IS NOT NULL AND cwd != '' "
+        "ORDER BY conversation_key LIMIT 1").fetchone()[0]
+    cache.execute(
+        "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
+        "WHERE conversation_key = ?", (b"/synthetic/\xffproject", key))
+    cache.commit()
+    degraded = ticks.tick().sources["codex"]
+    assert degraded.metadata_health["state"] == "malformed_row_partial"
+    assert degraded.metadata_health["retryable"] is False
+    assert degraded.availability == "partial" and degraded.freshness == "fresh"
+    codes = {w.code for w in degraded.warnings}
+    assert "codex_metadata_incomplete" in codes, codes
+    assert "codex_cycle_unavailable" not in codes, (
+        "precondition: a live cycle, so only the metadata cause remains")
+
+    captures = {"n": 0, "last": None}
+    real = tui.capture_codex_source_state
+
+    def counted(*args, **kwargs):
+        captures["n"] += 1
+        captures["last"] = real(*args, **kwargs)
+        return captures["last"]
+
+    monkeypatch.setattr(tui, "capture_codex_source_state", counted)
+    tick = dt.timedelta(seconds=5)
+    steps = int(PARTIAL_RETRY_INTERVAL / tick) + 6
+    captured_at: list[int] = []
+    for step in range(1, steps + 1):
+        before = captures["n"]
+        bundle = ticks.tick(now_utc=NOW + tick * step)
+        assert bundle.sources["codex"].metadata_health["state"] == (
+            "malformed_row_partial")
+        if captures["n"] != before:
+            captured_at.append(step)
+    bound = math.ceil(
+        (tick * steps).total_seconds()
+        / PARTIAL_RETRY_INTERVAL.total_seconds()) + 1
+    assert captures["n"] <= bound, (
+        f"the unchanged malformed generation was captured {captures['n']} "
+        f"times over {steps} ticks; at most {bound} expected")
+    # #888 S2 (§7): the lower bound — one capture at the first planner
+    # admission and one at each 120 s expiry, never zero rebuilds forever.
+    stride = int(PARTIAL_RETRY_INTERVAL / tick)
+    assert captured_at == list(range(1, steps + 1, stride)), captured_at
+    # V8: the retained generation names a CURRENT fallback consumption, and
+    # its capture named no qualified population and no delta base.
+    import _lib_snapshot_cache as sc
+    codex = ticks.codex
+    record = sc.codex_accounting_consumed_record()
+    assert record is not None and record.kind == "fallback", record
+    assert codex.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] == (
+        record.token) == sc.codex_accounting_consumed_provenance()
+    accounting = captures["last"].accounting
+    assert accounting.provenance_token == record.token
+    assert accounting.population_signature is None
+    assert accounting.base_population_signature is None
+    assert accounting.base_provenance_token is None
+
+
+def _888_corrupt_one_thread(cache):
+    """Make one thread's `cwd` undecodable (the malformed-row partial);
+    returns ``(conversation_key, good_cwd)`` to restore it with."""
+    key, good = cache.execute(
+        "SELECT conversation_key, CAST(cwd AS BLOB) "
+        "FROM codex_conversation_threads WHERE cwd IS NOT NULL AND cwd != '' "
+        "ORDER BY conversation_key LIMIT 1").fetchone()
+    cache.execute(
+        "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
+        "WHERE conversation_key = ?", (b"/synthetic/\xffproject", key))
+    cache.commit()
+    return key, good
+
+
+def _888_move_ledger_in_place(cache):
+    """Advance the accounting ledger with an in-place row rewrite, moving no
+    id, counter or quota input (so no part of the Codex version)."""
+    before = cache.execute(
+        "SELECT value FROM cache_meta "
+        "WHERE key='codex_accounting_mutation_seq'").fetchone()
+    cache.execute(
+        "UPDATE codex_session_entries SET output_tokens = output_tokens + 1 "
+        "WHERE id = (SELECT MAX(id) FROM codex_session_entries)")
+    cache.commit()
+    after = cache.execute(
+        "SELECT value FROM cache_meta "
+        "WHERE key='codex_accounting_mutation_seq'").fetchone()
+    assert before != after, "precondition: the accounting ledger advanced"
+
+
+class _888Clock:
+    """Real ticks five seconds apart, counting Codex captures per tick."""
+
+    def __init__(self, ticks, monkeypatch):
+        self.ticks = ticks
+        self.step = 0
+        self.captures = 0
+        real = ticks.tui.capture_codex_source_state
+
+        def counted(*args, **kwargs):
+            self.captures += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ticks.tui, "capture_codex_source_state", counted)
+
+    def tick(self):
+        self.step += 1
+        before = self.captures
+        self.ticks.tick(now_utc=NOW + dt.timedelta(seconds=5) * self.step)
+        return self.ticks.codex, self.captures - before
+
+
+def test_888_a_retained_malformed_partial_still_rebuilds_on_evidence_or_failure(
+    ticks, monkeypatch,
+):
+    """#888 S2 L3, cold path: retaining the malformed fallback generation
+    must not hide what still invalidates it. Detects a same-version ledger
+    move served from the retained generation, a transient metadata failure
+    retained instead of retried, a recovery that keeps the failed generation,
+    and a retention that moves the Claude key."""
+    import _lib_snapshot_cache as sc
+
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    tui = ticks.tui
+    ticks.tick(prior=None)
+    _888_corrupt_one_thread(ticks.cache)
+    assert ticks.tick().sources["codex"].metadata_health["state"] == (
+        "malformed_row_partial")
+    clock = _888Clock(ticks, monkeypatch)
+    _codex, captured = clock.tick()
+    assert captured == 1, "the first planner admission rebuilds and arms"
+    claude_key = tui._PARTIAL_RETRY_STATE.get("claude")
+    retained, captured = clock.tick()
+    assert captured == 0, "a repeat inside the interval is retained"
+    assert tui._PARTIAL_RETRY_STATE["codex"].cause == "metadata_incomplete"
+    assert tui._PARTIAL_RETRY_STATE.get("claude") == claude_key
+
+    _888_move_ledger_in_place(ticks.cache)
+    rebuilt, captured = clock.tick()
+    assert captured == 1, (
+        "a same-version ledger move was served from the retained generation")
+    assert rebuilt.data_version == retained.data_version, (
+        "precondition: the version did not move")
+    _codex, captured = clock.tick()
+    assert captured == 0, "the rebuilt generation is retained again"
+
+    with monkeypatch.context() as broken:
+        _a9_force_leg_failure(broken, source_module, "detail_probe")
+        _888_move_ledger_in_place(ticks.cache)
+        for _ in range(2):
+            transient, captured = clock.tick()
+            assert transient.metadata_health["retryable"] is True
+            assert captured == 1, "a transient metadata failure was retained"
+            assert transient.clock_data[
+                sc.CODEX_ACCOUNTING_PROVENANCE_KEY] is None, (
+                "a failed leg published an eligible fallback token")
+        assert "codex" not in tui._PARTIAL_RETRY_STATE
+        assert tui._PARTIAL_RETRY_STATE.get("claude") == claude_key
+    recovered, captured = clock.tick()
+    assert captured == 1
+    assert recovered.metadata_health["state"] == "malformed_row_partial"
+    _codex, captured = clock.tick()
+    assert captured == 1, "the recurrence's first admission re-arms"
+    _codex, captured = clock.tick()
+    assert captured == 0, "the recurrence is throttled again"
+
+
+def test_888_a_failed_or_raced_fallback_never_discharges_its_obligation(
+    ticks, monkeypatch,
+):
+    """#888 S2 §5.3 steps 2–3: a late conversation-metadata failure must not
+    finalize the fallback — no eligible token, no record, the requalification
+    still owed — and an obligation set while the fallback read must survive
+    its finalization. Detects regroup or failure debt cleared by a fallback
+    that could not have covered it."""
+    import _lib_snapshot_cache as sc
+
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    ticks.tick(prior=None)
+    _888_corrupt_one_thread(ticks.cache)
+    clock = _888Clock(ticks, monkeypatch)
+    sc._set_codex_requalify_all()
+    before = sc.codex_accounting_consumed_record()
+    with monkeypatch.context() as broken:
+        _a9_force_leg_failure(broken, source_module, "conversation_metadata")
+        late, captured = clock.tick()
+    assert captured == 1 and late.metadata_health["retryable"] is True
+    assert late.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] is None
+    assert sc.codex_accounting_consumed_record() == before, (
+        "a failed metadata leg recorded a consumption")
+    assert sc.codex_requalify_all_mark()[0] is True, (
+        "a failed metadata leg discharged the requalification")
+
+    # The obligation is set again WHILE the fallback population is read.
+    real_load = source_module.load_cached_rooted_codex_accounting_entries
+    raced = {"left": 1}
+
+    def load_then_flip(*args, **kwargs):
+        rows = real_load(*args, **kwargs)
+        if raced["left"]:
+            raced["left"] -= 1
+            sc._set_codex_requalify_all()
+        return rows
+
+    monkeypatch.setattr(source_module,
+                        "load_cached_rooted_codex_accounting_entries",
+                        load_then_flip)
+    finalized, captured = clock.tick()
+    assert captured == 1 and raced["left"] == 0
+    record = sc.codex_accounting_consumed_record()
+    assert record.kind == "fallback"
+    assert finalized.clock_data[sc.CODEX_ACCOUNTING_PROVENANCE_KEY] == (
+        record.token) == sc.codex_accounting_consumed_provenance()
+    assert sc.codex_requalify_all_mark()[0] is True, (
+        "the newer obligation was discharged by a capture that read before it")
+    _codex, captured = clock.tick()
+    assert captured == 1, "the surviving obligation forces the next capture"
+    assert sc.codex_requalify_all_mark()[0] is False
+    _codex, captured = clock.tick()
+    assert captured == 1, "the first planner admission rebuilds and arms"
+    _codex, captured = clock.tick()
+    assert captured == 0, "the discharged fallback is throttled"
+
+
+def test_888_a_regrouped_population_turning_malformed_is_throttled_then_recovers(
+    ticks, monkeypatch,
+):
+    """#888 S2 (F3, W1), cold path: healthy → a #1059 regroup forces the
+    retained paths → the store turns malformed → the fallback discharges the
+    collapsed requalification and services the pending regroup → throttled
+    reuse, though Claude never acknowledges the global marker here → a
+    qualified recovery. Detects a malformed fallback forced on every tick
+    after a regroup, and one forced while only Claude's acknowledgment is
+    outstanding."""
+    import _lib_snapshot_cache as sc
+
+    healthy = ticks.tick(prior=None).sources["codex"]
+    assert healthy.metadata_health["state"] == "healthy"
+    assert sc.checkpoint_codex_accounting_cache_state(), (
+        "precondition: a populated carrier")
+    assert sc.force_codex_accounting_paths(lambda _entry: True) > 0
+    sc.bump_generation()
+    sc.mark_project_regroup_pending(sc.current_generation())
+    regroup = sc.project_regroup_pending()
+    key, good = _888_corrupt_one_thread(ticks.cache)
+    clock = _888Clock(ticks, monkeypatch)
+    fallback, captured = clock.tick()
+    assert captured == 1
+    assert fallback.metadata_health["state"] == "malformed_row_partial"
+    record = sc.codex_accounting_consumed_record()
+    assert record.kind == "fallback" and record.regroup_generation == regroup
+    assert not sc.codex_accounting_work_outstanding(), (
+        "the fallback did not discharge the collapsed requalification")
+    assert sc.project_regroup_pending() == regroup, (
+        "precondition: the global marker waits on Claude")
+    assert not sc.codex_regroup_pending()
+    _codex, captured = clock.tick()
+    assert captured == 1, "the first planner admission rebuilds and arms"
+    for _ in range(3):
+        _codex, captured = clock.tick()
+        assert captured == 0, (
+            "the regrouped malformed fallback was captured again")
+
+    ticks.cache.execute(
+        "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
+        "WHERE conversation_key = ?", (good, key))
+    ticks.cache.commit()
+    recovered, captured = clock.tick()
+    assert captured == 1
+    assert recovered.metadata_health["state"] == "healthy"
+    assert sc.codex_accounting_consumed_record().kind == "cold"
+
+
 def test_846_the_idle_gate_clears_the_armed_key_it_refuses_on(
     ticks, monkeypatch,
 ):

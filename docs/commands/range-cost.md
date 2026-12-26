@@ -14,7 +14,7 @@ cctally range-cost
     -s START [-e END]
     [-m {auto,calculate,display}]
     [-p PROJECT] [-b]
-    [--source {claude,codex,all}] [--speed {auto,standard,fast}]
+    [--source {claude,codex,antigravity,all}] [--speed {auto,standard,fast}]
     [--json] [--total-only]
 ```
 
@@ -34,7 +34,7 @@ absolute window that does not align to a calendar day, week, or month.
 | `-b, --breakdown` | Show per-model usage and cost breakdown. |
 | `--json` | Machine-readable JSON. |
 | `--total-only` | Print numeric USD total only — useful for shell math. |
-| `--source {claude,codex,all}` | Analytics provider; default `claude`. `cctally claude range-cost` and `cctally codex range-cost` are fixed-source forms and do not expose this flag. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude range-cost`, `cctally codex range-cost` and `cctally antigravity range-cost` are fixed-source forms and do not expose this flag. |
 | `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all and a non-default value is rejected for Claude-only. |
 
 ## Examples
@@ -69,6 +69,12 @@ cctally range-cost --source all -s "2026-07-14T00:00:00Z" -e "2026-07-15T00:00:0
   join emits the source/status JSON envelope, writes no human report, and exits
   3. An all-source request still renders its Claude block and an unavailable
   Codex block, also with exit 3.
+
+## Antigravity
+
+`--source antigravity` (or the fixed form `cctally antigravity range-cost`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "range-cost: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--total-only` is refused for Antigravity, and for `--source all` whenever the Antigravity leg is not absent: "range-cost: --total-only cannot show Antigravity's coverage; use --json or the table."
+
+With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
 ## See also
 

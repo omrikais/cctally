@@ -396,8 +396,13 @@ def test_every_stats_reporting_surface_is_classified(env):
         ("_cctally_tui.py", "capture_late"): "heal",
         ("_cctally_tui.py", "_tui_capture_sync_failure"): "heal",
         ("_cctally_tui.py", "_tui_build_idle_snapshot"): "heal",
+        # #960: the idle tick's reading refresh, once per account card; its
+        # fault goes through `_tui_capture_sync_failure` as before.
+        ("_cctally_tui.py", "refresh_reading"): "heal",
         ("_cctally_dashboard.py", "_dashboard_initial_snapshot"): "heal",
         ("_cctally_dashboard.py", "_dashboard_initial_snapshot_once"): "heal",
+        # #1199: that seed's own twin of the build's `capture_failure`.
+        ("_cctally_dashboard.py", "capture_failure"): "heal",
         ("_cctally_dashboard.py", "_debug_source_counts"): "attribution-only",
         ("_cctally_dashboard.py", "_debug_cache_state"): "attribution-only",
     }

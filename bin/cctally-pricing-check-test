@@ -22,6 +22,11 @@
 #   degraded_clean          rc 0  status degraded  both legs unreachable, quiet
 #   finding_while_degraded  rc 1  status degraded  drift + /v1/models degraded
 #                                                   (PRECEDENCE: finding wins)
+#   antigravity_drift          rc 1  ok        gemini/ Neon rate drift (clock 2026-12-06)
+#   antigravity_unknown_model  rc 1  ok        a model with no card (actionable)
+#   antigravity_unnamed_model  rc 0  ok        no model string (informational)
+#   antigravity_corrupt_cache  rc 0  degraded  unreadable cache: leg unavailable
+#   antigravity_offline        rc 0  ok        third-party row informational
 #
 # Run: bin/cctally-pricing-check-test
 # Regenerate goldens: CCTALLY_PRICING_CHECK_REGENERATE=1 bin/cctally-pricing-check-test
@@ -34,9 +39,10 @@
 # `expiredSuppressions` is derived from each PRICING_DRIFT_ALLOWLIST entry's
 # optional `expires` date against the `_command_as_of()` seam, and it feeds the
 # actionability predicate, so at the wall clock every golden here would flip on
-# a calendar date with no code change: from 2026-12-01 the six `gpt-5.6-sol`
-# suppressions (#643) expire, offline_clean and degraded_clean go 0 -> 1, and
-# all five JSON goldens gain the entries. Measured across as-of dates from
+# a calendar date with no code change: the day after a dated suppression's
+# `expires`, offline_clean and degraded_clean go 0 -> 1 and every JSON golden
+# gains the entries (#643's six `gpt-5.6-sol` suppressions did so from
+# 2026-12-01 until their removal on 2026-12-12). Measured across as-of dates from
 # 2026-01-01 to 2027-06-01, `expiredSuppressions` and the exit code it drives
 # are the ONLY clock-coupled parts of this payload: the coverage leg scans
 # all-history (since=None) so it never reads the clock, drift and
@@ -84,7 +90,11 @@ REGENERATE="${CCTALLY_PRICING_CHECK_REGENERATE:-}"
 # generically by tests/test_pricing_check.py::
 # test_no_suppression_expires_before_the_pricing_snapshot_date, and the cutover
 # itself is asserted in tests/test_codex_56_pricing.py.
-PINNED_AS_OF="2026-11-17T00:00:00Z"
+PINNED_AS_OF="2026-12-26T00:00:00Z"
+# #1144 S1 §6.9.3: the Antigravity drift scenario's own clock, the
+# Antigravity table's snapshot date, so the active Neon card exists. The
+# legacy scenarios keep PINNED_AS_OF.
+ANTIGRAVITY_DRIFT_AS_OF="2026-12-06T00:00:00Z"
 
 SNAPSHOT_DATE=$(sed -n \
     's/^PRICING_SNAPSHOT_DATE[[:space:]]*=[[:space:]]*"\([0-9-]*\)".*/\1/p' \
@@ -148,7 +158,7 @@ run_scenario () {
 
     # Per-scenario env-hook values + flags. Default both hooks empty so an
     # inherited dev-shell value can't leak; scenarios that need them override.
-    local litellm_file="" models_file=""
+    local litellm_file="" models_file="" as_of="$PINNED_AS_OF"
     local -a flags=()
     case "$name" in
         offline_clean|offline_finding)
@@ -173,6 +183,16 @@ run_scenario () {
             litellm_file="$dir/litellm.json"
             models_file="$scratch/nonexistent-models.json"
             ;;
+        antigravity_drift)
+            # #1144 S1: its own clock, so an active Neon card exists.
+            flags=(--json)
+            as_of="$ANTIGRAVITY_DRIFT_AS_OF"
+            litellm_file="$dir/litellm.json"
+            models_file="$dir/models.json"
+            ;;
+        antigravity_unknown_model|antigravity_unnamed_model|antigravity_corrupt_cache|antigravity_offline)
+            flags=(--offline --json)
+            ;;
         *)
             echo "FAIL $name: unknown scenario"
             fail_count=$((fail_count + 1))
@@ -184,7 +204,7 @@ run_scenario () {
     set +e
     raw=$(HOME="$scratch" \
           TZ=Etc/UTC \
-          CCTALLY_AS_OF="$PINNED_AS_OF" \
+          CCTALLY_AS_OF="$as_of" \
           PATH="$CLEAN_PATH" \
           NO_COLOR=1 \
           CCTALLY_DISABLE_DEV_AUTODETECT=1 \
@@ -276,6 +296,11 @@ run_scenario offline_finding        1
 run_scenario drift_found            1
 run_scenario degraded_clean         0
 run_scenario finding_while_degraded 1
+run_scenario antigravity_drift          1
+run_scenario antigravity_unknown_model  1
+run_scenario antigravity_unnamed_model  0
+run_scenario antigravity_corrupt_cache  0
+run_scenario antigravity_offline        0
 
 echo "----"
 echo "passed: $pass_count   failed: $fail_count"

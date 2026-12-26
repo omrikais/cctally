@@ -378,6 +378,10 @@ class RetainedRecords(Sequence):
     def is_streamed(self, i: int) -> bool:
         return self._slots[i] is STREAMED
 
+    def record_start(self, i: int) -> "tuple[str, int] | None":
+        """Where position ``i``'s line starts in the journal."""
+        return self._coords._start(i)
+
     def slot(self, i: int) -> object:
         """The raw slot: the retained object, or `STREAMED`."""
         return self._slots[i]
@@ -483,6 +487,11 @@ class _RecordsView(Sequence):
     def is_streamed(self, i: int) -> bool:
         in_base, where = self._locate(i)
         return in_base and self._base.is_streamed(where)
+
+    def record_start(self, i: int) -> "tuple[str, int] | None":
+        """Where position ``i``'s line starts, None for an appended extra."""
+        in_base, where = self._locate(i)
+        return self._base.record_start(where) if in_base else None
 
     def slot(self, i: int) -> object:
         in_base, where = self._locate(i)

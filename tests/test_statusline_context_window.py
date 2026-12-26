@@ -56,6 +56,8 @@ def test_any_1m_marker_reads_as_the_full_window_without_a_warning(
 
 
 @pytest.mark.parametrize("model_id", [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -70,8 +72,9 @@ def test_any_1m_marker_reads_as_the_full_window_without_a_warning(
 ])
 def test_current_generation_ids_resolve_to_their_verified_1m_default(
         app, model_id):
-    """Detects a wrong current-generation default: Opus/Sonnet/Haiku 5.5
-    falling to the 200K family default, or Fable/Mythos rendering `N/A`."""
+    """Detects a wrong current-generation default: Opus/Sonnet 5.6 or
+    Opus/Sonnet/Haiku 5.5 falling to the 200K family default, or Fable/Mythos
+    rendering `N/A`."""
     seen = []
     assert app._resolve_context_window(model_id, seen.append) == 1_000_000
     assert seen == []

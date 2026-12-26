@@ -147,8 +147,8 @@ elif mode == "finalize":
     marker = hold or str(workdir / f"{name}-cycle")
     real_attempt = wc.WalCheckpointPolicy.attempt
 
-    def recorded_attempt(self, conn):
-        result = real_attempt(self, conn)
+    def recorded_attempt(self, conn, **kwargs):
+        result = real_attempt(self, conn, **kwargs)
         pathlib.Path(f"{marker}.attempted").write_text("1")
         if hold:
             wait_for_file(f"{hold}.release", 60)

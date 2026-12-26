@@ -46,6 +46,9 @@ export interface BasketItem {
   // #346 — optional frozen account qualifier. Absent, rather than null, keeps
   // legacy/All-account storage byte-identical.
   account?: string;
+  // #960 — the Claude account a Current Week section is scoped to; absent the
+  // same way.
+  claude_account?: string;
 }
 
 export interface BasketSlice {
@@ -115,10 +118,11 @@ export function basketReducer(state: BasketSlice, action: BasketAction): BasketS
 // ActionBar's "+ Basket" handler) and any future tests share the same
 // shape contract.
 export function makeBasketItem(
-  args: Omit<BasketItem, 'id' | 'source' | 'account'> & {
+  args: Omit<BasketItem, 'id' | 'source' | 'account' | 'claude_account'> & {
     id?: string;
     source?: DashboardSelection;
     account?: string | null;
+    claude_account?: string | null;
   },
 ): BasketItem {
   return {
@@ -138,6 +142,7 @@ export function makeBasketItem(
     // Additive: default to 'claude' when a caller omits it (legacy call sites).
     source: args.source ?? 'claude',
     ...(args.account == null ? {} : { account: args.account }),
+    ...(args.claude_account == null ? {} : { claude_account: args.claude_account }),
   };
 }
 

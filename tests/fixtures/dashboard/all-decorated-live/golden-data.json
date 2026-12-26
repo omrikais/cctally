@@ -401,6 +401,168 @@
     },
     "window_days": 14
   },
+  "claude_current_weeks": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "account_label": "work",
+      "current_week": {
+        "account_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "account_label": "work",
+        "dollar_per_pct": 0.058272727272727275,
+        "five_hour_block": {
+          "account_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "block_start_at": "2026-04-16T11:00:00Z",
+          "credits": [
+            {
+              "delta_pp": -14.0,
+              "effective_reset_at_utc": "2026-04-16T13:10:00Z",
+              "post_percent": 38.0,
+              "prior_percent": 52.0
+            }
+          ],
+          "crossed_seven_day_reset": false,
+          "five_hour_window_key": 1776355200,
+          "seven_day_pct_at_block_start": null,
+          "seven_day_pct_delta_pp": null
+        },
+        "five_hour_milestones": [
+          {
+            "block_cost_usd": 0.324,
+            "captured_at_utc": "2026-04-16T12:10:00Z",
+            "effective_seven_day_pct_at_crossing": null,
+            "marginal_cost_usd": null,
+            "percent_threshold": 20,
+            "reset_event_id": 0,
+            "seven_day_pct_at_crossing": null
+          },
+          {
+            "block_cost_usd": 0.324,
+            "captured_at_utc": "2026-04-16T13:40:00Z",
+            "effective_seven_day_pct_at_crossing": null,
+            "marginal_cost_usd": null,
+            "percent_threshold": 40,
+            "reset_event_id": 0,
+            "seven_day_pct_at_crossing": null
+          }
+        ],
+        "five_hour_pct": 46.0,
+        "five_hour_resets_in_sec": 7200,
+        "freshness": {
+          "age_seconds": 240,
+          "captured_at": "2026-04-16T13:56:00Z",
+          "label": "stale"
+        },
+        "last_snapshot_age_sec": 240,
+        "milestones": [
+          {
+            "crossed_at_utc": "2026-04-15T10:00:00Z",
+            "cumulative_usd": 0.6375,
+            "five_hour_pct_at_cross": null,
+            "marginal_usd": 0.1275,
+            "percent": 15
+          },
+          {
+            "crossed_at_utc": "2026-04-15T10:00:00Z",
+            "cumulative_usd": 0.6375,
+            "five_hour_pct_at_cross": null,
+            "marginal_usd": null,
+            "percent": 16
+          }
+        ],
+        "reset_at_utc": "2026-04-20T14:00:00Z",
+        "reset_in_sec": 345600,
+        "spent_usd": 0.9615,
+        "total_tokens": 268000,
+        "used_pct": 17.0,
+        "week_index": [
+          {
+            "block_count": 1,
+            "detail_stamp": "876d62b9fbfc478b",
+            "end_at_utc": "2026-04-20T14:00:00Z",
+            "has_observation_gap": true,
+            "is_current": true,
+            "key": "milestone_cycle:Zc1ylvwKaIGcW_AdgkGd6JXX7QUUhY-nufvRJeRy9Xk",
+            "label": "Apr 13\u2013Apr 20",
+            "milestone_count": 2,
+            "segment_count": 1,
+            "start_at_utc": "2026-04-13T14:00:00Z"
+          }
+        ],
+        "week_start_at": "2026-04-13T14:00:00Z"
+      },
+      "state": "available",
+      "week_label": "Apr 13\u2013Apr 20"
+    },
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "account_label": "home",
+      "current_week": {
+        "account_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "account_label": "home",
+        "dollar_per_pct": 0.04133333333333333,
+        "five_hour_block": {
+          "account_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "block_start_at": "2026-04-16T11:00:00Z",
+          "credits": [],
+          "crossed_seven_day_reset": false,
+          "five_hour_window_key": 1776355200,
+          "seven_day_pct_at_block_start": null,
+          "seven_day_pct_delta_pp": null
+        },
+        "five_hour_milestones": [
+          {
+            "block_cost_usd": 0.324,
+            "captured_at_utc": "2026-04-16T12:10:00Z",
+            "effective_seven_day_pct_at_crossing": null,
+            "marginal_cost_usd": null,
+            "percent_threshold": 20,
+            "reset_event_id": 0,
+            "seven_day_pct_at_crossing": null
+          },
+          {
+            "block_cost_usd": 0.324,
+            "captured_at_utc": "2026-04-16T13:40:00Z",
+            "effective_seven_day_pct_at_crossing": null,
+            "marginal_cost_usd": null,
+            "percent_threshold": 40,
+            "reset_event_id": 0,
+            "seven_day_pct_at_crossing": null
+          }
+        ],
+        "five_hour_pct": 31.0,
+        "five_hour_resets_in_sec": 7200,
+        "freshness": null,
+        "last_snapshot_age_sec": 300,
+        "milestones": [],
+        "reset_at_utc": "2026-04-20T14:00:00Z",
+        "reset_in_sec": 345600,
+        "spent_usd": 0.93,
+        "total_tokens": 206000,
+        "used_pct": 23.0,
+        "week_index": [
+          {
+            "block_count": 1,
+            "detail_stamp": "52b2c15ca609e674",
+            "end_at_utc": "2026-04-20T14:00:00Z",
+            "has_observation_gap": false,
+            "is_current": true,
+            "key": "milestone_cycle:Zc1ylvwKaIGcW_AdgkGd6JXX7QUUhY-nufvRJeRy9Xk",
+            "label": "Apr 13\u2013Apr 20",
+            "milestone_count": 0,
+            "segment_count": 0,
+            "start_at_utc": "2026-04-13T14:00:00Z"
+          }
+        ],
+        "week_start_at": "2026-04-13T14:00:00Z"
+      },
+      "state": "available",
+      "week_label": "Apr 13\u2013Apr 20"
+    },
+    "unattributed": {
+      "account_label": "Unattributed",
+      "current_week": null,
+      "state": "unattributed",
+      "week_label": null
+    }
+  },
   "current_week": {
     "account_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "account_label": "work",
@@ -1698,7 +1860,7 @@
     "codex",
     "all"
   ],
-  "source_schema_version": 13,
+  "source_schema_version": 14,
   "sources": {
     "all": {
       "availability": "ok",
@@ -4793,7 +4955,7 @@
               "cycle_index": [
                 {
                   "block_count": 1,
-                  "detail_stamp": "3a0776fd8f633cce",
+                  "detail_stamp": "8020bb56c92afc46",
                   "end_at_utc": "2026-04-20T16:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:RQJdFIcEek-ML1Ps6kuOo5hjHA7C0l1EddaB5VtF4mg",
@@ -5510,7 +5672,7 @@
               "cycle_index": [
                 {
                   "block_count": 1,
-                  "detail_stamp": "8090d47c8aa5e4a5",
+                  "detail_stamp": "1e9d22843172abfb",
                   "end_at_utc": "2026-04-20T16:00:00Z",
                   "is_current": true,
                   "key": "milestone_cycle:RQJdFIcEek-ML1Ps6kuOo5hjHA7C0l1EddaB5VtF4mg",

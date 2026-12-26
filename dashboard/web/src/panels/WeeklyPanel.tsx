@@ -1,7 +1,8 @@
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
+import { PanelReadFailure, PanelReadFailures } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { ModelLegend } from '../components/ModelLegend';
@@ -13,7 +14,12 @@ import { useReducedMotion } from '../hooks/useReducedMotion';
 import { BoardModeContext } from '../lib/boardModeContext';
 import { summarize } from '../lib/summaryWindow';
 import { cardRegionClick } from '../lib/cardRegion';
-import { presentationPeriodRows, presentationProviders } from '../lib/dashboardPresentation';
+import {
+  failedSources,
+  panelReadState,
+  presentationPeriodRows,
+  presentationProviders,
+} from '../lib/dashboardPresentation';
 import type { PeriodRow } from '../types/envelope';
 import { modelChipStyle } from '../lib/model';
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
@@ -71,11 +77,16 @@ export function WeeklyPanel() {
   const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const allRows = presentationPeriodRows(env, activeSource, 'weekly');
+  const { accountKey } = useAccountScope(activeSource, scopeProviderFor(activeSource));
+  const reads = panelReadState(env, activeSource, 'weekly', accountKey);
+  const failed = failedSources(reads);
   const mode = useContext(BoardModeContext);
   const providerGroups = activeSource === 'all'
     ? (['claude', 'codex'] as const).map((source) => {
         const rows = allRows.filter((row) => row.source === source);
-        return { source, rows, ...summarize(rows, mode) };
+        return {
+          source, rows, read: reads.find((read) => read.source === source)!, ...summarize(rows, mode),
+        };
       })
     : null;
   const singleSummary = summarize(allRows, mode);
@@ -96,7 +107,9 @@ export function WeeklyPanel() {
   // §5.2 — the combined figure keeps its place and gains the two things that
   // make it readable: the span it covers (exact dates, from the per-row bounds
   // both providers already carry) and the provider split it is made of.
-  const legs = activeSource === 'all' ? providerLegs(allRows) : null;
+  const legs = activeSource === 'all' ? providerLegs(allRows, failed) : null;
+  // A failed provider without rows leaves the sum short of a combined cost.
+  const partial = legs?.some((leg) => leg.cost == null) ?? false;
   // The end is CLAMPED to the snapshot instant. The current row's
   // `week_end_at` is its reset, so the unclamped span named the coming
   // Sunday — a date that has not happened — beside a combined cost.
@@ -166,8 +179,9 @@ export function WeeklyPanel() {
         <div className="panel-range-note">by provider</div>
       )}
       <div className="panel-body">
-        {allRows.length === 0 ? (
-          hydrating ? (
+        {!providerGroups && <PanelReadFailures reads={reads} noun="weekly usage" rows={allRows} />}
+        {allRows.length === 0 && failed.length === 0 ? (
+          hydrating || reads.some((read) => read.status === 'loading') ? (
             <PanelSkeleton />
           ) : (
             <div className="panel-empty">No usage history yet.</div>
@@ -193,11 +207,24 @@ export function WeeklyPanel() {
                     {group.source === 'claude' ? 'Claude' : 'Codex'}
                   </span>
                   <span className="provider-summary-label">
-                    {group.rows.length} cycles
+                    {group.rows.length === 0 && group.read.status !== 'ok'
+                      ? group.read.status === 'failed' ? 'unavailable' : 'loading'
+                      : `${group.rows.length} cycles`}
                   </span>
                 </div>
+                {group.read.status === 'failed' && (
+                  <PanelReadFailure
+                    source={group.source}
+                    noun="weekly usage"
+                    retrying={group.read.retrying}
+                    hasRows={group.rows.length > 0}
+                    className="panel-source-empty"
+                  />
+                )}
                 {group.visible.length === 0 ? (
-                  <div className="panel-source-empty">No quota history yet.</div>
+                  group.read.status === 'failed' ? null
+                    : group.read.status === 'loading' ? <PanelSkeleton lines={2} />
+                      : <div className="panel-source-empty">No quota history yet.</div>
                 ) : group.visible.map((r) => (
                   <Row
                     key={keyOf(r, 'week')}
@@ -243,13 +270,13 @@ export function WeeklyPanel() {
                 +{hiddenCount} more
               </button>
               <span className="sep" aria-hidden="true"> · </span>
-              <span className="total">{fmt.usd2(total)}</span>
+              <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : ''}</span>
             </span>
           ) : (
             <span>
               {totalLabel} total
               <span className="sep" aria-hidden="true"> · </span>
-              <span className="total">{fmt.usd2(total)}{activeSource === 'all' ? ' combined cost' : ''}</span>
+              <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : activeSource === 'all' ? ' combined cost' : ''}</span>
             </span>
           )}
           {legs && (
@@ -263,7 +290,7 @@ export function WeeklyPanel() {
               {legs.map((leg, index) => (
                 <span key={leg.source} className="period-foot-leg">
                   {index > 0 && <span className="sep" aria-hidden="true"> · </span>}
-                  {leg.label} {fmt.usd2(leg.cost)}
+                  {leg.label} {leg.cost == null ? 'unavailable' : fmt.usd2(leg.cost)}
                 </span>
               ))}
             </span>

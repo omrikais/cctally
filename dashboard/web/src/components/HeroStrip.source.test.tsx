@@ -1,17 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { HeroStrip } from './HeroStrip';
 import { SourceStatusChip } from './SourceStatusChip';
 import { resolveSourceView } from '../store/sourceView';
 import { gateSessions } from '../lib/sourceGating';
 import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
 import {
+  ACCOUNT_A,
   ACCOUNT_B,
+  CLAUDE_ACCOUNT_ALT,
+  CLAUDE_ACCOUNT_MAIN,
   makeAllSourceEntry,
+  makeClaudeCurrentWeeks,
+  makeCodexSourceData,
+  makeDecoratedClaudeSourceData,
   makeDecoratedCodexSourceData,
   makeHydratingEntry,
   makeSourceEnvelope,
   withSharedRootWeeklyWindows,
+  withTwoLiveWeeklyWindows,
 } from '../test-utils/sourceEnvelope';
 import type { Envelope } from '../types/envelope';
 
@@ -231,6 +238,50 @@ describe('HeroStrip — Codex tiles (§6.1)', () => {
     render(<HeroStrip />);
     expect(document.querySelector('.hero-usage')).toHaveTextContent('5-HOUR42%');
     expect(document.querySelector('.hero-spent')).toHaveTextContent('$12');
+  });
+
+  // #1074 — one account can hold two account-level 5-hour limits. The account
+  // card and the Blocks row both report the highest one; a hero that takes the
+  // first one listed shows a different usage for the same window.
+  it.each([
+    ['unfocused', false],
+    ['focused on the account', true],
+  ])('shows the highest of two 5-hour limits, %s', (_name, focused) => {
+    updateSnapshot(envWith((b) => {
+      const data = focused ? makeDecoratedCodexSourceData() : b.sources.codex.data!;
+      b.sources.codex.data = data as never;
+      const owner = focused ? { account_key: ACCOUNT_A } : {};
+      const base = makeCodexSourceData();
+      const history = base.quota.histories.find((row) => row.key === 'quota:codex-5h')!;
+      const active = base.hero.quota.active.find((row) => row.key === 'quota:codex-5h')!;
+      const limits = [['quota:first', 9], ['quota:highest', 31], ['quota:last', 12]] as const;
+      const quota = focused ? data.account_scopes![ACCOUNT_A].quota : data.quota;
+      const others = quota.histories.filter((row) => row.window_minutes !== 300);
+      quota.histories = [...others, ...limits.map(([key, percent]) => ({
+        ...history, ...owner, key, current_percent: percent,
+      }))];
+      const summary = {
+        ...quota.summary,
+        active: [
+          ...quota.summary.active.filter((row) => others.some((o) => o.key === row.key)),
+          ...limits.map(([key, percent]) => ({
+            ...active, ...owner, key, current_percent: percent,
+          })),
+        ],
+      };
+      quota.summary = summary;
+      if (!focused) data.hero.quota = summary;
+    }));
+    act(() => {
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+      if (focused) {
+        dispatch({
+          type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account: ACCOUNT_A,
+        });
+      }
+    });
+    render(<HeroStrip />);
+    expect(document.querySelector('.hero-usage')).toHaveTextContent('5-HOUR31%');
   });
 });
 
@@ -780,5 +831,194 @@ describe('HeroStrip — Claude cycle vocabulary (default source)', () => {
     updateSnapshot(envWith());
     render(<HeroStrip />);
     expect(screen.getByText(/SPENT THIS CYCLE/)).toBeInTheDocument();
+  });
+});
+
+// #1222 — the failure detected: the focused hero prints the losing window's 80%
+// (and a $/1% over it) above an account card that reads 25%.
+describe('HeroStrip — the focused weekly window is the one the server resolved', () => {
+  function usage(resolved: boolean): { usage: string; spent: string } {
+    updateSnapshot(envWith((b) => {
+      b.sources.codex.data = withTwoLiveWeeklyWindows(
+        makeDecoratedCodexSourceData(), { account: ACCOUNT_A, resolved });
+    }));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account: ACCOUNT_A });
+    const { container } = render(<HeroStrip />);
+    const text = (sel: string) => container.querySelector(sel)!.textContent ?? '';
+    const out = { usage: text('.hero-usage .hu-num'), spent: text('.hero-strip') };
+    cleanup();
+    return out;
+  }
+
+  it('shows its percent and rate, and a blank when none resolved', () => {
+    const live = usage(true);
+    expect(live.usage).toBe('25.0%');
+    // $8.00 over 25%.
+    expect(live.spent).toContain('$0.32');
+    const none = usage(false);
+    expect(none.usage).toBe('—');
+    expect(none.spent).not.toContain('80.0%');
+  });
+});
+
+describe('HeroStrip — a failed current-cycle read (#1179)', () => {
+  // The state the server publishes when the Claude cycle could not be read.
+  function failedClaude(mut?: (env: Envelope) => void): Envelope {
+    const env = envWith((b) => {
+      b.sources.all.data = {
+        ...b.sources.all.data!,
+        combined: null,
+        combined_unavailable: {
+          code: 'claude_cycle_unresolved', message: 'The Claude cycle could not be resolved.',
+          causes: [{ provider: 'claude', code: 'claude_cycle_unresolved' }],
+        },
+      };
+    });
+    env.header.used_pct = null;
+    env.panel_read_failures = { claude: { retrying: true, legacy: ['current-week'] } };
+    mut?.(env);
+    return env;
+  }
+  function renderAll(env: Envelope) {
+    updateSnapshot(env);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    return render(<HeroStrip />);
+  }
+
+  // Detects dashes with no reason beside them.
+  it('states the failure under the dashes on the provider tab', () => {
+    updateSnapshot(failedClaude());
+    const { container } = render(<HeroStrip />);
+    expect(container.querySelector('[data-read-failure="claude"]'))
+      .toHaveTextContent("Couldn't read Claude current cycle. Retrying automatically.");
+    expect(container.querySelector('.hu-num')).toHaveTextContent('—');
+  });
+
+  // Detects "no data" for the failed provider and for the healthy one whose leg
+  // was withheld only because the other provider failed.
+  it('under All prints the failed amount as unavailable and the other provider\'s own spend', () => {
+    const { container } = renderAll(failedClaude());
+    expect(container.querySelector('[data-read-failure="claude"]')).not.toBeNull();
+    expect(screen.getByTestId('hero-leg-claude')).toHaveTextContent('unavailable');
+    expect(screen.getByTestId('hero-leg-codex')).toHaveTextContent('$12.30');
+    expect(container).not.toHaveTextContent('no data');
+  });
+
+  // Detects a provider total labelled "cycle to date" with no cycle behind it.
+  it('offers no fallback amount without a resolved cycle or without a failure', () => {
+    renderAll(failedClaude((env) => { env.sources!.codex.data!.hero.cycle = null; }));
+    expect(screen.getByTestId('hero-leg-codex')).toHaveTextContent('no data');
+    act(() => { updateSnapshot(failedClaude((env) => { delete env.panel_read_failures; })); });
+    expect(screen.getByTestId('hero-leg-codex')).toHaveTextContent('no data');
+  });
+
+  // Detects "no data" for providers whose first read has not finished.
+  it('claims no missing data under All while the providers load', () => {
+    const { container } = renderAll(failedClaude((env) => {
+      delete env.panel_read_failures;
+      env.hydrating = true;
+      env.current_week = null;
+      Object.assign(env.sources!.codex, { data: null, last_success_at: null, warnings: [] });
+    }));
+    expect(container).not.toHaveTextContent('no data');
+  });
+
+  // Detects the fallback printing over an amount or a blank that ranks above it.
+  it('never replaces the per-account, focused or absent-account state', () => {
+    const decorated = () => failedClaude((env) => {
+      env.sources!.codex.data = makeDecoratedCodexSourceData();
+    });
+    renderAll(decorated());
+    expect(screen.getByTestId('hero-leg-codex')).toHaveTextContent('per account');
+    act(() => {
+      dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'all', account: ACCOUNT_B });
+    });
+    expect(screen.getByTestId('hero-leg-codex')).toHaveTextContent('$4.30');
+    act(() => {
+      updateSnapshot(failedClaude((env) => {
+        env.sources!.claude.data = makeDecoratedClaudeSourceData();
+        env.claude_current_weeks = makeClaudeCurrentWeeks({
+          [CLAUDE_ACCOUNT_ALT]: {
+            state: 'no_current_reading', account_label: 'claude-alt',
+            week_label: null, current_week: null, week_index: [],
+          },
+        });
+      }));
+      dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'all', account: CLAUDE_ACCOUNT_ALT });
+    });
+    expect(screen.getByTestId('hero-leg-claude')).toHaveTextContent('—');
+  });
+
+  // Detects account cards whose percentages turn to dashes with no reason, and
+  // a failure stated over cards that all show their own reading.
+  it('under All accounts states the failure exactly when a card lost its cycle', () => {
+    const cards = (alt?: 'build_failed') => failedClaude((env) => {
+      env.sources!.claude.data = makeDecoratedClaudeSourceData();
+      env.claude_current_weeks = makeClaudeCurrentWeeks(alt && {
+        [CLAUDE_ACCOUNT_ALT]: {
+          state: alt, account_label: 'claude-alt', week_label: null, current_week: null,
+        },
+      });
+    });
+    const { container } = renderAll(cards('build_failed'));
+    expect(container.querySelector('[data-read-failure="claude"]'))
+      .toHaveTextContent("Couldn't read Claude current cycle. Retrying automatically.");
+    act(() => { updateSnapshot(cards()); });
+    expect(container.querySelector('[data-read-failure="claude"]')).toBeNull();
+  });
+
+  // Detects a green "fresh" chip over a board with an unread panel.
+  it('marks the source status chip partial', () => {
+    updateSnapshot(failedClaude((env) => { env.current_week = parityEnv().current_week; }));
+    render(<SourceStatusChip />);
+    const chip = screen.getByTestId('source-status-chip');
+    expect(chip).toHaveTextContent('partial');
+    expect(chip).toHaveClass('is-degraded');
+  });
+
+  // Detects a green "fresh" chip while the focused account's panels say their
+  // read failed, and a "partial" one for another account's failure.
+  it('marks the chip partial for the focused account\'s own failure only', () => {
+    updateSnapshot(envWith((b) => {
+      b.sources.codex.data = makeDecoratedCodexSourceData();
+      (b as unknown as Envelope).panel_read_failures = {
+        codex: { retrying: true, accounts: { [ACCOUNT_A]: ['weekly'] } },
+      };
+    }));
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    render(<SourceStatusChip />);
+    const label = (account: string) => {
+      act(() => {
+        dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account });
+      });
+      return screen.getByTestId('source-status-chip').textContent;
+    };
+    expect(label(ACCOUNT_A)).toContain('partial');
+    expect(label(ACCOUNT_B)).not.toContain('partial');
+  });
+
+  // The same for Claude, whose accounts are read one by one: the owner's own
+  // failure is not the focused account's, and the reverse.
+  it.each(['provider', 'all'] as const)('judges a focused Claude account in the %s view', (slot) => {
+    const env = envWith((b) => { b.sources.claude.data = makeDecoratedClaudeSourceData(); });
+    render(<SourceStatusChip />);
+    const label = (account: string, failures?: Envelope['panel_read_failures']) => {
+      act(() => {
+        env.claude_current_weeks = makeClaudeCurrentWeeks(failures == null ? {
+          [CLAUDE_ACCOUNT_ALT]: {
+            state: 'build_failed', account_label: 'claude-alt', week_label: null, current_week: null,
+          },
+        } : undefined);
+        updateSnapshot({ ...env, panel_read_failures: failures });
+        dispatch({ type: 'SET_ACTIVE_SOURCE', source: slot === 'all' ? 'all' : 'claude' });
+        dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot, account });
+      });
+      return screen.getByTestId('source-status-chip');
+    };
+    expect(label(CLAUDE_ACCOUNT_ALT)).toHaveClass('is-degraded');
+    expect(label(CLAUDE_ACCOUNT_MAIN)).not.toHaveClass('is-degraded');
+    expect(label(CLAUDE_ACCOUNT_ALT, { claude: { retrying: true, legacy: ['current-week'] } }))
+      .not.toHaveClass('is-degraded');
   });
 });

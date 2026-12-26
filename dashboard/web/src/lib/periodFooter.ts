@@ -1,4 +1,4 @@
-import type { PeriodRow } from '../types/envelope';
+import type { PeriodRow, SourceName } from '../types/envelope';
 
 // #556 S2 §5.2 — what a combined period footer may truthfully say.
 //
@@ -16,17 +16,25 @@ import type { PeriodRow } from '../types/envelope';
 export interface ProviderLeg {
   source: 'claude' | 'codex';
   label: 'Claude' | 'Codex';
-  cost: number;
+  // Null when the provider's read failed and left no rows: the footer then has
+  // no figure for it, and a zero would state one (#1179).
+  cost: number | null;
 }
 
-export function providerLegs(rows: PeriodRow[]): ProviderLeg[] {
-  return (['claude', 'codex'] as const).map((source) => ({
-    source,
-    label: source === 'claude' ? 'Claude' as const : 'Codex' as const,
-    cost: rows
-      .filter((row) => row.source === source)
-      .reduce((sum, row) => sum + row.cost_usd, 0),
-  }));
+export function providerLegs(
+  rows: PeriodRow[],
+  failed: readonly SourceName[] = [],
+): ProviderLeg[] {
+  return (['claude', 'codex'] as const).map((source) => {
+    const own = rows.filter((row) => row.source === source);
+    return {
+      source,
+      label: source === 'claude' ? 'Claude' as const : 'Codex' as const,
+      cost: own.length === 0 && failed.includes(source)
+        ? null
+        : own.reduce((sum, row) => sum + row.cost_usd, 0),
+    };
+  });
 }
 
 /**

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import datetime as dt
 import fcntl
 import json
@@ -61,12 +62,15 @@ _CONFLICT_SCAN_RECORD_TYPES = _lib_journal_router.RETAINED_RECORD_TYPES
 _GUARD_LOG_TAIL_LINES = 256
 _GUARD_LOG_TAIL_BYTES = 64 * 1024
 
-#: #1005: the total time one gather may spend waiting on maintenance locks
-#: (every stats open, the open-time guard, and the cache-maintenance
-#: admission), drawn through `_cctally_store.bounded_diagnostic_waits`. Large
-#: enough to absorb a handshake-scale hold, small enough that a held lock is
-#: reported at once instead of costing a full 5 s per independent open.
+#: #1005: the total time one gather may spend waiting on stats.db maintenance
+#: (every stats open and the open-time guard), drawn through
+#: `_cctally_store.bounded_diagnostic_waits`. Large enough to absorb a
+#: handshake-scale hold, small enough that a held lock is reported at once
+#: instead of costing a full 5 s per independent open.
 _DOCTOR_MAINTENANCE_WAIT_ALLOWANCE_S = 0.5
+#: #1219: the cache-maintenance admission's own time. It runs first, so on a
+#: shared allowance a busy cache.db left no time to admit any stats.db read.
+_DOCTOR_CACHE_GATE_WAIT_ALLOWANCE_S = 0.5
 
 #: #1018: the stats epoch that added `claude_weekly_observation_index`
 #: (#1015). Below it an absent table is expected; at or above it the table is
@@ -82,7 +86,14 @@ def _cctally():
 class _DiagnosticStatsConnection:
     """A diagnostic stats session's connection whose ``close()`` ends the
     session (rollback, detach, close, authority restored, admission budget
-    disposed of when this session created it)."""
+    disposed of when this session created it).
+
+    #1216 §5.6 (review R2): ``close()`` carries no outcome, so it never
+    leaves a kept connection for the gather's next unit; only ``__exit__``,
+    which passes the borrower's exception to the session, may park it. A
+    borrower is therefore a ``with`` block: an exception raised after a
+    successful fetch (malformed journal JSON, say) reaches the teardown and
+    the next unit reconnects."""
 
     def __init__(self, session, stack):
         self._conn = session.conn
@@ -93,14 +104,15 @@ class _DiagnosticStatsConnection:
         return getattr(self._conn, name)
 
     def close(self) -> None:
+        import _cctally_store_access
+        _cctally_store_access._discard_unit(self._conn)
         self._stack.close()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> bool:
-        self.close()
-        return False
+        return bool(self._stack.__exit__(*exc))
 
 
 def _diagnostic_refusal(exc: BaseException) -> bool:
@@ -141,7 +153,8 @@ def _stats_ro_guarded():
     try:
         session = stack.enter_context(
             _cctally_store_access.QueryService.session(
-                "stats", policy="diagnostic"))
+                "stats", policy="diagnostic",
+                keep=_cctally_store_access.DIAGNOSTIC_STATS_KEEP.get()))
     except _cctally_core.StoreUnavailable as exc:
         stack.close()
         mapped = _cctally_store_access._command_unavailable(exc)
@@ -656,17 +669,19 @@ def _gather_legacy_writer(deep_excluded, deep_boundary,
     inventory_marker = False
     try:
         if _cctally_core.DB_PATH.exists():
-            pc = _stats_ro_guarded()
-            try:
-                with _cctally_store.current_stats_snapshot(pc):
-                    row = pc.execute(
-                        "SELECT cutover_id, excluded_total, coordinate_digest "
-                        "FROM journal_admission_summary WHERE id = 1"
-                    ).fetchone()
-                    inventory_marker = _durable_inventory_marker(pc)
-            finally:
-                pc.close()
-    except Exception:  # noqa: BLE001 — a diagnostic read degrades to unavailable
+            with _stats_ro_guarded() as pc, \
+                    _cctally_store.current_stats_snapshot(pc):
+                row = pc.execute(
+                    "SELECT cutover_id, excluded_total, coordinate_digest "
+                    "FROM journal_admission_summary WHERE id = 1"
+                ).fetchone()
+                inventory_marker = _durable_inventory_marker(pc)
+            _record_stats_read("legacy_writer", "ok")
+        else:
+            _record_stats_read("legacy_writer",
+                               _stats_read_outcome(None, absent=True))
+    except Exception as exc:  # noqa: BLE001 — a diagnostic read degrades to unavailable
+        _record_stats_read("legacy_writer", _stats_read_outcome(exc))
         row = None
     # #797/#823/#840 review RV-5: the v2 sidecar, else the previous
     # release's v1 one (read only) as its seed.
@@ -1285,19 +1300,20 @@ def _gather_outcome_quarantine() -> dict:
     out: dict = {"available": False, "accounts": []}
     try:
         if not _cctally_core.DB_PATH.exists():
+            _record_stats_read("outcome_quarantine",
+                               _stats_read_outcome(None, absent=True))
             return out
-        pc = _stats_ro_guarded()
-        try:
-            with _cctally_store.current_stats_snapshot(pc):
-                report = _cctally_quarantine.report(pc)
-                labels = {}
-                for row in pc.execute(
-                        "SELECT account_key, label, email FROM accounts"):
-                    labels[row[0]] = row[1] or row[2] or row[0]
-        finally:
-            pc.close()
-    except Exception:  # noqa: BLE001 — a diagnostic read degrades to unavailable
+        with _stats_ro_guarded() as pc, \
+                _cctally_store.current_stats_snapshot(pc):
+            report = _cctally_quarantine.report(pc)
+            labels = {}
+            for row in pc.execute(
+                    "SELECT account_key, label, email FROM accounts"):
+                labels[row[0]] = row[1] or row[2] or row[0]
+    except Exception as exc:  # noqa: BLE001 — a diagnostic read degrades to unavailable
+        _record_stats_read("outcome_quarantine", _stats_read_outcome(exc))
         return out
+    _record_stats_read("outcome_quarantine", "ok")
     accounts = []
     for row in report["accounts"]:
         accounts.append({**row, "accountLabel": labels.get(
@@ -1612,116 +1628,115 @@ def _gather_codex_window_attribution_state() -> "dict | None":
         return None
     conn = session.conn
     try:
-        import _cctally_cache
-        import _cctally_quota
-        import _lib_codex_window_attribution as _wa
-        import _lib_journal
+        with stack:
+            import _cctally_cache
+            import _cctally_quota
+            import _lib_codex_window_attribution as _wa
+            import _lib_journal
 
-        try:
-            active = _cctally_cache.load_active_window_attributions(conn)
-            retracted = _cctally_cache.load_active_window_attributions(
-                conn, retracted_only=True)
-        except sqlite3.DatabaseError:
-            return None
-        state = {
-            "active": len(active), "retracted": len(retracted),
-            "dormant": 0, "split": 0, "conflicting": 0, "model_scoped": 0,
-            "cursor_behind": False, "unrecoverable_baselines": 0,
-            "baselines_checked": True,
-        }
-        # The cursor check runs BEFORE the empty-table early return, and that
-        # ordering is the whole point of it: the state it exists to report is a
-        # journal holding attribution records the derived index has not
-        # consumed, which is exactly a store whose table is EMPTY. Returning
-        # early on an empty table would make the leg blind to the condition it
-        # names.
-        #
-        # The predicate is "an unconsumed attribution op EXISTS", never "the
-        # cursor is behind the journal high-water". The attribution replay
-        # cursor advances only inside a Codex sync while the high-water advances
-        # on ALL journal traffic, so the positional comparison reports every
-        # store that has appended anything since its last sync — measured
-        # against this feature's own test fixture, which appends two
-        # `account_observe` ops after its syncs and would report a stale index
-        # with no attribution record in existence. It is the same trap §8.3
-        # names for the projection certificate.
-        #
-        # A cursor of `None` reads as "not behind": it means no replay has ever
-        # run, which is true of every store until its first Codex sync after
-        # this feature shipped, and that sync replays from byte zero.
-        #
-        # The tail scan is BUDGETED. On a store whose Codex sync has not run in
-        # a long time the tail is the whole journal — 1.7 GB on the maintainer's
-        # store — and `doctor` must not read that. Past the budget the condition
-        # is left unreported rather than guessed at, because it self-heals on
-        # the next sync either way.
-        cursor = _cctally_cache.load_codex_window_attribution_cursor(conn)
-        # #1005: lock-free, like `stats_interrupted_rebuild_evidence`. The
-        # leaf-locked `journal_high_water()` blocks while a writer holds
-        # `journal.lock` and creates that file, and a read-only gather must
-        # do neither; the scan below already tolerates a torn tail line.
-        try:
-            import _cctally_store
-
-            high_water = _cctally_store._lock_free_journal_high_water()
-        except OSError:
-            high_water = None
-        if cursor is not None and high_water is not None:
-            state["cursor_behind"] = _unconsumed_window_attribution_ops(
-                cursor, high_water)
-        if not active and not retracted:
-            return state
-
-        resolutions, _ownership = _cctally_quota.resolve_codex_window_attributions(
-            conn)
-        for resolution in resolutions:
-            if resolution.outcome == _wa.DORMANT:
-                state["dormant"] += 1
-            elif resolution.outcome == _wa.SPLIT:
-                state["split"] += 1
-            elif resolution.outcome in (_wa.SUPPRESSED_NATIVE,
-                                        _wa.SUPPRESSED_CONFLICT):
-                state["conflicting"] += 1
-            elif resolution.outcome == _wa.SUPPRESSED_MODEL_SCOPED:
-                state["model_scoped"] += 1
-
-        try:
-            files = conn.execute(
-                "SELECT DISTINCT source_root_key, source_path "
-                "  FROM codex_session_entries "
-                " WHERE source_root_key IS NOT NULL AND source_path IS NOT NULL"
-                " LIMIT ?", (_WINDOW_ATTRIBUTION_BASELINE_FILE_CAP + 1,)
-            ).fetchall()
-        except sqlite3.DatabaseError:
-            files = []
-        if len(files) > _WINDOW_ATTRIBUTION_BASELINE_FILE_CAP:
-            # Declined whole rather than truncated: see the cap's own note.
-            state["baselines_checked"] = False
-            files = []
-        for root_key, source_path in files:
             try:
-                identity = _cctally_cache.codex_file_key_for_entry_path(
-                    str(root_key), str(source_path))
-            except (ValueError, OSError):
-                state["unrecoverable_baselines"] += 1
-                continue
-            try:
-                known = conn.execute(
-                    "SELECT 1 FROM codex_file_incarnations "
-                    " WHERE file_identity = ? LIMIT 1", (identity,)
-                ).fetchone() or conn.execute(
-                    "SELECT 1 FROM codex_file_accounts "
-                    " WHERE file_identity = ? LIMIT 1", (identity,)
-                ).fetchone()
+                active = _cctally_cache.load_active_window_attributions(conn)
+                retracted = _cctally_cache.load_active_window_attributions(
+                    conn, retracted_only=True)
             except sqlite3.DatabaseError:
-                known = None
-            if not known:
-                state["unrecoverable_baselines"] += 1
-        return state
+                return None
+            state = {
+                "active": len(active), "retracted": len(retracted),
+                "dormant": 0, "split": 0, "conflicting": 0, "model_scoped": 0,
+                "cursor_behind": False, "unrecoverable_baselines": 0,
+                "baselines_checked": True,
+            }
+            # The cursor check runs BEFORE the empty-table early return, and that
+            # ordering is the whole point of it: the state it exists to report is a
+            # journal holding attribution records the derived index has not
+            # consumed, which is exactly a store whose table is EMPTY. Returning
+            # early on an empty table would make the leg blind to the condition it
+            # names.
+            #
+            # The predicate is "an unconsumed attribution op EXISTS", never "the
+            # cursor is behind the journal high-water". The attribution replay
+            # cursor advances only inside a Codex sync while the high-water advances
+            # on ALL journal traffic, so the positional comparison reports every
+            # store that has appended anything since its last sync — measured
+            # against this feature's own test fixture, which appends two
+            # `account_observe` ops after its syncs and would report a stale index
+            # with no attribution record in existence. It is the same trap §8.3
+            # names for the projection certificate.
+            #
+            # A cursor of `None` reads as "not behind": it means no replay has ever
+            # run, which is true of every store until its first Codex sync after
+            # this feature shipped, and that sync replays from byte zero.
+            #
+            # The tail scan is BUDGETED. On a store whose Codex sync has not run in
+            # a long time the tail is the whole journal — 1.7 GB on the maintainer's
+            # store — and `doctor` must not read that. Past the budget the condition
+            # is left unreported rather than guessed at, because it self-heals on
+            # the next sync either way.
+            cursor = _cctally_cache.load_codex_window_attribution_cursor(conn)
+            # #1005: lock-free, like `stats_interrupted_rebuild_evidence`. The
+            # leaf-locked `journal_high_water()` blocks while a writer holds
+            # `journal.lock` and creates that file, and a read-only gather must
+            # do neither; the scan below already tolerates a torn tail line.
+            try:
+                import _cctally_store
+
+                high_water = _cctally_store._lock_free_journal_high_water()
+            except OSError:
+                high_water = None
+            if cursor is not None and high_water is not None:
+                state["cursor_behind"] = _unconsumed_window_attribution_ops(
+                    cursor, high_water)
+            if not active and not retracted:
+                return state
+
+            resolutions, _ownership = _cctally_quota.resolve_codex_window_attributions(
+                conn)
+            for resolution in resolutions:
+                if resolution.outcome == _wa.DORMANT:
+                    state["dormant"] += 1
+                elif resolution.outcome == _wa.SPLIT:
+                    state["split"] += 1
+                elif resolution.outcome in (_wa.SUPPRESSED_NATIVE,
+                                            _wa.SUPPRESSED_CONFLICT):
+                    state["conflicting"] += 1
+                elif resolution.outcome == _wa.SUPPRESSED_MODEL_SCOPED:
+                    state["model_scoped"] += 1
+
+            try:
+                files = conn.execute(
+                    "SELECT DISTINCT source_root_key, source_path "
+                    "  FROM codex_session_entries "
+                    " WHERE source_root_key IS NOT NULL AND source_path IS NOT NULL"
+                    " LIMIT ?", (_WINDOW_ATTRIBUTION_BASELINE_FILE_CAP + 1,)
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                files = []
+            if len(files) > _WINDOW_ATTRIBUTION_BASELINE_FILE_CAP:
+                # Declined whole rather than truncated: see the cap's own note.
+                state["baselines_checked"] = False
+                files = []
+            for root_key, source_path in files:
+                try:
+                    identity = _cctally_cache.codex_file_key_for_entry_path(
+                        str(root_key), str(source_path))
+                except (ValueError, OSError):
+                    state["unrecoverable_baselines"] += 1
+                    continue
+                try:
+                    known = conn.execute(
+                        "SELECT 1 FROM codex_file_incarnations "
+                        " WHERE file_identity = ? LIMIT 1", (identity,)
+                    ).fetchone() or conn.execute(
+                        "SELECT 1 FROM codex_file_accounts "
+                        " WHERE file_identity = ? LIMIT 1", (identity,)
+                    ).fetchone()
+                except sqlite3.DatabaseError:
+                    known = None
+                if not known:
+                    state["unrecoverable_baselines"] += 1
+            return state
     except Exception:
         return None
-    finally:
-        stack.close()
 
 
 def _journal_protocol_violation_rows(conn: sqlite3.Connection) -> list:
@@ -2081,92 +2096,91 @@ def _gather_claude_cost_attribution(
         return out
     conn = session.conn
     try:
-        import _cctally_claude_attribution as G
-        if not G.schema_present(conn):
-            return out
-        # #944 F10: compare in decided_at's own format. ``decided_at_utc``
-        # is written by ``now_utc_iso`` (seconds precision, ``Z``), and a
-        # microsecond bound sorts after every decision of its own second
-        # ('.' < 'Z'), dropping a decision made in the second that ends the
-        # window. The bounds are the window's instants at that precision.
-        window = tuple(
-            _cctally_core.now_utc_iso(
-                dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-                + dt.timedelta(microseconds=us))
-            for us in (start_us, end_us))
-        # The population is the evidence and fallback decisions only: the
-        # preserved ones are excluded here, before any link is probed.
-        population = (K.BASIS_AGREEMENT, K.BASIS_FALLBACK)
-        reused = None
-        if not force_cold:
-            # #862 I8k: the store's bound identity, never a re-stat: the
-            # session verified it against its pre-open observation.
-            identity = getattr(session, "identity", None)
-            primary = (None if identity is None
-                       else identity.stores.get("primary"))
-            if primary is not None and primary.file is not None:
-                try:
-                    reused = _claude_cost_population_from_memo(
-                        conn, (primary.file, primary.incarnation), window,
-                        population)
-                except sqlite3.Error:
-                    _CLAUDE_COST_ATTRIBUTION_MEMO.clear()
-                    reused = None
-        if reused is not None:
-            summary = _claude_cost_merge(reused)
-        else:
-            rows = conn.execute(
-                "SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
-                " FROM claude_cost_decisions d"
-                " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
-                " AND d.basis IN (?, ?)"
-                " AND d.form = ? AND EXISTS (SELECT 1 FROM session_entries e"
-                "  WHERE e.msg_id = d.msg_id AND e.req_id = d.req_id"
-                "  AND e.attribution_decision_key = d.decision_key)"
-                " UNION ALL"
-                " SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
-                " FROM claude_cost_decisions d"
-                " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
-                " AND d.basis IN (?, ?)"
-                " AND d.form <> ? AND EXISTS (SELECT 1 FROM session_entries e"
-                "  WHERE e.attribution_decision_key = d.decision_key"
-                "  AND (e.msg_id IS NULL OR e.req_id IS NULL))",
-                (*window, *population, K.FORM_KEYED,
-                 *window, *population, K.FORM_KEYED)).fetchall()
-            preserved = conn.execute(
-                "SELECT COUNT(*) FROM claude_cost_decisions"
-                " WHERE decided_at_utc >= ? AND decided_at_utc <= ?"
-                " AND basis = ?", (*window, K.BASIS_PRESERVED)).fetchone()[0]
-            summary = _claude_cost_summary(
-                [(decided_at, basis, account, reason, 1)
-                 for basis, account, reason, decided_at in rows],
-                [(None, preserved)])
-        out["totalRows"] = summary["total"]
-        out["fallbackRows"] = summary["fallback"]
-        out["fallbackRealAccountRows"] = summary["real"]
-        out["fallbackUnattributedRows"] = summary["unattributed"]
-        out["byReason"] = dict(sorted(summary["reasons"].items()))
-        out["firstFallbackAt"] = summary["first"]
-        out["lastFallbackAt"] = summary["last"]
-        out["preservedRows"] = summary["preserved"]
-        out["unlinkedRows"] = conn.execute(
-            "SELECT COUNT(*) FROM session_entries"
-            " WHERE attribution_decision_key IS NULL").fetchone()[0]
-        doc = G.read_preservation(conn)
-        out["preservation"] = {
-            "state": _claude_cost_export_state(conn, doc),
-            "saved": (doc or {}).get("saved"),
-            "total": (doc or {}).get("total"),
-            "lastError": (doc or {}).get("lastError"),
-            "lastErrorAt": (doc or {}).get("lastErrorAt"),
-        }
-        out["decisionConflicts"] = G.decision_conflicts(conn)
-        out["alignedRows"] = G.aligned_rows(conn)
-        out["lastDeferral"] = G.last_deferral(conn)
+        with stack:
+            import _cctally_claude_attribution as G
+            if not G.schema_present(conn):
+                return out
+            # #944 F10: compare in decided_at's own format. ``decided_at_utc``
+            # is written by ``now_utc_iso`` (seconds precision, ``Z``), and a
+            # microsecond bound sorts after every decision of its own second
+            # ('.' < 'Z'), dropping a decision made in the second that ends the
+            # window. The bounds are the window's instants at that precision.
+            window = tuple(
+                _cctally_core.now_utc_iso(
+                    dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+                    + dt.timedelta(microseconds=us))
+                for us in (start_us, end_us))
+            # The population is the evidence and fallback decisions only: the
+            # preserved ones are excluded here, before any link is probed.
+            population = (K.BASIS_AGREEMENT, K.BASIS_FALLBACK)
+            reused = None
+            if not force_cold:
+                # #862 I8k: the store's bound identity, never a re-stat: the
+                # session verified it against its pre-open observation.
+                identity = getattr(session, "identity", None)
+                primary = (None if identity is None
+                           else identity.stores.get("primary"))
+                if primary is not None and primary.file is not None:
+                    try:
+                        reused = _claude_cost_population_from_memo(
+                            conn, (primary.file, primary.incarnation), window,
+                            population)
+                    except sqlite3.Error:
+                        _CLAUDE_COST_ATTRIBUTION_MEMO.clear()
+                        reused = None
+            if reused is not None:
+                summary = _claude_cost_merge(reused)
+            else:
+                rows = conn.execute(
+                    "SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
+                    " FROM claude_cost_decisions d"
+                    " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
+                    " AND d.basis IN (?, ?)"
+                    " AND d.form = ? AND EXISTS (SELECT 1 FROM session_entries e"
+                    "  WHERE e.msg_id = d.msg_id AND e.req_id = d.req_id"
+                    "  AND e.attribution_decision_key = d.decision_key)"
+                    " UNION ALL"
+                    " SELECT d.basis, d.account_key, d.reason, d.decided_at_utc"
+                    " FROM claude_cost_decisions d"
+                    " WHERE d.decided_at_utc >= ? AND d.decided_at_utc <= ?"
+                    " AND d.basis IN (?, ?)"
+                    " AND d.form <> ? AND EXISTS (SELECT 1 FROM session_entries e"
+                    "  WHERE e.attribution_decision_key = d.decision_key"
+                    "  AND (e.msg_id IS NULL OR e.req_id IS NULL))",
+                    (*window, *population, K.FORM_KEYED,
+                     *window, *population, K.FORM_KEYED)).fetchall()
+                preserved = conn.execute(
+                    "SELECT COUNT(*) FROM claude_cost_decisions"
+                    " WHERE decided_at_utc >= ? AND decided_at_utc <= ?"
+                    " AND basis = ?", (*window, K.BASIS_PRESERVED)).fetchone()[0]
+                summary = _claude_cost_summary(
+                    [(decided_at, basis, account, reason, 1)
+                     for basis, account, reason, decided_at in rows],
+                    [(None, preserved)])
+            out["totalRows"] = summary["total"]
+            out["fallbackRows"] = summary["fallback"]
+            out["fallbackRealAccountRows"] = summary["real"]
+            out["fallbackUnattributedRows"] = summary["unattributed"]
+            out["byReason"] = dict(sorted(summary["reasons"].items()))
+            out["firstFallbackAt"] = summary["first"]
+            out["lastFallbackAt"] = summary["last"]
+            out["preservedRows"] = summary["preserved"]
+            out["unlinkedRows"] = conn.execute(
+                "SELECT COUNT(*) FROM session_entries"
+                " WHERE attribution_decision_key IS NULL").fetchone()[0]
+            doc = G.read_preservation(conn)
+            out["preservation"] = {
+                "state": _claude_cost_export_state(conn, doc),
+                "saved": (doc or {}).get("saved"),
+                "total": (doc or {}).get("total"),
+                "lastError": (doc or {}).get("lastError"),
+                "lastErrorAt": (doc or {}).get("lastErrorAt"),
+            }
+            out["decisionConflicts"] = G.decision_conflicts(conn)
+            out["alignedRows"] = G.aligned_rows(conn)
+            out["lastDeferral"] = G.last_deferral(conn)
     except sqlite3.Error:
         return out
-    finally:
-        stack.close()
     return out
 
 
@@ -2199,22 +2213,26 @@ def _gather_accounts_state(now_utc: "dt.datetime", *,
     if refused_store is not None:
         state["claude_cost_attribution_refused_store"] = refused_store
     if not _cctally_core.DB_PATH.exists():
+        _record_stats_read("accounts", _stats_read_outcome(None, absent=True))
         return state
     try:
         # #386: a `mode=ro` reader participates in the opener protocol too —
         # measured, it CREATES `-shm`/`-wal` when they are absent. See
         # `_cctally_store.stats_open_guarded`.
         conn = _stats_ro_guarded()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _record_stats_read("accounts", _stats_read_outcome(exc))
         return state
-    try:
+    _record_stats_read("accounts", "ok")
+    with conn:
         try:
             rows = conn.execute(
                 "SELECT provider, account_key, last_seen_utc FROM accounts"
             ).fetchall()
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             # OperationalError (table missing) OR a corrupt / non-DB file
             # ("file is not a database") -> degrade to the empty (all-OK) shape.
+            _record_stats_read("accounts", _stats_read_outcome(exc))
             rows = []
         by_provider: dict = {}
         missing = 0
@@ -2260,8 +2278,6 @@ def _gather_accounts_state(now_utc: "dt.datetime", *,
             state["recent_unattributed"] += unattributed
         except sqlite3.DatabaseError:
             pass
-    finally:
-        conn.close()
     return state
 
 
@@ -2360,9 +2376,95 @@ def _codex_quota_observation_signal() -> "tuple | None":
         legs = _cctally()._load_sibling(
             "_lib_snapshot_cache"
         ).codex_quota_observation_legs(session.conn)
+        # #973 spec 5.9: the conflict revision is this layer's fifth leg, so
+        # the conflict count read under the same signal is never stale.
+        revision = _codex_quota_conflict_revision(session.conn)
     if legs is None:
         return None
-    return (str(path), stat.st_dev, stat.st_ino, *legs)
+    return (str(path), stat.st_dev, stat.st_ino, *legs, revision)
+
+
+def _codex_quota_conflict_revision(conn) -> int:
+    import _cctally_cache
+    return _cctally_cache.read_codex_quota_conflict_revision(conn)
+
+
+def codex_quota_conflict_dependency(conn=None) -> "tuple | None":
+    """The dashboard Doctor payload memo's dependency key (#973 spec 5.9):
+    the cache's file identity and its quota conflict revision, or ``None``
+    when they cannot be read (the memo then keys on its TTL alone).
+
+    ``conn`` is an open cache.db connection to read it on, in place of a
+    diagnostic session of its own (#1218). A read that fails there raises."""
+    path = _cctally_core.CACHE_DB_PATH
+    if conn is not None:
+        import _cctally_cache
+        stat = path.stat()
+        return (str(path), stat.st_dev, stat.st_ino,
+                _cctally_cache.read_codex_quota_conflict_revision(
+                    conn, strict=True))
+    try:
+        stat = path.stat()
+        session, stack = _doctor_cache_session()
+    except (OSError, sqlite3.Error):
+        return None
+    with stack:
+        revision = _codex_quota_conflict_revision(session.conn)
+    return (str(path), stat.st_dev, stat.st_ino, revision)
+
+
+# #973 spec 5.9: the conflict count under the probe's signal; one entry.
+_QUOTA_CONFLICT_MEMO: "dict[tuple, int]" = {}
+
+
+def _load_codex_quota_conflict_count_for_doctor(*, force_cold: bool = False
+                                                ) -> int:
+    """Unresolved quota disputes (distinct (domain, K, class)), reused while
+    the quota signal, whose last leg is the conflict revision, holds. Zero
+    while placement is inactive (C12) or the store is absent."""
+    signal = None if force_cold else _codex_quota_observation_signal()
+    if signal is not None and signal in _QUOTA_CONFLICT_MEMO:
+        return _QUOTA_CONFLICT_MEMO[signal]
+    if not _cctally_core.CACHE_DB_PATH.exists():
+        return 0
+    import _cctally_cache
+    import _lib_codex_quota_store
+    with _doctor_cache_conn() as conn:
+        count = (_lib_codex_quota_store.conflict_count(conn)
+                 if _cctally_cache.codex_quota_placement_active(conn) else 0)
+    if signal is not None:
+        _QUOTA_CONFLICT_MEMO.clear()
+        _QUOTA_CONFLICT_MEMO[signal] = count
+    return count
+
+
+def _load_codex_quota_unqualified_count_for_doctor() -> int:
+    """Requalification debts parked on a permanently incomplete generation
+    (#973 F2). Uncached: the debt table is small and changes without the
+    conflict revision. Zero while placement is inactive (C12) or the store
+    is absent."""
+    if not _cctally_core.CACHE_DB_PATH.exists():
+        return 0
+    import _cctally_cache
+    with _doctor_cache_conn() as conn:
+        if not _cctally_cache.codex_quota_placement_active(conn):
+            return 0
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM codex_quota_reread_debt "
+            "WHERE parked_generation IS NOT NULL "
+            # #973 FR1 (F6): a debt waiting for the fold is not unreadable.
+            "AND parked_generation NOT LIKE 'wait:%'").fetchone()[0])
+
+
+def _load_codex_quota_recovery_parked_for_doctor() -> "str | None":
+    """Why the held quota recovery is parked (#973 A2-3), or None: no
+    obligation held, its recovery still retrying, placement inactive or the
+    store absent. Uncached: one `cache_meta` read."""
+    if not _cctally_core.CACHE_DB_PATH.exists():
+        return None
+    import _cctally_cache
+    with _doctor_cache_conn() as conn:
+        return _cctally_cache.codex_quota_recovery_parked(conn)
 
 
 def _load_codex_quota_observations_for_doctor(*, force_cold: bool = False):
@@ -2490,8 +2592,14 @@ _CODEX_LEDGER_HELPER = "_apply_codex_accounting_change_ledger"
 def _codex_project_metadata_signal(
     cache_conn: sqlite3.Connection,
 ) -> "tuple | None":
-    """``((path, st_dev, st_ino), ledger sequence)``, or ``None`` when the
-    store cannot certify per-path reuse."""
+    """``((path, st_dev, st_ino, schema_version), ledger sequence)``, or
+    ``None`` when the store cannot certify per-path reuse.
+
+    #1216 §5.9: ``PRAGMA schema_version``, read on the same connection, is
+    in the identity. A ledger trigger dropped, written around and restored
+    between two gathers leaves the sequence where it was, so the partition
+    memo would serve the outage's writes stale; the drop and the restore
+    each advance the schema cookie, so the identity no longer matches."""
     import _cctally_db
     names = {
         record.name for record in _cctally_db.CACHE_REDERIVABLE_OBJECTS
@@ -2519,10 +2627,257 @@ def _codex_project_metadata_signal(
         sequence = int(rows["codex_accounting_mutation_seq"])
         if sequence < 0:
             return None
+        schema_version = int(cache_conn.execute(
+            "PRAGMA schema_version").fetchone()[0])
     except (KeyError, OSError, StopIteration, sqlite3.Error, TypeError,
             ValueError):
         return None
-    return (path, stat.st_dev, stat.st_ino), sequence
+    return (path, stat.st_dev, stat.st_ino, schema_version), sequence
+
+
+#: #1216 §5.1 / §5.2: the gather's entry census of each provider, one entry
+#: each, keyed by the complete store's exact input version. On every gather
+#: the two `COUNT(*), MAX(timestamp_utc)` scans cost about 0.9 CPU-s per
+#: window at full size while nothing changed.
+_CLAUDE_ENTRY_CENSUS_MEMO: dict = {}
+_CODEX_ENTRY_CENSUS_MEMO: dict = {}
+
+
+def _read_claude_entry_census(cache_conn) -> tuple:
+    """``(COUNT(*), MAX(timestamp_utc))`` of ``session_entries``; raises
+    `sqlite3.OperationalError` on a store without the table."""
+    return tuple(cache_conn.execute(
+        "SELECT COUNT(*), MAX(timestamp_utc) FROM session_entries"
+    ).fetchone())
+
+
+def _read_codex_entry_census(cache_conn) -> tuple:
+    """``(COUNT(*), MAX(timestamp_utc))`` of ``codex_session_entries``."""
+    return tuple(cache_conn.execute(
+        "SELECT COUNT(*), MAX(timestamp_utc) FROM codex_session_entries"
+    ).fetchone())
+
+
+def _complete_cache_store_signal(session) -> "tuple | None":
+    """The store part of an entry census key: the bound path, its file
+    identity, ``cache_incarnation_id``, migration-state digest and schema
+    cookie. None unless the session's cache store is complete, readable and
+    unfenced (#1216 §5.1): readable with no obligation, at the binary's
+    cache head with every registered migration applied or skipped (the
+    alias-aware `db status` logic, read in the session's own snapshot), and
+    an identity carrying all three. The diagnostic policy admits behind,
+    ahead and fenced stores; none of them may serve or store a memo."""
+    import _cctally_db
+    try:
+        readiness = session.readiness["primary"]
+        ident = session.identity.stores["primary"]
+    except (AttributeError, KeyError, TypeError):
+        return None
+    if (not readiness.readable or readiness.reason is not None
+            or readiness.obligations):
+        return None
+    if ident.user_version != len(_cctally_db._CACHE_MIGRATIONS):
+        return None
+    if (ident.file is None or ident.incarnation is None
+            or ident.migration_state is None):
+        return None
+    conn = session.conn
+    try:
+        bound = next(
+            str(row[2]) for row in conn.execute("PRAGMA database_list")
+            if len(row) > 2 and str(row[1]) == "main" and row[2])
+        applied, skipped = _cctally_db._db_status_marker_rows(
+            conn, "cache.db")
+        if any(m.name not in applied and m.name not in skipped
+               for m in _cctally_db._CACHE_MIGRATIONS):
+            return None
+        cookie = conn.execute("PRAGMA schema_version").fetchone()[0]
+    except (StopIteration, sqlite3.Error, TypeError, IndexError):
+        return None
+    return (bound, tuple(ident.file), ident.incarnation,
+            ident.migration_state, cookie)
+
+
+def _served_entry_census(memo: dict, key, read, cache_conn) -> tuple:
+    """``read(cache_conn)``, served from ``memo`` for an exactly equal
+    ``key`` and stored (clear, then one entry) under a usable one; a None
+    ``key`` reads and stores nothing."""
+    if key is not None:
+        hit = memo.get(key)
+        if hit is not None:
+            return hit
+    value = read(cache_conn)
+    if key is not None:
+        memo.clear()
+        memo[key] = value
+    return value
+
+
+def _claude_entry_census(session, *, force_cold: bool = False) -> tuple:
+    """The Claude entry census through its exact input memo (#1216 §5.1).
+
+    The key adds to the store signal the accounting version of
+    ``session_entries`` (#1072): every runtime insert or in-place upsert
+    bumps ``session_entries_mutation_seq`` and every runtime delete rotates
+    ``claude_accounting_generation``. A row-changing migration changes the
+    migration state when it is stamped and is pending, so unused, until
+    then; version-ahead recovery rotates the incarnation; a replaced file
+    changes the inode; a schema change changes the cookie. ``force_cold``
+    reads and stores nothing."""
+    import _cctally_cache
+    key = None
+    if not force_cold:
+        store = _complete_cache_store_signal(session)
+        if store is not None:
+            try:
+                generation, seq = session.conn.execute(
+                    "SELECT (SELECT value FROM cache_meta WHERE key = ?), "
+                    "(SELECT value FROM cache_meta "
+                    " WHERE key = 'session_entries_mutation_seq')",
+                    (_cctally_cache.CLAUDE_ACCOUNTING_GENERATION_KEY,),
+                ).fetchone()
+            except (sqlite3.Error, TypeError, ValueError):
+                generation = seq = None
+            if generation is not None and seq is not None:
+                key = (store, str(generation), str(seq))
+    return _served_entry_census(_CLAUDE_ENTRY_CENSUS_MEMO, key,
+                                _read_claude_entry_census, session.conn)
+
+
+def _codex_entry_census(session, *, force_cold: bool = False) -> tuple:
+    """The Codex entry census through its exact input memo (#1216 §5.2).
+
+    The key adds to the store signal `_codex_project_metadata_signal`: the
+    ledger triggers bump ``codex_accounting_mutation_seq`` on every insert,
+    delete and semantic update, a bulk clear publishes a ``full`` change in
+    the same transaction, and the signal reads None (no memo) while the
+    ledger objects are incomplete or a bulk clear is in progress. A trigger
+    dropped, written around and restored changes the schema cookie."""
+    key = None
+    if not force_cold:
+        store = _complete_cache_store_signal(session)
+        if store is not None:
+            ledger = _codex_project_metadata_signal(session.conn)
+            if ledger is not None:
+                key = (store, ledger)
+    return _served_entry_census(_CODEX_ENTRY_CENSUS_MEMO, key,
+                                _read_codex_entry_census, session.conn)
+
+
+#: #1216 §5.3: the most distinct ``week_end_at`` values one streamed
+#: credited-week statement binds.
+_CREDITED_WEEK_CHUNK = 500
+
+#: The replaced per-event lookup: one week's latest unheld snapshot. Held
+#: rows are excluded: this reads a weekly VALUE and compares it against a
+#: threshold, unlike the freshness leg, which asks whether the write path is
+#: alive and therefore counts a held tick as the real write it is (#769 S11,
+#: #824). The basis of a held row carries the same `week_end_at`, so the
+#: exclusion never empties this lookup. No index leads with `week_end_at`,
+#: so each lookup scanned the snapshot table.
+_CREDITED_WEEK_LATEST_SQL = """
+    SELECT week_start_date, weekly_percent
+      FROM weekly_usage_snapshots
+     WHERE week_end_at = ?
+       AND weekly_observation_held = 0
+     ORDER BY captured_at_utc DESC, id DESC
+     LIMIT 1
+"""
+
+
+def _sqlite_value_order(value):
+    """SQLite's ``ORDER BY`` order of one value under BINARY collation:
+    NULL, then numeric, then text (UTF-8 bytes, which is Python's code-point
+    order), then blob."""
+    if value is None:
+        return (0, 0)
+    if isinstance(value, (int, float)):
+        return (1, value)
+    if isinstance(value, str):
+        return (2, value)
+    return (3, bytes(value))
+
+
+def _latest_unheld_snapshot_by_week_end(conn, end_ats) -> dict:
+    """``week_end_at -> (week_start_date, weekly_percent)`` of each week's
+    latest unheld snapshot, the row `_CREDITED_WEEK_LATEST_SQL` returns
+    (#1216 §5.3, Codex Q5 (a)).
+
+    One statement per chunk of at most `_CREDITED_WEEK_CHUNK` distinct
+    non-NULL values streams the unheld snapshots of those weeks: one pass
+    over the snapshot table per chunk, no per-event lookup and no sort.
+    Python keeps the greatest ``(captured_at_utc, id)`` in SQLite's order
+    (`_sqlite_value_order`); ``id`` is the unique key, so the maximum is
+    unique. A NULL value matched nothing and is absent; a week with no
+    unheld snapshot is absent."""
+    distinct = list(dict.fromkeys(e for e in end_ats if e is not None))
+    best: dict = {}
+    for at in range(0, len(distinct), _CREDITED_WEEK_CHUNK):
+        chunk = distinct[at:at + _CREDITED_WEEK_CHUNK]
+        sql = ("SELECT week_end_at, week_start_date, weekly_percent, "
+               "captured_at_utc, id FROM weekly_usage_snapshots "
+               "WHERE weekly_observation_held = 0 AND week_end_at IN ("
+               + ",".join("?" for _ in chunk) + ")")
+        for end_at, start, percent, captured, row_id in conn.execute(
+                sql, chunk):
+            rank = (_sqlite_value_order(captured), row_id)
+            held = best.get(end_at)
+            if held is None or rank > held[0]:
+                best[end_at] = (rank, (start, percent))
+    return {end_at: row for end_at, (_rank, row) in best.items()}
+
+
+def _collect_credited_weeks(conn, credit_rows, out: list,
+                            latest_by_end: "dict | None" = None,
+                            *, streamed: bool = True) -> None:
+    """Append each past-effective reset event's credited week to ``out``.
+
+    The latest unheld snapshot of every event's week comes from one
+    streamed statement per chunk (`_latest_unheld_snapshot_by_week_end`),
+    run in the caller's diagnostic read unit. The streamed statement
+    decodes every unheld snapshot of the chunk's weeks, the replaced one
+    only each week's winner, so a `sqlite3.Error` from it while the unit's
+    SQLite transaction is still live (`Connection.in_transaction`, not a
+    reader's logical flag) runs the replaced per-event statement in that
+    transaction, whose result and errors are then exactly the replaced
+    code's (review F4, R3). After SQLite ended the transaction (an I/O
+    error) the error propagates to the existing failure path, with no
+    retry on another snapshot (review N5). ``streamed=False`` is the
+    replaced per-event form itself."""
+    if latest_by_end is None and streamed:
+        try:
+            latest_by_end = _latest_unheld_snapshot_by_week_end(
+                conn, [cr[1] for cr in credit_rows])
+        except sqlite3.Error:
+            if not conn.in_transaction:
+                raise
+    for cr in credit_rows:
+        end_at = cr[1]
+        evt_id = cr[0]
+        if latest_by_end is not None:
+            latest = latest_by_end.get(end_at)
+        else:
+            latest = conn.execute(
+                _CREDITED_WEEK_LATEST_SQL, (end_at,)).fetchone()
+        if latest is None or latest[0] is None:
+            continue
+        ws = latest[0]
+        lp = float(latest[1] or 0.0)
+        try:
+            mc_row = conn.execute(
+                "SELECT COUNT(*) FROM percent_milestones "
+                "WHERE week_start_date = ? AND reset_event_id = ?",
+                (ws, evt_id),
+            ).fetchone()
+            mc = int(mc_row[0]) if mc_row and mc_row[0] else 0
+        except sqlite3.OperationalError:
+            mc = 0
+        out.append({
+            "week_start_date": ws,
+            "latest_weekly_percent": lp,
+            "post_credit_milestone_count": mc,
+            "event_id": evt_id,
+        })
 
 
 def _codex_metadata_dirty_paths(cache_conn, since: int, head: int):
@@ -2907,55 +3262,635 @@ def _gather_freshness_sources(conn, now_utc: dt.datetime):
     )
 
 
-def _stats_maintenance_lock_refused() -> bool:
-    """True when ``stats.db.maintenance.lock`` exists and a non-blocking
-    shared probe is refused. Read-only: no ``O_CREAT``, never waits."""
+# ── #1053: confirmed stats.db maintenance (spec §6.2, §6.3) ─────────────
+#
+# Every stats read of the gather records its own outcome, at the moment of
+# its own observation, in `stats_db_status["_reads"][<operation>]`:
+# "ok", ("maintenance", kind), "absent_unreadable", "refused", "absent" or
+# "error" (spec §6.3). The kernel resolves each check from the outcome of the
+# read that supplies it (`_lib_doctor._stats_read_resolution`). #1220: a
+# recovery file that blocks stats.db until the user acts is a kind too
+# (`_lib_doctor._STATS_BLOCKED_KINDS`), judged by `_cctally_db`'s inspectors.
+
+#: The absent classification's sentinel for evidence that is neither
+#: maintenance nor a fresh install (a non-live interrupted rebuild, an
+#: inspection error).
+_ABSENT_UNREADABLE = "unreadable"
+
+
+class _StatsReads:
+    """One gather's per-read stats outcomes, and the stats status the absent
+    classification consults (the interrupted-rebuild evidence)."""
+
+    def __init__(self) -> None:
+        self.reads: dict = {}
+        self.status: "dict | None" = None
+
+
+#: The gather-scoped collector the reads report to. `_doctor_gather_state_impl`
+#: sets it, so the four helpers that build their own state report through
+#: it too; outside a gather recording is a no-op.
+_STATS_READS: "contextvars.ContextVar[_StatsReads | None]" = (
+    contextvars.ContextVar("_doctor_stats_reads", default=None))
+
+
+def _record_stats_read(op: str, outcome) -> None:
+    collector = _STATS_READS.get()
+    if collector is not None:
+        collector.reads[op] = outcome
+
+
+def _stats_typed_refusal(exc: "BaseException | None"):
+    """The typed stats refusal behind ``exc`` (§6.2 step 1): ``exc`` itself,
+    or the cause of a mapped `StatsDbMaintenanceError`, else None. No other
+    exception's cause is followed."""
+    import _cctally_db
+
+    def _is_stats_refusal(candidate) -> bool:
+        return (isinstance(candidate, _cctally_core.StoreUnavailable)
+                and getattr(candidate, "store", None) == "stats")
+
+    if _is_stats_refusal(exc):
+        return exc
+    if (isinstance(exc, _cctally_db.StatsDbMaintenanceError)
+            and _is_stats_refusal(exc.__cause__)):
+        return exc.__cause__
+    return None
+
+
+def _evidence_transition(evidence, identity_file, identity) -> "bool | None":
+    """Re-observe ``evidence`` after validating it (§6.2): True on proven
+    disappearance (``lstat`` of the evidence path raises
+    ``FileNotFoundError``) or proven replacement (the refusal-time
+    ``identity`` and the current one are both known and differ), None when
+    the current identity cannot be established, else False.
+    ``identity_file()`` names the file that carries the identity (a #1020
+    owner-record file for a marker)."""
     try:
-        fd = os.open(str(_cctally_core.STATS_LOCK_MAINTENANCE_PATH), os.O_RDONLY)
+        os.lstat(evidence)
+    except FileNotFoundError:
+        return True
     except OSError:
-        return False
-    try:
+        return None
+    import _cctally_store_access
+    # One identity definition with the refusal-time one (§6.1).
+    current = _cctally_store_access._evidence_identity(identity_file())
+    if current is None:
+        return None
+    return identity is not None and current != identity
+
+
+def _settled_block(kind: str) -> str:
+    """``kind`` unless the maintenance lock is refused now: evidence under a
+    held lock belongs to the command that holds it, such as a resume between
+    two of its moves (#1220)."""
+    import _cctally_db
+    return "lock" if _cctally_db.stats_maintenance_lock_refused() else kind
+
+
+def _classify_repair_marker(identity) -> str:
+    """§6.2 step 3: a stats repair marker that refused (or, for an absent
+    file or a missing lock file, is present; then ``identity`` is None and
+    only disappearance is a transition)."""
+    import _cctally_db
+    marker = _cctally_db._repair_marker_path(_cctally_core.DB_PATH)
+    state = _cctally_db.inspect_stats_repair_marker().state
+    if state == "absent" or _evidence_transition(
+            marker, lambda: _cctally_db._owner_record_file(marker), identity):
+        return "transient"
+    if state == "live":
+        return "live_repair"
+    return _settled_block(f"{state}_marker")
+
+
+def _classify_pending_record(identity) -> str:
+    """§6.2 step 4: a pending quarantine record, bracketed like a marker."""
+    import _cctally_db
+    pending = _cctally_db._quarantine_pending_path(_cctally_core.DB_PATH)
+    control = _cctally_db.inspect_pending_quarantine()
+    if control.state == "absent" or _evidence_transition(
+            pending, lambda: pending, identity):
+        return "transient"
+    if control.state == "resumable":
+        return "pending_quarantine"
+    return _settled_block(
+        f"stranded_pending_{control.reason}" if control.state == "stranded"
+        else "unverifiable_pending")
+
+
+def _classify_present_control() -> "str | None":
+    """The kind of the control file beside stats.db, or None without one. A
+    lookup that fails is no proof of absence, so its control is classified
+    (as unverifiable)."""
+    import _cctally_db
+
+    def _present(path) -> bool:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
+            return _cctally_db._entry_present(path)
         except OSError:
-            return False
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+            return True
+
+    db_path = _cctally_core.DB_PATH
+    if _present(_cctally_db._repair_marker_path(db_path)):
+        return _classify_repair_marker(None)
+    if _present(_cctally_db._quarantine_pending_path(db_path)):
+        return _classify_pending_record(None)
+    return None
+
+
+def _stats_maintenance_kind(exc: BaseException) -> "str | None":
+    """§6.2: the kind a typed stats refusal confirms — ``lock``,
+    ``live_repair``, ``pending_quarantine``, ``transient`` or one that blocks
+    stats.db (#1220) — else None. Runs in the gather's own scope (liveness
+    may spawn ``ps``); never raises.
+
+    Without a maintenance lock file, admission refuses as ``absent`` before
+    it looks at the controls, so they are looked at here."""
+    try:
+        refusal = _stats_typed_refusal(exc)
+        if refusal is None:
+            return None
+        if refusal.reason == "absent":
+            return _classify_present_control()
+        if refusal.reason != "maintenance":
+            return None
+        source = getattr(refusal, "maintenance_source", None)
+        identity = getattr(refusal, "maintenance_identity", None)
+        if source == "lock":
+            return "lock"
+        if source == "repair_marker":
+            return _classify_repair_marker(identity)
+        if source == "pending_quarantine":
+            return _classify_pending_record(identity)
+        return None
+    except Exception:  # noqa: BLE001 — the classifier never aborts a report
+        return None
 
 
 def _classify_absent_stats(stats_db_status) -> "str | None":
-    """Why an absent stats.db yields no freshness evidence (spec 5.3).
+    """Why an absent stats.db yields no evidence (spec 5.3, #1053 §6.2): a
+    maintenance kind, `_ABSENT_UNREADABLE`, or None (a fresh install).
 
     During a rebuild's physical publication the old family can be quarantined
     before its replacement is installed, so an absent file is a fresh install
-    only when no maintenance evidence says otherwise.
+    only when no evidence says otherwise. Order: live interrupted rebuild,
+    a refused lock probe, a repair marker, a pending record (each may block
+    stats.db until the user acts, #1220), non-live rebuild evidence or an
+    inspection error. Lock before marker keeps the present
+    file's precedence: admission refuses before precheck runs.
     """
-    import _cctally_store
+    try:
+        status = stats_db_status if isinstance(stats_db_status, dict) else {}
+        interrupted = status.get("_interrupted_rebuild")
+        if interrupted and interrupted.get("live") is True:
+            return "live_rebuild"
+        import _cctally_db
+        if _cctally_db.stats_maintenance_lock_refused():
+            return "lock"
+        kind = _classify_present_control()
+        if kind is not None:
+            return kind
+        if interrupted or status.get("_interrupted_inspection_error"):
+            # db.stats.file names the recovery; an inspection failure never
+            # reads as a fresh install.
+            return _ABSENT_UNREADABLE
+        return None
+    except Exception:  # noqa: BLE001 — an inspection error is unreadable
+        return _ABSENT_UNREADABLE
 
-    status = stats_db_status if isinstance(stats_db_status, dict) else {}
-    interrupted = status.get("_interrupted_rebuild")
-    if interrupted:
-        if interrupted.get("live") is True:
-            return "stats_maintenance"
-        return "stats_unreadable"  # db.stats.file names the recovery
-    if status.get("_interrupted_inspection_error"):
-        # An inspection failure never reads as a fresh install.
-        if _stats_maintenance_lock_refused():
-            return "stats_maintenance"
-        return "stats_unreadable"
-    db_path = _cctally_core.DB_PATH
-    if (
-        _cctally_store._cctally_db._quarantine_pending_path(db_path).exists()
-        or _cctally_store._stats_repair_marker(db_path).exists()
-    ):
+
+def _stats_read_outcome(exc: "BaseException | None", *,
+                        absent: bool = False):
+    """One stats read's §6.3 outcome: ``exc`` is what its open (or its
+    queries) raised, ``absent`` that it was skipped for an absent file."""
+    if absent:
+        collector = _STATS_READS.get()
+        kind = _classify_absent_stats(
+            collector.status if collector is not None else None)
+        if kind is None:
+            return "absent"
+        if kind == _ABSENT_UNREADABLE:
+            return "absent_unreadable"
+        return ("maintenance", kind)
+    if exc is None:
+        return "ok"
+    refusal = _stats_typed_refusal(exc)
+    kind = _stats_maintenance_kind(exc)
+    if kind is not None:
+        return ("maintenance", kind)
+    if refusal is not None and _diagnostic_refusal(refusal):
+        return "refused"
+    return "error"
+
+
+def _is_stats_maintenance(outcome) -> bool:
+    return isinstance(outcome, tuple) and outcome[:1] == ("maintenance",)
+
+
+def _freshness_reason_for(outcome) -> "str | None":
+    """#1018 C6's reason for a freshness outcome that read no sources. A
+    block is not maintenance that finishes, so its reason stays
+    ``stats_unreadable`` (#1220)."""
+    import _lib_doctor
+    if (_is_stats_maintenance(outcome)
+            and outcome[1] not in _lib_doctor._STATS_BLOCKED_KINDS):
         return "stats_maintenance"
-    if _stats_maintenance_lock_refused():
-        return "stats_maintenance"
-    return None
+    if outcome == "absent":
+        return None
+    return "stats_unreadable"
+
+
+# ── #1145 S2 §6.14 (F21): is Claude Code on this machine? ───────────────────
+
+#: The fixed executable probes beside `shutil.which("claude")`; `~` is the
+#: doctor's HOME. Tests and goldens replace the list through the hidden
+#: `CCTALLY_DOCTOR_CLAUDE_PROBES` (os.pathsep-separated; empty = none), so a
+#: runner's own install cannot leak in. Not in `--help`, like
+#: `CCTALLY_AS_OF`.
+CLAUDE_PROBE_PATHS = ("~/.claude/local/claude", "~/.local/bin/claude",
+                      "/opt/homebrew/bin/claude", "/usr/local/bin/claude")
+CLAUDE_PROBES_ENV = "CCTALLY_DOCTOR_CLAUDE_PROBES"
+#: Recent activity: a `projects/*/*.jsonl` modified within this window.
+CLAUDE_ACTIVITY_SECONDS = 30 * 86400
+#: Directory entries the activity scan examines per config root; a scan that
+#: reaches it without a hit is undetermined (`unreadable`), never `absent`.
+CLAUDE_ACTIVITY_SCAN_CAP = 5000
+
+
+def claude_config_roots(env, home) -> list:
+    """The Claude config roots whose `projects/` the activity scan reads:
+    every `CLAUDE_CONFIG_DIR` entry (comma-separated), else
+    `~/.config/claude` and `~/.claude` — the same roots cost reads use."""
+    value = (env.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if value:
+        roots = [pathlib.Path(p.strip()).expanduser()
+                 for p in value.split(",") if p.strip()]
+        if roots:
+            return roots
+    home = pathlib.Path(home)
+    return [home / ".config" / "claude", home / ".claude"]
+
+
+def _claude_probe_list(env, home) -> list:
+    raw = env.get(CLAUDE_PROBES_ENV)
+    entries = (CLAUDE_PROBE_PATHS if raw is None
+               else [p for p in raw.split(os.pathsep) if p])
+    home = str(home)
+    return [home + p[1:] if p == "~" or p.startswith("~/") else p
+            for p in entries]
+
+
+def _claude_executable_probe(path: str) -> "bool | OSError":
+    """True for an executable regular file, False when nothing is there, the
+    error when the probe itself failed (permission or I/O)."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        return exc
+    import stat as _stat
+    return _stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
+
+
+def _claude_activity_scan(root, cutoff: float) -> dict:
+    """Scan one config root's `projects/*/*.jsonl`, project directories
+    newest-first, stopping at the first file modified at or after
+    ``cutoff``. Returns {hit, history, capped, error}."""
+    out = {"hit": False, "history": False, "capped": False, "error": None}
+    projects = pathlib.Path(root) / "projects"
+    seen = 0
+    try:
+        with os.scandir(projects) as listing:
+            dirs = []
+            for entry in listing:
+                seen += 1
+                if seen > CLAUDE_ACTIVITY_SCAN_CAP:
+                    out["capped"] = True
+                    break
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append((entry.stat(follow_symlinks=False).st_mtime,
+                                     entry.path))
+                except OSError as exc:
+                    out["error"] = (entry.path, exc)
+    except (FileNotFoundError, NotADirectoryError):
+        return out
+    except OSError as exc:
+        out["error"] = (str(projects), exc)
+        return out
+    for _mtime, directory in sorted(dirs, reverse=True):
+        if out["capped"]:
+            break
+        try:
+            with os.scandir(directory) as listing:
+                for entry in listing:
+                    seen += 1
+                    if seen > CLAUDE_ACTIVITY_SCAN_CAP:
+                        out["capped"] = True
+                        break
+                    if not entry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        out["error"] = (entry.path, exc)
+                        continue
+                    import stat as _stat
+                    if not _stat.S_ISREG(st.st_mode):
+                        continue
+                    out["history"] = True
+                    if st.st_mtime >= cutoff:
+                        out["hit"] = True
+                        return out
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            out["error"] = (directory, exc)
+    return out
+
+
+def _claude_presence(env, home, config_roots, *, now=None) -> "tuple[str, dict]":
+    """``(state, details)`` of spec §6.14's Claude presence.
+
+    `present`: a `claude` executable (on `PATH` or at a fixed probe) or a
+    `projects/*/*.jsonl` modified within 30 days. `unreadable`: a probe hit a
+    permission or I/O error, or the bounded scan reached its cap without a
+    hit; it is treated like `present`. `history_only`: neither, but older
+    session files exist. `absent`: none of these. Settings files, hooks and
+    archived credentials never establish presence."""
+    details: dict = {}
+    search = env.get("PATH")
+    if search and shutil.which("claude", path=search):
+        return "present", {"executable": "PATH"}
+    failure = None
+    for probe in _claude_probe_list(env, home):
+        found = _claude_executable_probe(probe)
+        if found is True:
+            return "present", {"executable": probe}
+        if isinstance(found, OSError) and failure is None:
+            failure = (probe, found)
+    now_ts = (now.timestamp() if now is not None else time.time())
+    cutoff = now_ts - CLAUDE_ACTIVITY_SECONDS
+    history = capped = False
+    for root in config_roots:
+        scan = _claude_activity_scan(root, cutoff)
+        if scan["hit"]:
+            return "present", {"activity": str(root)}
+        history = history or scan["history"]
+        capped = capped or scan["capped"]
+        if scan["error"] is not None and failure is None:
+            failure = scan["error"]
+    if failure is not None:
+        path, exc = failure
+        details.update(failed_probe=str(path),
+                       error=f"{type(exc).__name__}: {exc.strerror or exc}")
+        return "unreadable", details
+    if capped:
+        details["scan_capped"] = CLAUDE_ACTIVITY_SCAN_CAP
+        return "unreadable", details
+    return ("history_only" if history else "absent"), details
+
+
+def claude_presence(env, home, config_roots, *, now=None) -> str:
+    """`present`, `history_only`, `absent` or `unreadable` (spec §6.14)."""
+    return _claude_presence(env, home, config_roots, now=now)[0]
+
+
+# ── #1145 S2 §6.14: the Antigravity legs' facts, read-only ──────────────────
+
+#: Fold diagnostics and S1 store outcomes the legs classify.
+_AG_RECOGNIZED_OUTCOMES = frozenset({"admitted", "unchanged", "recognized"})
+_AG_UNSUPPORTED_OUTCOMES = frozenset({"unsupported_revision",
+                                      "unsupported_schema",
+                                      "unsupported_legacy_pb"})
+_AG_NOT_EXAMINED_OUTCOMES = frozenset({None, "", "not_reached"})
+
+
+def _ag_store_class(outcome) -> str:
+    if outcome in _AG_RECOGNIZED_OUTCOMES:
+        return "recognized"
+    if outcome in _AG_UNSUPPORTED_OUTCOMES:
+        return "unsupported"
+    if outcome in _AG_NOT_EXAMINED_OUTCOMES:
+        return "not_examined"
+    if outcome == "store_malformed":
+        return "undecodable"
+    return "unreadable"
+
+
+def _ag_age_s(text, now_utc) -> "int | None":
+    try:
+        when = dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return int((now_utc - when).total_seconds())
+
+
+def _ag_spool_backlog(base: pathlib.Path) -> "int | None":
+    count = 0
+    for directory in (base / "spool", base / "spool" / "appended"):
+        try:
+            with os.scandir(directory) as listing:
+                count += sum(1 for e in listing
+                             if e.name.endswith(".json")
+                             and e.is_file(follow_symlinks=False))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return count
+
+
+def _ag_rejected_recent(base: pathlib.Path, now_utc) -> int:
+    try:
+        with open(base / "rejected.log", "rb") as handle:
+            lines = handle.read(1 << 20).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return 0
+    recent = 0
+    for line in lines:
+        age = _ag_age_s(line.split("\t", 1)[0], now_utc)
+        if age is not None and 0 <= age <= 86400:
+            recent += 1
+    return recent
+
+
+def _ag_quota_facts(now_utc) -> dict:
+    """The latest frame of every (profile, account) and its buckets, and the
+    fold diagnostics, through the diagnostic stats session. #1053 §6.3: the
+    read records its outcome, an absent file's included."""
+    if not _cctally_core.DB_PATH.exists():
+        _record_stats_read("antigravity_quota",
+                           _stats_read_outcome(None, absent=True))
+        return {"identities": [], "diagnostics": {},
+                "latest_capture_age_s": None}
+    try:
+        conn = _stats_ro_guarded()
+    except Exception as exc:  # noqa: BLE001 — recorded, then as today
+        _record_stats_read("antigravity_quota", _stats_read_outcome(exc))
+        raise
+    try:
+        with conn:
+            facts = _ag_quota_rows(conn, now_utc)
+    except Exception as exc:  # noqa: BLE001 — recorded, then as today
+        _record_stats_read("antigravity_quota", _stats_read_outcome(exc))
+        raise
+    _record_stats_read("antigravity_quota", "ok")
+    return facts
+
+
+def _ag_quota_rows(conn, now_utc) -> dict:
+    """`_ag_quota_facts`'s queries on an open diagnostic stats session."""
+    import _lib_antigravity_quota as Q
+    cut = now_utc.astimezone(dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (now_utc.microsecond // 1000)
+    try:
+        # #1145 S2 amendment A1: the derived pair rows, not a scan of
+        # every frame.
+        pairs = conn.execute(
+            "SELECT profile_key, account_key "
+            "FROM antigravity_quota_pairs WHERE first_captured_at_utc <= ? "
+            "ORDER BY profile_key, account_key", (cut,)).fetchall()
+    except sqlite3.OperationalError:
+        # A pre-1025 index has no Antigravity tables yet.
+        return {"identities": [], "diagnostics": {},
+                "latest_capture_age_s": None}
+    identities, newest = [], None
+    for profile_key, account_key in pairs:
+        frame = conn.execute(
+            "SELECT receipt_id, captured_at_utc, frame_state "
+            "FROM antigravity_quota_frames WHERE profile_key = ? "
+            "AND account_key = ? AND captured_at_utc <= ? "
+            "ORDER BY captured_at_utc DESC, receipt_id DESC LIMIT 1",
+            (profile_key, account_key, cut)).fetchone()
+        receipt_id, captured, frame_state = frame
+        age = _ag_age_s(captured, now_utc)
+        newest = captured if newest is None or captured > newest else newest
+        buckets = []
+        for bucket_id, window, state, reason in conn.execute(
+                "SELECT bucket_id, window_minutes, state, reason "
+                "FROM antigravity_quota_readings WHERE receipt_id = ? "
+                "ORDER BY bucket_id", (receipt_id,)).fetchall():
+            stale_after = Q.STALE_AFTER_SECONDS.get(int(window))
+            buckets.append({
+                "bucket": bucket_id, "state": state, "reason": reason,
+                "age_s": age,
+                "stale": bool(state == Q.STATE_USABLE and age is not None
+                              and stale_after is not None
+                              and age > stale_after)})
+        identities.append({"frame_state": frame_state, "age_s": age,
+                           "buckets": buckets})
+    diagnostics = {}
+    for kind, count, last_at in conn.execute(
+            "SELECT kind, count, last_at_utc "
+            "FROM antigravity_quota_fold_diagnostics ORDER BY kind"
+            ).fetchall():
+        diagnostics[kind] = {"count": int(count or 0),
+                             "age_s": _ag_age_s(last_at, now_utc)}
+    return {"identities": identities, "diagnostics": diagnostics,
+            "latest_capture_age_s": (_ag_age_s(newest, now_utc)
+                                     if newest is not None else None)}
+
+
+def _ag_store_facts(discovery, cache_probe_allowed: bool) -> "dict | None":
+    """S1's retained per-source probe outcomes for the selected roots, one
+    row per source; existing roots with no source row are not examined."""
+    roots = [r.root_path for r in discovery.roots if r.exists]
+    if not roots:
+        return None
+    rows, walked = [], set()
+    if _cctally_core.CACHE_DB_PATH.exists():
+        if not cache_probe_allowed:
+            # Cache maintenance excludes read probes: unread, never "none".
+            return {"error": "cache.db could not be read"}
+        session, stack = _doctor_cache_session()
+        with stack:
+            marks = ",".join("?" * len(roots))
+            try:
+                rows = session.conn.execute(
+                    "SELECT source_id, root_path, kind, last_probe_outcome "
+                    "FROM antigravity_sources WHERE present = 1 "
+                    "AND root_path IN (" + marks + ") ORDER BY source_id",
+                    roots).fetchall()
+                walked = {row[0] for row in session.conn.execute(
+                    "SELECT root_path FROM antigravity_roots "
+                    "WHERE root_path IN (" + marks + ")", roots).fetchall()}
+            except sqlite3.OperationalError:
+                rows, walked = [], set()
+    sources = [{"source_id": int(sid), "kind": kind,
+                "outcome": outcome or None,
+                "class": _ag_store_class(outcome)}
+               for sid, _root, kind, outcome in rows]
+    walked |= {root for _sid, root, _kind, _o in rows}
+    return {"sources": sources,
+            "not_examined_roots": sum(1 for r in roots if r not in walked)}
+
+
+def _gather_antigravity_state(now_utc, config_parsed, *,
+                              cache_probe_allowed: bool) -> dict:
+    """Spec §6.14: every Antigravity fact, read-only. Doctor never opens a
+    producer database (discovery is realpath/stat only), never resolves a
+    pending setup manifest (status only classifies it) and never starts a
+    sync or a worker."""
+    import _lib_antigravity_paths as AP
+    import _lib_antigravity_setup as AS
+    home = pathlib.Path.home()
+    app_dir = _cctally_core.APP_DIR
+    out: dict = {}
+    try:
+        status = AS.antigravity_setup_status(app_dir, home)
+        out["setup"] = {"status": status.status,
+                        "manifest_state": status.manifest_state,
+                        "inferred": status.inferred, "reason": status.reason,
+                        "manifest": str(AP.manifest_path(app_dir))}
+    except Exception as exc:  # noqa: BLE001 — a probe failure must not fail doctor
+        out["setup"] = {"status": None, "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        manifest = AP.read_json_file(AP.manifest_path(app_dir))
+    except Exception:  # noqa: BLE001
+        manifest = None
+    manifest = manifest if isinstance(manifest, dict) else {}
+    out["installed_age_s"] = (
+        _ag_age_s(manifest.get("updated_at"), now_utc)
+        if manifest.get("state") == "committed" else None)
+    try:
+        import _cctally_antigravity_ingest
+        discovery = _cctally_antigravity_ingest.discover_antigravity_stores(
+            env=os.environ, home=home)
+        out["roles"] = sorted({r.role for r in discovery.roots if r.exists})
+    except Exception:  # noqa: BLE001
+        discovery = None
+        out["roles"] = []
+    try:
+        _cctally_core._get_antigravity_budget_config(config_parsed)
+        out["budget_error"] = None
+    except _cctally_core._BudgetConfigError as exc:
+        out["budget_error"] = str(exc)
+    except Exception:  # noqa: BLE001
+        out["budget_error"] = None
+    base = AP.state_dir(app_dir)
+    out["spool_backlog"] = _ag_spool_backlog(base)
+    try:
+        state = AP.read_json_file(base / AP.STATE_JSON)
+    except Exception:  # noqa: BLE001
+        state = None
+    stalled = (state or {}).get("stalled") if isinstance(state, dict) else None
+    out["stalled"] = ({"blocked_by": stalled.get("blocked_by")}
+                      if isinstance(stalled, dict) else None)
+    out["rejected_recent"] = _ag_rejected_recent(base, now_utc)
+    try:
+        out["quota"] = _ag_quota_facts(now_utc)
+    except Exception as exc:  # noqa: BLE001
+        out["quota"] = {"error": f"{type(exc).__name__}: {exc}"}
+    try:
+        out["stores"] = (_ag_store_facts(discovery, cache_probe_allowed)
+                         if discovery is not None else None)
+    except Exception as exc:  # noqa: BLE001
+        out["stores"] = {"error": f"{type(exc).__name__}: {exc}"}
+    return out
 
 
 def doctor_gather_state(
@@ -2987,10 +3922,12 @@ def doctor_gather_state(
     """
     import _cctally_store
 
-    # #1005: entered FIRST, so the cache-maintenance admission below and every
-    # stats open inside the impl share one wait allowance.
+    # #1005: entered FIRST, so every wait of the gather is bounded: the stats
+    # opens inside the impl share one allowance, and the cache-maintenance
+    # admission below has its own (#1219).
     with _cctally_store.bounded_diagnostic_waits(
-        _DOCTOR_MAINTENANCE_WAIT_ALLOWANCE_S
+        _DOCTOR_MAINTENANCE_WAIT_ALLOWANCE_S,
+        cache_gate_s=_DOCTOR_CACHE_GATE_WAIT_ALLOWANCE_S,
     ):
         return _doctor_gather_state_admitted(
             now_utc=now_utc,
@@ -3009,6 +3946,10 @@ def _doctor_gather_state_admitted(
 
     cache_lock = None
     cache_probe_allowed = not _cctally_core.CACHE_DB_PATH.exists()
+    # #1053 §6.9: set only on proven contention (a holder refused the
+    # bounded admission), never on a lock-open error, a signal-only expiry
+    # or a missing lock file; a repair marker or pending quarantine clears it.
+    cache_maintenance_kind = None
     cache_repair_marker = {
         "exists": False,
         "live": None,
@@ -3018,16 +3959,25 @@ def _doctor_gather_state_admitted(
         with _lib_perf.phase("doctor.gate"):
             lock_path = _cctally_core.CACHE_LOCK_MAINTENANCE_PATH
             if lock_path.exists():
-                cache_lock = open(lock_path, "r")
+                try:
+                    cache_lock = open(lock_path, "r")
+                except OSError:
+                    # #1053: a lock file this process cannot open proves no
+                    # maintenance; like a missing one, the cache probes stay
+                    # excluded and nothing is claimed about a holder.
+                    cache_lock = None
+            if cache_lock is not None:
                 # #1005 R11: bounded by the gather's allowance instead of a
                 # blocking flock. On decline every cache probe degrades
                 # through the existing "cache maintenance excludes read
                 # probes" path.
                 if _cctally_store.diagnostic_flock(
-                    cache_lock, fcntl.LOCK_SH, 5.0
+                    cache_lock, fcntl.LOCK_SH, 5.0, allowance="cache_gate"
                 ):
                     cache_probe_allowed = True
                 else:
+                    if _cctally_store._GUARD_FAILURE.get() == "contention":
+                        cache_maintenance_kind = "lock"
                     cache_lock.close()
                     cache_lock = None
                     cache_probe_allowed = False
@@ -3048,6 +3998,7 @@ def _doctor_gather_state_admitted(
                     "reason": reason,
                 }
                 cache_probe_allowed = False
+                cache_maintenance_kind = None
             elif pending.exists():
                 cache_repair_marker = {
                     "exists": True,
@@ -3055,28 +4006,52 @@ def _doctor_gather_state_admitted(
                     "reason": "interrupted quarantine is pending",
                 }
                 cache_probe_allowed = False
+                cache_maintenance_kind = None
 
             if not cache_probe_allowed and cache_lock is not None:
                 fcntl.flock(cache_lock, fcntl.LOCK_UN)
                 cache_lock.close()
                 cache_lock = None
 
-        # #862 Task B: the gather writes no store and holds no writer flock
-        # (only the shared maintenance admission above, which excludes
-        # maintenance alone), so a dashboard owner's CPU pacer may pause at
-        # its phase boundaries and inside its reader statements. Outside an
-        # armed, enrolled owner thread this changes nothing.
-        with _cctally_store.suppress_interrupted_stats_recovery(), \
-                _lib_cpu_pacer.safe_region():
-            return _doctor_gather_state_impl(
-                now_utc=now_utc,
-                runtime_bind=runtime_bind,
-                deep=deep,
-                _cache_probe_allowed=cache_probe_allowed,
-                _cache_repair_marker=cache_repair_marker,
-                _force_cold_inputs=force_cold_inputs,
-                _discover_dashboards=discover_dashboards,
-            )
+        # #1216 §5.6: one kept connection per store for the gather's own
+        # diagnostic units, so each reuses the connect and the schema parse
+        # (every unit is still admitted, bound, begun and ended). The cache
+        # keep exists only while this gather holds the shared maintenance
+        # lock, which excludes every path that needs the family's handles
+        # drained; both are closed below, before that lock is released.
+        import _cctally_store_access
+        cache_keep = (_cctally_store_access._KeptConnection()
+                      if cache_lock is not None else None)
+        stats_keep = _cctally_store_access._KeptConnection()
+        cache_token = _cctally_store_access.DIAGNOSTIC_CACHE_KEEP.set(
+            cache_keep)
+        stats_token = _cctally_store_access.DIAGNOSTIC_STATS_KEEP.set(
+            stats_keep)
+        try:
+            # #862 Task B: the gather writes no store and holds no writer
+            # flock (only the shared maintenance admission above, which
+            # excludes maintenance alone), so a dashboard owner's CPU pacer
+            # may pause at its phase boundaries and inside its reader
+            # statements. Outside an armed, enrolled owner thread this
+            # changes nothing.
+            with _cctally_store.suppress_interrupted_stats_recovery(), \
+                    _lib_cpu_pacer.safe_region():
+                return _doctor_gather_state_impl(
+                    now_utc=now_utc,
+                    runtime_bind=runtime_bind,
+                    deep=deep,
+                    _cache_probe_allowed=cache_probe_allowed,
+                    _cache_repair_marker=cache_repair_marker,
+                    _cache_maintenance_kind=cache_maintenance_kind,
+                    _force_cold_inputs=force_cold_inputs,
+                    _discover_dashboards=discover_dashboards,
+                )
+        finally:
+            _cctally_store_access.DIAGNOSTIC_STATS_KEEP.reset(stats_token)
+            _cctally_store_access.DIAGNOSTIC_CACHE_KEEP.reset(cache_token)
+            stats_keep.close()
+            if cache_keep is not None:
+                cache_keep.close()
     finally:
         if cache_lock is not None:
             try:
@@ -3112,8 +4087,9 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
         # each native home's flat archive directory included. #789 fix
         # round 1: a covered dashboard owner's listing is memoized
         # (`codex_census_containers`); the probes below run every time.
-        return [item for item in cache.codex_census_containers(cache_conn)
-                if item.kind == rc.ZSTD]
+        # #1216 §5.5: the compressed containers of that census, selected
+        # with its exact observations but without building the plain ones.
+        return cache.codex_census_compressed_containers(cache_conn)
 
     def new_census(selected):
         return dict(compressedOnly=len(selected), retainedComplete=0,
@@ -3139,7 +4115,9 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
                             None)
                 raise
             conn = cache_session.conn
-            try:
+            # #1216 §5.6 (review R2): the stack ends with the exception, so a
+            # failed unit never parks a kept connection.
+            with cache_stack:
                 conn.row_factory = sqlite3.Row
                 selected = compressed(conn)
                 census = new_census(selected)
@@ -3185,8 +4163,6 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
                 deletions += count
                 if count:
                     deletion_starts.append(since)
-            finally:
-                cache_stack.close()
         else:
             selected = compressed(None)
             census = new_census(selected)
@@ -3255,7 +4231,8 @@ def _doctor_cache_session():
     try:
         session = stack.enter_context(
             _cctally_store_access.QueryService.session(
-                "cache", policy="diagnostic"))
+                "cache", policy="diagnostic",
+                keep=_cctally_store_access.DIAGNOSTIC_CACHE_KEEP.get()))
     except BaseException:
         stack.close()
         raise
@@ -3269,13 +4246,25 @@ def _doctor_cache_conn():
     with stack:
         yield session.conn
 
-def _doctor_gather_state_impl(
+def _doctor_gather_state_impl(**kwargs):
+    """`_doctor_gather_state_body` with this gather's stats-read collector
+    set (#1053 §6.3), so every stats read, the four helpers that build their
+    own state included, records its outcome on the gather's stats status."""
+    token = _STATS_READS.set(_StatsReads())
+    try:
+        return _doctor_gather_state_body(**kwargs)
+    finally:
+        _STATS_READS.reset(token)
+
+
+def _doctor_gather_state_body(
     *,
     now_utc: "dt.datetime | None" = None,
     runtime_bind: "str | None" = None,
     deep: bool = False,
     _cache_probe_allowed: bool,
     _cache_repair_marker: dict,
+    _cache_maintenance_kind: "str | None" = None,
     _force_cold_inputs: bool = False,
     _discover_dashboards: bool = False,
 ):
@@ -3401,6 +4390,7 @@ def _doctor_gather_state_impl(
     with _lib_perf.phase("doctor.db_status"):
         # ── DB ───────────────────────────────────────────────────────────
         interrupted_inspection_error = None
+        stats_file_outcome = None
         try:
             import _cctally_store
 
@@ -3423,6 +4413,7 @@ def _doctor_gather_state_impl(
                     "registry_size": len(c._STATS_MIGRATIONS),
                     "migrations": [],
                 }
+                stats_file_outcome = ("maintenance", "live_rebuild")
             else:
                 # #787 / #861 5.12, AD22: a diagnostic session, not the
                 # `mode=rw` guarded open that created the lock and
@@ -3445,12 +4436,34 @@ def _doctor_gather_state_impl(
                                "_open_error": (
                                    _cctally_core.store_refusal_text(exc))}
             _note_store_refusal(stats_db_status, exc)
-            if _diagnostic_refusal(exc):
+            stats_file_outcome = _stats_read_outcome(exc)
+            if (_diagnostic_refusal(exc)
+                    and not _is_stats_maintenance(stats_file_outcome)):
+                # A confirmed kind owns the result (#1220: also one found
+                # behind a missing lock file), never the ordinary refusal.
                 stats_db_status["_open_refused"] = True
+            if _is_stats_maintenance(stats_file_outcome):
+                # #1053 §6.5: the JSON refusal record comes from the typed
+                # cause, never the mapped `StatsDbMaintenanceError`.
+                record = _cctally_core.store_refusal_record(
+                    _stats_typed_refusal(exc))
+                if record is not None:
+                    stats_db_status["_open_refusal"] = record
         if interrupted_inspection_error is not None:
             stats_db_status["_interrupted_inspection_error"] = (
                 interrupted_inspection_error
             )
+        # #1053 §6.3: this gather's per-read outcomes live on the stats
+        # status; the file-status read records its own first.
+        _stats_reads_collector = _STATS_READS.get()
+        if _stats_reads_collector is not None:
+            _stats_reads_collector.status = stats_db_status
+            stats_db_status["_reads"] = _stats_reads_collector.reads
+        if stats_file_outcome is None:
+            stats_file_outcome = (
+                _stats_read_outcome(None, absent=True)
+                if stats_db_status.get("_file_exists") is False else "ok")
+        _record_stats_read("file_status", stats_file_outcome)
         # stats.db is the epoch-versioned journal index (DB journal redesign §7.1):
         # feed the epoch constant to the pure kernel so db.version_ahead classifies
         # uv==1000 as HEALTHY (not a #145 version-ahead FAIL). registry_size stays the
@@ -3485,6 +4498,8 @@ def _doctor_gather_state_impl(
                 "migrations": [],
                 "_open_error": "cache maintenance excludes read probes",
             }
+            if _cache_maintenance_kind is not None:
+                cache_db_status["_maintenance_kind"] = _cache_maintenance_kind
         cache_repair_marker = _cache_repair_marker
 
     with _lib_perf.phase("doctor.stats_freshness"):
@@ -3504,22 +4519,23 @@ def _doctor_gather_state_impl(
                 # SQLITE_CANTOPEN, which is not corruption and has been misread as
                 # such on this project twice. Participation, not read-only-ness, is
                 # what the clause requires.
-                import _cctally_store as _store_mod
                 try:
                     # #787 / #861 5.12: the diagnostic stats session.
                     conn = _stats_ro_guarded()
-                except _store_mod._cctally_db.StatsDbMaintenanceError:
+                except Exception as exc:  # noqa: BLE001 — classified below
                     # #1018 C6: neither source can be read, which is not
-                    # silence; the check reports it as unavailable.
-                    freshness_unavailable_reason = "stats_maintenance"
-                except Exception:
-                    freshness_unavailable_reason = "stats_unreadable"
+                    # silence; the check reports it as unavailable. #1053:
+                    # only confirmed maintenance is `stats_maintenance`.
+                    outcome = _stats_read_outcome(exc)
+                    _record_stats_read("freshness", outcome)
+                    freshness_unavailable_reason = _freshness_reason_for(
+                        outcome)
             else:
-                freshness_unavailable_reason = _classify_absent_stats(
-                    stats_db_status
-                )
+                outcome = _stats_read_outcome(None, absent=True)
+                _record_stats_read("freshness", outcome)
+                freshness_unavailable_reason = _freshness_reason_for(outcome)
             if conn is not None:
-                try:
+                with conn:
                     # HELD-INCLUSIVE, and that is the decision rather than an
                     # omission (#769 S11, #824). Two different freshness
                     # questions exist and this leg asks the first of them:
@@ -3554,6 +4570,12 @@ def _doctor_gather_state_impl(
                         latest_reading_at,
                         freshness_unavailable_reason,
                     ) = _gather_freshness_sources(conn, now_utc)
+                    # #1053 §6.3: decided by the open and the two
+                    # freshness-source queries only; the fork-count and
+                    # credited-week queries below keep their own tolerance.
+                    _record_stats_read(
+                        "freshness",
+                        "error" if freshness_unavailable_reason else "ok")
                     # Forked-bucket invariant probe. Each fork count is
                     # a raw SELECT against the already-open connection —
                     # no bonus open_db() recursion. Tables missing →
@@ -3592,55 +4614,15 @@ def _doctor_gather_state_impl(
                              WHERE unixepoch(wre.effective_reset_at_utc)
                                    <= unixepoch(?)
                             """,
-                            (now_utc_iso(),),
+                            (now_utc_iso(now_utc),),
                         ).fetchall()
                         credited_weeks = []
-                        for cr in credit_rows:
-                            end_at = cr[1]
-                            evt_id = cr[0]
-                            # Held rows excluded: this reads a weekly VALUE
-                            # and compares it against a threshold, unlike the
-                            # freshness leg above, which asks whether the write
-                            # path is alive and therefore counts a held tick as
-                            # the real write it is (#769 S11, #824). The basis
-                            # of a held row carries the same `week_end_at`, so
-                            # the exclusion never empties this lookup.
-                            latest = conn.execute(
-                                """
-                                SELECT week_start_date, weekly_percent
-                                  FROM weekly_usage_snapshots
-                                 WHERE week_end_at = ?
-                                   AND weekly_observation_held = 0
-                                 ORDER BY captured_at_utc DESC, id DESC
-                                 LIMIT 1
-                                """,
-                                (end_at,),
-                            ).fetchone()
-                            if latest is None or latest[0] is None:
-                                continue
-                            ws = latest[0]
-                            lp = float(latest[1] or 0.0)
-                            try:
-                                mc_row = conn.execute(
-                                    "SELECT COUNT(*) FROM percent_milestones "
-                                    "WHERE week_start_date = ? AND reset_event_id = ?",
-                                    (ws, evt_id),
-                                ).fetchone()
-                                mc = int(mc_row[0]) if mc_row and mc_row[0] else 0
-                            except sqlite3.OperationalError:
-                                mc = 0
-                            credited_weeks.append({
-                                "week_start_date": ws,
-                                "latest_weekly_percent": lp,
-                                "post_credit_milestone_count": mc,
-                                "event_id": evt_id,
-                            })
+                        _collect_credited_weeks(
+                            conn, credit_rows, credited_weeks)
                     except sqlite3.OperationalError:
                         # week_reset_events table missing — treat as no
                         # credited weeks (pre-feature DB).
                         credited_weeks = []
-                finally:
-                    conn.close()
         except Exception:
             pass
 
@@ -3663,33 +4645,31 @@ def _doctor_gather_state_impl(
                 _cache_s, _cache_stack = _doctor_cache_session()
                 conn = _cache_s.conn
                 try:
-                    try:
-                        row = conn.execute("PRAGMA page_count").fetchone()
-                        if row and row[0] is not None:
-                            cache_db_page_count = int(row[0])
-                        row = conn.execute("PRAGMA freelist_count").fetchone()
-                        if row and row[0] is not None:
-                            cache_db_freelist_count = int(row[0])
-                    except sqlite3.Error:
-                        pass
-                    (
-                        cache_rollup_pricing_refusal,
-                        cache_rollup_pricing_fp,
-                        cache_rollup_pricing_observation,
-                    ) = _read_rollup_pricing_state(conn)
-                    row = conn.execute(
-                        "SELECT COUNT(*), MAX(timestamp_utc) FROM session_entries"
-                    ).fetchone()
-                    if row:
-                        cache_entries_count = int(row[0]) if row[0] is not None else 0
-                        if row[1]:
-                            cache_last_entry_at = parse_iso_datetime(
-                                row[1], "session_entries.timestamp_utc",
-                            ).astimezone(dt.timezone.utc)
+                    with _cache_stack:
+                        try:
+                            row = conn.execute("PRAGMA page_count").fetchone()
+                            if row and row[0] is not None:
+                                cache_db_page_count = int(row[0])
+                            row = conn.execute("PRAGMA freelist_count").fetchone()
+                            if row and row[0] is not None:
+                                cache_db_freelist_count = int(row[0])
+                        except sqlite3.Error:
+                            pass
+                        (
+                            cache_rollup_pricing_refusal,
+                            cache_rollup_pricing_fp,
+                            cache_rollup_pricing_observation,
+                        ) = _read_rollup_pricing_state(conn)
+                        row = _claude_entry_census(
+                            _cache_s, force_cold=_force_cold_inputs)
+                        if row:
+                            cache_entries_count = int(row[0]) if row[0] is not None else 0
+                            if row[1]:
+                                cache_last_entry_at = parse_iso_datetime(
+                                    row[1], "session_entries.timestamp_utc",
+                                ).astimezone(dt.timezone.utc)
                 except sqlite3.OperationalError:
                     pass  # table missing — treat as zero
-                finally:
-                    _cache_stack.close()
         except Exception:
             pass
 
@@ -3847,57 +4827,55 @@ def _doctor_gather_state_impl(
                 _cache_s, _cache_stack = _doctor_cache_session()
                 conn = _cache_s.conn
                 try:
-                    row = conn.execute(
-                        "SELECT COUNT(*), MAX(timestamp_utc) FROM codex_session_entries"
-                    ).fetchone()
-                    if row:
-                        codex_entries_count = int(row[0]) if row[0] is not None else 0
-                        if row[1]:
-                            try:
-                                codex_last_entry_at = parse_iso_datetime(
-                                    row[1], "codex_session_entries.timestamp_utc",
-                                ).astimezone(dt.timezone.utc)
-                            except ValueError:
-                                # A malformed newest row cannot establish cache
-                                # freshness. Continue to the all-history health
-                                # partition so doctor can count the bad row.
-                                codex_last_entry_at = None
-                    try:
-                        codex_null_reset_anchors = (
-                            _count_codex_null_reset_anchors(
-                                conn, force_cold=_force_cold_inputs))
-                    except sqlite3.OperationalError:
-                        # Pre-anchor cache shapes have no column to inspect. Their
-                        # pending migration is reported by the DB checks instead.
-                        pass
-                    # Keep the health probe on the existing read-only cache
-                    # connection.  A failed probe is health evidence, not an
-                    # empty corpus: the kernel renders it as a distinct FAIL.
-                    try:
-                        health = _load_codex_project_metadata_health_for_doctor(
-                            conn,
-                            force_cold=_force_cold_inputs,
-                        )
-                        codex_project_metadata_health = {
-                            "total_rows": health.total_rows,
-                            "qualified_rows": health.qualified_rows,
-                            "missing_conversation_key_rows": health.missing_conversation_key_rows,
-                            "missing_thread_join_rows": health.missing_thread_join_rows,
-                            "undecodable_metadata_rows": (
-                                health.undecodable_metadata_rows),
-                        }
-                        if health.malformed_accounting_rows:
-                            codex_project_metadata_health[
-                                "malformed_accounting_rows"] = (
-                                    health.malformed_accounting_rows)
-                    except Exception as exc:
-                        codex_project_metadata_error = type(exc).__name__
+                    with _cache_stack:
+                        row = _codex_entry_census(
+                            _cache_s, force_cold=_force_cold_inputs)
+                        if row:
+                            codex_entries_count = int(row[0]) if row[0] is not None else 0
+                            if row[1]:
+                                try:
+                                    codex_last_entry_at = parse_iso_datetime(
+                                        row[1], "codex_session_entries.timestamp_utc",
+                                    ).astimezone(dt.timezone.utc)
+                                except ValueError:
+                                    # A malformed newest row cannot establish cache
+                                    # freshness. Continue to the all-history health
+                                    # partition so doctor can count the bad row.
+                                    codex_last_entry_at = None
+                        try:
+                            codex_null_reset_anchors = (
+                                _count_codex_null_reset_anchors(
+                                    conn, force_cold=_force_cold_inputs))
+                        except sqlite3.OperationalError:
+                            # Pre-anchor cache shapes have no column to inspect. Their
+                            # pending migration is reported by the DB checks instead.
+                            pass
+                        # Keep the health probe on the existing read-only cache
+                        # connection.  A failed probe is health evidence, not an
+                        # empty corpus: the kernel renders it as a distinct FAIL.
+                        try:
+                            health = _load_codex_project_metadata_health_for_doctor(
+                                conn,
+                                force_cold=_force_cold_inputs,
+                            )
+                            codex_project_metadata_health = {
+                                "total_rows": health.total_rows,
+                                "qualified_rows": health.qualified_rows,
+                                "missing_conversation_key_rows": health.missing_conversation_key_rows,
+                                "missing_thread_join_rows": health.missing_thread_join_rows,
+                                "undecodable_metadata_rows": (
+                                    health.undecodable_metadata_rows),
+                            }
+                            if health.malformed_accounting_rows:
+                                codex_project_metadata_health[
+                                    "malformed_accounting_rows"] = (
+                                        health.malformed_accounting_rows)
+                        except Exception as exc:
+                            codex_project_metadata_error = type(exc).__name__
                 except sqlite3.OperationalError as exc:
                     # Pre-Codex cache shapes still produce the established Codex
                     # cache result, while the new health check fails explicitly.
                     codex_project_metadata_error = type(exc).__name__
-                finally:
-                    _cache_stack.close()
         except Exception as exc:
             codex_project_metadata_error = type(exc).__name__
 
@@ -3985,6 +4963,36 @@ def _doctor_gather_state_impl(
                 })
         except Exception:
             codex_quota_windows = []
+        codex_quota_conflict_count = 0
+        try:
+            if _cache_probe_allowed:
+                codex_quota_conflict_count = (
+                    _load_codex_quota_conflict_count_for_doctor(
+                        force_cold=_force_cold_inputs))
+        except Exception:
+            codex_quota_conflict_count = 0
+        codex_quota_unqualified_rollout_count = 0
+        try:
+            if _cache_probe_allowed:
+                codex_quota_unqualified_rollout_count = (
+                    _load_codex_quota_unqualified_count_for_doctor())
+        except Exception:
+            codex_quota_unqualified_rollout_count = 0
+        codex_quota_recovery_parked = None
+        try:
+            if _cache_probe_allowed:
+                codex_quota_recovery_parked = (
+                    _load_codex_quota_recovery_parked_for_doctor())
+        except Exception:
+            codex_quota_recovery_parked = None
+        codex_quota_drain_yielding = None
+        try:
+            if _cache_probe_allowed:
+                import _cctally_cache
+                codex_quota_drain_yielding = (
+                    _cctally_cache.codex_quota_drain_yielding())
+        except Exception:
+            codex_quota_drain_yielding = None
 
     with _lib_perf.phase("doctor.codex_hooks"):
         codex_hook_roots: list[dict] = []
@@ -4060,7 +5068,7 @@ def _doctor_gather_state_impl(
             if _cache_probe_allowed and _cctally_core.CACHE_DB_PATH.exists():
                 _cache_s, _cache_stack = _doctor_cache_session()
                 conn = _cache_s.conn
-                try:
+                with _cache_stack:
                     for _key in ("parse_health_claude", "parse_health_codex",
                                  "codex_torn_auth_deferred", _blocked_key,
                                  _deferred_key, "codex_ingest_backlog",
@@ -4096,8 +5104,6 @@ def _doctor_gather_state_impl(
                         ).fetchone() is not None
                     except sqlite3.OperationalError:
                         pass
-                finally:
-                    _cache_stack.close()
         except Exception:
             pass
 
@@ -4112,6 +5118,22 @@ def _doctor_gather_state_impl(
                                   ("conversations",
                                    _cctally_core.CONVERSATIONS_DB_PATH)):
                 _result = None
+                _stats_opened = False
+                if (_label == "cache" and _cache_maintenance_kind is not None
+                        and _path.exists()):
+                    # #1053 §6.9: proven cache maintenance excluded this
+                    # leg, so cache.db is unchecked, not "ok".
+                    db_quick_check_unavailable.append("cache.db")
+                    continue
+                if _label == "stats" and not _path.exists():
+                    # #1053 §6.3: an absent file is classified at this read;
+                    # maintenance leaves it unread, anything else is skipped
+                    # as today (never a manufactured open failure).
+                    _stats_outcome = _stats_read_outcome(None, absent=True)
+                    _record_stats_read("integrity", _stats_outcome)
+                    if _is_stats_maintenance(_stats_outcome):
+                        db_quick_check_unavailable.append("stats.db")
+                    continue
                 try:
                     if (
                         (
@@ -4131,6 +5153,7 @@ def _doctor_gather_state_impl(
                         # protocol. The cache leg keeps its own opener.
                         if _label == "stats":
                             import _cctally_store as _store_mod
+                            _stats_opened = True
                             _conn_ctx = _stats_ro_guarded()
                         elif _label == "cache":
                             # #787 / #861 5.12: a diagnostic cache session.
@@ -4152,23 +5175,45 @@ def _doctor_gather_state_impl(
                                 ).exists()
                             ):
                                 _result = "recovery in progress"
-                except _cctally_core.StoreUnavailable as exc:
-                    # #787 AD20/AD22: a store the diagnostic contract cannot
-                    # read (a data directory not established as private, a
-                    # WAL-header stats.db, a missing maintenance lock) is
-                    # unreadable, not corrupt: the leg reports it as not
-                    # checked, never as an Integrity FAIL. Corruption and
-                    # contention keep today's "open failed" result.
-                    if exc.reason in ("unavailable", "absent"):
+                    if _label == "stats" and _stats_opened:
+                        _record_stats_read("integrity", "ok")
+                    elif _label == "stats":
+                        # stats.db vanished after the absence check above:
+                        # the open never ran, so this read is absent, not ok.
+                        _stats_outcome = _stats_read_outcome(None, absent=True)
+                        _record_stats_read("integrity", _stats_outcome)
+                        if _is_stats_maintenance(_stats_outcome):
+                            db_quick_check_unavailable.append("stats.db")
+                except Exception as exc:  # noqa: BLE001 — classified below
+                    _stats_outcome = None
+                    if _label == "stats":
+                        _stats_outcome = _stats_read_outcome(exc)
+                        _record_stats_read("integrity", _stats_outcome)
+                    if _is_stats_maintenance(_stats_outcome):
+                        # #1053 §6.6: confirmed maintenance left the store
+                        # unread, which is not corruption; classified before
+                        # the generic `sqlite3.DatabaseError` branch below,
+                        # which the mapped maintenance error would reach.
                         _result = None
-                        db_quick_check_unavailable.append(f"{_label}.db")
+                        db_quick_check_unavailable.append("stats.db")
+                    elif isinstance(exc, _cctally_core.StoreUnavailable):
+                        # #787 AD20/AD22: a store the diagnostic contract
+                        # cannot read (a data directory not established as
+                        # private, a WAL-header stats.db, a missing
+                        # maintenance lock) is unreadable, not corrupt: the
+                        # leg reports it as not checked, never as an
+                        # Integrity FAIL. Corruption and contention keep
+                        # today's "open failed" result.
+                        if exc.reason in ("unavailable", "absent"):
+                            _result = None
+                            db_quick_check_unavailable.append(f"{_label}.db")
+                        else:
+                            _result = ("open failed: "
+                                       + _cctally_core.store_refusal_text(exc))
+                    elif isinstance(exc, sqlite3.DatabaseError):
+                        _result = f"open failed: {exc}"
                     else:
-                        _result = ("open failed: "
-                                   + _cctally_core.store_refusal_text(exc))
-                except sqlite3.DatabaseError as exc:
-                    _result = f"open failed: {exc}"
-                except Exception:
-                    _result = None
+                        _result = None
                 if _label == "stats":
                     stats_db_quick_check = _result
                 elif _label == "cache":
@@ -4439,8 +5484,7 @@ def _doctor_gather_state_impl(
                 # therefore cannot turn known taint into a false OK.
                 try:
                     if _cctally_core.DB_PATH.exists():
-                        pc = _stats_ro_guarded()
-                        try:
+                        with _stats_ro_guarded() as pc:
                             protocol_rows = (
                                 _journal_protocol_violation_rows(pc))
                             journal_protocol_violations = [
@@ -4451,9 +5495,14 @@ def _doctor_gather_state_impl(
                                 item for item in protocol_rows
                                 if item.get("auditId")
                             ]
-                        finally:
-                            pc.close()
-                except (sqlite3.Error, ValueError, TypeError):
+                        _record_stats_read("journal_protocol", "ok")
+                    else:
+                        _record_stats_read(
+                            "journal_protocol",
+                            _stats_read_outcome(None, absent=True))
+                except (sqlite3.Error, ValueError, TypeError) as exc:
+                    _record_stats_read("journal_protocol",
+                                       _stats_read_outcome(exc))
                     journal_protocol_violations = None
                     journal_protocol_acknowledged = None
                 sizes: dict = {}
@@ -4624,9 +5673,28 @@ def _doctor_gather_state_impl(
                 # and the journal high-water, in canonical (segment, offset) order.
                 cursor = None
                 try:
-                    if _cctally_core.DB_PATH.exists():
-                        jc = _stats_ro_guarded()   # #386 opener protocol
+                    _cursor_conn = None
+                    if not _cctally_core.DB_PATH.exists():
+                        _record_stats_read(
+                            "journal_cursor",
+                            _stats_read_outcome(None, absent=True))
+                    else:
+                        # #1053 §6.3: the open's outcome is recorded before
+                        # the `suppress` below, which would swallow the
+                        # mapped maintenance error with a pre-cutover DB's
+                        # missing table.
                         try:
+                            _cursor_conn = _stats_ro_guarded()
+                        except sqlite3.Error as exc:
+                            _record_stats_read("journal_cursor",
+                                               _stats_read_outcome(exc))
+                        else:
+                            _record_stats_read("journal_cursor", "ok")
+                    if _cursor_conn is not None:
+                        with contextlib.suppress(sqlite3.OperationalError), \
+                                _cursor_conn as jc:
+                            # #386 opener protocol; a pre-cutover DB has no
+                            # journal_cursor table.
                             cursor_columns = {
                                 str(row[1])
                                 for row in jc.execute(
@@ -4652,11 +5720,9 @@ def _doctor_gather_state_impl(
                                     "WHERE id = 1").fetchone()
                                 if legacy is not None:
                                     cursor = (legacy[0], int(legacy[1]))
-                        except sqlite3.OperationalError:
-                            pass  # pre-cutover DB has no journal_cursor table
-                        finally:
-                            jc.close()
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
+                    _record_stats_read("journal_cursor",
+                                       _stats_read_outcome(exc))
                     cursor = None
                 if cursor is not None and segs:
                     cseg, coff = cursor
@@ -4701,19 +5767,32 @@ def _doctor_gather_state_impl(
         # doctor path is the cheaper of the two.
         stats_quota_projection_incomplete: "bool | None" = None
         try:
-            if _cctally_core.DB_PATH.exists():
-                qp = _stats_ro_guarded()   # #386 opener protocol
+            _projection_conn = None
+            if not _cctally_core.DB_PATH.exists():
+                _record_stats_read("quota_projection",
+                                   _stats_read_outcome(None, absent=True))
+            else:
+                # #1053 §6.3: recorded before the `suppress` below swallows
+                # a mapped maintenance error.
                 try:
+                    _projection_conn = _stats_ro_guarded()
+                except Exception as exc:  # noqa: BLE001 — recorded
+                    _record_stats_read("quota_projection",
+                                       _stats_read_outcome(exc))
+                else:
+                    _record_stats_read("quota_projection", "ok")
+            if _projection_conn is not None:
+                # #386 opener protocol; a pre-1009 index has no
+                # stats_quota_projection_state.
+                with contextlib.suppress(sqlite3.OperationalError), \
+                        _projection_conn as qp:
                     row = qp.execute(
                         "SELECT incomplete FROM stats_quota_projection_state "
                         "WHERE id = 1").fetchone()
                     if row is not None:
                         stats_quota_projection_incomplete = bool(int(row[0] or 0))
-                except sqlite3.OperationalError:
-                    pass  # pre-1009 index has no stats_quota_projection_state
-                finally:
-                    qp.close()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — a diagnostic read degrades
+            _record_stats_read("quota_projection", _stats_read_outcome(exc))
             stats_quota_projection_incomplete = None
 
     with _lib_perf.phase("doctor.heal"):
@@ -4798,7 +5877,33 @@ def _doctor_gather_state_impl(
     except Exception as exc:  # noqa: BLE001 — a gather failure must not fail doctor
         rebuild_workers = {worker: _rebuild_worker_gather_failed(worker, exc)
                            for worker in _REBUILD_WORKERS}
+    # #1145 S2 §6.14 (F21): Claude presence, gathered once. Retained Claude
+    # snapshots or cache entries make an otherwise absent machine
+    # `history_only`.
+    with _lib_perf.phase("doctor.claude_presence"):
+        try:
+            claude_state, claude_details = _claude_presence(
+                os.environ, pathlib.Path.home(),
+                claude_config_roots(os.environ, pathlib.Path.home()),
+                now=now_utc)
+        except Exception as exc:  # noqa: BLE001 — never hide a real install
+            claude_state = "unreadable"
+            claude_details = {"error": f"{type(exc).__name__}: {exc}"}
+        if claude_state == "absent" and (
+                latest_snapshot_at is not None or cache_entries_count):
+            claude_state = "history_only"
+    with _lib_perf.phase("doctor.antigravity"):
+        try:
+            antigravity_state = _gather_antigravity_state(
+                now_utc, config_parsed,
+                cache_probe_allowed=_cache_probe_allowed)
+        except Exception as exc:  # noqa: BLE001 — a probe failure must not fail doctor
+            antigravity_state = {"setup": {
+                "status": None, "error": f"{type(exc).__name__}: {exc}"}}
     return _lib_doctor.DoctorState(
+        claude_presence=claude_state,
+        claude_presence_details=claude_details or None,
+        antigravity=antigravity_state,
         symlink_state=symlink_state,
         path_includes_local_bin=path_includes,
         # Issue #119: availability-aware install checks (precomputed above).
@@ -4915,6 +6020,11 @@ def _doctor_gather_state_impl(
         rebuild_workers=rebuild_workers,
         conversations_reclaim_pending=conversations_reclaim_pending,
         codex_quota_windows=codex_quota_windows,
+        codex_quota_conflict_count=codex_quota_conflict_count,
+        codex_quota_unqualified_rollout_count=(
+            codex_quota_unqualified_rollout_count),
+        codex_quota_recovery_parked=codex_quota_recovery_parked,
+        codex_quota_drain_yielding=codex_quota_drain_yielding,
         codex_hook_roots=codex_hook_roots,
         codex_hook_liveness=codex_hook_liveness,
         codex_lifecycle_activity_24h=codex_lifecycle_activity_24h,

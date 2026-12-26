@@ -141,6 +141,14 @@ def _cmd_transcript_export_qualified(
     Byte-matches ``GET /api/conversation/<v1key>/export`` in both modes."""
     disp = c._load_sibling("_lib_conversation_dispatch")
     cref = disp.resolve_conversation_ref(session_id)
+    if cref is None:
+        payload = disp._decode_identity_v1(session_id)
+        if payload is not None and payload.get("source") == "antigravity":
+            # #1144 S1 spec §6.1: S1 can mint Antigravity conversation keys,
+            # but no transcript store holds one until S4. Refuse it as an
+            # unknown key before any store is opened (or created).
+            eprint(f"transcript: no conversation found for key {session_id!r}")
+            return 1
     # Resolved-source --speed rejection (§4.1): explicit --speed (any value,
     # including auto) is a usage error unless the ref resolves to source == codex.
     if speed_arg is not None and (cref is None or cref.source != "codex"):

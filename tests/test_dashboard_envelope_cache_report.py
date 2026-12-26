@@ -884,9 +884,12 @@ def test_source_schema_version_moves_with_the_retired_s2_transition():
     result rather than one boolean, so a partial now MEANS one of two things.
     #1018 twin takes it to 13: the Claude Current Week `freshness` now ages from
     the newest confirming weekly reading and is null without one.
+    #1074 takes it to 14: a Codex 5-hour block's `cost_usd` and
+    `model_breakdowns` hold only the entries its window owns, where overlapping
+    windows used to count the same spend once each.
     """
     from _lib_dashboard_sources import SOURCE_SCHEMA_VERSION
-    assert SOURCE_SCHEMA_VERSION == 13
+    assert SOURCE_SCHEMA_VERSION == 14
 
 
 # Spec §5 also asked for Codex "field-survival assertions" HERE. They live

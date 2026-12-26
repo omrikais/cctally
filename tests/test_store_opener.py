@@ -18,6 +18,8 @@ would be a STALE object the reloaded ``open_cache_db`` never uses. Every test
 therefore grabs the fresh sibling modules from ``sys.modules`` AFTER
 ``load_script()`` and monkeypatches those.
 """
+import importlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -70,6 +72,167 @@ def _copy_family(path: Path, dest_dir: Path) -> Path:
     for suffix, data in _family(path).items():
         Path(f"{dest}{suffix}").write_bytes(data)
     return dest
+
+
+# --------------------------------------------------------------------------
+# #1207 / #1203: helpers of the upgrade-hold tests
+# --------------------------------------------------------------------------
+
+#: The quota indexes 056 and 057 deliver, in the order the schema apply
+#: builds them.
+_QUOTA_INDEXES = (
+    "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
+    "idx_qws_codex_anchor_capture",
+)
+_PREREAD = re.compile(
+    r"SELECT \w+\([*1]\) FROM (\w+) (?:NOT INDEXED|INDEXED BY (\w+))")
+#: Values that are new on every upgrade run.
+_VOLATILE_META = ("cache_incarnation_id", "codex_quota_recovery_obligation")
+_FLOCKS, _FTS_PROBE = "<acquire_ordered_flocks>", "<full-text probe>"
+
+
+def _prereads(statements) -> list:
+    """``(table, index or None)`` of each upgrade pre-read in ``statements``."""
+    return [found.groups() for found in map(_PREREAD.match, statements)
+            if found is not None]
+
+
+def _btrees_opened(path: Path, statements) -> set:
+    """The names of the b-trees SQLite opens to run ``statements`` against the
+    store at ``path``. An index a statement names is not always the one that
+    SQLite reads."""
+    conn = sqlite3.connect(path)
+    try:
+        names = {root: name for name, root in conn.execute(
+            "SELECT name, rootpage FROM sqlite_master WHERE rootpage > 0")}
+        return {names[op[3]] for sql in statements
+                for op in conn.execute(f"EXPLAIN {sql}")
+                if op[1] == "OpenRead"}
+    finally:
+        conn.close()
+
+
+def _with_open_transaction(events) -> list:
+    """Each traced event with whether a transaction was open when it began."""
+    out, inside = [], False
+    for event in events:
+        out.append((event, inside))
+        if event.startswith("BEGIN"):
+            inside = True
+        elif event.startswith("COMMIT") or event.strip() == "ROLLBACK":
+            inside = False
+    return out
+
+
+def _schema(conn) -> list:
+    return conn.execute(
+        "SELECT name, type, tbl_name, sql FROM sqlite_master ORDER BY name"
+    ).fetchall()
+
+
+def _schema_and_rows(path: Path) -> dict:
+    """The schema and every table's rows, without the values that are new on
+    every run (marker times, the store incarnation, arming times)."""
+    conn = sqlite3.connect(path)
+    try:
+        schema = _schema(conn)
+        out = {"": schema,
+               "user_version": conn.execute("PRAGMA user_version").fetchone()}
+        for name, kind, _table, _sql in schema:
+            if kind != "table":
+                continue
+            rows = conn.execute(f'SELECT * FROM "{name}"').fetchall()
+            if name == "schema_migrations":
+                rows = [row[0] for row in rows]
+            elif name == "cache_meta":
+                rows = [(key, None if key in _VOLATILE_META else value)
+                        for key, value in rows]
+            out[name] = sorted(rows, key=repr)
+        return out
+    finally:
+        conn.close()
+
+
+def _older_populated_store(ns, _db) -> dict:
+    """Leave a version-55 cache.db with rows in every table the pending steps
+    scan or drop, without the ledger triggers and the three quota indexes, and
+    return its file family for `_restore`."""
+    path = _cctally_core.CACHE_DB_PATH
+    conn = ns["open_cache_db"]()
+    try:
+        conn.executemany(
+            "INSERT INTO quota_window_snapshots (source, source_root_key,"
+            " source_path, line_offset, captured_at_utc, logical_limit_key,"
+            " window_minutes, used_percent, resets_at_utc) VALUES ('codex',"
+            " 'root', '/c/a.jsonl', ?, ?, 'primary', 10080, ?,"
+            " '2026-12-08T00:00:00Z')",
+            [(n, f"2026-12-0{n}T00:00:00Z", float(n)) for n in (1, 2, 3)])
+        conn.execute(
+            "INSERT INTO codex_session_files (path, size_bytes, mtime_ns,"
+            " last_byte_offset, last_ingested_at, source_root_key,"
+            " service_tier_state, last_service_tier) VALUES ('/c/a.jsonl',"
+            " 10, 1, 10, '2026-12-03T00:00:00Z', 'root', 1, 'fast')")
+        conn.execute(
+            "INSERT INTO codex_entry_order (generation, root_key, source_path,"
+            " conversation_key, account_key, model, speed, ts_us, line_offset,"
+            " id, v_from) VALUES (1, 'root', '/c/a.jsonl', 'conv', '', 'm',"
+            " '', 1, 1, 1, 1)")
+        conn.execute(
+            "INSERT INTO accounting_membership (generation, kind, scope_key,"
+            " member_key, v_from, v_to, n) VALUES (1, 'k', 's', 'm', 1, 2, 1)")
+        for name in _QUOTA_INDEXES:
+            conn.execute(f"DROP INDEX {name}")
+        # A store from before 059 never recorded a provider shape.
+        conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                     (_db.ACCOUNTING_SHAPE_KEY,))
+        for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                " AND name LIKE 'trg_codex_accounting_%'").fetchall():
+            conn.execute(f"DROP TRIGGER {name}")
+        pending = [migration.name for migration in _db._CACHE_MIGRATIONS
+                   if migration.name[:3] in (
+                       "056", "057", "059", "060", "061", "062")]
+        assert len(pending) == 6
+        conn.executemany("DELETE FROM schema_migrations WHERE name = ?",
+                         [(name,) for name in pending])
+        conn.execute("PRAGMA user_version = 55")
+        conn.commit()
+    finally:
+        conn.close()
+    family = _family(path)
+    assert set(family) == {""}, "the older store must be one closed file"
+    return family
+
+
+def _restore(path: Path, family: dict) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    for suffix, data in family.items():
+        Path(f"{path}{suffix}").write_bytes(data)
+
+
+def _record_events(monkeypatch, _store, also=None) -> list:
+    """One ordered list of the opener's traced statements and its calls for
+    the exclusive flocks."""
+    events: list = []
+
+    def on_statement(sql):
+        events.append(sql.strip())
+        if also is not None:
+            also(sql)
+
+    flocks = importlib.import_module("_lib_cache_writer_lock")
+    real = getattr(flocks.acquire_ordered_flocks, "recorded_real",
+                   flocks.acquire_ordered_flocks)
+
+    def acquire(*args, **kwargs):
+        events.append(_FLOCKS)
+        return real(*args, **kwargs)
+
+    acquire.recorded_real = real
+    monkeypatch.setattr(_store, "_TRACE_HOOK", on_statement)
+    monkeypatch.setattr(flocks, "acquire_ordered_flocks", acquire)
+    return events
 
 
 def test_epoch_hint_reads_a_wal_header_without_materializing_sidecars(
@@ -238,21 +401,301 @@ def test_second_open_cache_executes_zero_ddl(tmp_path, monkeypatch):
     # registry head — MUST run schema DDL through the trace hook. If this is
     # zero the hook never fires and the negative assertion below is vacuous.
     first = _DdlCounter()
-    monkeypatch.setattr(_store, "_TRACE_HOOK", first)
+    first_events = _record_events(monkeypatch, _store, also=first)
     ns["open_cache_db"]().close()
     assert first.count > 0, "trace hook never observed the first-open schema DDL"
+    assert _FLOCKS in first_events, "the first open must take the flocks"
+
+    # #1207 / #1203: the control for the pre-read. An older store runs it.
+    _older_populated_store(ns, _db)
+    upgrade_events = _record_events(monkeypatch, _store)
+    ns["open_cache_db"]().close()
+    assert _prereads(upgrade_events), "the upgrade open never ran a pre-read"
 
     # Negative: the steady-state open (user_version == registry head) runs ZERO
-    # DDL — the whole schema executescript + add_column probes are gated out.
+    # DDL — the whole schema executescript + add_column probes are gated out —
+    # and neither reads ahead nor takes the exclusive flocks.
     second = _DdlCounter()
-    monkeypatch.setattr(_store, "_TRACE_HOOK", second)
+    second_events = _record_events(monkeypatch, _store, also=second)
     conn = ns["open_cache_db"]()
     try:
         assert second.count == 0, (
             f"steady-state open ran DDL: {second.statements}"
         )
+        assert second_events, "trace hook never observed the steady-state open"
+        assert _prereads(second_events) == []
+        assert _FLOCKS not in second_events
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------
+# (b2) an upgrade's lock holds (#1207, #1203)
+# --------------------------------------------------------------------------
+
+def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
+    """Detects an upgrade that blocks every other cctally process while it
+    reads cold pages: a table or index the upgrade scans or drops that no
+    statement reads before the exclusive flocks, a quota index built inside the ledger's transaction, and the steps after
+    the builds running outside one transaction, where a kill or another
+    process could see half of them."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _store, _db = _fresh_siblings()
+    path = _cctally_core.CACHE_DB_PATH
+    fresh = ns["open_cache_db"]()
+    try:
+        fresh_schema = _schema(fresh)
+    finally:
+        fresh.close()
+    older = _older_populated_store(ns, _db)
+
+    read_models = set(_db.ACCOUNTING_READ_MODEL_TABLES)
+    expected = {"quota_window_snapshots", "codex_session_files"} | {
+        name for name, kind, table, _sql in fresh_schema
+        if table in read_models and kind in ("table", "index")
+        and not name.startswith("sqlite_autoindex_")}
+    assert {"codex_entry_order", "idx_codex_entry_order_root_time",
+            "idx_accounting_membership_closed"} <= expected
+
+    events = _record_events(monkeypatch, _store)
+    real_probe = _db._fts5_available
+
+    def probe(conn):
+        events.append(_FTS_PROBE)
+        return real_probe(conn)
+
+    monkeypatch.setattr(_db, "_fts5_available", probe)
+    conn = ns["open_cache_db"]()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(
+            _db._CACHE_MIGRATIONS)
+        assert _schema(conn) == fresh_schema
+    finally:
+        conn.close()
+
+    traced = _with_open_transaction(events)
+    before = traced[:events.index(_FLOCKS)]
+    before_upgrade = tmp_path / "older.db"
+    _restore(before_upgrade, older)
+    unread = expected - _btrees_opened(
+        before_upgrade, [sql for sql, _inside in before if _prereads([sql])])
+    read_inside = [sql for sql, inside in before if inside and _prereads([sql])]
+    builds = [next(at for at, sql in enumerate(events) if sql.startswith(
+        f"CREATE INDEX IF NOT EXISTS {name} ")) for name in _QUOTA_INDEXES]
+    built_inside = [events[at].split(" ON ")[0] for at in builds
+                    if traced[at][1]]
+    assert (unread, read_inside, built_inside) == (set(), [], [])
+
+    after = events[max(builds) + 1:]
+    begin = next(at for at, sql in enumerate(after) if sql.startswith("BEGIN"))
+    end = next(at for at, sql in enumerate(after)
+               if at > begin and sql.startswith(("COMMIT", "ROLLBACK")))
+    metadata = next(at for at, sql in enumerate(after) if sql.startswith(
+        "CREATE INDEX IF NOT EXISTS idx_codex_entries_root_path_time "))
+    assert begin < metadata < after.index(_FTS_PROBE) < end
+    assert max(builds) > events.index(_FLOCKS)
+
+
+class _FaultyReads:
+    """The opener's connection with a fault injected before chosen pre-reads."""
+
+    def __init__(self, conn, faults):
+        self._conn, self._faults = conn, faults
+        self.attempted, self.completed = [], []
+
+    def execute(self, sql, *args):
+        reads = _prereads([sql])
+        self.attempted += reads
+        for read in reads:
+            self._faults.get(read, lambda: None)()
+        cursor = self._conn.execute(sql, *args)
+        self.completed += reads
+        return cursor
+
+
+def _inject_read_faults(monkeypatch, _db, faults) -> list:
+    """Run the opener's own pre-read over a `_FaultyReads`; returns the list
+    the wrapped connection is appended to."""
+    seen: list = []
+    real = _db.preread_pending_upgrade
+
+    def preread(conn):
+        seen.append(_FaultyReads(conn, faults))
+        return real(seen[-1])
+
+    monkeypatch.setattr(_db, "preread_pending_upgrade", preread)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "case", ["unreadable", "rollback_journal", "empty", "ahead"])
+def test_upgrade_survives_a_failed_or_absent_preread(
+    tmp_path, monkeypatch, case
+):
+    """Detects an upgrade that fails, or ends in another state, because a
+    pre-read found its object gone or the store busy; and a pre-read where
+    none is due: under a rollback journal, where a long read blocks writers,
+    on a new store, and on a store ahead of this binary."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _store, _db = _fresh_siblings()
+    path = _cctally_core.CACHE_DB_PATH
+    older = _older_populated_store(ns, _db)
+
+    # Control: the undisturbed upgrade of this store does read ahead.
+    events = _record_events(monkeypatch, _store)
+    ns["open_cache_db"]().close()
+    assert _prereads(events)
+    undisturbed = _schema_and_rows(path)
+
+    def change(sql):
+        other = sqlite3.connect(path, isolation_level=None)
+        try:
+            other.execute(sql)
+        finally:
+            other.close()
+
+    def busy():
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+
+    seen = []
+    _restore(path, older)
+    if case == "unreadable":
+        gone = {
+            ("quota_window_snapshots", None): busy,
+            ("codex_entry_order", None):
+                lambda: change("DROP TABLE codex_entry_order"),
+            ("accounting_membership", "idx_accounting_membership_closed"):
+                lambda: change("DROP INDEX idx_accounting_membership_closed"),
+        }
+        seen = _inject_read_faults(monkeypatch, _db, gone)
+    elif case == "rollback_journal":
+        change("PRAGMA journal_mode = DELETE")
+    elif case == "empty":
+        # A first open killed after it set the journal mode.
+        _restore(path, {})
+        change("PRAGMA journal_mode = WAL")
+    else:
+        change(f"PRAGMA user_version = {len(_db._CACHE_MIGRATIONS) + 1}")
+
+    events = _record_events(monkeypatch, _store)
+    conn = ns["open_cache_db"]()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(
+            _db._CACHE_MIGRATIONS)
+    finally:
+        conn.close()
+    assert _FLOCKS in events
+    if case == "unreadable":
+        (reads,) = seen
+        assert set(gone) <= set(reads.attempted)
+        assert not set(gone) & set(reads.completed)
+        assert reads.completed[-1] == ("codex_session_files", None)
+    else:
+        assert _prereads(events) == []
+    if case in ("unreadable", "rollback_journal"):
+        assert _schema_and_rows(path) == undisturbed
+
+
+def test_a_damaged_read_model_still_opens(tmp_path, monkeypatch):
+    """Detects a pre-read that turns tolerated damage into a store that no
+    command can open. A migration that fails on a damaged read model is logged
+    and leaves the cache usable, and reading that table early must not change
+    that."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _store, _db = _fresh_siblings()
+    path = _cctally_core.CACHE_DB_PATH
+    _older_populated_store(ns, _db)
+    conn = sqlite3.connect(path)
+    try:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        root = conn.execute(
+            "SELECT rootpage FROM sqlite_master"
+            " WHERE name = 'codex_entry_order'").fetchone()[0]
+    finally:
+        conn.close()
+    with open(path, "r+b") as store:
+        store.seek((root - 1) * page_size)
+        store.write(b"\xff" * page_size)
+
+    events = _record_events(monkeypatch, _store)
+    conn = ns["open_cache_db"]()
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM quota_window_snapshots").fetchone() == (3,)
+        assert conn.execute(
+            "SELECT 1 FROM schema_migrations"
+            " WHERE name = '059_antigravity_accounting'").fetchone() is None
+    finally:
+        conn.close()
+    before = _prereads(events[:events.index(_FLOCKS)])
+    assert ("codex_entry_order", None) in before
+    assert before[-1] == ("codex_session_files", None)
+
+
+@pytest.mark.parametrize("stop", ["after_ledger", *_QUOTA_INDEXES])
+def test_interrupted_schema_apply_resumes(tmp_path, monkeypatch, stop):
+    """Detects a step of the schema apply that is not durable on its own (a
+    kill during a later index build then repeats the slow ones) or that the
+    next open cannot repeat, which would leave an upgraded store unlike an
+    uninterrupted one."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _store, _db = _fresh_siblings()
+    cache = sys.modules["_cctally_cache"]
+    path = _cctally_core.CACHE_DB_PATH
+    older = _older_populated_store(ns, _db)
+    ns["open_cache_db"]().close()
+    uninterrupted = _schema_and_rows(path)
+    ledger = {name for name, kind, _table, _sql in uninterrupted[""]
+              if kind == "trigger" and name.startswith("trg_codex_accounting_")}
+    assert ledger
+
+    _restore(path, older)
+    opened = []
+    real_open = cache._cache_open_guarded
+
+    def deny(action, name, *_rest):
+        return (sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_CREATE_INDEX and name == stop
+                else sqlite3.SQLITE_OK)
+
+    def open_guarded():
+        opened.append(real_open())
+        opened[-1].set_authorizer(deny)
+        return opened[-1]
+
+    def killed(_conn):
+        raise sqlite3.DatabaseError("not authorized: killed after the ledger")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "_cache_open_guarded", open_guarded)
+        if stop == "after_ledger":
+            patch.setattr(
+                _db, "_apply_codex_retained_identity_inventory", killed)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            ns["open_cache_db"]()
+    # A killed process's open transaction is rolled back.
+    for conn in opened:
+        conn.close()
+
+    other = sqlite3.connect(path)
+    try:
+        present = {name for name, *_rest in _schema(other)}
+        version = other.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        other.close()
+    earlier = (() if stop == "after_ledger"
+               else _QUOTA_INDEXES[:_QUOTA_INDEXES.index(stop)])
+    assert (ledger - present, present & set(_QUOTA_INDEXES), version) == (
+        set(), set(earlier), 55)
+
+    ns["open_cache_db"]().close()
+    assert _schema_and_rows(path) == uninterrupted
 
 
 def test_second_open_cache_reconciles_durable_migration_error_without_ddl(

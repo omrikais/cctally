@@ -1,8 +1,10 @@
 """Provider-native Codex dashboard read model contracts for #294 S4."""
 from __future__ import annotations
 
+import importlib
 import dataclasses
 import datetime as dt
+import json
 import pathlib
 import sqlite3
 
@@ -858,12 +860,20 @@ def test_deadline_is_the_min_across_all_three_input_kinds():
     assert deadline < future_capture
 
 
-def test_deadline_is_none_when_no_weekly_evidence_can_flip():
-    assert _next_decision_at((
-        _quota_observation(
-            root="root", window_minutes=300, resets_at=NOW + dt.timedelta(hours=4),
-        ),
-    )) is None
+def test_five_hour_evidence_is_dated_by_its_reset_and_its_future_captures():
+    """#1222: the account card shows the live five-hour percent, so an idle
+    dashboard must rebuild when that window resets or a later capture becomes
+    current. Detects a card that keeps the value of a closed five-hour
+    window."""
+    reset = NOW + dt.timedelta(hours=4)
+    row = _quota_observation(root="root", window_minutes=300, resets_at=reset)
+    later = _quota_observation(
+        root="root", window_minutes=300, resets_at=reset, line_offset=2,
+        captured_at=NOW + dt.timedelta(minutes=5))
+
+    assert _next_decision_at((row,)) == reset
+    assert _next_decision_at((row,), now_utc=reset) is None
+    assert _next_decision_at((row, later)) == later.captured_at
 
 
 def test_deadline_is_none_for_an_expired_stale_weekly_boundary():
@@ -1019,6 +1029,1468 @@ def test_857_a_future_dated_capture_stops_being_future_inside_the_skew_window():
     assert _cycle_verdict(observations, flip + dt.timedelta(seconds=1)) == (
         (reset, False),
     )
+
+
+def _888_capped_quota_store(tmp_path, monkeypatch, rows, *, cap):
+    """A real cache.db holding ``rows`` (``(root, path, offset, captured,
+    limit_key, window_minutes, resets, account_key[, percent[, canonical]])``;
+    an instant is stored as its ISO text and a string verbatim, the percent
+    defaults to 25 and the canonical reset to none), each root registered as a current
+    Codex root, with the dashboard's quota observation cap lowered to ``cap``
+    (read at call time). Returns the source module, the cache and stats."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    monkeypatch.setattr(source_module, "DASHBOARD_QUOTA_OBSERVATION_LIMIT", cap)
+    cache = ns["open_cache_db"]()
+
+    def text(value):
+        return value if isinstance(value, str) else value.isoformat()
+
+    cache.executemany(
+        "INSERT INTO quota_window_snapshots "
+        "(source, source_root_key, source_path, line_offset, captured_at_utc, "
+        "observed_slot, logical_limit_key, limit_name, window_minutes, "
+        "used_percent, resets_at_utc, account_key, canonical_resets_at_utc) "
+        "VALUES ('codex', ?, ?, ?, ?, 'primary', ?, NULL, ?, ?, ?, ?, ?)",
+        [(root, path, offset, text(captured), limit, window,
+          extra[0] if extra else 25.0, text(resets), account,
+          text(extra[1]) if len(extra) > 1 else None)
+         for root, path, offset, captured, limit, window, resets, account,
+         *extra in rows],
+    )
+    cache.executemany(
+        "INSERT OR IGNORE INTO codex_source_roots "
+        "(source_root_key, canonical_root_path, first_seen_utc, last_seen_utc) "
+        "VALUES (?, ?, ?, ?)",
+        [(root, f"/codex/{root}", START.isoformat(), NOW.isoformat())
+         for root in sorted({row[0] for row in rows})],
+    )
+    cache.commit()
+    return source_module, cache, ns["open_db"]()
+
+
+def _888_dashboard_quota_read(source_module, cache, roots, now_utc):
+    """The bounded read the Codex source build makes at ``now_utc``."""
+    return tuple(source_module._cached_codex_quota_observations(
+        source_root_keys=roots,
+        cache_conn=cache,
+        memoize=False,
+        captured_at_or_after=(
+            now_utc - dt.timedelta(
+                days=source_module.DASHBOARD_QUOTA_RECENT_DAYS)),
+        active_at=now_utc,
+        max_rows=source_module.DASHBOARD_QUOTA_OBSERVATION_LIMIT,
+    ))
+
+
+def _888_build(source_module, cache, stats, now_utc):
+    """The production Codex source build at ``now_utc``."""
+    return source_module.build_codex_source_state(
+        DashboardReadContext(
+            cache_conn=cache, stats_conn=stats, range_start=START,
+            now_utc=now_utc, display_tz_name="UTC",
+        ),
+        data_version=f"888-cap-{now_utc.isoformat()}",
+    )
+
+
+def _888_published_deadline(source_module, cache, stats, now_utc):
+    """The decision deadline the build at ``now_utc`` publishes."""
+    state = _888_build(source_module, cache, stats, now_utc)
+    return state.clock_data["codex_next_decision_at"]
+
+
+def _888_assert_first_change(source_module, cache, roots, *, since, deadline):
+    """``deadline`` is exactly the first instant at which the capped read
+    selects differently from its selection at ``since``."""
+    def read(at):
+        return _888_dashboard_quota_read(source_module, cache, roots, at)
+
+    baseline = read(since)
+    assert read(deadline - _ONE_MICROSECOND) == baseline, (
+        f"the selection had already changed before the deadline {deadline}")
+    assert read(deadline) != baseline, (
+        f"the deadline {deadline} names no change in the selection")
+
+
+def test_888_a_cap_membership_change_is_a_decision_deadline(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, #1222: an active row can hold a slot of the cap while a
+    newer closed observation waits outside. When its raw reset passes, the
+    waiting row takes the slot, while the demoted window stays live through its
+    later canonical anchor and is kept as a supplement. No row of the capped
+    set dates that by its window, so detects a settled generation that idles
+    past a membership change of its read."""
+    switch = NOW + dt.timedelta(minutes=30)
+    rows = [
+        ("root", "/private/active.jsonl", 1, NOW - dt.timedelta(hours=1),
+         "five-hour", 300, switch, None, 25.0, NOW + dt.timedelta(hours=3)),
+        ("root", "/private/closed.jsonl", 2, NOW - dt.timedelta(minutes=1),
+         "five-hour-b", 300, NOW - dt.timedelta(seconds=30), None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=1)
+
+    def members(at):
+        return [(o.source_path, o.supplement) for o in _888_dashboard_quota_read(
+            source_module, cache, ("root",), at)]
+
+    try:
+        assert members(NOW) == [("/private/active.jsonl", False)]
+        assert _888_published_deadline(
+            source_module, cache, stats, NOW) == switch
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=NOW, deadline=switch)
+        assert members(switch) == [
+            ("/private/closed.jsonl", False), ("/private/active.jsonl", True)]
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_fractional_sql_boundary_is_the_connections_own_first_instant(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, L4: a reset stored with a fraction demotes its row at
+    the first instant this connection's `unixepoch` reaches the stored second,
+    which a floor puts on the whole second and SQLite before 3.46 (rounding to
+    the millisecond) puts 500 µs earlier. Detects a deadline computed from an
+    assumed conversion, which fires after the membership change (served stale)
+    or before it (dropped by its own rebuild)."""
+    demoted = NOW + dt.timedelta(minutes=30, seconds=0.9998)
+    rows = [
+        # Active until its fractional reset, so it holds the one slot.
+        ("root", "/private/active.jsonl", 1, NOW - dt.timedelta(minutes=2),
+         "five-hour", 300, demoted, None),
+        # A newer closed window waiting behind it.
+        ("root", "/private/closed.jsonl", 2, NOW - dt.timedelta(seconds=30),
+         "five-hour-b", 300, NOW - dt.timedelta(minutes=1), None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=1)
+    try:
+        deadline = _888_published_deadline(source_module, cache, stats, NOW)
+        assert deadline is not None
+        assert abs(deadline - demoted) <= dt.timedelta(seconds=1), deadline
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=NOW, deadline=deadline)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_precisely_excluded_row_keeps_its_slot_deadline_at_saturation(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, L4: a closed row's precise exclusion
+    (`captured_at < cutoff`, to the microsecond) comes up to a second before
+    SQL releases its slot (`unixepoch(captured) < unixepoch(cutoff)`), and only
+    the release admits the row waiting outside the cap. Detects a saturated
+    read that forgets a slot once Python has filtered its observation, so the
+    waiting row's arrival has no deadline."""
+    captured = NOW - dt.timedelta(days=34) + dt.timedelta(seconds=0.25)
+    rows = [
+        ("root", "/private/closed.jsonl", 1, captured, "five-hour", 300,
+         NOW - dt.timedelta(hours=1), None),
+        # A reset SQLite cannot read (basic ISO format, which Python parses)
+        # ranks after every closed row, so this valid window waits outside.
+        ("root", "/private/waiting.jsonl", 2, NOW - dt.timedelta(hours=1),
+         "five-hour-b", 300, "20260801T000000Z", None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=1)
+    try:
+        precise = captured + dt.timedelta(days=35, microseconds=1)
+        assert _888_published_deadline(
+            source_module, cache, stats, NOW) == precise
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=NOW, deadline=precise)
+        assert _888_dashboard_quota_read(
+            source_module, cache, ("root",), precise) == (), (
+            "precondition: the precise filter removed the row, which still "
+            "holds the slot")
+
+        released = _888_published_deadline(
+            source_module, cache, stats, precise)
+        assert released is not None and precise < released <= (
+            precise + dt.timedelta(seconds=1)), released
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=precise, deadline=released)
+        assert [o.source_path for o in _888_dashboard_quota_read(
+            source_module, cache, ("root",), released)] == [
+                "/private/waiting.jsonl"]
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_malformed_row_holding_a_slot_has_a_deadline(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, L4: a malformed row still occupies a SQL slot, so its
+    demotion admits the valid row it was keeping out. Detects slots counted
+    after malformed-row rejection, which leave that arrival undated."""
+    rows = [
+        # A relative source path fails interpretation but not the SQL.
+        ("root", "relative/malformed.jsonl", 1, NOW - dt.timedelta(hours=2),
+         "five-hour", 300, NOW + dt.timedelta(minutes=30), None),
+        ("root", "/private/valid.jsonl", 2, NOW - dt.timedelta(hours=1),
+         "five-hour-b", 300, NOW - dt.timedelta(minutes=10), None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=1)
+    try:
+        assert _888_dashboard_quota_read(
+            source_module, cache, ("root",), NOW) == (), (
+            "precondition: the malformed row holds the only slot")
+        deadline = _888_published_deadline(source_module, cache, stats, NOW)
+        assert deadline == NOW + dt.timedelta(minutes=30)
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=NOW, deadline=deadline)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_an_under_cap_row_leaving_the_window_is_a_deadline(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, L4: below the cap a row still leaves the 35-day
+    population, at its precise exclusion; a demotion that only re-ranks rows is
+    not a candidate there. Detects an under-cap exit with no deadline, and a
+    ranking-only demotion that costs a rebuild."""
+    old_capture = NOW - dt.timedelta(days=34)
+    rows = [
+        ("root", "/private/old.jsonl", 1, old_capture, "five-hour", 300,
+         old_capture + dt.timedelta(hours=5), None),
+        ("root", "/private/active.jsonl", 2, NOW - dt.timedelta(hours=1),
+         "five-hour-b", 300, NOW + dt.timedelta(hours=1), None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=5)
+    try:
+        five_hour_reset = NOW + dt.timedelta(hours=1)
+        assert _888_published_deadline(
+            source_module, cache, stats, NOW) == five_hour_reset
+        deadline = _888_published_deadline(
+            source_module, cache, stats, five_hour_reset)
+        assert deadline == old_capture + dt.timedelta(days=35, microseconds=1)
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=NOW, deadline=deadline)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_each_rebuild_publishes_the_successor_selection_deadline(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, L4: the rebuild at one deadline publishes the next
+    transition, and a rebuild after several elapsed transitions publishes only
+    the ones still ahead of it. Detects a chain that stops after its first
+    deadline, or that publishes an instant already passed."""
+    first = NOW + dt.timedelta(minutes=30)
+    second = NOW + dt.timedelta(minutes=90)
+    anchor = NOW + dt.timedelta(hours=4)
+    # Two active windows whose raw resets pass before their shared canonical
+    # anchor, and two newer closed windows waiting outside the cap.
+    rows = [
+        ("root", "/private/a.jsonl", 1, NOW - dt.timedelta(hours=1),
+         "five-hour", 300, first, None, 25.0, anchor),
+        ("root", "/private/b.jsonl", 2, NOW - dt.timedelta(hours=1),
+         "five-hour-b", 300, second, None, 25.0, anchor),
+        ("root", "/private/closed.jsonl", 3, NOW - dt.timedelta(minutes=2),
+         "five-hour-c", 300, NOW - dt.timedelta(minutes=1), None),
+        ("root", "/private/closed.jsonl", 4, NOW - dt.timedelta(minutes=2),
+         "five-hour-d", 300, NOW - dt.timedelta(minutes=1), None),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=2)
+    try:
+        assert _888_published_deadline(
+            source_module, cache, stats, NOW) == first
+        assert _888_published_deadline(
+            source_module, cache, stats, first) == second
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=first, deadline=second)
+        past_both = second + dt.timedelta(minutes=1)
+        assert _888_published_deadline(
+            source_module, cache, stats, past_both) == anchor
+        _888_assert_first_change(
+            source_module, cache, ("root",), since=past_both, deadline=anchor)
+    finally:
+        cache.close()
+        stats.close()
+
+
+@pytest.mark.parametrize("case", ("crowded", "masked"))
+def test_888_the_detail_route_agrees_with_the_snapshot_at_one_instant(
+    tmp_path, monkeypatch, case,
+):
+    """#888 S2 item 3, L4: the cycle-detail route keeps its own request-time
+    read, so at any instant it must agree with the snapshot the dashboard
+    SERVES then: the generation built at NOW, rebuilt only once its published
+    decision deadline has passed. ``crowded`` (#1222): a weekly window behind
+    a full cap is visible to both before and after the rows ahead of it are
+    demoted. ``masked``: the window's identity has a newer reading of an
+    expired anchor, which hides it until that reading leaves the 35 days.
+    Detects either route missing the cycle, or the snapshot still serving "no
+    cycle" after a change the detail route already sees."""
+    cap = 2
+    weekly_reset = NOW + dt.timedelta(days=2)
+    switch = NOW + dt.timedelta(minutes=30)
+    if case == "crowded":
+        rows = [("root", "/private/weekly.jsonl", 1,
+                 NOW - dt.timedelta(hours=3), "weekly", 10_080, weekly_reset,
+                 None)]
+        rows += [
+            ("root", "/private/five.jsonl", 10 + index,
+             NOW - dt.timedelta(minutes=cap - index), "five-hour", 300, switch,
+             None)
+            for index in range(cap)
+        ]
+        expected = [weekly_reset] * 3
+    else:
+        masking = switch - dt.timedelta(days=35, microseconds=1)
+        rows = [
+            ("root", "/private/weekly.jsonl", 1,
+             masking - dt.timedelta(hours=1), "weekly", 10_080, weekly_reset,
+             None),
+            ("root", "/private/weekly.jsonl", 2, masking, "weekly", 10_080,
+             masking + dt.timedelta(days=1), None),
+        ]
+        expected = [None, None, weekly_reset]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=cap)
+    # This bare store carries no projection certificate, which withholds the
+    # hero cycle for reasons unrelated to the cap.
+    monkeypatch.setattr(
+        source_module, "codex_projection_coherence",
+        lambda _context: SimpleNamespace(coherent=True))
+    try:
+        served = _888_build(source_module, cache, stats, NOW)
+        published = []
+        for instant in (NOW, switch - _ONE_MICROSECOND, switch):
+            if source_module.codex_decision_deadline_passed(served, instant):
+                served = _888_build(source_module, cache, stats, instant)
+            cycle = served.data["hero"]["cycle"]
+            snapshot_reset = (
+                None if cycle is None
+                else dt.datetime.fromisoformat(cycle["resets_at"]))
+            detail = source_module.resolve_codex_cycle_detail_identity(
+                cache, source_root_keys=("root",), now_utc=instant,
+                stats_conn=stats,
+            )
+            assert detail.resets_at == snapshot_reset, (instant, cycle)
+            published.append(snapshot_reset)
+        assert published == expected
+    finally:
+        cache.close()
+        stats.close()
+
+
+def _1222_cycles(source_module, observations, now_utc):
+    """Each account's resolved weekly cycle, by its public decision."""
+    try:
+        cycles = source_module._resolve_codex_weekly_cycle(
+            observations, now_utc)
+    except source_module.CodexCycleUnavailable:
+        return {}
+    return {
+        (cycle.quota_identity.account_key if cycle.quota_identity else None):
+        (cycle.quota_identity, cycle.start_at, cycle.resets_at)
+        for cycle in cycles
+    }
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_1241_a_stale_report_cannot_displace_the_hidden_reset(
+    tmp_path, monkeypatch, reverse,
+):
+    """A single stale capture can fill the cap or be a competing supplement."""
+    def at(h, m=0):
+        return NOW.replace(hour=h, minute=m)
+    rows = [
+        ("root", "/a", 1, at(15, 50), "limit", 300, at(19), "acct-a", 78),
+        ("root", "/a", 2, at(16, 10), "limit", 300, at(21), "acct-a", 8),
+        ("root", "/a", 3, at(17, 20), "limit", 300, at(19), "acct-a", 80),
+        ("root", "/b", 4, at(17, 21), "limit", 300, at(19), "acct-b", 55),
+    ]
+    if reverse:
+        rows.reverse()
+    source, cache, stats = _888_capped_quota_store(tmp_path, monkeypatch, rows, cap=1)
+    try:
+        for now in (at(17, 21), at(19)):
+            read = _888_dashboard_quota_read(source, cache, ("root",), now)
+            if now < at(19):
+                assert [(o.identity.account_key, o.used_percent)
+                        for o in read if o.supplement] == [("acct-a", 8)]
+            expected = {"acct-a": 8, "acct-b": 55} if now < at(19) else {"acct-a": 8}
+            assert source._codex_account_five_hour_percent(read, now) == expected
+    finally:
+        cache.close()
+        stats.close()
+
+@pytest.mark.parametrize("cap", (5, 1000))
+@pytest.mark.parametrize("newer_first", (False, True))
+def test_1222_another_accounts_newer_rows_cannot_crowd_out_a_live_cycle(
+    tmp_path, monkeypatch, cap, newer_first,
+):
+    """#1222: account B's newer active weekly rows fill the cap, so account
+    A's live weekly window is never read and A's cycle reads unavailable while
+    its boundary is live. Detects a cycle that exists in the store but not on
+    the dashboard, at a small cap and at the production one."""
+    rows = [("root", "/private/a.jsonl", 1, NOW - dt.timedelta(hours=3),
+             "weekly", 10_080, NOW + dt.timedelta(days=2), "acct-a")]
+    rows += [
+        ("root", "/private/b.jsonl", 10 + index,
+         NOW - dt.timedelta(seconds=cap - index), "weekly", 10_080,
+         NOW + dt.timedelta(days=3), "acct-b")
+        for index in range(cap)
+    ]
+    if newer_first:
+        rows.reverse()
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=cap)
+    try:
+        capped = _888_dashboard_quota_read(source_module, cache, ("root",), NOW)
+        monkeypatch.setattr(
+            source_module, "DASHBOARD_QUOTA_OBSERVATION_LIMIT", None)
+        full = _888_dashboard_quota_read(source_module, cache, ("root",), NOW)
+        expected = _1222_cycles(source_module, full, NOW)
+        assert set(expected) == {"acct-a", "acct-b"}, (
+            "precondition: both accounts hold a live cycle", expected)
+        assert _1222_cycles(source_module, capped, NOW) == expected
+    finally:
+        cache.close()
+        stats.close()
+
+
+@pytest.mark.parametrize("shape", (
+    "malformed_newest", "burst", "one_row_inside", "leaving", "no_summary"))
+def test_1222_the_supplement_reads_the_newest_valid_row_of_a_hidden_window(
+    tmp_path, monkeypatch, shape,
+):
+    """#1222: what the supplement adds for a hidden window. Detects a newest
+    row that cannot be read hiding the valid one under it, a burst of
+    readings in one second (more than the cap) hiding the newest of them, one
+    physical row returned twice, a supplement that leaves the 35 days with no
+    deadline, and a store without the maintained summary answering differently
+    from before."""
+    cap = 4
+    reset = NOW + dt.timedelta(days=2)
+    newest = NOW - dt.timedelta(hours=3)
+
+    def a_row(offset, captured, percent, path="/private/a.jsonl"):
+        return ("root", path, offset, captured, "weekly", 10_080, reset,
+                "acct-a", percent)
+
+    rows = [a_row(1, newest - dt.timedelta(minutes=5), 20.0),
+            a_row(2, newest, 27.0)]
+    crowd = cap
+    if shape == "malformed_newest":
+        # A relative path passes the SQL and fails interpretation.
+        rows += [a_row(3, newest + dt.timedelta(minutes=1), 90.0,
+                       path="relative/a.jsonl"),
+                 a_row(4, newest + dt.timedelta(minutes=2), 91.0,
+                       path="relative/a.jsonl")]
+    elif shape == "burst":
+        # The newest of the second is stored first, so reading only some of
+        # its rows would miss it.
+        rows += [a_row(30 - tick, newest + dt.timedelta(milliseconds=tick),
+                       20.0 + tick) for tick in range(cap + 4, 0, -1)]
+    elif shape == "one_row_inside":
+        crowd = cap - 1
+    elif shape == "leaving":
+        # Only its canonical anchor still lies ahead.
+        rows = [a_row(1, NOW - dt.timedelta(days=34), 27.0)[:6] + (
+            NOW - dt.timedelta(days=30), "acct-a", 27.0, reset)]
+    rows += [("root", "/private/b.jsonl", 100 + index,
+              NOW - dt.timedelta(seconds=index + 1), "weekly", 10_080,
+              NOW + dt.timedelta(days=3), "acct-b", 60.0)
+             for index in range(crowd)]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=cap)
+    try:
+        if shape == "no_summary":
+            cache.execute("DROP TRIGGER trg_qws_latest_upd")
+            cache.commit()
+        accumulator = sys.modules["_cctally_quota"].QuotaSelectionDeadline()
+        read = tuple(source_module._cached_codex_quota_observations(
+            source_root_keys=("root",), cache_conn=cache, memoize=False,
+            captured_at_or_after=NOW - dt.timedelta(days=35), active_at=NOW,
+            max_rows=cap, selection_deadline=accumulator))
+        hidden = [(o.line_offset, o.used_percent, o.supplement) for o in read
+                  if o.identity.account_key == "acct-a"]
+        assert hidden == {
+            "malformed_newest": [(2, 27.0, True)],
+            "burst": [(22, 28.0, True)],
+            "one_row_inside": [(2, 27.0, False)],
+            "leaving": [(1, 27.0, True)],
+            "no_summary": [],
+        }[shape]
+        assert len(read) == cap + sum(o.supplement for o in read)
+        # The crowd's reset is a slot's demotion; the supplemented window
+        # stops being live a day earlier.
+        assert accumulator.at == {
+            "no_summary": NOW + dt.timedelta(days=3),
+            "leaving": NOW + dt.timedelta(days=1, microseconds=1),
+        }.get(shape, reset)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_1222_an_equal_percent_tie_does_not_depend_on_the_cap(
+    tmp_path, monkeypatch,
+):
+    """#1222: one account reports one window at one percent from two roots.
+    The baseline is the first row of a run of equal readings, so its capture
+    depends on how much of the run was read. Detects a card whose spend moves
+    to the other root's when another account's activity fills the cap."""
+    cap = 3
+    reset = NOW + dt.timedelta(days=2)
+    # root-a: a run whose newest part fills the cap. root-b: one reading,
+    # newer than the first of that run and older than the part inside the cap.
+    rows = [("root-a", "/private/a.jsonl", 1 + n,
+             NOW - dt.timedelta(minutes=5 * n + 1), "weekly", 10_080, reset,
+             "acct-a", 40.0) for n in range(8)]
+    rows.append(("root-b", "/private/b.jsonl", 1,
+                 NOW - dt.timedelta(minutes=22), "weekly", 10_080, reset,
+                 "acct-a", 40.0))
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=cap)
+    try:
+        winners = []
+        for limit in (cap, None):
+            monkeypatch.setattr(
+                source_module, "DASHBOARD_QUOTA_OBSERVATION_LIMIT", limit)
+            (cycle,) = source_module._resolve_codex_weekly_cycle(
+                _888_dashboard_quota_read(
+                    source_module, cache, ("root-a", "root-b"), NOW), NOW)
+            winners.append((cycle.source_root_keys, cycle.start_at,
+                            cycle.resets_at, cycle.used_percent))
+        assert winners[0] == winners[1]
+        assert winners[0][0] == ("root-b",)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def _1222_answer(source_module, observations, now_utc):
+    """What the dashboard decides from one read: every account's cycle, and
+    every live identity's baseline and newest eligible capture. The account is
+    part of the identity, so this carries ownership too."""
+    from _lib_quota import build_history, quota_freshness, select_baseline
+
+    try:
+        cycles = source_module._resolve_codex_weekly_cycle(
+            observations, now_utc)
+    except source_module.CodexCycleUnavailable:
+        cycles = []
+    answer = {
+        ("cycle", cycle.quota_identity.account_key): (
+            cycle.quota_identity.logical_limit_key, cycle.used_percent,
+            cycle.resets_at, cycle.evidence_stale)
+        for cycle in cycles
+    }
+    for history in build_history(observations):
+        baseline = select_baseline(history.observations, now_utc)
+        if baseline is None or baseline.canonical_resets_at <= now_utc:
+            continue
+        identity = history.identity
+        weekly = identity.window_minutes == 10_080
+        answer[(identity.logical_limit_key, identity.account_key)] = (
+            baseline.used_percent, baseline.canonical_resets_at,
+            max(o.captured_at for o in history.physical_observations
+                if o.captured_at <= now_utc
+                and o.canonical_resets_at == baseline.canonical_resets_at),
+            # The clock re-derives a five-hour row's freshness on its own.
+            quota_freshness(history.physical_observations, now_utc).state
+            if weekly else None,
+        )
+    return answer
+
+
+@pytest.mark.parametrize("plan", ("indexed", "single_statement"))
+def test_1222_a_capped_read_answers_like_an_uncapped_one_at_every_transition(
+    tmp_path, monkeypatch, plan,
+):
+    """#1222: on one crowded store, the capped read must decide what the
+    uncapped one decides at every instant where time alone can change the
+    answer, and a generation rebuilt only at its published deadlines must
+    never serve a stale answer. Detects a window lost or wrongly owned under
+    the cap, a live cycle hidden by a retired reading, and a
+    transition whose deadline is missing, late or already passed."""
+    import _cctally_quota as quota
+
+    cap = 5
+    week, five = 10_080, 300
+    hours = lambda n: dt.timedelta(hours=n)
+    path = "/private/%s.jsonl"
+    rows = [
+        # The cap: an unattributed window whose two identified accounts must
+        # both be seen (one is outside), and another account's newer rows.
+        ("root", path % "shared", 1, NOW - dt.timedelta(seconds=1), "shared",
+         week, NOW + hours(48), None, 11.0),
+        ("root", path % "shared", 2, NOW - dt.timedelta(seconds=2), "shared",
+         week, NOW + hours(48), "acct-p", 12.0),
+        ("root", path % "shared", 3, NOW - hours(4), "shared", week,
+         NOW + hours(48), "acct-q", 13.0),
+        *(("root", path % "crowd", 10 + n, NOW - dt.timedelta(seconds=10 + n),
+           "crowd", week, NOW + hours(140), "acct-b", 60.0)
+          for n in range(cap)),
+        # The newest reading's anchor passes first. The later-starting
+        # window stays live on both sides of that obsolete reset.
+        ("root", path % "passed", 20, NOW - hours(1), "passed", week,
+         NOW + hours(1), "acct-v", 5.0),
+        ("root", path % "passed", 21, NOW - hours(5), "passed", week,
+         NOW + hours(72), "acct-v", 80.0),
+        # Two captures of one second around `now`. Their raw reset has passed,
+        # so nothing but the supplement and its own deadlines sees them.
+        ("root", path % "second", 30, NOW - hours(0.2), "second", week,
+         NOW - hours(1), "acct-s", 29.0, NOW + hours(6)),
+        ("root", path % "second", 31, NOW + dt.timedelta(seconds=0.1),
+         "second", week, NOW - hours(1), "acct-s", 30.0, NOW + hours(6)),
+        ("root", path % "second", 32, NOW + dt.timedelta(seconds=0.4),
+         "second", week, NOW - hours(1), "acct-s", 31.0, NOW + hours(6)),
+        # One window under two raw resets: the unattributed reading is owned
+        # by the account seen on the other spelling.
+        ("root", path % "jitter", 40, NOW - dt.timedelta(minutes=40),
+         "jitter", week, NOW + hours(4) + dt.timedelta(seconds=7), None, 41.0,
+         NOW + hours(4)),
+        ("root", path % "jitter", 41, NOW - dt.timedelta(minutes=50),
+         "jitter", week, NOW + hours(4), "acct-j", 40.0, NOW + hours(4)),
+        ("root", path % "five", 50, NOW - dt.timedelta(minutes=30), "five",
+         five, NOW + dt.timedelta(minutes=90), "acct-j", 70.0),
+        # An operator attribution that applies, and one the window's own
+        # identified account suppresses.
+        ("root", path % "asserted", 60, NOW - hours(3), "asserted", week,
+         NOW + hours(5), None, 51.0),
+        ("root", path % "refused", 70, NOW - hours(3), "refused", week,
+         NOW + hours(7), None, 53.0),
+        ("root", path % "refused", 71, NOW - hours(6), "refused", week,
+         NOW + hours(7), "acct-x", 52.0),
+    ]
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=cap)
+    for limit, account, reset in (
+        ("asserted", "acct-o", NOW + hours(5)),
+        ("refused", "acct-z", NOW + hours(7)),
+    ):
+        cache.execute(
+            "INSERT INTO codex_window_attributions (op_id, account_key,"
+            " source_root_key, logical_limit_key, observed_slot,"
+            " window_minutes, raw_resets_at_utc, canonical_resets_at_utc,"
+            " asserted_at_utc, retracted_by_op_id)"
+            " VALUES (?, ?, 'root', ?, 'primary', ?, ?, ?, ?, NULL)",
+            (f"o:{limit}", account, limit, week,
+             json.dumps([reset.isoformat()]), reset.isoformat(),
+             NOW.isoformat()))
+    cache.commit()
+    if plan == "single_statement":
+        real_objects = quota._codex_quota_read_objects
+        monkeypatch.setattr(quota, "_codex_quota_read_objects", lambda conn: (
+            real_objects(conn) - set(quota._CODEX_QUOTA_RECENT_INDEXES)))
+
+    def read(now_utc, max_rows, deadline=None):
+        return quota.load_codex_quota_observations(
+            source_root_keys=("root",), cache_conn=cache,
+            captured_at_or_after=now_utc - dt.timedelta(days=35),
+            active_at=now_utc, max_rows=max_rows, selection_deadline=deadline)
+
+    def build(now_utc):
+        accumulator = quota.QuotaSelectionDeadline()
+        observations = read(now_utc, cap, accumulator)
+        try:
+            cycles = source_module._resolve_codex_weekly_cycle(
+                observations, now_utc)
+        except source_module.CodexCycleUnavailable:
+            cycles = []
+        return (
+            _1222_answer(source_module, observations, now_utc),
+            source_module._codex_next_decision_at(
+                observations, cycles, now_utc,
+                selection_deadline=accumulator.at))
+
+    instants = {NOW}
+    for _root, _path, _line, captured, _limit, window, reset, _account, \
+            _percent, *canonical in rows:
+        anchor = canonical[0] if canonical else reset
+        for instant in (
+            captured, captured + dt.timedelta(days=35), reset, anchor,
+            anchor - dt.timedelta(minutes=window),
+            captured + dt.timedelta(
+                seconds=quota._lib_quota.stale_after_seconds(window) + 1),
+        ):
+            whole = instant.replace(microsecond=0)
+            instants |= {
+                instant - _ONE_MICROSECOND, instant,
+                instant + _ONE_MICROSECOND, whole,
+                whole + dt.timedelta(seconds=1)}
+    samples = sorted(instant for instant in instants if instant >= NOW)
+    seen: "dict[object, set]" = {}
+    hidden = set()
+    try:
+        served = deadline = None
+        for instant in samples:
+            full = _1222_answer(source_module, read(instant, None), instant)
+            cold, following = build(instant)
+            assert cold == full, instant
+            if served is None or (
+                    deadline is not None and instant >= deadline):
+                served, deadline = cold, following
+                assert deadline is None or deadline > instant, deadline
+            assert served == cold, (instant, deadline)
+            for key in {row[4] for row in rows}:
+                seen.setdefault(key, set()).add(repr(sorted(
+                    item for item in full.items() if item[0][0] == key)))
+            with monkeypatch.context() as patch:
+                patch.setattr(quota, "_codex_quota_latest_summary_ready",
+                              lambda _objects: False)
+                bare = _1222_answer(source_module, read(instant, cap), instant)
+            hidden |= {key[0] for key in full
+                       if bare.get(key) != full[key]}
+        # Non-vacuity: every case changes its answer over time, and every one
+        # but the crowd itself is answered wrongly without the supplement.
+        assert all(len(answers) > 1 for answers in seen.values()), seen
+        assert hidden >= {row[4] for row in rows} - {"crowd"}, hidden
+    finally:
+        cache.close()
+        stats.close()
+
+
+def _888_two_account_store(
+    tmp_path, monkeypatch, observations_for, *, deadline,
+):
+    """A decorated two-account Codex store whose quota read returns
+    ``observations_for(root)`` and reports ``deadline`` as its selection
+    deadline: the instant another account's cap membership changes."""
+    from test_codex_account_read_model import _decorate, _split_corpus_accounts
+
+    _ns, cache, stats = _seeded_context(tmp_path, monkeypatch)
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    root = _cache_root_key(cache)
+    _split_corpus_accounts(cache)
+    _decorate(stats)
+    observations = observations_for(root)
+
+    def load(**kwargs):
+        accumulator = kwargs.get("selection_deadline")
+        if accumulator is not None:
+            accumulator.consider(deadline)
+        return observations
+
+    monkeypatch.setattr(source_module, "load_codex_quota_observations", load)
+    return source_module, cache, stats, root
+
+
+def _888_quota_observation(root, account_key, *, window_minutes, captured_at,
+                           resets_at, used_percent, line_offset):
+    return QuotaObservation(
+        identity=QuotaWindowIdentity(
+            source="codex", source_root_key=root, logical_limit_key="limit",
+            observed_slot="primary", window_minutes=window_minutes,
+            account_key=account_key,
+        ),
+        captured_at=captured_at, used_percent=used_percent,
+        resets_at=resets_at,
+        source_path=f"/private/{account_key[:4]}-888.jsonl",
+        line_offset=line_offset,
+    )
+
+
+def _888_weekly_pair(root, accounts):
+    """One live weekly window per account, captured ten minutes ago."""
+    return tuple(
+        _888_quota_observation(
+            root, account, window_minutes=10_080,
+            captured_at=NOW - dt.timedelta(minutes=10),
+            resets_at=NOW + dt.timedelta(days=2), used_percent=used,
+            line_offset=1)
+        for account, used in accounts
+    )
+
+
+def test_1241_a_retired_report_never_replaces_an_account_cards_reading(
+    tmp_path, monkeypatch,
+):
+    """The overlap on one account must not retire another account's window."""
+    from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B
+
+    def observations_for(root):
+        rows = list(_888_weekly_pair(root, ((_ACCT_A, 40.0), (_ACCT_B, 55.0))))
+        for account, age, remaining, percent in (
+            (_ACCT_A, 90, 100, 78), (_ACCT_A, 70, 220, 8),
+            (_ACCT_A, 0, 100, 80), (_ACCT_B, 5, 100, 55),
+        ):
+            rows.append(_888_quota_observation(
+                root, account, window_minutes=300, used_percent=percent,
+                resets_at=NOW + dt.timedelta(minutes=remaining),
+                captured_at=NOW - dt.timedelta(minutes=age), line_offset=len(rows)))
+        return tuple(rows)
+
+    source, cache, stats, _root = _888_two_account_store(
+        tmp_path, monkeypatch, observations_for, deadline=NOW + dt.timedelta(days=1))
+    try:
+        state = _888_build(source, cache, stats, NOW)
+        cards = {row["accountKey"]: row["fiveHourPercent"]
+                 for row in state.data["accounts"]}
+        assert (cards[_ACCT_A], cards[_ACCT_B]) == (8, 55)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_warm_child_equals_a_cold_build_across_a_selection_deadline(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, V4: a rebuild at another account's selection deadline
+    leaves account A's observations unchanged, while A's future-dated capture
+    becomes eligible at the same instant. Detects a focused child served from
+    its cached build with the percentage it had before that capture counted."""
+    from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B
+
+    deadline = NOW + dt.timedelta(minutes=10)
+    five_reset = NOW + dt.timedelta(hours=4)
+
+    def observations_for(root):
+        rows = list(_888_weekly_pair(root, ((_ACCT_A, 40.0), (_ACCT_B, 55.0))))
+        for account in (_ACCT_A, _ACCT_B):
+            rows.append(_888_quota_observation(
+                root, account, window_minutes=300,
+                captured_at=NOW - dt.timedelta(minutes=10),
+                resets_at=five_reset, used_percent=12.0, line_offset=2))
+        # Only A's: captured ahead of NOW, eligible from the deadline on.
+        rows.append(_888_quota_observation(
+            root, _ACCT_A, window_minutes=300,
+            captured_at=NOW + dt.timedelta(minutes=10),
+            resets_at=five_reset, used_percent=30.0, line_offset=3))
+        return tuple(rows)
+
+    source_module, cache, stats, _root = _888_two_account_store(
+        tmp_path, monkeypatch, observations_for, deadline=deadline)
+    try:
+        first = _888_build(source_module, cache, stats, NOW)
+        assert first.clock_data["codex_next_decision_at"] == deadline
+        assert _ACCT_A in source_module._CODEX_ACCOUNT_SCOPE_CACHE, (
+            "precondition: the focused child was cached at NOW")
+        warm = _888_build(source_module, cache, stats, deadline)
+        source_module.reset_codex_account_scope_cache()
+        cold = _888_build(source_module, cache, stats, deadline)
+        cold_quota = cold.data["account_scopes"][_ACCT_A]["quota"]
+        assert cold_quota != first.data["account_scopes"][_ACCT_A]["quota"], (
+            "precondition: A's child changes across the deadline")
+        assert warm.data["account_scopes"][_ACCT_A]["quota"] == cold_quota
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_888_a_block_ending_at_a_selection_deadline_rebuilds_its_child(
+    tmp_path, monkeypatch,
+):
+    """#888 S2 item 3, W2: account A's five-hour block ends at the very
+    instant another account's selection deadline rebuilds the source, with
+    every A capture already eligible. Detects a focused child, and the merged
+    block list that prefers the child's rows, still flagging the ended block
+    active."""
+    from test_codex_account_read_model import _seed_5h_block
+    from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B
+
+    # Before the weekly evidence's own fresh -> stale deadline (NOW + 50 min).
+    block_end = NOW + dt.timedelta(minutes=30)
+
+    def observations_for(root):
+        rows = list(_888_weekly_pair(root, ((_ACCT_A, 40.0), (_ACCT_B, 55.0))))
+        rows.append(_888_quota_observation(
+            root, _ACCT_A, window_minutes=300,
+            captured_at=NOW - dt.timedelta(minutes=10), resets_at=block_end,
+            used_percent=12.0, line_offset=2))
+        rows.append(_888_quota_observation(
+            root, _ACCT_B, window_minutes=300,
+            captured_at=NOW - dt.timedelta(minutes=10),
+            resets_at=NOW + dt.timedelta(hours=4), used_percent=30.0,
+            line_offset=2))
+        return tuple(rows)
+
+    source_module, cache, stats, root = _888_two_account_store(
+        tmp_path, monkeypatch, observations_for, deadline=block_end)
+    _seed_5h_block(stats, root=root, account_key=_ACCT_A, limit_key="limit",
+                   start_at=block_end - dt.timedelta(hours=5),
+                   resets_at=block_end)
+
+    def a_blocks(state):
+        return state.data["account_scopes"][_ACCT_A]["quota"]["blocks"]
+
+    try:
+        first = _888_build(source_module, cache, stats, NOW)
+        assert [block["is_active"] for block in a_blocks(first)] == [True], (
+            "precondition: A's block is live at NOW")
+        assert first.clock_data["codex_next_decision_at"] == block_end
+        warm = _888_build(source_module, cache, stats, block_end)
+        source_module.reset_codex_account_scope_cache()
+        cold = _888_build(source_module, cache, stats, block_end)
+        assert [block["is_active"] for block in a_blocks(cold)] == [False], (
+            "precondition: the block has ended at the deadline")
+        assert a_blocks(warm) == a_blocks(cold)
+        assert warm.data["quota"]["blocks"] == cold.data["quota"]["blocks"]
+    finally:
+        cache.close()
+        stats.close()
+
+
+def test_1222_a_block_that_ends_between_two_ticks_stops_being_active():
+    """#1222: an idle dashboard re-derives a five-hour block's activity from
+    its own bounds. Detects a finished block still shown as running, for the
+    provider or for one account, until something else rebuilds the source."""
+    from _lib_dashboard_sources import SourceDashboardState
+
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    end = NOW + dt.timedelta(minutes=30)
+    quota = {
+        "summary": {"window_count": 1, "active_window_count": 0,
+                    "latest_percent": None, "freshness": "unavailable",
+                    "active": ()},
+        "histories": (), "milestones": (), "cycle_index": (),
+        "blocks": ({
+            "key": "block", "start_at": (end - dt.timedelta(hours=5)).isoformat(),
+            "end_at": end.isoformat(), "is_active": True, "cost_usd": 1.0},),
+    }
+    state = SourceDashboardState(
+        source="codex", availability="ok", freshness="fresh", warnings=(),
+        data_version="1222", last_success_at=NOW, capabilities={},
+        data={"quota": quota, "account_scopes": {"acct-a": {"quota": quota}}},
+    )
+
+    def active(at):
+        data = source_module.refresh_codex_source_clock(
+            state, now_utc=at).data
+        return [scope["quota"]["blocks"][0]["is_active"] for scope in
+                (data, data["account_scopes"]["acct-a"])]
+
+    assert active(end - _ONE_MICROSECOND) == [True, True]
+    assert active(end) == [False, False]
+    assert source_module._reclock_quota_domain(
+        quota, now_utc=NOW) == quota, "an unchanged domain must compare equal"
+
+
+def _1222_scope(source_module, observations, *, publish=True, now_utc=NOW,
+                account_key=None, decorated=False):
+    """One scope's quota domain and its resolved cycle, built as the source
+    build builds them."""
+    try:
+        (cycle,) = source_module._resolve_codex_weekly_cycle(
+            observations, now_utc)
+    except source_module.CodexCycleUnavailable:
+        cycle = None
+    cache = sqlite3.connect(":memory:")
+    stats = sqlite3.connect(":memory:")
+    try:
+        return cycle, source_module._quota_read_model(
+            DashboardReadContext(
+                cache_conn=cache, stats_conn=stats, range_start=START,
+                now_utc=now_utc, display_tz_name="UTC"),
+            observations, account_key=account_key, decorated=decorated,
+            weekly_cycle=cycle, publish_weekly_selection=publish)
+    finally:
+        cache.close()
+        stats.close()
+
+
+def _1222_weekly(limit, percent, *, days=2, minutes_ago=10, **extra):
+    return _quota_observation(
+        root="root", window_minutes=10_080, logical_limit_key=limit,
+        resets_at=NOW + dt.timedelta(days=days), used_percent=percent,
+        captured_at=NOW - dt.timedelta(minutes=minutes_ago), **extra)
+
+
+def test_1222_the_scope_names_the_weekly_window_its_card_shows():
+    """#1222: with several live weekly windows the client must not choose one
+    for itself. Detects a scope that names no winner, names another window
+    than its card shows, stays silent when no cycle resolved, or changes the
+    ordinary one-window payload."""
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    fresh, stale = (_1222_weekly("fresh", 25.0),
+                    _1222_weekly("stale", 80.0, days=3, minutes_ago=180))
+
+    cycle, quota = _1222_scope(source_module, (stale, fresh))
+    (winner,) = (row for row in quota["histories"]
+                 if row["current_percent"] == cycle.used_percent)
+    assert cycle.used_percent == 25.0, "precondition: the fresh window wins"
+    assert quota["current_weekly_key"] == winner["key"]
+    assert not any("current_weekly" in row for row in quota["histories"])
+
+    # Two fresh boundaries conflict; a window that has not started yet is
+    # live to the clock and refused by the resolver.
+    for unresolved in (
+        (fresh, _1222_weekly("other", 30.0, days=3)),
+        (_1222_weekly("ahead", 5.0, days=8),),
+    ):
+        cycle, quota = _1222_scope(source_module, unresolved)
+        assert cycle is None
+        assert quota["summary"]["active_window_count"] == len(unresolved)
+        assert quota["current_weekly_key"] is None
+
+    for ordinary, publish in (
+        ((fresh,), True), ((), True), ((stale, fresh), False)):
+        _cycle, quota = _1222_scope(source_module, ordinary, publish=publish)
+        assert "current_weekly_key" not in quota
+
+
+def test_1222_the_winner_and_its_crossings_survive_the_caps(monkeypatch):
+    """#1222: the 250-row caps rank active rows by opaque key and crossings by
+    recency. Detects the window the card shows, or its milestone ladder,
+    dropped in favour of a sibling's."""
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    cap = 3
+    monkeypatch.setattr(source_module, "SOURCE_HISTORY_LIMIT", cap)
+    # The winner sorts last among the opaque keys, so today's order drops it.
+    limits = sorted(
+        (f"limit-{n}" for n in range(6)),
+        key=lambda limit: source_module.dashboard_resource_key(
+            "quota", "codex", "root", limit, "primary", 10_080))
+    observations = [
+        _1222_weekly(limit, 20.0 + tick, days=3, minutes_ago=150 - tick,
+                     line_offset=1 + tick)
+        for limit in limits[:-1] for tick in range(5)
+    ] + [
+        _1222_weekly(limits[-1], 10.0, minutes_ago=300, line_offset=1),
+        _1222_weekly(limits[-1], 12.0, minutes_ago=200, line_offset=2),
+        _1222_weekly(limits[-1], 12.0, minutes_ago=5, line_offset=3),
+    ]
+    cycle, quota = _1222_scope(source_module, tuple(observations))
+    assert cycle.quota_identity.logical_limit_key == limits[-1]
+    key = quota["current_weekly_key"]
+    assert key in {row["key"] for row in quota["histories"]}
+    assert key in {row["key"] for row in quota["summary"]["active"]}
+    assert len(quota["histories"]) == cap
+    captured = [row["captured_at"] for row in quota["milestones"]]
+    assert captured == sorted(captured, reverse=True) and len(captured) == cap
+    assert [row["percent"] for row in quota["milestones"]
+            if row["quota_key"] == key] == [11, 12]
+
+
+@pytest.mark.parametrize("sibling", ("closed", "live"))
+def test_1222_a_winner_that_shares_its_key_is_marked(sibling):
+    """#1222: a row's key names no account, so an install's older unattributed
+    window can share the winner's. Detects a client that finds the wrong row
+    by key, at build and after a clock tick."""
+    from _lib_dashboard_sources import SourceDashboardState
+
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    observations = (
+        _1222_weekly("weekly", 90.0, days=-1 if sibling == "closed" else 3,
+                     minutes_ago=3_000 if sibling == "closed" else 180),
+        _1222_weekly("weekly", 25.0, account_key="acct-a", line_offset=2),
+    )
+    cycles = source_module._resolve_codex_weekly_cycle(observations, NOW)
+    (cycle,) = (c for c in cycles
+                if c.quota_identity.account_key == "acct-a")
+    cache, stats = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+    try:
+        quota = source_module._quota_read_model(
+            DashboardReadContext(
+                cache_conn=cache, stats_conn=stats, range_start=START,
+                now_utc=NOW, display_tz_name="UTC"),
+            observations, decorated=False, weekly_cycle=cycle,
+            publish_weekly_selection=True)
+    finally:
+        cache.close()
+        stats.close()
+    assert len({row["key"] for row in quota["histories"]}) == 1, (
+        "precondition: the two rows share a key")
+    clocked = source_module.refresh_codex_source_clock(
+        SourceDashboardState(
+            source="codex", availability="ok", freshness="fresh", warnings=(),
+            data_version="1222", last_success_at=NOW, capabilities={},
+            data={"quota": quota}),
+        now_utc=NOW + dt.timedelta(minutes=1)).data["quota"]
+    for domain in (quota, clocked):
+        for rows in (domain["histories"], domain["summary"]["active"]):
+            assert [row["current_percent"] for row in rows
+                    if row.get("current_weekly")] == [25.0]
+        if sibling == "closed":
+            assert "current_weekly_key" not in domain
+        else:
+            assert domain["current_weekly_key"] == quota["histories"][0]["key"]
+
+
+def test_1222_only_a_scope_with_one_cycle_names_its_winner(
+    tmp_path, monkeypatch,
+):
+    """#1222, through the source build: an account's own scope names its
+    winner, and the merged parent of several accounts, which has no single
+    cycle, names none. Detects a merged view that presents one account's
+    window as everybody's."""
+    from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B
+
+    def observations_for(root):
+        rows = list(_888_weekly_pair(root, ((_ACCT_A, 25.0), (_ACCT_B, 55.0))))
+        stale = _888_quota_observation(
+            root, _ACCT_A, window_minutes=10_080,
+            captured_at=NOW - dt.timedelta(hours=3),
+            resets_at=NOW + dt.timedelta(days=3), used_percent=80.0,
+            line_offset=2)
+        rows.append(dataclasses.replace(stale, identity=dataclasses.replace(
+            stale.identity, logical_limit_key="other")))
+        return tuple(rows)
+
+    source_module, cache, stats, _root = _888_two_account_store(
+        tmp_path, monkeypatch, observations_for,
+        deadline=NOW + dt.timedelta(days=1))
+    try:
+        data = _888_build(source_module, cache, stats, NOW).data
+    finally:
+        cache.close()
+        stats.close()
+    scopes = data["account_scopes"]
+    card = next(card for card in data["accounts"]
+                if card["accountKey"] == _ACCT_A)
+    (winner,) = (row for row in scopes[_ACCT_A]["quota"]["histories"]
+                 if row["key"] == scopes[_ACCT_A]["quota"]["current_weekly_key"])
+    assert winner["current_percent"] == card["weeklyPercent"] == 25.0
+    assert "current_weekly_key" not in scopes[_ACCT_B]["quota"]
+    assert "current_weekly_key" not in data["quota"]
+
+
+def test_1222_a_supplement_is_no_crossing_and_no_boundary():
+    """#1222: a supplement proves one reading, not the readings between it and
+    the capped rows. Detects a percent crossing invented across that gap, and
+    an accounting boundary at the supplement's instant."""
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    rows = (
+        _1222_weekly("weekly", 10.0, minutes_ago=20, line_offset=1),
+        _1222_weekly("weekly", 14.0, minutes_ago=10, line_offset=2),
+    )
+    for supplemented in (False, True):
+        observations = (rows[0], dataclasses.replace(rows[1], supplement=supplemented))
+        _cycle, quota = _1222_scope(source_module, observations)
+        assert [row["percent"] for row in quota["milestones"]] == (
+            [] if supplemented else [11, 12, 13, 14])
+        assert quota["histories"][0]["current_percent"] == 14.0
+        stats = sqlite3.connect(":memory:")
+        try:
+            boundaries = source_module._codex_population_boundaries(
+                DashboardReadContext(
+                    cache_conn=stats, stats_conn=stats, range_start=START,
+                    now_utc=NOW, display_tz_name="UTC"),
+                quota_observations=observations, quota_roots=(), instants=(),
+                lo=NOW - dt.timedelta(hours=1), hi=NOW)
+        finally:
+            stats.close()
+        assert (rows[1].captured_at in boundaries) is not supplemented
+
+
+@pytest.mark.parametrize("five_hour", (False, True))
+@pytest.mark.parametrize("captured", (False, True))
+def test_1222_the_five_hour_correlation_reads_only_when_it_can_match(
+    tmp_path, monkeypatch, five_hour, captured,
+):
+    """#1222: a live weekly window with crossings re-reads its root's whole
+    week only to find five-hour readings. Detects that read made for a root
+    that has none, a skip that loses the percent beside a crossing when the
+    only live five-hour reading is unattributed and spelled 301 minutes, and
+    captured evidence that keeps a week of readings to annotate one crossing."""
+    from _cctally_quota import CodexQuotaBreakdownRow
+
+    crossing = NOW - dt.timedelta(minutes=10)
+    rows = [("root", "/private/a.jsonl", 1, crossing, "weekly", 10_080,
+             NOW + dt.timedelta(days=2), "acct-a", 25.0),
+            # Before the week began, so it can annotate no crossing.
+            ("root", "/private/a.jsonl", 2, NOW - dt.timedelta(days=9),
+             "five", 300, NOW - dt.timedelta(days=8), "acct-a", 70.0)]
+    if five_hour:
+        rows.extend(("root", "/private/a.jsonl", 3 + index,
+                     NOW - dt.timedelta(minutes=30 + index), "five", 301,
+                     NOW + dt.timedelta(hours=2), None, 33.0 - index)
+                    for index in range(5))
+    source_module, cache, stats = _888_capped_quota_store(
+        tmp_path, monkeypatch, rows, cap=1000)
+    monkeypatch.setattr(
+        source_module, "codex_quota_breakdown",
+        lambda *_args, **_kwargs: (CodexQuotaBreakdownRow(
+            percent=25, captured_at=crossing, input_tokens=1,
+            cached_input_tokens=0, output_tokens=1,
+            reasoning_output_tokens=0, total_tokens=2, cost_usd=1.0,
+            marginal_cost_usd=1.0),))
+    real_read = source_module._cached_codex_quota_observations
+    uncapped = []
+
+    def read(**kwargs):
+        if kwargs.get("max_rows") is None:
+            uncapped.append(kwargs)
+        return real_read(**kwargs)
+
+    context = DashboardReadContext(
+        cache_conn=cache, stats_conn=stats, range_start=START, now_utc=NOW,
+        display_tz_name="UTC")
+    try:
+        observations = _888_dashboard_quota_read(
+            source_module, cache, ("root",), NOW)
+        monkeypatch.setattr(
+            source_module, "_cached_codex_quota_observations", read)
+        evidence = (source_module._capture_quota_breakdown_evidence(
+            context, observations) if captured else None)
+        quota = source_module._quota_read_model(
+            context, observations, account_key="acct-a", decorated=False,
+            captured_breakdowns=evidence)
+    finally:
+        cache.close()
+        stats.close()
+    (weekly,) = (row for row in quota["milestones"]
+                 if row["window_minutes"] == 10_080)
+    assert weekly["five_hour_percent"] == (33.0 if five_hour else None)
+    assert bool(uncapped) is five_hour
+    for crossings, readings in (evidence or {}).values():
+        assert len(readings) <= len(crossings)
+
+
+def test_1222_another_accounts_blocks_cannot_fill_the_block_cap(
+    tmp_path, monkeypatch,
+):
+    """#1222: the block list is capped in SQL. Detects an account whose
+    five-hour blocks vanish because another account on the same root holds
+    enough newer ones, or because its own newer ones are orphaned, for an
+    identified and for an unattributed scope."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    monkeypatch.setattr(source_module, "SOURCE_HISTORY_LIMIT", 2)
+    stats = ns["open_db"]()
+    cycle = source_module.CodexCycleBoundary(
+        window_minutes=10_080, start_at=NOW - dt.timedelta(days=5),
+        resets_at=NOW + dt.timedelta(days=2), source_root_keys=("root",))
+    from test_codex_account_read_model import _seed_5h_block
+
+    entries = []
+    try:
+        for index, account in enumerate(
+                ("acct-b", "acct-b", "acct-b", "acct-a", "")):
+            start = NOW - dt.timedelta(hours=6 * (index + 1))
+            _seed_5h_block(
+                stats, root="root", account_key=account, limit_key="five",
+                start_at=start, resets_at=start + dt.timedelta(hours=5))
+            entries.append(SimpleNamespace(
+                timestamp=start + dt.timedelta(hours=1),
+                source_root_key="root", model="gpt-5", cost_usd=1.0,
+                input_tokens=1, cached_input_tokens=0, output_tokens=1,
+                reasoning_output_tokens=0, total_tokens=2))
+        for account in ("acct-a", ""):
+            for index in range(3):
+                start = NOW - dt.timedelta(hours=index + 1)
+                _seed_5h_block(
+                    stats, root="root", account_key=account,
+                    limit_key="orphan", start_at=start,
+                    resets_at=start + dt.timedelta(hours=5))
+        stats.execute("UPDATE quota_window_blocks SET orphaned_at=? "
+                      "WHERE logical_limit_key='orphan'", (NOW.isoformat(),))
+        for account, index in (("acct-a", 3), ("unattributed", 4)):
+            rows = source_module._quota_wire(
+                stats, accounting_entries=entries, cycle=cycle, now_utc=NOW,
+                display_tz_name="UTC", account_key=account, decorated=True)
+            assert [(row["account_key"], row["start_at"]) for row in rows] == [
+                (account,
+                 (NOW - dt.timedelta(hours=6 * (index + 1))).isoformat())]
+    finally:
+        stats.close()
+
+
+def _1074_block_row(root, key, reset, percent):
+    return (root, key, reset.isoformat(),
+            *[(reset - dt.timedelta(hours=5)).isoformat()] * 2,
+            (reset - dt.timedelta(hours=1)).isoformat(), percent)
+
+
+def _1074_seed_rows(stats, rows):
+    stats.executemany(
+        "INSERT INTO quota_window_blocks "
+        "(source, source_root_key, logical_limit_key, observed_slot, "
+        "window_minutes, resets_at_utc, nominal_start_at_utc, "
+        "first_observed_at_utc, last_observed_at_utc, first_percent, "
+        "current_percent, last_source_path, last_line_offset, generation) "
+        "VALUES ('codex', ?, ?, 'primary', 300, ?, ?, ?, ?, 1, ?, '/r', 1, 'g')",
+        rows)
+    stats.commit()
+
+
+#: Canonical-JSON order: the pool key sorts before the account's own.
+_1074_POOL_KEY = '{"limitId":"codex","modelPool":"gpt-5.3-codex-spark"}'
+_1074_ACCOUNT_KEY = '{"limitId":"codex","observedSlot":"primary"}'
+
+
+def test_1241_blocks_keep_the_retired_row_inactive_across_ticks(tmp_path, monkeypatch):
+    """Both rows retain the original bounds and account for their own spend."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    source = sys.modules["_cctally_dashboard_sources"]
+    cycle = source.CodexCycleBoundary(
+        window_minutes=10_080, start_at=NOW - dt.timedelta(days=6),
+        resets_at=NOW + dt.timedelta(days=1), source_root_keys=("root",))
+    old, new = NOW + dt.timedelta(hours=1), NOW + dt.timedelta(hours=3)
+    stats = ns["open_db"]()
+    try:
+        _1074_seed_rows(stats, [
+            _1074_block_row("root", "limit", old, 80),
+            _1074_block_row("root", "limit", new, 8)])
+        observations = [
+            _quota_observation(
+                root="root", window_minutes=300, resets_at=reset, used_percent=percent,
+                captured_at=NOW + dt.timedelta(minutes=offset), line_offset=index)
+            for index, (reset, percent, offset) in enumerate(
+                [(old, 78, -90), (new, 8, -70), (old, 80, 5)])]
+        wire = source._quota_wire(
+            stats, cycle=cycle, now_utc=NOW, display_tz_name="UTC",
+            observations=observations,
+            accounting_entries=[SimpleNamespace(
+                timestamp=NOW - dt.timedelta(hours=hours), source_root_key="root",
+                model="gpt-5", cost_usd=1.0)
+                for hours in (1, 3)])
+        assert [(row["resets_at"], row["is_active"], row["cost_usd"],
+                 row["current_percent"]) for row in wire] == [
+            (new.isoformat(), True, 1.0, 8), (old.isoformat(), False, 1.0, 78)]
+        assert not source._reclock_quota_block(
+            wire[1], NOW + dt.timedelta(minutes=1))["is_active"]
+    finally:
+        stats.close()
+
+
+def test_1241_spark_alias_jitter_is_one_five_hour_window(tmp_path, monkeypatch):
+    """A few seconds between the anchors must not retire the newer reading."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    source = sys.modules["_cctally_dashboard_sources"]
+    cycle = source.CodexCycleBoundary(
+        window_minutes=10_080, start_at=NOW - dt.timedelta(days=6),
+        resets_at=NOW + dt.timedelta(days=1), source_root_keys=("root",))
+    reset = NOW + dt.timedelta(minutes=20)
+    alias = '{"limitId":"codex_bengalfox"}'
+    stats = ns["open_db"]()
+    try:
+        _1074_seed_rows(stats, [
+            _1074_block_row("root", _1074_POOL_KEY, reset, 8),
+            _1074_block_row("root", alias, reset + dt.timedelta(seconds=6), 80)])
+        stats.execute(
+            "UPDATE quota_window_blocks SET limit_name = ?, last_observed_at_utc = ?"
+            " WHERE logical_limit_key = ?",
+            ("GPT-5.3-Codex-Spark", (NOW - dt.timedelta(hours=1)).isoformat(), alias))
+        windows = source._codex_five_hour_windows(stats, cycle=cycle, now_utc=NOW)
+        assert [(row.pool, row.current_percent) for row in windows] == [
+            ("gpt-5.3-codex-spark", 8)]
+    finally:
+        stats.close()
+
+@pytest.mark.parametrize("shape", ("full_page", "crowded_reset", "two_pages"))
+def test_1074_the_row_cap_never_hides_a_listed_windows_account_member(
+    tmp_path, monkeypatch, shape,
+):
+    """#1074: the list reads 250 rows at a time. Detects an account window
+    listed as its model pool because the page ended between the two, windows
+    lost behind rows of another weekly cycle, and a read that stops after one
+    continuation."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    source_module = sys.modules["_cctally_dashboard_sources"]
+    assert source_module.SOURCE_HISTORY_LIMIT == 250
+    cycle = source_module.CodexCycleBoundary(
+        window_minutes=10_080, start_at=NOW - dt.timedelta(days=7),
+        resets_at=NOW, source_root_keys=("root-a", "root-b"))
+    if shape == "full_page":
+        resets = [NOW - dt.timedelta(minutes=30 * (index + 1))
+                  for index in range(125)]
+        rows = [_1074_block_row("root-b", key, reset, percent)
+                for reset in resets
+                for key, percent in ((_1074_POOL_KEY, 36.0),
+                                     (_1074_ACCOUNT_KEY, 9.0))]
+        assert len(rows) == 250
+        # The next week's rows are newer and belong to no window listed here.
+        rows += [_1074_block_row(
+            "root-b", _1074_POOL_KEY,
+            NOW + dt.timedelta(hours=6, minutes=index), 50.0)
+            for index in range(40)]
+    else:
+        # The pool is row 250 (or 500) of its reset, its account member next.
+        resets = [NOW - dt.timedelta(hours=1)]
+        rows = [_1074_block_row("root-a", f"crowd-{index:03d}", resets[0], 5.0)
+                for index in range(249 if shape == "crowded_reset" else 499)]
+        rows += [_1074_block_row("root-b", _1074_POOL_KEY, resets[0], 36.0),
+                 _1074_block_row("root-b", _1074_ACCOUNT_KEY, resets[0], 9.0)]
+    stats = ns["open_db"]()
+    try:
+        _1074_seed_rows(stats, rows)
+        wire = source_module._quota_wire(
+            stats, cycle=cycle, now_utc=NOW, display_tz_name="UTC",
+            accounting_entries=[SimpleNamespace(
+                timestamp=NOW - dt.timedelta(hours=hours),
+                source_root_key="root-b", model="gpt-5", cost_usd=1.0,
+                input_tokens=1, cached_input_tokens=0, output_tokens=1,
+                reasoning_output_tokens=0, total_tokens=2)
+                for hours in range(1, 24 * 7)])
+    finally:
+        stats.close()
+    assert [row["resets_at"] for row in wire] == [
+        reset.isoformat() for reset in resets]
+    for row in wire:
+        assert row["key"] == source_module.dashboard_resource_key(
+            "block", "codex", "root-b", _1074_ACCOUNT_KEY, "primary", 300,
+            row["resets_at"])
+        assert row["current_percent"] == 9.0
+        assert list(row["model_pools"]) == [
+            {"model_pool": "gpt-5.3-codex-spark", "current_percent": 36.0}]
+
+
+@pytest.mark.parametrize("change", ("became_supplement", "crossing_appears"))
+def test_1222_a_cached_child_equals_a_cold_one(tmp_path, monkeypatch, change):
+    """#1222: a focused account's scope is reused while its signature holds.
+    Detects a scope that keeps a projected rate after its samples left the
+    capped read, and one that never shows a crossing written a tick after the
+    reading that caused it."""
+    from _cctally_quota import CodexQuotaBreakdownRow
+    from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B
+
+    later = {"on": False}
+
+    def observations_for(root):
+        first, other = _888_weekly_pair(
+            root, ((_ACCT_A, 40.0), (_ACCT_B, 55.0)))
+        return (dataclasses.replace(first, used_percent=35.0, line_offset=2,
+                        captured_at=NOW - dt.timedelta(hours=2)), first, other)
+
+    source_module, cache, stats, root = _888_two_account_store(
+        tmp_path, monkeypatch, observations_for,
+        deadline=NOW + dt.timedelta(days=1))
+    if change == "became_supplement":
+        monkeypatch.setattr(
+            source_module, "load_codex_quota_observations",
+            lambda **_kwargs: tuple(
+                dataclasses.replace(o, supplement=later["on"]
+                        and o.identity.account_key == _ACCT_A)
+                for o in observations_for(root)))
+    else:
+        monkeypatch.setattr(
+            source_module, "codex_quota_breakdown",
+            lambda identity, *_args, **_kwargs: (CodexQuotaBreakdownRow(
+                percent=40, captured_at=NOW - dt.timedelta(minutes=10),
+                input_tokens=1, cached_input_tokens=0, output_tokens=1,
+                reasoning_output_tokens=0, total_tokens=2, cost_usd=1.0,
+                marginal_cost_usd=1.0),)
+            if later["on"] and identity.account_key == _ACCT_A else ())
+    try:
+        source_module.reset_codex_account_scope_cache()
+        first = _888_build(source_module, cache, stats, NOW)
+        later["on"] = True
+        warm = _888_build(source_module, cache, stats, NOW)
+        source_module.reset_codex_account_scope_cache()
+        cold = _888_build(source_module, cache, stats, NOW)
+    finally:
+        cache.close()
+        stats.close()
+    quotas = [state.data["account_scopes"][_ACCT_A]["quota"]
+              for state in (first, warm, cold)]
+    assert quotas[2] != quotas[0], "precondition: the change is visible"
+    assert quotas[1] == quotas[2]
 
 
 def test_857_a_future_capture_on_a_model_scoped_history_is_still_a_deadline():
@@ -1424,7 +2896,7 @@ def test_fresh_live_cycle_omits_cycle_freshness_and_keeps_the_old_hero_wire(
         assert state.freshness == "fresh"
         assert state.warnings == ()
         assert state.capabilities["hero"].status == "supported"
-        wire = sys.modules["_cctally_dashboard_envelope"]._source_state_to_wire(state)
+        wire = importlib.import_module("_cctally_dashboard_envelope")._source_state_to_wire(state)
         assert "cycle_freshness" not in wire["data"]["hero"]
         assert wire["domain_freshness"] == {
             "hero": "fresh",
@@ -1462,7 +2934,7 @@ def test_build_records_the_cycle_decision_deadline_in_private_clock_data(
             captured_at + dt.timedelta(seconds=3601)
         )
         assert "codex_budget_cost_events" in state.clock_data
-        wire = sys.modules["_cctally_dashboard_envelope"]._source_state_to_wire(state)
+        wire = importlib.import_module("_cctally_dashboard_envelope")._source_state_to_wire(state)
         assert "clock_data" not in wire
         assert "codex_next_decision_at" not in repr(wire)
     finally:
@@ -1481,7 +2953,7 @@ def test_source_wire_legacy_state_falls_back_to_provider_freshness():
         data={"sessions": {"rows": ()}},
     )
 
-    wire = sys.modules["_cctally_dashboard_envelope"]._source_state_to_wire(legacy)
+    wire = importlib.import_module("_cctally_dashboard_envelope")._source_state_to_wire(legacy)
 
     assert wire["domain_freshness"] == {
         "hero": "stale",
@@ -1568,6 +3040,14 @@ def test_idle_clock_retains_actuals_for_a_stale_but_future_cycle(
         )
         assert weekly_row["freshness"] == "stale"
         assert weekly_row["forecast"]["status"] == "stale"
+        # #1179: the clock republishes the rows, so also their failed reads.
+        failures = (("weekly",), (("a" * 32, ("blocks",)),))
+        clocked = source_module.refresh_codex_source_clock(
+            dataclasses.replace(state, panel_read_failures=failures),
+            now_utc=NOW + dt.timedelta(hours=4),
+        )
+        assert clocked.data != state.data
+        assert clocked.panel_read_failures == failures
     finally:
         cache.close()
         stats.close()
@@ -2981,7 +4461,7 @@ def test_codex_read_model_reuses_shipped_view_kernels_with_safe_native_vocabular
         stats.close()
 
 
-def test_dashboard_source_semantics_use_the_canonical_fast_tier_and_week_start(
+def test_dashboard_source_semantics_ignore_fast_preference_and_use_week_start(
     tmp_path, monkeypatch,
 ):
     ns, _cache, _stats = _seeded_context(tmp_path, monkeypatch)
@@ -2995,7 +4475,7 @@ def test_dashboard_source_semantics_use_the_canonical_fast_tier_and_week_start(
             display_tz_name="UTC",
         )
 
-        assert semantics.speed == ns["_resolve_codex_speed"]("auto") == "fast"
+        assert semantics.speed == ns["_resolve_codex_speed"]("auto") == "auto"
         assert semantics.week_start_idx == ns["WEEKDAY_MAP"]["sunday"]
         assert semantics.week_start_name == "sunday"
     finally:
@@ -3242,7 +4722,7 @@ def test_retained_codex_source_keeps_private_clock_data_for_idle_budget_refresh(
         assert refreshed_budget["verdict"] == expected_budget["verdict"]
         assert refreshed.data_version == degraded.data_version
 
-        wire = sys.modules["_cctally_dashboard_envelope"]._source_state_to_wire(degraded)
+        wire = importlib.import_module("_cctally_dashboard_envelope")._source_state_to_wire(degraded)
         assert "clock_data" not in wire
         assert "/private/retained-idle-recent.jsonl" not in repr(wire)
     finally:
@@ -3786,11 +5266,15 @@ def test_dashboard_current_cycle_uses_complete_durable_quota_breakdown():
             window_minutes INTEGER, used_percent REAL, resets_at_utc TEXT,
             plan_type TEXT, individual_limit_json TEXT, reached_type TEXT
         );
+        PRAGMA user_version=60;
+        CREATE TABLE schema_migrations(name TEXT PRIMARY KEY);
+        INSERT INTO schema_migrations VALUES ('060_codex_service_tier');
+        CREATE TABLE cache_meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE codex_session_entries (
             timestamp_utc TEXT, source_path TEXT, line_offset INTEGER,
             model TEXT, input_tokens INTEGER, cached_input_tokens INTEGER,
             output_tokens INTEGER, reasoning_output_tokens INTEGER,
-            total_tokens INTEGER, source_root_key TEXT
+            total_tokens INTEGER, source_root_key TEXT, service_tier TEXT
         );
     """)
     stats.executescript("""
@@ -3829,7 +5313,7 @@ def test_dashboard_current_cycle_uses_complete_durable_quota_breakdown():
             )
             cache.execute(
                 "INSERT INTO codex_session_entries VALUES "
-                "(?, ?, ?, 'gpt-5', 1000, 500, 100, 25, 1100, 'root-a')",
+                "(?, ?, ?, 'gpt-5', 1000, 500, 100, 25, 1100, 'root-a', NULL)",
                 (captured.isoformat(), path, percent),
             )
     cache.commit()
@@ -3936,13 +5420,21 @@ def test_codex_source_builder_loads_quota_and_projects_once_from_context(
     def quota_from_context(
         *, source_root_keys=None, cache_conn=None, captured_at_or_after=None,
         active_at=None, max_rows=None, physical_signatures=None,
+        withhold_during_recovery=None,
+        selection_deadline=None, withheld_reason_out=None,
     ):
         calls["quota"].append(cache_conn)
+        # #973 A2-4: a dashboard read is a presentation read; FR1 (I11 b):
+        # it asks why it was withheld.
+        assert withhold_during_recovery is True
+        assert withheld_reason_out == []
         assert source_root_keys
         assert captured_at_or_after == NOW - dt.timedelta(days=35)
         assert active_at == NOW
         assert max_rows == source_module.DASHBOARD_QUOTA_OBSERVATION_LIMIT
         assert physical_signatures is None
+        # #888 S2 item 3: the same one read also dates its next change.
+        assert selection_deadline is not None
         return observations
 
     def projects_from_context(
@@ -3954,7 +5446,7 @@ def test_codex_source_builder_loads_quota_and_projects_once_from_context(
         assert root_scope is None
         assert start == START
         assert end == NOW + dt.timedelta(microseconds=1)
-        assert speed == "standard"
+        assert speed == "auto"
         assert sync is False
         calls["projects"].append(cache_conn)
         return ()
@@ -4232,7 +5724,7 @@ def test_a_passed_deadline_forces_an_authoritative_codex_rebuild(tmp_path, monke
             "quota": "stale",
             "sessions": "fresh",
         }
-        envelope_module = sys.modules["_cctally_dashboard_envelope"]
+        envelope_module = importlib.import_module("_cctally_dashboard_envelope")
         before_envelope = envelope_module._source_bundle_to_envelope(before_bundle)
         before_wire = before_envelope["sources"]["codex"]
         assert before_wire["freshness"] == "fresh"
@@ -5666,11 +7158,6 @@ def _capture_undecorated_codex_envelope(tmp_path, monkeypatch):
 
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
-    # `redirect_paths` moves HOME (so `~/.codex` is covered) but leaves
-    # $CODEX_HOME, and `resolve_dashboard_source_semantics` calls
-    # `_resolve_codex_speed("auto")`, which walks $CODEX_HOME roots' config.toml
-    # and can flip `speed` to `fast` — which feeds cost. A committed oracle must
-    # not depend on the developer's environment.
     monkeypatch.delenv("CODEX_HOME", raising=False)
     tui = sys.modules["_cctally_tui"]
     source_module = sys.modules["_cctally_dashboard_sources"]
@@ -5681,9 +7168,7 @@ def _capture_undecorated_codex_envelope(tmp_path, monkeypatch):
     stats = ns["open_db"]()
     try:
         bundle = _build_tick_bundle(tui, stats, now_utc=NOW)
-        envelope = sys.modules[
-            "_cctally_dashboard_envelope"
-        ]._source_bundle_to_envelope(bundle)
+        envelope = importlib.import_module("_cctally_dashboard_envelope")._source_bundle_to_envelope(bundle)
         return _json.loads(_json.dumps(envelope, sort_keys=True, default=str))
     finally:
         cache.close()
@@ -5858,9 +7343,7 @@ def _capture_envelope_with_a_claude_budget(tmp_path, monkeypatch):
         bundle = _build_tick_bundle(
             tui, stats, now_utc=NOW, raw_config=_S5_ORACLE_BUDGET_CONFIG,
         )
-        envelope = sys.modules[
-            "_cctally_dashboard_envelope"
-        ]._source_bundle_to_envelope(bundle)
+        envelope = importlib.import_module("_cctally_dashboard_envelope")._source_bundle_to_envelope(bundle)
         return _json.loads(_json.dumps(envelope, sort_keys=True, default=str))
     finally:
         cache.close()
@@ -5991,8 +7474,12 @@ def cache_report_memo():
 
     Leaving state behind would report this defect against whichever test ran
     next, and inheriting state from an earlier test would make the case's own
-    warm build depend on collection order.
+    warm build depend on collection order. The producer reads
+    `sys.modules["cctally"]`, so the fixture loads it rather than relying on
+    an earlier test in the same worker having done so (#888 S2: an xdist
+    split that ran these cases first failed them with `KeyError: 'cctally'`).
     """
+    load_script()
     source_module = sys.modules["_cctally_dashboard_sources"]
     source_module._CODEX_CACHE_REPORT_ROWS.clear()
     try:
@@ -6621,6 +8108,16 @@ def test_1108_the_cycle_rooted_block_wire_read_builds_no_temp_structure(
         resets_at=dt.datetime(2026, 7, 20, tzinfo=UTC),
         source_root_keys=("root-a", "root-b"),
     )
+    # #1074: a full page continues inside its last reset with a second
+    # statement, which must keep the same seek and the same bound.
+    monkeypatch.setattr(source_module, "SOURCE_HISTORY_LIMIT", 1)
+    seeded = ns["open_db"]()
+    try:
+        _1074_seed_rows(seeded, [_1074_block_row(
+            "root-a", key, dt.datetime(2026, 7, 18, 15, tzinfo=UTC), 9.0)
+            for key in (_1074_POOL_KEY, _1074_ACCOUNT_KEY)])
+    finally:
+        seeded.close()
     with guard.capture_sql_plans() as recorder:
         stats = sqlite3.connect(_cctally_core.DB_PATH)
         try:
@@ -6632,7 +8129,8 @@ def test_1108_the_cycle_rooted_block_wire_read_builds_no_temp_structure(
             stats.close()
     statements = [statement for statement in recorder.statements
                   if "window_minutes=300" in statement.sql]
-    assert statements, "non-vacuity: the block wire read did not run"
+    assert len({statement.sql for statement in statements}) == 2, (
+        "non-vacuity: the block wire read and its continuation both ran")
     assert all(
         any("source_root_key=?" in step for step in statement.plan)
         for statement in statements), [s.plan for s in statements]

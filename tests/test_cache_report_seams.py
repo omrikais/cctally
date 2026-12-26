@@ -3,7 +3,7 @@
 Three surfaces whose exact intermediate values matter but which rendered
 output either rounds off or never reaches:
 
-  * the per-call >200K tiered cache rate,
+  * the per-request >200K whole-request cache card (#930),
   * the explicit-dollar short-circuit, which exists at TWO structurally
     identical and independently reachable sites,
   * ``_sort_cache_rows`` across all six keys in both modes.
@@ -24,11 +24,9 @@ _BIN = ROOT / "bin"
 if str(_BIN) not in sys.path:
     sys.path.insert(0, str(_BIN))
 
-# claude-sonnet-4-5, not -4-6: only a handful of models carry
-# `*_above_200k_tokens` rates, and -4-6 is not one of them. The
-# precondition below fails loudly rather than silently measuring a flat
-# rate if that ever changes.
 TIERED_MODEL = "claude-sonnet-4-5"
+SONNETS_200K = ("claude-sonnet-4-20250514", "claude-4-sonnet-20250514",
+                TIERED_MODEL, "claude-sonnet-4-5-20250929")
 
 
 def _pricing():
@@ -40,93 +38,30 @@ def _zero_cost(_model, _usage, _mode, _cost):
     return 0.0
 
 
-# === the tiered rate =====================================================
+# === the whole-request card over 200,000 prompt tokens ===================
 
-def test_the_tiered_model_actually_carries_above_200k_rates():
-    """Non-vacuity: a model without tiered rates measures nothing."""
-    p = _pricing()[TIERED_MODEL]
-    for key in (
-        "input_cost_per_token_above_200k_tokens",
-        "cache_read_input_token_cost_above_200k_tokens",
-        "cache_creation_input_token_cost_above_200k_tokens",
-    ):
-        assert key in p, (
-            f"{TIERED_MODEL} lost {key}; pick a model that still has the "
-            "tiered rate rather than weakening the assertions below"
-        )
-
-
-def test_cache_read_dollars_apply_the_tiered_rate_above_200k():
+@pytest.mark.parametrize("model", SONNETS_200K)
+def test_cache_dollars_follow_the_requests_card(model):
+    """Detects a cache report that disagrees with the cost kernel on which card
+    a request takes: here only the uncached input crosses 200,000, so a report
+    that looks at a cache count alone stays at base (#930 A4)."""
     import _lib_cache_report as crk
-    pricing = _pricing()
-    threshold = crk.DEFAULT_TIERED_THRESHOLD
-    below = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, threshold - 1, input_tokens=0, pricing=pricing)[0]
-    above = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, threshold * 2, input_tokens=0, pricing=pricing)[0]
-    rate_below = below / (threshold - 1)
-    rate_above = above / (threshold * 2)
-    assert rate_above != rate_below, (
-        "the >200K tier never engaged for cache reads; this asserts the "
-        "blended RATE changed, not merely that the dollars differ"
-    )
 
+    def dollars(inp, creation, one_hour, read):
+        return crk._compute_entry_cache_dollars(
+            model, creation, read, input_tokens=inp, pricing=_pricing(),
+            cache_1h_tokens=one_hour)
 
-def test_cache_write_dollars_apply_the_tiered_rate_above_200k():
-    import _lib_cache_report as crk
-    pricing = _pricing()
-    threshold = crk.DEFAULT_TIERED_THRESHOLD
-    below = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, threshold - 1, 0, input_tokens=0, pricing=pricing)[1]
-    above = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, threshold * 2, 0, input_tokens=0, pricing=pricing)[1]
-    rate_below = below / (threshold - 1)
-    rate_above = above / (threshold * 2)
-    assert rate_above != rate_below, (
-        "the >200K tier never engaged for cache writes"
-    )
+    def usd(*amounts):
+        return pytest.approx(amounts, abs=1e-12)
 
-
-def test_the_default_threshold_is_the_pricing_value_resolved_at_call_time(
-        monkeypatch):
-    """The tier threshold is a pricing value read from `_lib_pricing`, and the
-    no-argument call resolves the module global at call time.
-
-    The literal `200_000` used to duplicate `_lib_pricing.TIERED_THRESHOLD`
-    with nothing keeping the two equal, and the value was bound as a DEFAULT
-    ARGUMENT, evaluated once at function-definition time, so the global was
-    not the value the calls used.
-    """
-    import _lib_cache_report as crk
-    import _lib_pricing
-
-    assert crk.DEFAULT_TIERED_THRESHOLD == _lib_pricing.TIERED_THRESHOLD, (
-        "the cache-report threshold is a second copy of a pricing value")
-
-    monkeypatch.setattr(crk, "DEFAULT_TIERED_THRESHOLD", 50_000)
-    pricing = _pricing()
-    # The call with NO `tiered_threshold` argument is the one every production
-    # caller makes, and it is the one a default-argument bind would have left
-    # on the import-time value.
-    below = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, 49_999, input_tokens=0, pricing=pricing)[0]
-    above = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, 100_000, input_tokens=0, pricing=pricing)[0]
-    assert above / 100_000 != below / 49_999, (
-        "the 50,000 threshold never engaged, so the call did not read the "
-        "module global")
-
-
-def test_the_tier_boundary_itself_is_not_crossed_at_exactly_200k():
-    """`tokens > tiered_threshold`, strictly — 200,000 stays on base rate."""
-    import _lib_cache_report as crk
-    pricing = _pricing()
-    threshold = crk.DEFAULT_TIERED_THRESHOLD
-    at = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, threshold, input_tokens=0, pricing=pricing)[0]
-    one_below = crk._compute_entry_cache_dollars(
-        TIERED_MODEL, 0, threshold - 1, input_tokens=0, pricing=pricing)[0]
-    assert at / threshold == pytest.approx(one_below / (threshold - 1))
+    # Base $3 input, $0.30 read, $3.75 5m and $6 1h write per MTok; premium
+    # twice each.
+    for inp in (99_999, 100_000):
+        assert dollars(inp, 60_000, 20_000, 40_000) == usd(0.108, 0.09, 0.018)
+    assert dollars(100_001, 60_000, 20_000, 40_000) == usd(0.216, 0.18, 0.036)
+    # The decided example, whose read count is itself under 200,000.
+    assert dollars(150_000, 0, None, 100_000) == usd(0.54, 0.0, 0.54)
 
 
 # === the explicit-dollar short-circuit, at BOTH sites ====================

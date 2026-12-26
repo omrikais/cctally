@@ -43,6 +43,8 @@ export function buildBasketKeyBinding(): Binding {
       if (s.shareModal !== null) return false;
       if (s.composerModal !== null) return false;
       if (s.openModal !== null) return false;
+      // #1198: the Codex/All source-detail modal is its own slot.
+      if (s.openSourceDetail != null) return false;
       if (s.update.modalOpen) return false;
       if (s.inputMode !== null) return false;
       // #207 D2: Settings/Help own the keyboard while open.

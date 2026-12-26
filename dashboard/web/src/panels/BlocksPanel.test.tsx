@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, it, expect } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { BlocksPanel } from './BlocksPanel';
 import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
 import type { BlocksPanelRow, Envelope } from '../types/envelope';
@@ -10,6 +10,7 @@ import {
   makeDecoratedCodexSourceData,
 } from '../test-utils/sourceEnvelope';
 import { openActiveOrNewestBlockModal } from '../store/actions';
+import { openPanelByPosition } from '../lib/openPanelByPosition';
 
 beforeEach(() => {
   localStorage.clear();
@@ -172,7 +173,7 @@ describe('BlocksPanel source-bound detail routing (#319 Task 1)', () => {
     expect(screen.getByTestId('block-account-chip'))
       .toHaveTextContent('work@example.com');
     expect(screen.getByRole('button', {
-      name: 'Open detail for work@example.com block starting 13:00 Apr 24 UTC [Etc/UTC]',
+      name: 'Open detail for work@example.com block starting 13:00 Apr 24 UTC [Etc/UTC], 42% used',
     })).toBeInTheDocument();
   });
 
@@ -318,6 +319,48 @@ describe('#798 — Blocks row facts provenance', () => {
     expect(claudeRow.querySelector('[data-testid="block-facts-chip"]'))
       .toHaveTextContent('Retained');
     expect(codexRow.querySelector('[data-testid="block-facts-chip"]')).toBeNull();
+  });
+});
+
+// #876 — a cost that stops at the last usage reading reads as the window's whole
+// cost unless the row and a visible footer line say otherwise.
+describe('BlocksPanel partial costs (#876)', () => {
+  const RETAINED = {
+    start_at: '2026-07-01T05:00:00Z', end_at: '2026-07-01T10:00:00Z',
+    facts_source: 'retained' as const, cost_usd: 41.5,
+  };
+  function costs(over: Partial<BlocksPanelRow>) {
+    const env = baseEnvelope();
+    env.blocks = { rows: [blockRow({ ...RETAINED, ...over }), blockRow({})] };
+    updateSnapshot(env);
+    const { container } = render(<BlocksPanel />);
+    return {
+      cells: [...container.querySelectorAll('.blocks-row .cost')]
+        .map((cell) => cell.textContent),
+      foot: container.querySelector('.panel-foot')!.textContent,
+      name: container.querySelector('.blocks-row')!.getAttribute('aria-label'),
+    };
+  }
+
+  it('marks a cost that stops before the reset and explains the mark in the footer', () => {
+    const { cells, foot, name } = costs({
+      cost_basis: 'lastObservation', last_observed_at: '2026-07-01T08:12:00Z',
+    });
+    expect(cells).toEqual(['$41.50†', '$2.00']);
+    expect(foot).toContain('† = cost counted only up to the last usage reading');
+    expect(name).toContain('cost counted only up to the last usage reading');
+  });
+
+  it.each([
+    ['a cost through the window’s end', 'windowEnd', '2026-07-01T08:12:00Z'],
+    ['a last reading at the reset', 'lastObservation', '2026-07-01T10:00:00Z'],
+    ['an unknown basis', null, '2026-07-01T08:12:00Z'],
+    ['an older server', undefined, undefined],
+  ] as const)('leaves %s unmarked', (_case, cost_basis, last_observed_at) => {
+    const { cells, foot, name } = costs({ cost_basis, last_observed_at });
+    expect(cells).toEqual(['$41.50', '$2.00']);
+    expect(foot).not.toContain('†');
+    expect(name).not.toContain('last usage reading');
   });
 });
 
@@ -565,5 +608,101 @@ describe('#769 S9 — a block row opens its OWN account detail', () => {
     fireEvent.click(row);
     // `null`, never the `unattributed` sentinel: the wire published nothing.
     expect(getState().openSourceDetail!.accountKey).toBeNull();
+  });
+});
+
+// #1074 — a Codex 5-hour window can belong to one model's separate limit. The
+// row says whose percentage it shows, and a model's limit never reads as the
+// account's usage.
+describe('#1074 — a Codex row states its usage and its limit', () => {
+  const POOL = 'gpt-5.3-codex-spark';
+
+  /** An active Spark-only row above the account's own finished one. */
+  function poolFirst(): Envelope {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    const quota = env.sources!.codex.data!.quota;
+    const base = quota.blocks[0];
+    quota.blocks = [
+      {
+        ...base, key: 'block:pool', label: '06:30 Jul 14 UTC', current_percent: 41,
+        is_active: true, model_scoped: true, model_pool: POOL,
+      },
+      {
+        ...base, key: 'block:account', label: '04:00 Jul 14 UTC', current_percent: 9,
+        is_active: false, model_pools: [{ model_pool: POOL, current_percent: 36 }],
+      },
+    ];
+    return env;
+  }
+
+  function renderRows(env: Envelope): HTMLElement[] {
+    updateSnapshot(env);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
+    const { container } = render(<BlocksPanel />);
+    return [...container.querySelectorAll<HTMLElement>('.blocks-row')];
+  }
+
+  it('shows each percentage, and names the pool on the model-only row alone', () => {
+    const [pool, account] = renderRows(poolFirst());
+
+    expect(account).toHaveTextContent('9% used');
+    expect(account).not.toHaveTextContent('36%');
+    expect(account.querySelector('[data-testid="block-pool-chip"]')).toBeNull();
+    expect(account).toHaveAccessibleName(/9% used/);
+    expect(account).not.toHaveAccessibleName(/not account usage/);
+
+    expect(pool).toHaveTextContent('41% used');
+    const chip = pool.querySelector('[data-testid="block-pool-chip"]')!;
+    expect(chip.textContent).not.toBe('');
+    expect(chip.getAttribute('title')).toContain(POOL);
+    expect(pool).toHaveAccessibleName(new RegExp(`${POOL} limit only, not account usage`));
+    expect(pool).toHaveAccessibleName(/41% used/);
+    expect(pool).toHaveAccessibleName(/cost is Codex activity in the window/);
+  });
+
+  it.each([
+    ['a click', (rows: HTMLElement[]) => fireEvent.click(rows[1]), 'block:account'],
+    ['Enter', (rows: HTMLElement[]) => fireEvent.keyDown(rows[1], { key: 'Enter' }), 'block:account'],
+    ['the expand button', () => fireEvent.click(document.querySelector('.panel-expand')!), 'block:pool'],
+    ['the panel digit', () => openPanelByPosition(
+      getState().prefs.panelOrder.indexOf('blocks') + 1), 'block:pool'],
+  ])('%s opens the row it stands for', (_name, open, key) => {
+    open(renderRows(poolFirst()));
+    expect(getState().openSourceDetail).toEqual({
+      source: 'codex', resource: 'block', key, accountKey: null,
+    });
+  });
+
+  it('keeps two accounts under one block key as two rows across an update', () => {
+    const twoAccounts = (percents: [number, number]): Envelope => {
+      const env = structuredClone(fixture) as unknown as Envelope;
+      const codex = makeDecoratedCodexSourceData();
+      const base = codex.quota.blocks[0];
+      codex.quota.blocks = [ACCOUNT_A, ACCOUNT_B].map((account_key, index) => ({
+        ...base, key: 'block:shared', account_key, current_percent: percents[index],
+      }));
+      env.sources!.codex.data = codex;
+      return env;
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const rows = renderRows(twoAccounts([9, 17]));
+    expect(rows.map((row) => row.querySelector('.blocks-used')?.textContent))
+      .toEqual(['9% used', '17% used']);
+    act(() => { updateSnapshot(twoAccounts([10, 18])); });
+    expect([...document.querySelectorAll('.blocks-row .blocks-used')]
+      .map((node) => node.textContent)).toEqual(['10% used', '18% used']);
+    // React reports two children under one key, and may then drop or repeat one.
+    expect(errors.mock.calls.filter(([message]) => /same key/.test(String(message)))).toEqual([]);
+    errors.mockRestore();
+  });
+
+  it('leaves a Claude row without a percentage', () => {
+    const env = baseEnvelope();
+    env.blocks = { rows: [blockRow({})], total_cost_usd: 2 };
+    updateSnapshot(env);
+    const { container } = render(<BlocksPanel />);
+    const row = container.querySelector('.blocks-row')!;
+    expect(row.querySelector('.blocks-used')).toBeNull();
+    expect(row).toHaveAccessibleName('Open detail for block starting Block [Etc/UTC]');
   });
 });

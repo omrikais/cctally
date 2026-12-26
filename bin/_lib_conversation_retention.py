@@ -78,6 +78,7 @@ import _lib_conversation_fts_integrity as _fts_integrity
 import _lib_process_memory
 import _lib_reclaim_planner as _planner
 import _lib_sqlite_close
+import _lib_wal_checkpoint as _wal
 import _lib_write_budget as _budget
 import _lib_write_io
 
@@ -134,9 +135,10 @@ _LEGACY_RECORD_KEYS = ("freelist_count", "unreclaimed_bytes", "attempted_at",
 # short is raised, never left below coverage. Calibration edits THIS block
 # only. The analytical page terms (B's 2P + 24 per pointer-map page, and a
 # reclaim chunk's planned pages) are computed, never calibrated downwards.
-#: The formula version every operation record carries; a record with
-#: another version is not recomputed (`recompute_charge`).
-RESERVATION_VERSION = 2
+#: The formula version every operation record carries (`recompute_charge`):
+#: 3 settles a deletion's charge to its measured writes (#1136); a version-2
+#: deletion record recomputes to its reservation R.
+RESERVATION_VERSION = 3
 #: F: a deletion's fixed part per operation (the WAL header is inside it).
 DELETION_FIXED_BYTES = 512 * KiB
 #: A: per deleted row, and above `DELETION_FALLBACK_ROW_THRESHOLD` (Q5).
@@ -234,6 +236,10 @@ class PruneStats:
     #: ``disabled`` marks that disposition.
     debt_settled: bool = False
     disabled: bool = False
+    #: #1136 §4.5: a deletion's settlement ended `unresolved` or
+    #: `record_changed` (its charge unknown), so the visit stopped and runs
+    #: no reclaim.
+    stopped: bool = False
 
     @property
     def total_rows(self) -> int:
@@ -242,6 +248,15 @@ class PruneStats:
 
 def _iso(value: "dt.datetime | None") -> "str | None":
     return None if value is None else _budget.iso_z(value)
+
+
+def _iso_us(value: "dt.datetime | None") -> "str | None":
+    """A receipt's operation start, to the microsecond (#1136 review F2):
+    offline tools replay each operation's interval from it, so it is the
+    exact instant the operation gated, accrued and booked at."""
+    if value is None:
+        return None
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _ceil_second(value: dt.datetime) -> dt.datetime:
@@ -356,7 +371,10 @@ class PacingState:
             op_seq=self.op_seq + 1,
         )
 
-    def to_record(self) -> dict:
+    def to_record(self, *, settling: bool = False) -> dict:
+        """The record dict; ``settling`` adds T1's transient
+        ``"settling": true`` marker (#1136 §13.1), which every other writer
+        omits."""
         record = dict(self.legacy)
         record.update({
             "policy_version": RETENTION_POLICY_VERSION,
@@ -370,6 +388,8 @@ class PacingState:
             "progress": self.progress,
             "op_seq": int(self.op_seq),
         })
+        if settling:
+            record["settling"] = True
         return record
 
 
@@ -410,7 +430,8 @@ _INSTANT_KEYS = ("attempted_at", "as_of", "next_attempt_at",
 #: The pacing instants, rounded UP to a whole second (901-RW-001); the
 #: others are observations and keep the truncated form.
 _CEIL_INSTANT_KEYS = ("as_of", "next_attempt_at")
-_BOOL_KEYS = ("made_progress", "deadline_hit", "eligible")
+#: ``settling`` is T1's transient marker (#1136 §13.1).
+_BOOL_KEYS = ("made_progress", "deadline_hit", "eligible", "settling")
 
 
 class StateRecordOversize(ValueError):
@@ -580,8 +601,13 @@ def _write_reclaim_pending(conn: sqlite3.Connection, state: "dict | None") -> No
     """Store the record at exactly L bytes. Nothing deletes the row: `None`
     (an ended episode) rewrites the current record with `eligible` false."""
     if state is None:
-        current = read_reclaim_pending(conn) or {}
+        # #1136 §14.1: read strictly, so an invalid record raises rather
+        # than being rewritten.
+        current = _read_record_strict(conn) or {}
         state = {**current, "eligible": False}
+    # #1136 §13.1: only T1 writes the settling marker; every other writer
+    # drops a stale one.
+    state = {k: v for k, v in state.items() if k != "settling"}
     conn.execute(
         "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -659,8 +685,10 @@ def normalize_reclaim_record(conn: sqlite3.Connection,
         if reclaim_record_length(conn) == RECLAIM_RECORD_LENGTH:
             conn.rollback()
             return False
-        record = read_reclaim_pending(conn)
-        if not isinstance(record, dict) or record.get("policy_version") is None:
+        # #1136 §14.1: an unreadable or invalid record raises here, before
+        # the rewrite, rather than being normalized into full credit.
+        record = _read_record_strict(conn)
+        if record is None or record.get("policy_version") is None:
             record = PacingState.from_record(record, now_utc).to_record()
         _write_reclaim_pending(conn, record)
         conn.commit()
@@ -711,6 +739,286 @@ def deletion_reservation(rows: int, *, page_count: int, usable_size: int,
             * pointer_map_cap(page_count, usable_size, rows, page_size))
 
 
+# ── the settled deletion charge (#1136 spec §4, §13) ─────────────────────
+#
+# T1 (the deletion's transaction) charges R and writes the record with the
+# settling marker; after its COMMIT, T2 replaces that stored value with the
+# final charge C, in its own unmarked maintenance interval:
+#   measured  C = max(L, X)  spill-free, every admission check passed, X known
+#   bounded   C = max(R, X)  X known, L not admitted
+#   reserved  C = R          X unavailable
+# with L = f x (2P + 48) + 32 from T1's own `CACHE_WRITE` count f and X the
+# kernel write delta of T1's interval.
+
+#: The closed sets every receipt's fields come from.
+CHARGE_BASES = ("measured", "bounded", "reserved")
+SETTLEMENTS = ("settled", "unchanged", "record_changed", "settle_failed",
+               "unresolved")
+#: The admission checks for L, in the order the first failure is reported.
+SETTLEMENT_REASONS = ("fallback", "unaudited_sqlite", "counter_unavailable",
+                      "counter_owned", "unaudited_vfs", "sync_mode",
+                      "attached", "temp_not_memory", "counter_range")
+#: The settlements whose durable charge is unknown: the visit stops.
+_SETTLEMENT_STOPS = frozenset(("record_changed", "unresolved"))
+#: `counter_range`: the longest T1 (monotonic, BEGIN to COMMIT return) whose
+#: page count is certain to fit the 32-bit counter.
+COUNTER_RANGE_MAX_T1_SECONDS = 10.0
+#: The one VFS whose write paths §5 audits.
+ADMITTED_VFS = "unix"
+#: §13.9: free exclusion-ring slots a deletion needs before it starts.
+EXCLUSION_ROOM_MIN = 2
+#: T1's duration clock (a seam the refusal tests inject).
+_t1_clock = time.monotonic
+
+
+def settled_charge_bound(frames: int, page_size: int) -> int:
+    """L = f x (2P + 48) + 32 (spec §4.2, §5.6)."""
+    return int(frames) * (2 * int(page_size) + 48) + 32
+
+
+def final_charge(*, reserved: int, bound: "int | None",
+                 interval_write_bytes: "int | None") -> "tuple[int, str]":
+    """(C, basis): ``bound`` is L when admitted, else None; X is
+    ``interval_write_bytes``, None when unavailable."""
+    if interval_write_bytes is None:
+        return int(reserved), "reserved"
+    measured = int(interval_write_bytes)
+    if bound is not None:
+        return max(int(bound), measured), "measured"
+    return max(int(reserved), measured), "bounded"
+
+
+@dataclass(frozen=True)
+class SettlementSettings:
+    """The connection settings §4.3 admits L under, read inside T1."""
+
+    journal_mode: str
+    synchronous: int
+    databases: tuple
+    temp_store: int
+    compile_options: tuple
+
+
+def read_settlement_settings(conn) -> "SettlementSettings | None":
+    try:
+        journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+        synchronous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+        databases = tuple(str(row[1]) for row in conn.execute(
+            "PRAGMA database_list").fetchall())
+        temp_store = int(conn.execute("PRAGMA temp_store").fetchone()[0])
+        options = tuple(str(row[0]) for row in conn.execute(
+            "PRAGMA compile_options").fetchall())
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return SettlementSettings(journal.lower(), synchronous, databases,
+                              temp_store, options)
+
+
+def _temp_in_memory(settings: SettlementSettings) -> bool:
+    """`sqlite3TempInMemory()`'s truth table, with the in-memory btree that
+    `SQLITE_OMIT_MEMORYDB` would disable (§5.4)."""
+    options = settings.compile_options
+    if not options or "OMIT_MEMORYDB" in options:
+        return False
+    compiled = None
+    for option in options:
+        if option.startswith("TEMP_STORE="):
+            try:
+                compiled = int(option.split("=", 1)[1])
+            except ValueError:
+                return False
+    if compiled == 3:
+        return True
+    if compiled == 2:
+        return settings.temp_store != 1
+    if compiled in (1, None):
+        return settings.temp_store == 2
+    return False
+
+
+def settlement_admission(*, mode: str, sqlite_version: tuple,
+                         settings: "SettlementSettings | None",
+                         counter_admitted: bool, filename_ok: bool,
+                         reset_ok: bool, counter_owned: bool,
+                         vfs_name: "str | None",
+                         handle_changes: "int | None", conn_changes: int,
+                         frames: "int | None",
+                         t1_seconds: float) -> "str | None":
+    """The first `SETTLEMENT_REASONS` check that refuses L, or None."""
+    if mode == "fallback":
+        return "fallback"
+    if not _planner.sqlite_audited(tuple(sqlite_version)):
+        return "unaudited_sqlite"
+    if (not counter_admitted or not filename_ok or not reset_ok
+            or handle_changes is None
+            or not handle_changes == int(conn_changes) > 0):
+        return "counter_unavailable"
+    if counter_owned:
+        return "counter_owned"
+    if vfs_name != ADMITTED_VFS:
+        return "unaudited_vfs"
+    if (settings is None or settings.journal_mode != "wal"
+            or settings.synchronous not in (0, 1)):
+        return "sync_mode"
+    if any(name not in ("main", "temp") for name in settings.databases):
+        return "attached"
+    if not _temp_in_memory(settings):
+        return "temp_not_memory"
+    if (frames is None or int(frames) < 1
+            or float(t1_seconds) > COUNTER_RANGE_MAX_T1_SECONDS):
+        return "counter_range"
+    return None
+
+
+class RecordInvalid(sqlite3.DatabaseError):
+    """#1136 §14.1: the #780/#901 record could not be read, or is present
+    but invalid. A `sqlite3.DatabaseError`, so every caller that fails on a
+    read error fails on it the same way, before any write."""
+
+
+def _read_record_raw(conn) -> "str | None":
+    """The stored record's raw text, padding included (#1136 §13.5): None
+    only for an absent row; a read error raises `RecordInvalid`. T2 compares
+    these exact bytes."""
+    try:
+        row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                           (RECLAIM_PENDING_KEY,)).fetchone()
+    except sqlite3.Error as exc:
+        raise RecordInvalid(f"the #780 record is unreadable: {exc}") from exc
+    if row is None:
+        return None
+    return "" if row[0] is None else str(row[0])
+
+
+#: The keys a record written before #901 may carry (#780's five, and the
+#: `eligible` flag #901's episode end adds to a legacy record).
+_LEGACY_VALID_KEYS = frozenset(_LEGACY_RECORD_KEYS) | {"eligible"}
+
+
+def _paced_field_invalid(record: dict) -> "str | None":
+    """The first of a paced record's validated fields that is invalid:
+    `balance_bytes` and `as_of` are required; `ledger` and `op_seq`, absent
+    in no record #901 wrote, are checked when present."""
+    balance = record.get("balance_bytes")
+    if (isinstance(balance, bool) or not isinstance(balance, int)
+            or not _INT64_MIN <= balance <= _INT64_MAX):
+        return "balance_bytes"
+    if _parse_utc(record.get("as_of")) is None:
+        return "as_of"
+    if "ledger" in record:
+        ledger = record["ledger"]
+        if not isinstance(ledger, list) or len(
+                _budget.parse_ledger(ledger)) != len(ledger):
+            return "ledger"
+    if "op_seq" in record:
+        op_seq = record["op_seq"]
+        if (isinstance(op_seq, bool) or not isinstance(op_seq, int)
+                or not 0 <= op_seq <= _INT64_MAX):
+            return "op_seq"
+    return None
+
+
+def _read_record_strict(conn) -> "dict | None":
+    """#1136 §14.1, the gates' reader (T1's, the reclaim chunk's and
+    normalization's): the parsed record for a valid paced record or a
+    validated legacy one; None only for an absent row. Raises `RecordInvalid`
+    on a read error, unparseable text, a legacy record with other keys, or a
+    paced record whose `balance_bytes`, `as_of`, `ledger` or `op_seq` fails
+    validation, so an invalid record never reads as full credit."""
+    raw = _read_record_raw(conn)
+    if raw is None:
+        return None
+    try:
+        record = json.loads(raw.rstrip(" "))
+    except (TypeError, ValueError) as exc:
+        raise RecordInvalid("the #780 record is not JSON") from exc
+    if not isinstance(record, dict):
+        raise RecordInvalid("the #780 record is not an object")
+    if record.get("policy_version") is None:
+        if not set(record) <= _LEGACY_VALID_KEYS:
+            raise RecordInvalid("the legacy #780 record has unknown keys")
+        return record
+    field = _paced_field_invalid(record)
+    if field is not None:
+        raise RecordInvalid(f"the paced record's {field} is invalid")
+    return record
+
+
+def _parse_record_text(raw: "str | None") -> "dict | None":
+    if not raw:
+        return None
+    try:
+        state = json.loads(str(raw).rstrip(" "))
+    except (TypeError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def settling_marker(raw: "str | None") -> bool:
+    """Whether a stored record carries T1's settling marker (a record that
+    does is not quiescent)."""
+    record = _parse_record_text(raw)
+    return isinstance(record, dict) and record.get("settling") is True
+
+
+def _store_record_text(conn, text: str) -> None:
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (RECLAIM_PENDING_KEY, text))
+
+
+def _settle_deletion_charge(conn, *, pre: PacingState, t1_stored: str,
+                            final: int, reserved: int,
+                            op_started: dt.datetime,
+                            cutoff_iso: str) -> "tuple[str, str | None]":
+    """T2 (spec §4.5, §13.2, §13.3): replace T1's stored value with the
+    record charged ``final`` (no marker), only while the record is still
+    T1's, in its own maintenance interval (never marked as a deletion and
+    ended on every path). Returns ``(settlement, durable raw record)``; the
+    raw is None when the durable charge is unknown. An exception other than
+    `sqlite3.Error` or `OSError` re-raises after the resolution."""
+    unchanged = int(final) == int(reserved)
+    good = "unchanged" if unchanged else "settled"
+    t2_stored = serialize_reclaim_record(dataclasses.replace(
+        pre.charge(final, op_started, started_utc=op_started),
+        continuation_cutoff=cutoff_iso).to_record())
+    interval = _lib_write_io.begin_interval("maintenance")
+    try:
+        failure = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if _read_record_raw(conn) != t1_stored:
+                conn.rollback()
+                return "record_changed", None
+            cursor = conn.execute(
+                "UPDATE cache_meta SET value=? WHERE key=?",
+                (t2_stored, RECLAIM_PENDING_KEY))
+            if cursor.rowcount != 1:
+                raise sqlite3.OperationalError("the #780 record row is missing")
+            conn.commit()
+            return good, t2_stored
+        except BaseException as exc:  # noqa: BLE001 - resolved below
+            failure = exc
+        try:
+            conn.rollback()
+            raw = _read_record_raw(conn)
+        except (sqlite3.Error, OSError):
+            outcome = ("unresolved", None)
+        else:
+            if raw == t2_stored:
+                outcome = (good, t2_stored)
+            elif raw == t1_stored:
+                outcome = ("settle_failed", t1_stored)
+            else:
+                outcome = ("record_changed", None)
+        if not isinstance(failure, (sqlite3.Error, OSError)):
+            raise failure
+        return outcome
+    finally:
+        _lib_write_io.end_interval(interval)
+
+
 def _record_int(op: dict, key: str) -> "int | None":
     value = op.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -725,7 +1033,8 @@ def recompute_charge(op: dict) -> "int | None":
     with its `phase` ("delete" | "reclaim")."""
     if not isinstance(op, dict):
         return None
-    if op.get("reservation_version") != RESERVATION_VERSION:
+    version = op.get("reservation_version")
+    if isinstance(version, bool) or version not in (2, RESERVATION_VERSION):
         return None
     phase = op.get("phase") or op.get("kind")
     if phase == "delete":
@@ -734,9 +1043,12 @@ def recompute_charge(op: dict) -> "int | None":
         if None in values or values[3] <= 0 or values[2] <= 0:
             return None
         rows, page_count, usable_size, page_size = values
-        return deletion_reservation(rows, page_count=page_count,
-                                    usable_size=usable_size,
-                                    page_size=page_size)
+        reserved = deletion_reservation(rows, page_count=page_count,
+                                        usable_size=usable_size,
+                                        page_size=page_size)
+        if version == 2:
+            return reserved
+        return _settled_charge(op, reserved, page_size)
     if phase == "reclaim":
         values = [_record_int(op, k) for k in (
             "identified_pages", "unidentified_pages", "page_size",
@@ -746,6 +1058,32 @@ def recompute_charge(op: dict) -> "int | None":
         identified, unidentified, page_size, fixed = values
         return reclaim_reservation(identified, unidentified,
                                    page_size=page_size, fixed_bytes=fixed)
+    return None
+
+
+def _settled_charge(op: dict, reserved: int, page_size: int) -> "int | None":
+    """#1136 §13.7: a version-3 deletion's durable charge from its own
+    fields: the basis formula for ``settled``/``unchanged``, R for
+    ``settle_failed``, unknown (None) for ``record_changed``/``unresolved``
+    and anything else."""
+    settlement = op.get("settlement")
+    if settlement == "settle_failed":
+        return reserved
+    if settlement not in ("settled", "unchanged"):
+        return None
+    basis = op.get("charge_basis")
+    if basis == "reserved":
+        return reserved
+    measured = _record_int(op, "interval_write_bytes")
+    if measured is None:
+        return None
+    if basis == "bounded":
+        return max(reserved, measured)
+    if basis == "measured":
+        frames = _record_int(op, "frames_written")
+        if frames is None:
+            return None
+        return max(settled_charge_bound(frames, page_size), measured)
     return None
 
 
@@ -1314,11 +1652,16 @@ class OperationResult:
     op_id: int
     kind: str                 # "delete" | "reclaim"
     outcome: str              # "ok" | "gated" | "no_progress" | "skipped"
+    # #1136 §13.8, review F2: the operation's own start (`op_started`, the
+    # visit instant plus the elapsed visit clock), the instant it gated,
+    # accrued and booked its charge at, never the visit instant.
     started_at: dt.datetime
     duration_s: float
     rows: int = 0
     pages: int = 0
-    charged_bytes: int = 0
+    # #1136: a deletion's DURABLE charge and balance after it (None when the
+    # settlement left the charge unknown).
+    charged_bytes: "int | None" = 0
     balance_before_bytes: "int | None" = None
     balance_after_bytes: "int | None" = None
     mode: str = ""
@@ -1352,11 +1695,24 @@ class OperationResult:
     inspection_ms: "int | None" = None
     freelist_reduction: "int | None" = None
     page_count_reduction: "int | None" = None
+    # #1136: the settlement. R, T1's `CACHE_WRITE` count f, X (the T1
+    # interval's kernel delta when its status is "ok"), the basis, the
+    # settlement, the first refused admission check, and T1's duration.
+    reserved_bytes: "int | None" = None
+    frames_written: "int | None" = None
+    interval_write_bytes: "int | None" = None
+    charge_basis: "str | None" = None
+    settlement: "str | None" = None
+    settlement_reason: "str | None" = None
+    t1_seconds: "float | None" = None
+    # #1136 §14.5: E, the bytes the deletion's exclusion marked (None when
+    # nothing was marked), so offline tools replay the exact capped span.
+    excluded_bytes: "int | None" = None
 
     def as_phase_payload(self) -> dict:
         return {
             "op_id": self.op_id,
-            "started_at": _iso(self.started_at),
+            "started_at": _iso_us(self.started_at),
             "duration_s": self.duration_s,
             "rows": self.rows,
             "pages_reclaimed": self.pages,
@@ -1391,6 +1747,14 @@ class OperationResult:
             "inspection_ms": self.inspection_ms,
             "freelist_reduction": self.freelist_reduction,
             "page_count_reduction": self.page_count_reduction,
+            "reserved_bytes": self.reserved_bytes,
+            "frames_written": self.frames_written,
+            "interval_write_bytes": self.interval_write_bytes,
+            "charge_basis": self.charge_basis,
+            "settlement": self.settlement,
+            "settlement_reason": self.settlement_reason,
+            "t1_seconds": self.t1_seconds,
+            "excluded_bytes": self.excluded_bytes,
         }
 
 
@@ -1463,20 +1827,46 @@ def _delete_group_locked(conn: sqlite3.Connection, group: ExpiredGroup, *,
                          rows: int, mode: str, started_at: dt.datetime,
                          cutoff_iso: str, clock, visit_clock0
                          ) -> OperationResult:
-    """`delete_group`'s one transaction under the group cache."""
+    """`delete_group`'s operation under the group cache: T1 (the deletion,
+    charged R with the settling marker), then T2 (the settlement to C), then
+    the durable record's publication and the deletion's exclusion
+    (#1136 spec §4, §13.4)."""
     interval = _lib_write_io.begin_interval("maintenance")
     t0 = clock()
     op_started = _operation_start(started_at, t0, visit_clock0)
+    # Review F9: the interval closes on every path out of the handle checks
+    # and T1 (an exception before BEGIN included); after COMMIT it is ended
+    # below, before T2.
+    t1_committed = False
     try:
+        # §4.3/§13.6: the handle checks before the reset, outside T1.
+        store = _resolve_main_db_path(conn)
+        filename = _wal.handle_filename(conn)
+        try:
+            # Review F7: both sides resolved, so a symlinked path to the
+            # same file is the same file.
+            filename_ok = (filename is not None and bool(store)
+                           and os.path.realpath(filename)
+                           == os.path.realpath(store))
+        except (TypeError, ValueError, OSError):
+            filename_ok = False
+        counter_admitted = _wal.cache_write_reader_admitted()
+        counter_owned = _wal.armed(conn)
+        vfs_name = _wal.handle_vfs_name(conn)
+        reset_ok = _wal.reset_cache_writes(conn)
+        t1_begin = _t1_clock()
         conn.execute("BEGIN IMMEDIATE")
-        state = PacingState.from_record(read_reclaim_pending(conn), started_at)
-        before = state.available(started_at)
+        state = PacingState.from_record(_read_record_strict(conn), op_started)
+        before = state.available(op_started)
         if before < 0:
             conn.rollback()
             observation = _lib_write_io.end_interval(interval)
-            return _result("delete", "gated", state, started_at, t0, clock,
+            return _result("delete", "gated", state, op_started, t0, clock,
                            observation, balance_before_bytes=before,
                            balance_after_bytes=before, mode=mode)
+        settings = read_settlement_settings(conn)
+        source_id = str(conn.execute(
+            "SELECT sqlite_source_id()").fetchone()[0])[:96]
         # Q8: the geometry is read inside this transaction, before the
         # reservation is recorded, so M_cap bounds this operation's file.
         geometry = deletion_geometry(conn)
@@ -1486,28 +1876,100 @@ def _delete_group_locked(conn: sqlite3.Connection, group: ExpiredGroup, *,
             rows, page_count=geometry.page_count,
             usable_size=geometry.usable_size, page_size=geometry.page_size)
         charged = dataclasses.replace(
-            state.charge(reservation, started_at, started_utc=op_started),
+            state.charge(reservation, op_started, started_utc=op_started),
             continuation_cutoff=cutoff_iso)
-        _write_reclaim_pending(conn, charged.to_record())
+        t1_stored = serialize_reclaim_record(charged.to_record(settling=True))
+        _store_record_text(conn, t1_stored)
         # #1090 §5.1: the applied cutoff commits with this deletion or not at
         # all, so a rolled-back deletion leaves no entitlement behind.
         _merge_applied_cutoff(conn, cutoff_iso)
         _delete_group_rows(conn, group)
         conn.commit()
-    except BaseException:
-        conn.rollback()
-        _lib_write_io.end_interval(interval)
-        raise
-    observation = _lib_write_io.end_interval(interval)
-    _lib_write_io.mark_deletion(observation, rows=rows)
-    return _result("delete", "ok", charged, started_at, t0, clock, observation,
-                   rows=rows, charged_bytes=reservation,
+        t1_committed = True
+        t1_seconds = max(0.0, _t1_clock() - t1_begin)
+    except BaseException as exc:  # noqa: BLE001 - resolved below
+        if not t1_committed:
+            try:
+                conn.rollback()
+            finally:
+                _lib_write_io.end_interval(interval)
+            raise
+        post_commit_failure = exc
+    else:
+        post_commit_failure = None
+    # After T1's COMMIT: f, the interval, C, then always T2 (§13.2). Review
+    # F9: an exception in any step before T2 still runs T2, with the
+    # `reserved` basis (durable charge R, marker cleared), and then
+    # propagates, so the visit fails visibly.
+    observation = None
+    if post_commit_failure is None:
+        try:
+            frames = _wal.read_cache_writes(conn)
+            observation = _lib_write_io.end_interval(interval)
+            handle_changes = _wal.handle_total_changes(conn)
+            conn_changes = int(getattr(conn, "total_changes", 0) or 0)
+            measured = (observation.process_write_bytes
+                        if observation.status == "ok" else None)
+            reason = settlement_admission(
+                mode=mode, sqlite_version=_sqlite_version_info(),
+                settings=settings, counter_admitted=counter_admitted,
+                filename_ok=filename_ok, reset_ok=reset_ok,
+                counter_owned=counter_owned, vfs_name=vfs_name,
+                handle_changes=handle_changes, conn_changes=conn_changes,
+                frames=frames, t1_seconds=t1_seconds)
+            bound = (settled_charge_bound(frames, geometry.page_size)
+                     if reason is None else None)
+            final, basis = final_charge(reserved=reservation, bound=bound,
+                                        interval_write_bytes=measured)
+        except BaseException as exc:  # noqa: BLE001 - T2 runs, re-raised
+            post_commit_failure = exc
+    if post_commit_failure is not None:
+        if observation is None:
+            try:
+                _lib_write_io.end_interval(interval)
+            except Exception:  # noqa: BLE001 - the original error wins
+                pass
+        final, basis = int(reservation), "reserved"
+    settlement, durable_raw = _settle_deletion_charge(
+        conn, pre=state, t1_stored=t1_stored, final=final,
+        reserved=reservation, op_started=op_started, cutoff_iso=cutoff_iso)
+    durable = _parse_record_text(durable_raw)
+    if post_commit_failure is not None:
+        # The `reserved` basis marks no exclusion; the durable record is
+        # still published, as on the ordinary path.
+        if durable is not None:
+            _publish_record(durable)
+        raise post_commit_failure
+    if settlement in ("settled", "unchanged"):
+        durable_charge = final
+    elif settlement == "settle_failed":
+        durable_charge = reservation
+    else:
+        durable_charge = None
+    balance_after = (_int_or_none(durable.get("balance_bytes"))
+                     if isinstance(durable, dict) else None)
+    # §13.4, §14.2: the durable record first, then, only once it was
+    # accepted, the exclusion capped at E = min(X, durable charge); no mark
+    # when either is unknown.
+    published = durable is not None and _publish_record(durable)
+    excluded = None
+    if published and durable_charge is not None and measured is not None:
+        excluded = min(int(measured), int(durable_charge))
+        _lib_write_io.mark_deletion(observation, rows=rows,
+                                    excluded_bytes=excluded)
+    return _result("delete", "ok", charged, op_started, t0, clock, observation,
+                   rows=rows, charged_bytes=durable_charge,
                    balance_before_bytes=before,
-                   balance_after_bytes=charged.balance_bytes, mode=mode,
+                   balance_after_bytes=balance_after, mode=mode,
                    page_count=geometry.page_count,
                    usable_size=geometry.usable_size,
                    page_size=geometry.page_size, pointer_map_cap=cap,
-                   reservation_version=RESERVATION_VERSION)
+                   reservation_version=RESERVATION_VERSION,
+                   sqlite_source_id=source_id,
+                   reserved_bytes=reservation, frames_written=frames,
+                   interval_write_bytes=measured, charge_basis=basis,
+                   settlement=settlement, settlement_reason=reason,
+                   t1_seconds=t1_seconds, excluded_bytes=excluded)
 
 
 def _run_incremental_vacuum_chunk(conn: sqlite3.Connection, steps: int) -> None:
@@ -1637,7 +2099,7 @@ def reclaim_chunk(conn: sqlite3.Connection, *, now_utc: dt.datetime,
     def skipped(reason, **fields):
         conn.rollback()
         observation = _lib_write_io.end_interval(interval)
-        return _result("reclaim", "skipped", state, started_at, t0, clock,
+        return _result("reclaim", "skipped", state, op_started, t0, clock,
                        observation, balance_before_bytes=before,
                        balance_after_bytes=before, mode="reclaim",
                        skip_reason=reason, reader_status=fields.pop(
@@ -1650,15 +2112,18 @@ def reclaim_chunk(conn: sqlite3.Connection, *, now_utc: dt.datetime,
             # The in-place state write needs the L-byte row; the attempt
             # normalizes it in its own transaction before any chunk.
             return skipped("state_record_unnormalized", reader_status=None)
-        state = PacingState.from_record(read_reclaim_pending(conn), started_at)
-        before = state.available(started_at)
+        # #1136 §13.5, §13.8: a strict gate read, accrued at the operation's
+        # start on the visit-wide clock anchor.
+        state = PacingState.from_record(_read_record_strict(conn),
+                                        op_started)
+        before = state.available(op_started)
         geometry = store_geometry(conn)
         free = 0 if geometry is None else geometry.freelist_count
         if before < 0 or free <= 0:
             conn.rollback()
             observation = _lib_write_io.end_interval(interval)
             return _result("reclaim", "gated" if before < 0 else "no_progress",
-                           state, started_at, t0, clock, observation,
+                           state, op_started, t0, clock, observation,
                            balance_before_bytes=before,
                            balance_after_bytes=before, mode="reclaim")
         source_id = str(conn.execute(
@@ -1688,7 +2153,7 @@ def reclaim_chunk(conn: sqlite3.Connection, *, now_utc: dt.datetime,
         reservation = plan.reservation_bytes
         remaining = after.freelist_count
         charged = dataclasses.replace(
-            state.charge(reservation, started_at, started_utc=op_started),
+            state.charge(reservation, op_started, started_utc=op_started),
             eligible=True,
             next_attempt_at=next_attempt_at or state.next_attempt_at,
             last_failure=None,
@@ -1714,7 +2179,7 @@ def reclaim_chunk(conn: sqlite3.Connection, *, now_utc: dt.datetime,
         raise
     observation = _lib_write_io.end_interval(interval)
     freelist_reduction = free - remaining
-    return _result("reclaim", "ok", charged, started_at, t0, clock,
+    return _result("reclaim", "ok", charged, op_started, t0, clock,
                    observation, pages=freelist_reduction,
                    charged_bytes=reservation, balance_before_bytes=before,
                    balance_after_bytes=charged.balance_bytes, mode="reclaim",
@@ -1774,12 +2239,14 @@ def _report(record_phase, result: OperationResult) -> None:
 def _update_record(db_path, mutate) -> None:
     """A state-only record write (no mutation, no charge) on a connection
     that never checkpoints; `mutate(record) -> record | None` (None = no
-    change, no write)."""
+    change, no write). #1136 §14.1: the record is read strictly, so an
+    invalid one raises `RecordInvalid` before any write (never rewritten as
+    full credit); only an absent row reads as None."""
     conn = _open_state_connection(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            record = read_reclaim_pending(conn)
+            record = _read_record_strict(conn)
             updated = mutate(record)
             if updated is None:
                 conn.rollback()
@@ -1833,7 +2300,8 @@ def _stamp_retention_complete(conn: sqlite3.Connection, now_utc: dt.datetime,
     try:
         _stamp_retention_prune(conn, now_utc)
         _merge_applied_cutoff(conn, cutoff_iso)
-        record = read_reclaim_pending(conn)
+        # #1136 §14.1: a strict read; an invalid record fails the visit.
+        record = _read_record_strict(conn)
         if isinstance(record, dict) and record.get("continuation_cutoff") is not None:
             _write_reclaim_pending(conn, {**record, "continuation_cutoff": None})
         settled = debt_token is not None and conn.execute(
@@ -1868,19 +2336,31 @@ def _meta_armed(conn: sqlite3.Connection, key: str) -> bool:
         return True
 
 
+def _exclusion_room_ok() -> bool:
+    """#1136 §13.9: the exclusion ring has room for this deletion's mark
+    without evicting one a five-minute window can still subtract."""
+    return _lib_write_io.exclusion_room() >= EXCLUSION_ROOM_MIN
+
+
 def _run_deletion_visit(db_path, *, now, retention_days, state, record_phase,
-                        clock, debt_token: "str | None" = None) -> PruneStats:
-    visit_clock0 = clock()
+                        clock, debt_token: "str | None" = None,
+                        visit_clock0: "float | None" = None) -> PruneStats:
+    if visit_clock0 is None:
+        visit_clock0 = clock()
     cutoff_iso = state.continuation_cutoff or _cutoff_iso(
         now - dt.timedelta(days=int(retention_days)))
     counts = {"claude_sessions": 0, "claude_messages": 0,
               "codex_conversations": 0, "codex_events": 0}
     complete = True
     settled = False
+    stopped = False
     conn = _open_deletion_connection(db_path)
     try:
         groups = expired_groups(conn, cutoff_iso)
         for index, group in enumerate(groups):
+            if not _exclusion_room_ok():
+                complete = False
+                break
             result = delete_group(conn, group, now_utc=now,
                                   cutoff_iso=cutoff_iso, clock=clock,
                                   visit_clock0=visit_clock0)
@@ -1894,6 +2374,10 @@ def _run_deletion_visit(db_path, *, now, retention_days, state, record_phase,
             else:
                 counts["codex_conversations"] += 1
                 counts["codex_events"] += result.rows
+            if result.settlement in _SETTLEMENT_STOPS:
+                complete = False
+                stopped = True
+                break
             if (result.balance_after_bytes is not None
                     and result.balance_after_bytes < 0
                     and index + 1 < len(groups)):
@@ -1904,13 +2388,16 @@ def _run_deletion_visit(db_path, *, now, retention_days, state, record_phase,
                                                 debt_token=debt_token)
     finally:
         conn.close()
-    return PruneStats(**counts, complete=complete, debt_settled=settled)
+    return PruneStats(**counts, complete=complete, debt_settled=settled,
+                      stopped=stopped)
 
 
 def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
                                  record_phase, clock, scan_budget_s,
                                  scan_checkpoint,
-                                 debt_token: "str | None" = None) -> PruneStats:
+                                 debt_token: "str | None" = None,
+                                 visit_clock0: "float | None" = None
+                                 ) -> PruneStats:
     """`_run_deletion_visit` with its enumeration bounded (#862 Task B).
 
     The same groups are deleted in the same order by the same `delete_group`
@@ -1925,13 +2412,18 @@ def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
     expired group, as before, and a visit that ends there with nothing left
     to delete is complete. A held cursor is resumed only when it started
     under ``debt_token`` (#1157 spec §3.8 rule 6), and the completing visit
-    settles the debt by compare-and-delete on that token."""
-    visit_clock0 = clock()
+    settles the debt by compare-and-delete on that token. A deletion whose
+    settlement left its charge unknown stops the visit (``stopped``), and so
+    does an exclusion ring without room (#1136 §4.5, §13.9)."""
+    if visit_clock0 is None:
+        visit_clock0 = clock()
     counts = {"claude_sessions": 0, "claude_messages": 0,
               "codex_conversations": 0, "codex_events": 0}
     complete = False
     settled = False
     in_debt = False
+    halted = False
+    settle_stop = False
     conn = _open_deletion_connection(db_path)
     try:
         cursor = _resume_cursor(conn, db_path, state, now, retention_days,
@@ -1939,9 +2431,12 @@ def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
 
         def delete(group: ExpiredGroup) -> bool:
             """True to continue; False when the visit must stop here."""
-            nonlocal in_debt
-            if in_debt:
+            nonlocal in_debt, halted, settle_stop
+            if in_debt or halted:
                 return False   # another group is due: not complete
+            if not _exclusion_room_ok():
+                halted = True
+                return False
             result = delete_group(conn, group, now_utc=now,
                                   cutoff_iso=cursor.cutoff, clock=clock,
                                   visit_clock0=visit_clock0)
@@ -1954,6 +2449,9 @@ def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
             else:
                 counts["codex_conversations"] += 1
                 counts["codex_events"] += result.rows
+            if result.settlement in _SETTLEMENT_STOPS:
+                settle_stop = halted = True
+                return False
             if (result.balance_after_bytes is not None
                     and result.balance_after_bytes < 0):
                 in_debt = True
@@ -1997,14 +2495,15 @@ def _run_budgeted_deletion_visit(db_path, *, now, retention_days, state,
                 break
             cursor.provider, cursor.by_path, cursor.after = (
                 cursor.provider + 1, False, None)
-        if cursor.provider >= len(_PROVIDER_ORDER):
+        if cursor.provider >= len(_PROVIDER_ORDER) and not halted:
             complete = True
             settled = _stamp_retention_complete(
                 conn, now, cursor.cutoff, debt_token=cursor.debt_token)
             _SCAN_CURSORS.pop(str(db_path), None)
     finally:
         conn.close()
-    return PruneStats(**counts, complete=complete, debt_settled=settled)
+    return PruneStats(**counts, complete=complete, debt_settled=settled,
+                      stopped=settle_stop)
 
 
 
@@ -2052,7 +2551,8 @@ def _hold_after_failure(db_path, now: dt.datetime) -> None:
         seconds=RECLAIM_ATTEMPT_INTERVAL_SECONDS)
 
 
-def _run_reclaim_attempt(db_path, *, now, record_phase, clock) -> None:
+def _run_reclaim_attempt(db_path, *, now, record_phase, clock,
+                         visit_clock0: "float | None" = None) -> None:
     next_attempt = now + dt.timedelta(seconds=RECLAIM_ATTEMPT_INTERVAL_SECONDS)
     try:
         conn = _open_reclaim_connection(db_path)
@@ -2060,11 +2560,14 @@ def _run_reclaim_attempt(db_path, *, now, record_phase, clock) -> None:
         _hold_after_failure(db_path, now)
         _record_reclaim_failure(db_path, exc.reason, now)
         _report(record_phase, OperationResult(
-            op_id=0, kind="reclaim", outcome="skipped", started_at=now,
+            op_id=0, kind="reclaim", outcome="skipped",
+            started_at=_operation_start(now, clock(), visit_clock0),
             duration_s=0.0, mode="reclaim", skip_reason=exc.reason,
             reader_status=exc.reason))
         return
     started = clock()
+    if visit_clock0 is None:
+        visit_clock0 = started
     try:
         # §5.4 "State write": a legacy-length or absent record is normalized
         # in its own uncharged transaction before the first chunk.
@@ -2078,7 +2581,7 @@ def _run_reclaim_attempt(db_path, *, now, record_phase, clock) -> None:
             remaining = RECLAIM_DEADLINE_SECONDS - (clock() - started)
             result = reclaim_chunk(conn, now_utc=now, next_attempt_at=next_attempt,
                                    clock=clock, deadline_s=remaining,
-                                   visit_clock0=started)
+                                   visit_clock0=visit_clock0)
             _report(record_phase, result)
             if result.outcome == "skipped" and (
                     result.skip_reason in _IN_MEMORY_SKIP_REASONS):
@@ -2088,6 +2591,10 @@ def _run_reclaim_attempt(db_path, *, now, record_phase, clock) -> None:
                 _publish_refusal(db_path, None, now)
             if result.outcome != "ok" or (result.balance_after_bytes or 0) < 0:
                 break
+    except RecordInvalid:
+        # #1136 §14.1: an invalid record fails the visit, with no write; it
+        # is never recorded as a failure through a rewrite of the record.
+        raise
     except sqlite3.Error:
         _hold_after_failure(db_path, now)
         _record_reclaim_failure(db_path, "sqlite_error", now)
@@ -2096,12 +2603,26 @@ def _run_reclaim_attempt(db_path, *, now, record_phase, clock) -> None:
             conn.close()
 
 
-def _publish_record(record) -> None:
-    """Hand the latest ledger to this process's `writeIo.maintenance`."""
+def _publish_record(record) -> bool:
+    """Hand the latest ledger to this process's `writeIo.maintenance`.
+    True only when `set_maintenance_record` accepted it (#1136 §14.2)."""
     try:
         _lib_write_io.set_maintenance_record(record)
     except Exception:  # noqa: BLE001 — telemetry must not fail maintenance
-        pass
+        return False
+    return True
+
+
+def _publish_stored_record(conn) -> bool:
+    """Publish the stored record read strictly (#1136 §14.2). When the read
+    fails or the record is invalid, nothing is published, so the last
+    verified ledger stays in place: a failed read is never published as an
+    empty ledger. An absent row is a verified state (no charges)."""
+    try:
+        record = _read_record_strict(conn)
+    except RecordInvalid:
+        return False
+    return _publish_record(record)
 
 
 def _maybe_prune_conversation_retention(
@@ -2253,6 +2774,9 @@ def _admitted_retention_visit(
     except OSError:
         return None
     now = now_utc.astimezone(UTC)
+    # #1136 §13.8: one visit-wide clock anchor, taken with `now`, for both
+    # phases' operation starts.
+    visit_clock0 = clock()
     db_path = _resolve_main_db_path(conn)
     maint_fh = open(core.CONVERSATIONS_LOCK_MAINTENANCE_PATH, "w")
     try:
@@ -2261,7 +2785,7 @@ def _admitted_retention_visit(
         except (BlockingIOError, OSError):
             return None  # another visit holds it; skip cleanly, do NOT stamp
         record = read_reclaim_pending(conn)
-        _publish_record(record)
+        _publish_stored_record(conn)
         state = PacingState.from_record(record, now)
         episode = reclaim_episode_active(store_geometry(conn), state.eligible)
         episode_ended = state.eligible and not episode
@@ -2319,16 +2843,20 @@ def _admitted_retention_visit(
                         state=state, record_phase=record_phase, clock=clock,
                         scan_budget_s=scan_budget_s,
                         scan_checkpoint=scan_checkpoint,
-                        debt_token=debt_token)
+                        debt_token=debt_token, visit_clock0=visit_clock0)
                 elif funded and deletion_due:
                     stats = _run_deletion_visit(
                         db_path, now=now, retention_days=retention_days,
                         state=state, record_phase=record_phase, clock=clock,
-                        debt_token=debt_token)
-                if funded and reclaim_due:
+                        debt_token=debt_token, visit_clock0=visit_clock0)
+                # #1136 §4.5: a settlement with an unknown charge stops the
+                # whole visit, reclaim included.
+                if funded and reclaim_due and not (
+                        stats is not None and stats.stopped):
                     _run_reclaim_attempt(db_path, now=now,
-                                         record_phase=record_phase, clock=clock)
-                _publish_record(read_reclaim_pending(conn))
+                                         record_phase=record_phase, clock=clock,
+                                         visit_clock0=visit_clock0)
+                _publish_stored_record(conn)
                 return stats if stats is not None else gated
             finally:
                 try:

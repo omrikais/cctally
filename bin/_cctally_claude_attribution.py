@@ -27,7 +27,7 @@ import dataclasses
 import datetime as dt
 import json
 import sqlite3
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import _cctally_core
 import _lib_account_binding
@@ -166,11 +166,18 @@ def schema_present(conn) -> bool:
     return _cctally_db.claude_attribution_schema_present(conn)
 
 
-def _meta_json(conn, key):
+def _meta_json(conn, key, *, correctness: bool = False):
+    """``cache_meta[key]`` decoded, or None. A ``correctness`` read inside the
+    Claude accounting sync re-raises a classified busy instead of reading as
+    an absent table (#1195 6.5); diagnostic reads keep the degrade."""
     try:
         row = conn.execute(
             "SELECT value FROM cache_meta WHERE key=?", (key,)).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if correctness:
+            import _cctally_db
+            if _cctally_db._claude_busy_propagates(exc):
+                raise
         return None
     if row is None or row[0] is None:
         return None
@@ -261,8 +268,9 @@ def _admission_fingerprint(boundary):
 def _stored_cursor(conn, fingerprint):
     """The replay cursor, or ``None`` when it is absent, malformed, or was
     written under another rule version or admission boundary (each of which
-    invalidates the derived tables)."""
-    doc = _meta_json(conn, CURSOR_KEY)
+    invalidates the derived tables). An unreadable cursor inside the Claude
+    accounting sync never selects authoritative reconstruction (#1195 6.5)."""
+    doc = _meta_json(conn, CURSOR_KEY, correctness=True)
     if not isinstance(doc, dict):
         return None
     if doc.get("rule") != K.RULE_VERSION or doc.get(
@@ -930,7 +938,12 @@ def align_row(conn, row_id: int, decision: StoredDecision) -> bool:
     return changed
 
 
-def _unlinked_rows(conn, *, source_paths, after_id, limit):
+# #1172 spec 4.5: the optional id filter, one JSON-array bind however many
+# ids it names.
+_ROW_ID_FILTER = " AND id IN (SELECT value FROM json_each(?))"
+
+
+def _unlinked_rows(conn, *, source_paths, after_id, limit, row_ids=None):
     sql = (f"SELECT id, source_path, line_offset, msg_id, req_id, account_key,"
            f" {_PROJECTION_COLUMNS} FROM session_entries "
            "WHERE attribution_decision_key IS NULL AND id > ?")
@@ -938,6 +951,9 @@ def _unlinked_rows(conn, *, source_paths, after_id, limit):
     if source_paths is not None:
         sql += " AND source_path IN (%s)" % ",".join("?" * len(source_paths))
         params.extend(source_paths)
+    if row_ids is not None:
+        sql += _ROW_ID_FILTER
+        params.append(row_ids)
     sql += " ORDER BY id LIMIT ?"
     params.append(int(limit))
     cursor = conn.execute(sql, params)
@@ -945,20 +961,25 @@ def _unlinked_rows(conn, *, source_paths, after_id, limit):
     return [dict(zip(names, row)) for row in cursor.fetchall()]
 
 
-def _unlinked_remaining(conn, *, source_paths, after_id) -> bool:
+def _unlinked_remaining(conn, *, source_paths, after_id,
+                        row_ids=None) -> bool:
     sql = ("SELECT 1 FROM session_entries WHERE attribution_decision_key "
            "IS NULL AND id > ?")
     params = [int(after_id)]
     if source_paths is not None:
         sql += " AND source_path IN (%s)" % ",".join("?" * len(source_paths))
         params.extend(source_paths)
+    if row_ids is not None:
+        sql += _ROW_ID_FILTER
+        params.append(row_ids)
     return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
 
 
 def preserve_unlinked_rows(conn, *, journal_hw,
                            source_paths: "Sequence[str] | None" = None,
                            after_id: int = 0, limit: "int | None" = None,
-                           appended: "list | None" = None
+                           appended: "list | None" = None,
+                           row_ids: "Iterable[int] | None" = None,
                            ) -> PreserveResult:
     """Link every unlinked ``session_entries`` row (``id > after_id``, at
     most ``limit``, optionally only those of ``source_paths``) in ``id``
@@ -974,11 +995,19 @@ def preserve_unlinked_rows(conn, *, journal_hw,
     commits the links with whatever progress it records. Raises
     ``AttributionJournalUnavailable`` when an append fails; the caller rolls
     back, and decisions already appended are recovered by the next replay.
-    ``appended`` is passed to ``append_decisions``."""
+    ``appended`` is passed to ``append_decisions``. ``row_ids`` (#1172 spec
+    4.5), when given, restricts the rows to exactly those ids: the displaced
+    rows of a rewrite, so no retained row is touched."""
     if source_paths is not None:
         source_paths = list(source_paths)
         if not source_paths:
             return PreserveResult(0, 0, 0, int(after_id), False)
+    id_filter = None
+    if row_ids is not None:
+        ids = sorted({int(i) for i in row_ids})
+        if not ids:
+            return PreserveResult(0, 0, 0, int(after_id), False)
+        id_filter = json.dumps(ids)
     saved = aligned = exported = 0
     last_id = int(after_id)
     budget = None if limit is None else int(limit)
@@ -987,7 +1016,8 @@ def preserve_unlinked_rows(conn, *, journal_hw,
         size = _PRESERVE_CHUNK if budget is None else min(
             budget, _PRESERVE_CHUNK)
         rows = _unlinked_rows(conn, source_paths=source_paths,
-                              after_id=last_id, limit=size)
+                              after_id=last_id, limit=size,
+                              row_ids=id_filter)
         if not rows:
             break
         to_export = []
@@ -1027,5 +1057,5 @@ def preserve_unlinked_rows(conn, *, journal_hw,
         if budget is not None:
             budget -= len(rows)
     remaining = _unlinked_remaining(conn, source_paths=source_paths,
-                                    after_id=last_id)
+                                    after_id=last_id, row_ids=id_filter)
     return PreserveResult(saved, aligned, exported, last_id, remaining)

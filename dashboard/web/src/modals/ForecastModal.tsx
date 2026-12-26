@@ -2,6 +2,8 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { Modal } from './Modal';
 import { ShareIcon } from '../components/ShareIcon';
+import { PanelReadFailure } from '../components/PanelReadFailure';
+import { PanelSkeleton } from '../components/PanelSkeleton';
 import { resolveVerdict } from '../lib/verdict';
 import { fmt } from '../lib/fmt';
 import { dispatch, getState, subscribeStore } from '../store/store';
@@ -9,7 +11,8 @@ import { openShareModal } from '../store/shareSlice';
 import { sourceAccounts } from '../store/accountFocus';
 import { BudgetComposition } from '../components/BudgetBlock';
 import {
-  codexLiveQuotaKeys,
+  codexDollarsPerPercent,
+  codexForecastWindow,
   presentationCodexAccountForecasts,
   presentationForecast,
   presentationForecastComposition,
@@ -17,6 +20,8 @@ import {
   type CodexAccountForecastRow,
   type ForecastPresentation,
   type ProviderPresentationSection,
+  panelReadState,
+  type ProviderReadState,
 } from '../lib/dashboardPresentation';
 import type { Envelope, ForecastEnvelope, SourceName } from '../types/envelope';
 import { SourceChip } from '../panels/sourcePanel';
@@ -24,6 +29,7 @@ import { providerAccentClass } from '../lib/providerAccent';
 import { dollarsPerPercentQualification, dollarsPerPercentReason } from '../lib/withheldCopy';
 import { basisLong, causeLong, rateChangeSummary } from '../lib/quotaCopy';
 import { useDisplayTz } from '../hooks/useDisplayTz';
+import { useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
 import { alertNavigation, envelopeNow, parseInstantMs } from '../lib/alertScope';
 import { followAlertTarget } from '../store/followAlertTarget';
 
@@ -57,6 +63,7 @@ function ForecastExplain({
   source: SourceName;
   verdict: string | null | undefined;
 }) {
+  const displayed = useDisplayedClaudeWeek(env);
   if (verdict !== 'cap' && verdict !== 'capped') return null;
   const liveEndIso = source === 'claude'
     ? env?.current_week?.reset_at_utc ?? null
@@ -80,6 +87,7 @@ function ForecastExplain({
     // against the other provider's week.
     source === 'claude' ? env : ({ ...(env ?? {}), current_week: null } as Envelope),
     envelopeNow(env),
+    source === 'claude' ? displayed : null,
   );
   if (!nav.available || nav.target == null) {
     // #620 S2 — the sentence stays; the diagnosis of this week's own window is
@@ -544,12 +552,17 @@ function codexPerAccountRows(
 
 function AllForecastSection({
   section,
+  read,
   perAccountRows,
 }: {
+  read: ProviderReadState | undefined;
   section: ProviderPresentationSection<ForecastPresentation>;
   perAccountRows: CodexAccountForecastRow[] | null;
 }) {
   const value = section.value;
+  // The provider's own status can be `empty`, which an unread forecast is not.
+  const status = value != null || read == null || read.status === 'ok' ? section.status
+    : read.status === 'failed' ? 'unavailable' : 'loading';
   const verdict = perAccountRows != null ? null : resolveVerdict(value?.verdict ?? null);
   return (
     <section
@@ -565,8 +578,8 @@ function AllForecastSection({
         </h3>
         <SourceChip source={section.source} />
         <strong>{section.label} forecast</strong>
-        {section.status !== 'available' && perAccountRows == null && (
-          <span className="provider-section-status">{section.status}</span>
+        {status !== 'available' && perAccountRows == null && (
+          <span className="provider-section-status">{status}</span>
         )}
       </div>
       {/* #556 S4 F8 - the subsection headings below render at h4, one level
@@ -575,9 +588,17 @@ function AllForecastSection({
           level is unconditional here rather than gated on an `embedded` flag.
           Left at h3 they would be apparent PEERS of the provider that contains
           them, which is a worse hierarchy than no heading at all. */}
+      {read?.status === 'failed' && (
+        <PanelReadFailure
+          source={read.source} noun="forecast" retrying={read.retrying}
+          hasRows={value != null} className="provider-section-reason"
+        />
+      )}
       {perAccountRows != null ? (
         <CodexPerAccountForecastTable rows={perAccountRows} />
-      ) : value == null ? (
+      ) : value == null ? read?.status === 'failed' ? null : read?.status === 'loading' ? (
+        <PanelSkeleton />
+      ) : (
         <div className="provider-section-reason m-unavailable">{section.reason}</div>
       ) : (
         <>
@@ -666,6 +687,7 @@ function AllForecastModal() {
   // is what the row's `filters every panel` qualifier states.
   const codexScope = useAccountScope('all', scopeProviderFor('all'));
   const perAccountRows = codexPerAccountRows(env, codexScope.accountKey);
+  const reads = panelReadState(env, 'all', 'forecast', codexScope.accountKey);
   const headerExtras = (
     <ShareIcon
       panel="forecast"
@@ -685,6 +707,7 @@ function AllForecastModal() {
           <AllForecastSection
             key={section.source}
             section={section}
+            read={reads.find((read) => read.source === section.source)}
             perAccountRows={section.source === 'codex' ? perAccountRows : null}
           />
         ))}
@@ -703,7 +726,8 @@ function AllForecastModal() {
 // saying it does not identify or estimate usage from another machine.
 //
 // Renders nothing at all when the server published no quota object — every
-// server predating this session, and every Codex projection.
+// server predating this session. The object is Claude's on every source, so the
+// Codex modal does not mount this (#1222).
 export function QuotaSection({ env }: { env: Envelope | null }): JSX.Element | null {
   const display = useDisplayTz();
   const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
@@ -800,14 +824,11 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
     ? null
     : codexPerAccountRows(env, scope.accountKey);
   const presented = presentationForecast(env, source);
-  // #373: a separate model pool is listed but is not account-level standard
-  // quota. The fallback needs the same exclusion as the primary `find`, or a
-  // foreign pool becomes the account's forecast whenever no weekly row exists.
-  const accountHistories = (env?.sources?.codex?.data?.quota.histories ?? [])
-    .filter((row) => !row.model_scoped);
-  const nativeHistory = accountHistories.find(
-    (row) => row.window_minutes === 10_080,
-  ) ?? accountHistories[0];
+  const [read] = panelReadState(env, source, 'forecast', isClaude ? null : scope.accountKey);
+  const codexData = env?.sources?.codex?.data;
+  const {
+    selection: weeklySelection, history: nativeHistory, live: nativeLive,
+  } = codexForecastWindow(codexData?.quota);
   const nativeForecast = nativeHistory?.forecast;
   // #416 QA P3-1 — the sibling read of the same already-reset window. The
   // retained `forecast.rate_percent_per_hour` is RENDERED twice (under the
@@ -817,9 +838,6 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
   // so the rate was the only leak. `env` is the SCOPED envelope, so under focus
   // this reads the account's own child — the same subtree `nativeHistory` came
   // from, which is what keeps the shared-root collision (P2-1) out of here.
-  const nativeLive = nativeHistory != null && codexLiveQuotaKeys(
-    env?.sources?.codex?.data?.quota,
-  ).has(nativeHistory.key);
   const nativeRate = nativeLive ? nativeForecast?.rate_percent_per_hour ?? null : null;
   const nativeRemainingHours = nativeForecast?.remaining_seconds == null
     ? null
@@ -827,9 +845,17 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
   const nativeElapsedHours = nativeHistory?.window_minutes == null || nativeRemainingHours == null
     ? null
     : Math.max(0, nativeHistory.window_minutes / 60 - nativeRemainingHours);
-  const nativeWeek = presentationPeriodRows(env, 'codex', 'weekly')[0];
-  const nativeDollarsPerPercent = nativeWeek?.dollar_per_pct ?? null;
   const nativeCurrentPercent = nativeHistory?.current_percent ?? null;
+  // #1222 — the first weekly period by label can belong to another window, so a
+  // resolved window is priced the way the hero prices it.
+  const nativeDollarsPerPercent = (() => {
+    if (weeklySelection.kind === 'none') return null;
+    if (weeklySelection.kind === 'legacy') {
+      return presentationPeriodRows(env, 'codex', 'weekly')[0]?.dollar_per_pct ?? null;
+    }
+    const { active } = weeklySelection;
+    return codexDollarsPerPercent(codexData, active.current_percent, active);
+  })();
   const nativeRemainingDays = nativeRemainingHours == null ? null : nativeRemainingHours / 24;
   const nativeBudget100 = nativeDollarsPerPercent == null || nativeCurrentPercent == null || !nativeRemainingDays
     ? null
@@ -941,6 +967,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
     );
   }
 
+  const absent = isClaude ? !fc : nativeForecast == null;
   return (
     <Modal
       title="Forecast — explain"
@@ -965,10 +992,17 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
               Codex native quota
             </span>
           )}
-          {((isClaude && !fc) || (!isClaude && nativeForecast == null)) && (
+          {absent && read.status === 'ok' && (
             <span className="m-pill m-unavailable">Forecast unavailable</span>
           )}
         </div>
+        {read.status === 'failed' && (
+          <PanelReadFailure
+            source={source} noun="forecast" retrying={read.retrying}
+            hasRows={!absent} className="provider-section-reason"
+          />
+        )}
+        {absent && read.status === 'loading' && <PanelSkeleton lines={1} />}
 
         <div className="m-hero cols-2">
           <div className="m-kv kv-wa">
@@ -997,7 +1031,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
           </div>
         </div>
 
-        <QuotaSection env={env} />
+        {isClaude ? <QuotaSection env={env} /> : null}
 
         <h3 className="m-sec sec-range">
           <svg className="icon" aria-hidden="true">

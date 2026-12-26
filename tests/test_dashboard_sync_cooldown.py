@@ -611,7 +611,7 @@ def _site_refresh_tui(monkeypatch, lock):
     tui = importlib.import_module("_cctally_tui")
 
     def factory(**_kw):
-        def locked(skip_sync):
+        def locked(skip_sync, separate_walks=False):
             _locked_body()
         locked._ingest_prediction = lambda skip_sync: 0.05
         return locked

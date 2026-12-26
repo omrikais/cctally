@@ -1,6 +1,6 @@
 import type { AlertEntry, AlertsSettingsEnvelope, DashboardSelection, Envelope, MeterRateChangeEntry, SessionRow, SourceAlertRow, SourceName } from '../types/envelope';
 import type { SourceResource } from '../hooks/useSourceDetail';
-import { seedFormsForRow, toastAlertId } from '../lib/alertIdentity';
+import { seedFormsForRow, toastAlertId, type AlertFeed } from '../lib/alertIdentity';
 import { clearFocusOrigin } from '../lib/toastFocus';
 import {
   conversationRefKey,
@@ -56,6 +56,7 @@ import {
   type BasketAction,
   type BasketSlice,
 } from './basketSlice';
+import { nextDoctorAggregate } from './doctor';
 import { loadActiveSource, saveActiveSource } from './sourcePrefs';
 import {
   resolveViewAccountFocus,
@@ -65,6 +66,7 @@ import {
   type AccountFocusSlot,
   type AccountFocusState,
 } from './accountFocus';
+import { selectClaudeWeek } from './claudeWeek';
 import { scopeEnvelope } from './accountScope';
 import { resolveSourceView } from './sourceView';
 import { deriveVisiblePanelOrder, mapVisibleReorderToFull } from '../lib/visiblePanelOrder';
@@ -658,9 +660,9 @@ export interface UIState {
   // master dispatch wrapper below. State shape + pure reducer live in
   // basketSlice.ts.
   basket: BasketSlice;
-  // Doctor subcommand (spec §6). Aggregate-only block written by the
-  // SSE ingest each tick (full per-check report fetched lazily via GET
-  // /api/doctor by the DoctorModal). `null` until the first envelope
+  // Doctor subcommand (spec §6). The newest aggregate from either an
+  // update frame or the full report the DoctorModal fetches lazily via
+  // GET /api/doctor (#1221). `null` until the first envelope
   // arrives, then a `DoctorAggregate`. `doctorModalOpen` is part of
   // the store (NOT `openModal`) so the `d` keymap's composite guard
   // can read it alongside `update.modalOpen` + `inputMode` per spec
@@ -1204,12 +1206,18 @@ export function updateSnapshot(snap: Envelope | null): boolean {
   // stayed stuck — for a tab that was merely hidden while the server restarted.
   const epochChanged = _serverEpochChanged(snap);
   if (!epochChanged && ga && lastGeneratedAt && ga < lastGeneratedAt) return false;
+  // #1221: the frame's Doctor block has its own age, so it is ordered by its
+  // own stamp here, where a restarted server can still be recognised.
+  const restart = epochChanged
+    ? { clockBehind: ga < (state.snapshot?.generated_at ?? '') }
+    : null;
   if (epochChanged) lastGeneratedAt = '';
   if (ga) lastGeneratedAt = ga;
   const next = {
     ...state,
     snapshot: snap,
     snapshotObservedAtMs: snap == null ? null : Date.now(),
+    doctor: nextDoctorAggregate(state.doctor, snap?.doctor, restart),
   };
   // Reconcile BEFORE the search recompute so both run against one coherent
   // state object, and so a settlement lands in the same emit as the frame that
@@ -1400,6 +1408,9 @@ export type Action =
       rateChanges?: MeterRateChangeEntry[];
       alertsSettings: AlertsSettingsEnvelope;
       isFirstTick: boolean;
+      // #1179 — feeds with no readable frame before this one. Their rows are
+      // marked seen without a toast, as every row is on the first tick.
+      silentFeeds?: AlertFeed[];
     }
   // cache-failure-markers spec §5 — mirror the snapshot's `dashboard_prefs`
   // block into the named slice each tick (the SSE handler dispatches this
@@ -1450,10 +1461,10 @@ export type Action =
   // capacity-rejection toast.
   | BasketAction
   // Doctor subcommand (spec §6).
-  // SET_DOCTOR_AGGREGATE writes the SSE-mirrored aggregate slice (the
-  //   ingest in sse.ts dispatches this each tick when snap.doctor is
-  //   present). Missing field → no dispatch (slice stays as last
-  //   known good, mirroring the UPDATE slice's tolerance).
+  // SET_DOCTOR_AGGREGATE writes the chip's aggregate slice from a report
+  //   the Doctor modal fetched. Update frames reach the slice through
+  //   updateSnapshot, which keeps the newer report (store/doctor.ts); a
+  //   frame without the field leaves the slice as last known good.
   // OPEN_DOCTOR_MODAL / CLOSE_DOCTOR_MODAL mirror the UPDATE_MODAL
   //   precedent — flag-only, no reset of any other slice.
   | { type: 'SET_DOCTOR_AGGREGATE'; doctor: DoctorAggregate | null }
@@ -2302,10 +2313,12 @@ export function dispatch(action: Action): void {
         };
         break;
       }
-      const fresh = action.rows.filter((r) => !seen.has(toastAlertId(r)));
-      for (const r of fresh) for (const f of seedFormsForRow(r)) seen.add(f);
+      const unseen = action.rows.filter((r) => !seen.has(toastAlertId(r)));
+      for (const r of unseen) for (const f of seedFormsForRow(r)) seen.add(f);
+      const silent = new Set(action.silentFeeds);
+      const fresh = unseen.filter((r) => !silent.has(r.source));
       const freshRateChanges = rateChanges.filter(
-        (r) => !seen.has(r.id) && r.supersession == null,
+        (r) => !silent.has('rate-changes') && !seen.has(r.id) && r.supersession == null,
       );
       for (const r of rateChanges) seen.add(r.id);
       // Threshold rows first, then the rate transitions. The order is a
@@ -2477,11 +2490,10 @@ export function dispatch(action: Action): void {
       // Frozen for the flow's lifetime, exactly like the captured source.
       //
       // #556 S5 §5.12 — All no longer forcibly captures NO account. Codex is
-      // the only provider the server's All share builder can scope, so an All
-      // capture reads the All slot's CODEX focus; a Claude focus under All
-      // qualifies nothing, because Claude publishes no `account_scopes` for the
-      // server to narrow. Exporting all-account data under a focused chip is
-      // classified as a privacy problem in this project, not a follow-up.
+      // the only provider whose account `account` can carry under All, so an All
+      // capture reads the All slot's CODEX focus. Exporting all-account data
+      // under a focused chip is classified as a privacy problem in this
+      // project, not a follow-up.
       const capturedAccount =
         action.type === 'OPEN_SHARE'
           ? resolveViewAccountFocus(
@@ -2491,9 +2503,20 @@ export function dispatch(action: Action): void {
             state.accountFocus,
           )
           : null;
+      // #960 — the focused Claude account travels beside it, because an All
+      // share can have both. It is captured whatever its cycle's state: a
+      // share opened before the roster arrives is refused by the server, never
+      // turned into the unqualified report of another account.
+      const claudeWeek = selectClaudeWeek(state.snapshot, capturedSource, state.accountFocus);
       const enriched: ShareAction =
         action.type === 'OPEN_SHARE'
-          ? { ...action, source: capturedSource, account: action.account ?? capturedAccount }
+          ? {
+            ...action,
+            source: capturedSource,
+            account: action.account ?? capturedAccount,
+            claude_account: action.claude_account
+              ?? (claudeWeek.focused ? claudeWeek.accountKey : null),
+          }
           : action;
       const slice = shareReducer(
         { shareModal: state.shareModal, composerModal: state.composerModal },
@@ -2534,8 +2557,8 @@ export function dispatch(action: Action): void {
       }
       break;
     }
-    // Doctor subcommand (spec §6). The aggregate slice is replaced
-    // wholesale every tick; OPEN/CLOSE flip a boolean modal flag that
+    // Doctor subcommand (spec §6). The caller has already ordered the
+    // report it sets; OPEN/CLOSE flip a boolean modal flag that
     // the composite `d` keymap guard in main.tsx reads alongside
     // openModal + update.modalOpen + inputMode per spec §6.4.
     case 'SET_DOCTOR_AGGREGATE':

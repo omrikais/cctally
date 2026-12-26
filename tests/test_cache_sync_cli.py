@@ -893,6 +893,170 @@ def test_a_refused_rebuild_names_the_unorderable_cause_too(env, capsys):
         "the documented cause list must carry the second cause too"
 
 
+# --- #1058: a fenced Codex transcript pass is reported as deferred, not done
+
+_CODEX_ROLLOUT = (_REPO / "tests" / "fixtures" / "codex-parity" / "v1"
+                  / "rollouts" / "thread-source-absent-mcp.jsonl")
+_ROUTINE_RETRY = "run `cctally cache-sync --source codex` again"
+_REBUILD_RETRY = "run `cctally cache-sync --source codex --rebuild` again"
+_ROUTINE_DEFERRED = "[cache-sync] codex transcripts deferred: "
+_REBUILD_DEFERRED = ("[cache-sync] transcript rebuild deferred: "
+                     "provider=codex store=conversations.db")
+
+
+def _stage_codex_rollouts(tmp_path, monkeypatch, *, unreadable):
+    """One readable rollout, plus a second one made unreadable (mode 000).
+
+    A real Codex sync hands quota verification to a detached worker
+    (`_cctally_update._spawn_detached`); in a test that child would outlive
+    the test and its scratch store, so the launch is stubbed here."""
+    import _cctally_update
+    monkeypatch.setattr(_cctally_update, "_spawn_detached",
+                        lambda command, **kwargs: True)
+    day = tmp_path / "codex" / "sessions" / "2026" / "11" / "04"
+    day.mkdir(parents=True)
+    shutil.copyfile(_CODEX_ROLLOUT,
+                    day / "rollout-2026-11-04T10-00-00-readable.jsonl")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    if not unreadable:
+        return None
+    second = day / "rollout-2026-11-04T11-00-00-second.jsonl"
+    shutil.copyfile(_CODEX_ROLLOUT, second)
+    second.chmod(0)
+    if os.access(second, os.R_OK):
+        second.chmod(0o644)
+        pytest.skip("this OS reads a mode-000 file (root)")
+    return second
+
+
+def _codex_args(*, rebuild):
+    return argparse.Namespace(source="codex", rebuild=rebuild,
+                              prune_orphans=False, prune_conversations=False)
+
+
+def _cache_meta_value(ns, key):
+    conn = ns["open_cache_db"]()
+    try:
+        row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
+                           (key,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("rebuild, rc, line, retry", [
+    (False, 0, _ROUTINE_DEFERRED, _ROUTINE_RETRY),
+    (True, 1, _REBUILD_DEFERRED, _REBUILD_RETRY),
+], ids=["routine", "rebuild"])
+def test_a_fenced_codex_transcript_pass_is_reported_as_deferred(
+    env, capsys, rebuild, rc, line, retry,
+):
+    """Detects a Codex transcript pass fenced by a blocked byte-zero replay
+    being reported as `codex transcripts done: 0 processed` on either
+    completion path, and the deferral changing either path's exit status
+    (#1058: routine 0; `--rebuild` 1 through the cache leg's failed file)."""
+    ns, tmp_path, monkeypatch = env
+    cache_mod = ns["_cctally_cache"]
+    second = _stage_codex_rollouts(tmp_path, monkeypatch, unreadable=True)
+    try:
+        if not rebuild:
+            conn = ns["open_cache_db"]()
+            try:
+                cache_mod.arm_codex_replay_from_zero(conn)
+                conn.commit()
+            finally:
+                conn.close()
+
+        assert ns["cmd_cache_sync"](_codex_args(rebuild=rebuild)) == rc
+        err = capsys.readouterr().err
+        assert _cache_meta_value(
+            ns, cache_mod.CODEX_REPLAY_BLOCKED_KEY) is not None, (
+            "precondition: the unreadable rollout must block the replay")
+    finally:
+        second.chmod(0o644)
+    assert line in err, err
+    assert "the Codex cache replay has not finished" in err
+    assert "Codex transcript replay" in err
+    assert retry in err
+    assert "codex transcripts done:" not in err
+
+
+def test_a_pending_replay_without_a_blocked_record_is_reported_as_deferred(
+    env, capsys,
+):
+    """Detects the deferral line depending on a blocked record: a walk that
+    returns before the blocked writer (a failed attribution rehydration)
+    leaves the replay marker pending with no record, and the transcript pass
+    is fenced all the same (#1058 review F1)."""
+    ns, tmp_path, monkeypatch = env
+    cache_mod = ns["_cctally_cache"]
+    import _cctally_journal
+
+    _stage_codex_rollouts(tmp_path, monkeypatch, unreadable=False)
+    conn = ns["open_cache_db"]()
+    try:
+        cache_mod.arm_codex_replay_from_zero(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    def fail_rehydration(*_a, **_k):
+        raise RuntimeError("injected rehydration failure")
+
+    monkeypatch.setattr(_cctally_journal, "rehydrate_codex_journal_families",
+                        fail_rehydration)
+    ns["cmd_cache_sync"](_codex_args(rebuild=False))
+    err = capsys.readouterr().err
+    assert "deferring the Codex walk" in err, "precondition: walk returned"
+    assert _cache_meta_value(
+        ns, cache_mod.CODEX_REPLAY_FROM_ZERO_KEY) is not None
+    assert _cache_meta_value(ns, cache_mod.CODEX_REPLAY_BLOCKED_KEY) is None
+    assert _ROUTINE_DEFERRED in err, err
+    assert "the Codex cache replay has not finished" in err
+    assert _ROUTINE_RETRY in err
+    assert "codex transcripts done:" not in err
+
+
+@pytest.mark.parametrize("rebuild, line, retry", [
+    (False, _ROUTINE_DEFERRED, _ROUTINE_RETRY),
+    (True, _REBUILD_DEFERRED, _REBUILD_RETRY),
+], ids=["routine", "rebuild"])
+@pytest.mark.parametrize("reason, why", [
+    ("cache_heal_pending", "Codex cache maintenance is still pending"),
+    ("barrier_unavailable", "the Codex publication views could not be opened"),
+    ("not_a_known_fence", None),
+], ids=["heal", "barrier", "unmapped"])
+def test_heal_and_barrier_fences_are_reported_on_both_paths(
+    env, capsys, rebuild, line, retry, reason, why,
+):
+    """Detects a heal or barrier fence reported as `codex transcripts done:`,
+    a reason wired into only one completion path, and the deferral changing
+    the exit status (#1058). An unmapped reason keeps today's `done:` line.
+    The fence is injected at the module function the sync (and the forked
+    `--rebuild` worker, which inherits the patch) calls."""
+    ns, tmp_path, monkeypatch = env
+    cache_mod = ns["_cctally_cache"]
+    _stage_codex_rollouts(tmp_path, monkeypatch, unreadable=False)
+
+    expected_rc = ns["cmd_cache_sync"](_codex_args(rebuild=rebuild))
+    assert "codex transcripts done:" in capsys.readouterr().err, (
+        "precondition: the unfenced pass completes")
+
+    monkeypatch.setattr(cache_mod, "codex_conversation_sync_deferral",
+                        lambda _conn: reason)
+    assert ns["cmd_cache_sync"](_codex_args(rebuild=rebuild)) == expected_rc
+    err = capsys.readouterr().err
+    if why is None:
+        assert "codex transcripts done:" in err
+        assert "transcripts deferred" not in err
+        assert "transcript rebuild deferred" not in err
+        return
+    assert line in err, err
+    assert why in err
+    assert retry in err
+    assert "codex transcripts done:" not in err
+
+
 # --- #729: `--prune-orphans` exit contract when the rollup re-derive is refused
 
 

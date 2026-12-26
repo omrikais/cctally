@@ -1,8 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import { getState, subscribeStore } from '../store/store';
 import { useSnapshot } from '../hooks/useSnapshot';
+import { useAccountScope } from '../hooks/useScopedSnapshot';
+import { useClaudeWeek } from '../hooks/useClaudeWeek';
 import { resolveSourceView } from '../store/sourceView';
 import { combinedPresentation, warningForSource } from '../lib/sourceGating';
+import { hasFailedRead } from '../lib/dashboardPresentation';
 import type { AllSourceData, SourceEntry } from '../types/envelope';
 
 // #294 S5 — the active-source status chip (§6.8). Distinct from the global
@@ -16,6 +19,8 @@ export function SourceStatusChip() {
   const active = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const view = useSyncExternalStore(subscribeStore, () => getState().view);
   const env = useSnapshot();
+  const claudeWeek = useClaudeWeek(active);
+  const codexAccount = useAccountScope(active, 'codex').accountKey;
   if (view !== 'dashboard') return null;
 
   const sview = resolveSourceView(env, active);
@@ -34,6 +39,11 @@ export function SourceStatusChip() {
     ? combinedPresentation(entry as SourceEntry<AllSourceData>).unavailable
     : null;
 
+  // #1179 — some panel of this source holds a list the server could not read.
+  const partial = hasFailedRead(env, active, {
+    claude: claudeWeek.focused ? claudeWeek.accountKey : null, codex: codexAccount,
+  });
+
   let label: string;
   let detail: string;
   // The withheld reason sits BELOW `degraded && warning`, not above it. It
@@ -49,18 +59,20 @@ export function SourceStatusChip() {
   else if (degraded && warning) label = conciseWarningLabel(warning.domain, warning.code);
   else if (withheld != null) label = 'Combined withheld';
   else if (degraded) label = 'degraded';
+  else if (partial) label = 'partial';
   else label = stale ? 'stale' : 'fresh';
   // The detail explains the LABEL, so it follows the same precedence. Pinning
   // it to the withheld reason while the label named a warning would put two
   // different subjects in one chip.
   detail = (degraded && warning ? warning.message : null)
-    ?? withheld?.message ?? warning?.message ?? label;
+    ?? withheld?.message ?? warning?.message
+    ?? (label === 'partial' ? 'Some panels could not be read.' : label);
   const compactLabel = compactStatusLabel(label);
 
   const cls =
     'source-status-chip' +
-    (degraded ? ' is-degraded' : '') +
-    (stale && !degraded ? ' is-stale' : '');
+    (degraded || partial ? ' is-degraded' : '') +
+    (stale && !degraded && !partial ? ' is-stale' : '');
 
   return (
     <span

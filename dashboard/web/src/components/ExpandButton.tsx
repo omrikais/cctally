@@ -22,15 +22,18 @@ interface Props {
   // clickable-but-dead. Optional + default false, so every other caller is
   // unaffected.
   disabled?: boolean;
+  // #1179 — disabled because the list could not be read, which is not "nothing
+  // to open yet".
+  unavailable?: boolean;
 }
 
-export function ExpandButton({ label, onOpen, disabled = false }: Props) {
+export function ExpandButton({ label, onOpen, disabled = false, unavailable = false }: Props) {
   const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     if (disabled) return; // defensive: native `disabled` already blocks clicks
     onOpen();
   };
-  const disabledText = `${label}: nothing to open yet`;
+  const disabledText = `${label}: ${unavailable ? 'unavailable' : 'nothing to open yet'}`;
   return (
     <button
       type="button"

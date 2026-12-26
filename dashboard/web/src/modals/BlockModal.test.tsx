@@ -230,4 +230,36 @@ describe('BlockModal frozen-block evidence disclosure (#769 S2)', () => {
     await screen.findByText(/No spend recorded yet in this block/);
     expect(screen.queryByText(/retained when this block closed/)).toBeNull();
   });
+
+  // #876 — the retained cost says how much of the window it covers.
+  it.each([
+    ['lastObservation', 'Counts usage up to the last reading, 03:42 UTC'],
+    ['windowEnd', "Counts usage through the window's end"],
+  ] as const)('says in view what a %s cost covers', async (cost_basis, text) => {
+    serve({ ...FROZEN, cost_basis, last_observed_at: '2026-06-01T03:42:00Z' });
+    render(<BlockModal />);
+    const note = await screen.findByText(text);
+    expect(screen.getByRole('group', { name: 'Total cost: $12.34' }))
+      .toHaveAccessibleDescription(expect.stringContaining(note.textContent!));
+  });
+
+  // A last reading at the reset left nothing out, so the cost is the window's
+  // whole cost, as the panel, the CLI and the shared report already say.
+  it.each(['2026-06-01T05:00:00Z', '2026-06-01T05:00:01Z'])(
+    'makes no cutoff claim when the last reading is %s', async (last_observed_at) => {
+      serve({
+        ...FROZEN, end_at: '2026-06-01T05:00:00+00:00',
+        cost_basis: 'lastObservation', last_observed_at,
+      });
+      render(<BlockModal />);
+      await screen.findByText('Total cost');
+      expect(screen.queryByText(/Counts usage/)).toBeNull();
+    });
+
+  it.each([null, undefined])('claims no coverage for a %s basis', async (cost_basis) => {
+    serve({ ...FROZEN, cost_basis, last_observed_at: '2026-06-01T03:42:00Z' });
+    render(<BlockModal />);
+    await screen.findByText('Total cost');
+    expect(screen.queryByText(/Counts usage/)).toBeNull();
+  });
 });

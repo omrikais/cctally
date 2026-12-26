@@ -699,27 +699,40 @@ def test_explicit_rebuild_blocked_keeps_d1(d1, monkeypatch, cause):
     _assert_completed(ns, provider_root, paths)
 
 
-@pytest.mark.parametrize("outcome", ["unwind", "crash"])
+@pytest.mark.parametrize("outcome", ["unwind", "unwind-split", "crash"])
 def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
     """P5: after the consumption's savepoint release, before the final W11
     commit. An exception unwinds through the finalization's commit-so-far,
     which commits the walk and the consumption together; a hard crash rolls
     both back. Detects: the protected set dropped while the walk that
-    justified dropping it is lost (stored-data accuracy, #1051 A4)."""
+    justified dropping it is lost (stored-data accuracy, #1051 A4).
+
+    #1187: a rebuild inherits its own ``full`` debt, so the writer hold runs
+    it in split mode (``unwind-split``): the seam fires before the first
+    prefix commit, which carries no consumption, and the exception rolls the
+    open transaction back exactly as the crash does. ``unwind`` keeps the
+    single-mode shape with split mode off."""
     ns, provider_root, paths = d1
     cc = _cc()
     # The seam fires before EVERY W11 commit that carries applied files; it
     # is the walk's final commit only because the whole estate fits in one
     # batch.
     assert len(paths) < cc.CODEX_ACCOUNTING_BATCH_FILES
-    if outcome == "unwind":
+    if outcome in ("unwind", "unwind-split"):
         def hook():
             raise _Injected("P5: before the final commit")
 
         with monkeypatch.context() as patch:
             patch.setattr(cc, "_CODEX_BATCH_PRECOMMIT_HOOK", hook)
+            patch.setattr(cc, "_CODEX_HOLD_SPLIT_ENABLED",
+                          outcome == "unwind-split")
             with pytest.raises(_Injected):
                 _sync(ns, rebuild=True)
+        if outcome == "unwind-split":
+            state = _durable_state(ns, provider_root, paths)
+            _assert_refill_owed(state, paths, rehydrated=True)
+            assert state["entries"] == 0
+            _complete(ns, "ordinary")
         _assert_completed(ns, provider_root, paths)
         return
 

@@ -20,6 +20,7 @@ Hooks
   ✓ Codex hooks installed    not applicable
   ✓ Codex recent activity    not applicable
   ✓ Codex hook liveness (7d) not applicable
+  ✓ Antigravity status line  not applicable (no Antigravity)
 Auth
   ✗ OAuth token              missing
       → Log into Claude Code to populate the OAuth token
@@ -31,7 +32,7 @@ Database
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
   ✗ Migrations               1 failed
       → Run `cctally db status`; see ~/.local/share/cctally/logs/migration-errors.log
-  ⚠ Pending migrations       70 pending
+  ⚠ Pending migrations       74 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit
@@ -66,6 +67,8 @@ Data
   ✓ Forked week buckets      none
   ✓ Post-credit milestones   no credited weeks
   ✓ Conversation rollup      no data
+  ✓ Antigravity quota        not applicable (status line not installed)
+  ✓ Antigravity store formats not applicable (no Antigravity)
 Accounts
   ✓ Account identity source  no active Claude identity on disk (single-account / api-key mode)
   ✓ Codex account identity   no deferred Codex ingest
@@ -98,4 +101,4 @@ Telemetry
 Performance
   ✓ Dashboard disk writes    No dashboard is running.
 
-Summary: 60 OK · 9 WARN · 3 FAIL
+Summary: 63 OK · 9 WARN · 3 FAIL

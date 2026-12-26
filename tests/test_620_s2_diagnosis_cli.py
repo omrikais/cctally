@@ -901,8 +901,14 @@ def test_the_wrapper_exists_and_is_executable():
 def test_source_all_renders_one_section_per_provider(rich_home):
     payload = _run_cli(["explain", "--json", "--source", "all",
                         *_WINDOW_FLAGS], home=rich_home).json
-    assert [r["source"] for r in payload["results"]] == ["claude", "codex"]
-    assert len({r["denominator"]["source"] for r in payload["results"]}) == 2
+    # #1144 S1 §6.11.2: an absent Antigravity leg is a third result that
+    # changes neither the legacy verdict nor the class counts.
+    assert [r["source"] for r in payload["results"]] == [
+        "claude", "codex", "antigravity"]
+    assert len({r["denominator"]["source"] for r in payload["results"]}) == 3
+    assert payload["results"][2]["code"] == "antigravity_store_absent"
+    assert payload["applicableClassCount"] == sum(
+        r["applicableClassCount"] for r in payload["results"][:2])
 
 
 # --- the oracle is independent -----------------------------------------
@@ -1430,3 +1436,214 @@ def test_a_programming_error_elsewhere_in_the_command_still_propagates(
 
     with pytest.raises(TypeError):
         diagnosis.cmd_explain(_Args())
+
+
+# --- #1144 S1 §6.11.2: the CLI-only Antigravity leg ------------------------
+
+_AG_AS_OF = "2026-11-28T23:00:00Z"
+
+
+def _ag_explain_home(tmp_path, monkeypatch, scenarios=()):
+    """A redirected install whose Antigravity leg reads ``scenarios``
+    (nothing staged: no Antigravity root at all), synced once through the
+    ordinary `cache-sync`, then clocked to the corpus day."""
+    from test_source_aware_cli import _ag_stage
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    acc = _ag_stage(tmp_path, monkeypatch, scenarios)
+    if scenarios:
+        assert ns["main"](["cache-sync", "--source", "antigravity"]) == 0
+    monkeypatch.setenv("CCTALLY_AS_OF", _AG_AS_OF)
+    return ns, acc
+
+
+def _ag_explain(ns, capsys, *argv):
+    code = ns["main"](["explain", "--json", "--tz", "utc", *argv])
+    captured = capsys.readouterr()
+    return code, (json.loads(captured.out) if captured.out else None), captured.err
+
+
+def _ag_oracle_usd(acc, scenarios):
+    from test_source_aware_cli import _ag_oracle
+    return _ag_oracle(acc, scenarios)["nano"] / 1e9
+
+
+def test_explain_antigravity_without_stats_store(tmp_path, monkeypatch, capsys):
+    """F9: a direct Antigravity explain that opens stats.db or conversations
+    (creating or migrating them), runs the legacy two-provider worker, needs
+    a subscription-week anchor, or syncs, does owner work a read must not
+    do. With every legacy opener refused it answers from cache.db alone, on
+    calendar weeks, against Antigravity's own priced denominator."""
+    scenarios = ["app", "cli"]
+    ns, acc = _ag_explain_home(tmp_path, monkeypatch, scenarios)
+    capsys.readouterr()
+    sources = ns["_cctally_diagnosis"]._sources()
+    ingest = sys.modules["_cctally_antigravity_ingest"]
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a legacy diagnosis store or a sync was reached")
+
+    query = sources.query_session
+    monkeypatch.setattr(sources, "command_query_phase", refuse)
+    monkeypatch.setattr(sources, "build_diagnosis", refuse)
+    monkeypatch.setattr(sources, "query_session",
+                        lambda kind: query(kind) if kind == "cache" else refuse())
+    monkeypatch.setattr(ingest, "sync_antigravity_cache", refuse)
+    code, payload, _err = _ag_explain(ns, capsys, "--source", "antigravity")
+    assert code == 0
+    assert payload["windowBasis"] == "calendar"
+    assert payload["window"]["startAt"] == "2026-11-23T00:00:00Z"  # Monday
+    (result,) = payload["results"]
+    assert result["source"] == "antigravity"
+    usd = result["denominator"]["usd"]
+    assert usd["state"] == "available"
+    assert usd["value"] == pytest.approx(_ag_oracle_usd(acc, scenarios), abs=1e-9)
+    assert result["antigravityCoverage"]["lastSyncUtc"] is not None
+    causes = {c["contributorClass"]: (c["verdict"], c["code"]) for c in result["classes"]}
+    for kind in ("five_hour_bursts", "short_high_context", "cache_churn"):
+        assert causes[kind] == ("withheld", "signal_unavailable"), kind
+    assert causes["model_mix"] == ("withheld", "insufficient_population")
+    share = tmp_path / ".local" / "share" / "cctally"
+    assert not (share / "stats.db").exists()
+    assert not (share / "conversations.db").exists()
+
+
+def _unreadable_legacy(sources):
+    """The legacy two-provider report with both stores unreadable."""
+    def build(scope, *, measured_at=None, transcripts_visible):
+        results = [sources._unavailable_provider_result(
+            sources.DiagnosisScope(
+                source=name, account_key=None, window_start=scope.window_start,
+                window_end=scope.window_end, display_tz=scope.display_tz,
+                label=scope.label),
+            transcripts_visible=transcripts_visible) for name in ("claude", "codex")]
+        return sources.kernel.build_report(
+            sources._iso_z(measured_at), scope.window(), results)
+    return build
+
+
+def _healthy_legacy(sources):
+    """A legacy report whose one measured provider found no contributor."""
+    kernel = sources.kernel
+
+    def build(scope, *, measured_at=None, transcripts_visible):
+        pop = kernel.PopulationCoverage(
+            requested_start=scope.window_start_iso, requested_end=scope.window_end_iso,
+            usd_coverage=1.0, support_units=50)
+        denominator = kernel.Denominator(
+            identity="totalExplainedRetainedCost", source="codex", account_key=None,
+            window_start=scope.window_start_iso, window_end=scope.window_end_iso,
+            population_digest="", usd=kernel.available(1.0, pop))
+        classes = [kernel.ClassResult(spec.kind, kernel.VerdictState.NO_CONTRIBUTOR.value,
+                                      None, (), pop)
+                   for spec in kernel.CONTRIBUTOR_REGISTRY]
+        return kernel.build_report(sources._iso_z(measured_at), scope.window(), [
+            kernel.build_provider_result("codex", None, None, denominator, classes)])
+    return build
+
+
+def test_explain_antigravity_states_keep_legacy_exit(tmp_path, monkeypatch, capsys):
+    """F12: an absent or empty Antigravity leg that answers for unreadable
+    legacy stores turns their exit 3 into 0, and one counted in the verdict
+    rewrites a legacy report. Absent and empty both keep exit 3 and the
+    legacy results byte-for-byte; a direct empty run exits 0, a direct
+    unavailable run 3; a partly priced window qualifies its denominator; a
+    populated All run keeps one denominator per provider; and the dashboard
+    route's provider set is unchanged."""
+    window = ["--window", "2026-07-01..2026-07-02"]
+    ns, acc = _ag_explain_home(tmp_path / "absent", monkeypatch)
+    sources = ns["_cctally_diagnosis"]._sources()
+    monkeypatch.setattr(sources, "build_diagnosis", _unreadable_legacy(sources))
+    code, absent, _ = _ag_explain(ns, capsys, "--source", "all", *window)
+    assert code == 3
+    assert absent["results"][2]["code"] == "antigravity_store_absent"
+    legacy = {k: absent[k] for k in ("overallVerdict", "overallCode",
+                                     "applicableClassCount", "withheldClassCount")}
+    assert legacy["applicableClassCount"] == sum(
+        r["applicableClassCount"] for r in absent["results"][:2])
+    # A healthy legacy verdict is not rewritten by an absent leg either.
+    with monkeypatch.context() as m:
+        m.setattr(sources, "build_diagnosis", _healthy_legacy(sources))
+        code, healthy, _ = _ag_explain(ns, capsys, "--source", "all", *window)
+    assert code == 0
+    assert healthy["overallVerdict"] == "no_contributor_detected"
+    assert healthy["overallCode"] is None and healthy["withheldClassCount"] == 0
+
+    scenarios = ["app", "third-party"]
+    ns, acc = _ag_explain_home(tmp_path / "present", monkeypatch, scenarios)
+    capsys.readouterr()
+    sources = ns["_cctally_diagnosis"]._sources()
+    with monkeypatch.context() as m:
+        m.setattr(sources, "build_diagnosis", _unreadable_legacy(sources))
+        code, empty, _ = _ag_explain(ns, capsys, "--source", "all", *window)
+    assert code == 3
+    assert empty["results"][:2] == absent["results"][:2]
+    assert empty["results"][2]["code"] == "insufficient_population"
+    assert empty["results"][2]["coverage"]["supportUnits"] == 0
+
+    code, direct, _ = _ag_explain(ns, capsys, "--source", "antigravity", *window)
+    assert code == 0 and direct["results"][0]["code"] == "insufficient_population"
+
+    # Partly priced: the third-party calls are unpriced.
+    code, partial, _ = _ag_explain(ns, capsys, "--source", "antigravity")
+    assert code == 0
+    usd = partial["results"][0]["denominator"]["usd"]
+    assert usd["state"] == "available" and "pricing_coverage" in usd["qualifications"]
+    attempts = acc.oracle_attempts("app") + acc.oracle_attempts("third-party")
+    assert partial["results"][0]["coverage"]["pricingCoverage"] == pytest.approx(
+        len(acc.oracle_attempts("app")) / len(attempts))
+
+    import _cctally_db
+    with monkeypatch.context() as m:
+        m.setattr(_cctally_db, "accounting_admits_antigravity", lambda conn: False)
+        code, unavailable, _ = _ag_explain(ns, capsys, "--source", "antigravity")
+    assert code == 3
+    assert unavailable["results"][0]["code"] == "provider_unavailable"
+
+    # A populated All run: one denominator per provider, never summed.
+    _seed_claude(ns, models=(("claude-opus-4-20250514", 50),
+                             ("claude-haiku-4-20250514", 10)))
+    code, populated, _ = _ag_explain(
+        ns, capsys, "--source", "all", "--start-at", WINDOW_START.isoformat(),
+        "--end-at", "2026-11-29T00:00:00+00:00")
+    assert [r["denominator"]["source"] for r in populated["results"]] == [
+        "claude", "codex", "antigravity"]
+    assert populated["results"][2]["denominator"]["usd"]["value"] == pytest.approx(
+        _ag_oracle_usd(acc, ["app"]), abs=1e-9)
+
+    # `/api/diagnosis` builds through `build_diagnosis`, which keeps the
+    # legacy provider set whatever Antigravity holds.
+    scope = sources.DiagnosisScope(
+        source="all", account_key=None, window_start=WINDOW_START,
+        window_end=dt.datetime(2026, 11, 29, tzinfo=UTC))
+    with sources.command_query_phase():
+        report = sources.build_diagnosis(scope, transcripts_visible=True)
+    assert [r.source for r in report.results] == ["claude", "codex"]
+
+
+def test_explain_all_calendar_fallback_only_with_antigravity(tmp_path, monkeypatch, capsys):
+    """F12 / U8(g): `explain --source all` on an install with no
+    subscription-week anchor kept exiting 2 even when Antigravity holds the
+    window, and an Antigravity-less install must keep that legacy exit. With
+    a non-absent leg every leg uses calendar weeks and JSON says so; with an
+    absent leg the legacy exit 2 is unchanged; a refused stats.db open stays
+    exit 3."""
+    ns, _acc = _ag_explain_home(tmp_path / "present", monkeypatch, ["app"])
+    capsys.readouterr()
+    code, payload, _ = _ag_explain(ns, capsys, "--source", "all")
+    assert code != 2
+    assert payload["windowBasis"] == "calendar"
+    assert payload["window"]["startAt"] == "2026-11-23T00:00:00Z"
+    assert [r["source"] for r in payload["results"]] == ["claude", "codex", "antigravity"]
+    assert payload["results"][2]["denominator"]["usd"]["state"] == "available"
+
+    share = tmp_path / "present" / ".local" / "share" / "cctally"
+    (share / "stats.db").write_bytes(b"not a database" * 64)
+    code, _payload, err = _ag_explain(ns, capsys, "--source", "all")
+    assert code == 3 and "store_unavailable" in err
+
+    ns, _acc = _ag_explain_home(tmp_path / "absent", monkeypatch)
+    capsys.readouterr()
+    code, payload, err = _ag_explain(ns, capsys, "--source", "all")
+    assert code == 2 and payload is None
+    assert err.startswith("explain: cannot resolve week token 'this-week'")

@@ -67,6 +67,7 @@ def _provider_state(
     aggregate_scope: dict[str, object] | None = None,
     combined_accounting: dict[str, object] | None = None,
     accounts: tuple[dict[str, object], ...] = (),
+    panel_read_failures: tuple = ((), ()),
 ) -> SourceDashboardState:
     """One provider state in the #556 S1 v5 shape.
 
@@ -114,6 +115,7 @@ def _provider_state(
         account_scope=account_scope,
         aggregate_scope=aggregate_scope,
         combined_accounting=combined_accounting,
+        panel_read_failures=panel_read_failures,
     )
 
 
@@ -822,7 +824,9 @@ def test_degrade_and_reuse_preserve_combined_accounting():
         "cause": "account_cost_unresolved",
         "contributions": (),
     }
-    prior = _provider_state("claude", combined_accounting=carrier)
+    failures = (("daily",), (("a" * 32, ("weekly",)),))
+    prior = _provider_state("claude", combined_accounting=carrier,
+                            panel_read_failures=failures)
 
     degraded = source_kernel.degrade_source_state(
         prior, SourceDashboardWarning("source_ingest_failed", "Source ingest failed."),
@@ -832,6 +836,8 @@ def test_degrade_and_reuse_preserve_combined_accounting():
     )
 
     assert degraded.combined_accounting is prior.combined_accounting
+    # #1179: a degraded generation republishes the rows, so their failed reads.
+    assert degraded.panel_read_failures == failures
     assert reused is prior
     assert reused.combined_accounting is prior.combined_accounting
 
@@ -1466,6 +1472,13 @@ _MATRIX = (
         {"cost_usd": None, "total_tokens": None, "period": False}, {},
         "claude_cycle_unresolved",
     ),
+    # #1179: rows that could not be read are not a provider without spend.
+    *((
+        f"claude {read} read failed",
+        {"availability": "empty", "cost_usd": 0.0, "period": False,
+         "panel_read_failures": ((read,), ())}, {},
+        "claude_cycle_unresolved",
+    ) for read in ("daily", "current-week")),
     (
         "invalid claude counter",
         {"cost_usd": float("inf")}, {},
@@ -1795,7 +1808,7 @@ def test_source_schema_version_is_eleven():
     key itself is retained with null members so a still-loaded v9 bundle does
     not throw across an in-place `execvp` update.
     """
-    assert SOURCE_SCHEMA_VERSION == 13
+    assert SOURCE_SCHEMA_VERSION == 14
     impact = json.loads(
         (pathlib.Path(__file__).parent / "source-schema-impact.json").read_text()
     )

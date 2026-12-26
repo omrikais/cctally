@@ -1,5 +1,5 @@
 import { Fragment, useState, useSyncExternalStore } from 'react';
-import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { Modal } from './Modal';
 import { ShareIcon } from '../components/ShareIcon';
 import { SortableHeader } from '../components/SortableHeader';
@@ -16,9 +16,11 @@ import {
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
-import { presentationTrend } from '../lib/dashboardPresentation';
+import { failedSources, panelReadState, presentationTrend } from '../lib/dashboardPresentation';
+import { PanelReadFailure } from '../components/PanelReadFailure';
+import { PanelSkeleton } from '../components/PanelSkeleton';
 import { providerAccentClass } from '../lib/providerAccent';
-import type { DashboardSelection } from '../types/envelope';
+import type { Envelope, SourceName } from '../types/envelope';
 
 function formatPeriodPill(n: number, vocabulary: TrendVocabulary): string {
   if (vocabulary.unit === 'cycle') return trendUnitCount(n, vocabulary);
@@ -283,13 +285,16 @@ function deltaKv(delta: number | null): DeltaKv {
 
 function CanonicalTrendModal({
   source,
+  env,
   embedded = false,
 }: {
-  source: DashboardSelection;
+  source: SourceName;
+  // #416 — the expansion of a scoped panel stays scoped (see
+  // `useScopedSnapshot`). The caller's own envelope, so an embedded body
+  // describes the rows its section head counts.
+  env: Envelope | null;
   embedded?: boolean;
 }) {
-  // #416 — the expansion of a scoped panel stays scoped (see `useScopedSnapshot`).
-  const env = useScopedSnapshot(source);
   const isClaude = source === 'claude';
   const vocabulary = trendVocabulary(isClaude ? 'claude' : 'codex');
   const presentation = presentationTrend(env, source);
@@ -297,6 +302,11 @@ function CanonicalTrendModal({
     ? buildTrendHistoryData(env)
     // #620 S1 — no `?? 0`; see `Sparkline`'s withheld rule.
     : presentation.rows.map((row) => ({ ...row, spark_height: row.dollar_per_pct }));
+  const view = embedded ? 'all' : source;
+  const { accountKey } = useAccountScope(view, scopeProviderFor(view));
+  const [read] = panelReadState(env, source, 'trend-history', isClaude ? null : accountKey);
+  const unread = read.status === 'failed' && rows.length === 0;
+  const pending = read.status === 'loading' && rows.length === 0;
   // TR-4: index of the week whose tooltip is showing (hover OR keyboard
   // focus). Declared before the empty-state early return to keep hook order
   // stable.
@@ -378,17 +388,22 @@ function CanonicalTrendModal({
       <section className="modal-trend" data-source={source}>
         <div className="m-chipstrip">
           <span className={`m-pill accent-amber${N === 0 ? ' m-unavailable' : ''}`} id={idFor('mtr-weeks-pill')}>
-            {N === 0 ? 'History unavailable' : formatPeriodPill(N, vocabulary)}
+            {pending ? 'Loading history' : N === 0 ? 'History unavailable'
+              : formatPeriodPill(N, vocabulary)}
           </span>
-          {/* #463 S5 (F24b) — this pill is a provider identity ONLY when it names
-              one. The `all` form names no provider, so it keeps the generic
-              accent, which is now free of any provider meaning. */}
           {!isClaude && (
-            <span className={`m-pill ${source === 'all' ? 'accent-blue' : providerAccentClass('codex')}`}>
-              {source === 'all' ? 'All sources' : 'Codex'}
+            <span className={`m-pill ${providerAccentClass('codex')}`}>
+              Codex
             </span>
           )}
         </div>
+
+        {read.status === 'failed' && (
+          <PanelReadFailure
+            source={source} noun="$/1% trend" retrying={read.retrying}
+            hasRows={!unread} className="empty-state"
+          />
+        )}
 
         <div className="period-two-pane">
           <div className="period-detail-pane">
@@ -428,7 +443,7 @@ function CanonicalTrendModal({
                 <use href="/static/icons.svg#minus" />
               </svg>
               <div>
-                <div className="v">needs 4 {vocabulary.plural}</div>
+                <div className="v">{unread || pending ? '—' : `needs 4 ${vocabulary.plural}`}</div>
                 <div className="lbl">Median</div>
               </div>
             </div>
@@ -452,7 +467,9 @@ function CanonicalTrendModal({
             viewBox="0 0 600 140"
             preserveAspectRatio="none"
             role="group"
-            aria-label={`$ per 1% over the last ${trendUnitCount(N, vocabulary)}, with the used % line overlaid`}
+            aria-label={unread || pending
+              ? `$ per 1% history ${unread ? 'unavailable' : 'loading'}`
+              : `$ per 1% over the last ${trendUnitCount(N, vocabulary)}, with the used % line overlaid`}
           >
             {svgPrims.map((p) => {
               const { el, attrs, text, key } = p;
@@ -511,7 +528,8 @@ function CanonicalTrendModal({
               );
             })}
           </svg>
-          {N === 0 && <div className="empty-state m-unavailable" id={idFor('mtr-empty')}>No history data is available for this source yet.</div>}
+          {pending && <PanelSkeleton />}
+          {N === 0 && !unread && !pending && <div className="empty-state m-unavailable" id={idFor('mtr-empty')}>No history data is available for this source yet.</div>}
           {hovered != null && rows[hovered]
             ? (() => {
                 const r = rows[hovered];
@@ -562,7 +580,7 @@ function CanonicalTrendModal({
         </SecTag>
         <div className="mtr-tbl-head">
           <span className="m-pill accent-purple" id={idFor('mtr-tbl-count')}>
-            {trendUnitCount(N, vocabulary)}
+            {unread ? 'unavailable' : pending ? 'loading' : trendUnitCount(N, vocabulary)}
           </span>
           <span className="mtr-tbl-sub">
             current row highlighted · negative Δ = $/1% down vs prior {vocabulary.unit}
@@ -634,7 +652,8 @@ export function TrendModal() {
     () => getState().openModalSource ?? getState().activeSource,
   );
   const env = useScopedSnapshot(source);
-  if (source !== 'all') return <CanonicalTrendModal source={source} />;
+  const { accountKey } = useAccountScope(source, scopeProviderFor(source));
+  if (source !== 'all') return <CanonicalTrendModal source={source} env={env} />;
   const presentation = presentationTrend(env, 'all');
   const headerExtras = (
     <ShareIcon
@@ -644,15 +663,26 @@ export function TrendModal() {
       onClick={() => dispatch(openShareModal('trend', 'trend-modal'))}
     />
   );
-  const claudeN = presentation.sections.find((section) => section.source === 'claude')?.historyRows.length ?? 0;
-  const codexN = presentation.sections.find((section) => section.source === 'codex')?.historyRows.length ?? 0;
+  const reads = panelReadState(env, 'all', 'trend-history', accountKey);
+  const failed = failedSources(reads);
+  // Routed through the vocabulary rather than branching on the provider,
+  // exactly as the panel's sibling head does (#750 S4 §4.1).
+  const countOf = (section: (typeof presentation.sections)[number]) => {
+    if (section.historyRows.length === 0) {
+      if (failed.includes(section.source)) return 'unavailable';
+      if (reads.some((r) => r.source === section.source && r.status === 'loading')) return 'loading';
+    }
+    return trendUnitCount(section.historyRows.length, trendVocabulary(section.source));
+  };
   return (
     <Modal
       // #750 S4 §4.1: the SECOND composed-header site. The first was routed
       // through the vocabulary and this one was missed, so All mode rendered
       // "Claude 1 weeks · Codex 1 cycles" beside its own section labels reading
       // "1 cycle". `trendUnitCount` also fixes the plural at n=1.
-      title={`Trend · Claude ${trendUnitCount(claudeN, trendVocabulary('claude'))} · Codex ${trendUnitCount(codexN, trendVocabulary('codex'))}`}
+      title={['Trend', ...presentation.sections.map(
+        (section) => `${section.label} ${countOf(section)}`,
+      )].join(' · ')}
       accentClass="accent-amber"
       headerExtras={headerExtras}
       wide
@@ -673,13 +703,10 @@ export function TrendModal() {
               </h3>
               <span className={`source-chip source-chip--${section.source}`}>{section.label}</span>
               <span className="provider-summary-label">
-                {/* Routed through the vocabulary rather than branching on the
-                    provider, exactly as the panel's sibling head does
-                    (#750 S4 §4.1). */}
-                {trendUnitCount(section.historyRows.length, trendVocabulary(section.source))}
+                {countOf(section)}
               </span>
             </div>
-            <CanonicalTrendModal source={section.source} embedded />
+            <CanonicalTrendModal source={section.source} env={env} embedded />
           </section>
         ))}
       </div>

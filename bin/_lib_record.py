@@ -94,6 +94,236 @@ def plan_weekly_credit_debounce(
     return WeeklyDebounceDecision(NO_ACTION)
 
 
+def weekly_drop_starts(percents, **thresholds) -> "list[int]":
+    """The indexes at which ``percents``, one week's readings in order, start
+    a drop (#1238), by the detector's own debounce over the highest value
+    since the latest drop: an immediate credit starts one, and so does the
+    first of two confirming zeros. A zero that does not last starts none."""
+    starts: list = []
+    peak = armed = None        # armed: (index, the percent it fell from)
+    for index, pct in enumerate(percents):
+        if peak is None:
+            peak = pct
+            continue
+        action = plan_weekly_credit_debounce(
+            peak, pct, marker_armed=armed is not None,
+            marker_baseline=None if armed is None else armed[1],
+            **thresholds).action
+        if action == ARM_MARKER:
+            armed = (index, peak)
+            continue
+        if action == CONFIRM_RESET:
+            starts.append(armed[0])
+            peak = max(percents[armed[0]], pct)
+        elif action == FIRE_IMMEDIATE:
+            starts.append(index)
+            peak = pct
+        else:
+            peak = max(peak, pct)
+        armed = None
+    return starts
+
+
+# ── Fragment 2b: stale weekly replays in retained history (#1238) ──────────
+#: A replay stands at least this far above the provider's low, and the next
+#: provider reading at least this far below the replay.
+STALE_CLIMB_MIN_PCT = 3.0
+#: Genuine use is assumed never to climb faster than this, over the elapsed
+#: time plus the lag a status line can add.
+STALE_CLIMB_MAX_PCT_PER_MINUTE = 10.0
+STALE_CLIMB_LAG_SECONDS = 60.0
+
+#: A provider reading this close to the highest one since the drop is still
+#: trusted: the provider's own readings lag each other by a point.
+_TRUSTED_LOW_BAND_PCT = 1.0
+#: Two raw five-hour resets closer than this name one window.
+_SAME_WINDOW_SECONDS = 600
+#: The two sources spell one percentage as different floats (0.58 * 100).
+PCT_EPSILON = 1e-9
+
+
+@dataclass(frozen=True)
+class WeeklyReading:
+    """One raw weekly observation as `StaleWeeklyReplayFold` reads it."""
+    observation_id: str
+    at: float                      # capture instant, epoch seconds
+    provider: bool
+    weekly_pct: float
+    five_hour_pct: "float | None"
+    five_hour_reset: "int | None"  # raw reset, epoch seconds
+    holdable: bool
+
+
+@dataclass(frozen=True)
+class WeeklyHoldBasis:
+    """The accepted weekly value a held reading carries, and its capture
+    instant (epoch seconds)."""
+    weekly_pct: float
+    at: float
+
+
+def _same_five_hour_window(one, other) -> bool:
+    return (one is not None and other is not None
+            and abs(one - other) < _SAME_WINDOW_SECONDS)
+
+
+class StaleWeeklyReplayFold:
+    """Which readings of one account's week replay a percentage from before a
+    drop (#1238 spec D1). ``offer`` every reading in journal order, then
+    ``finish`` once: ``{observation id: WeeklyHoldBasis}``.
+
+    Only provider readings establish a drop, through the detector's own
+    debounce. A reading of another source is judged between the provider
+    reading before it and the one after it, so only that stretch is kept.
+    Everything not named stale is admitted, and only admitted readings feed
+    the maxima later readings are judged by."""
+
+    def __init__(self, *, drop_threshold, zero_floor_pct, zero_min_drop_pct):
+        self._thresholds = {
+            "drop_threshold": drop_threshold,
+            "zero_floor_pct": zero_floor_pct,
+            "zero_min_drop_pct": zero_min_drop_pct,
+        }
+        self._baseline = None      # latest reading before any provider one
+        self._provider = None      # latest provider reading
+        self._armed = None         # the percent an unconfirmed zero fell from
+        self._peak = None          # highest provider percent since the drop
+        self._trusted = False      # whether `_provider` is a trusted low
+        self._between: list = []   # readings after `_provider`
+        # Highest admitted reading and admitted (weekly, five-hour) pairs:
+        # since the latest drop, and before it.
+        self._high = None
+        self._pairs: dict = {}
+        self._high_before = None
+        self._pairs_before: dict = {}
+        self._stale: dict = {}
+
+    def offer(self, reading: WeeklyReading) -> None:
+        if not reading.provider:
+            if self._provider is None:
+                self._baseline = reading
+                self._admit(reading)
+            else:
+                self._between.append(reading)
+            return
+        low = self._provider
+        action = self._classify(low or self._baseline, reading)
+        if action == CONFIRM_RESET:
+            # The first zero is the drop, and a trusted low.
+            self._start_segment()
+            self._admit(low)
+            self._peak = low.weekly_pct
+            self._trusted = True
+        self._judge(reading)
+        if action == FIRE_IMMEDIATE:
+            self._start_segment()
+            self._peak = reading.weekly_pct
+        self._trusted = (
+            self._peak is not None and reading.weekly_pct
+            >= self._peak - _TRUSTED_LOW_BAND_PCT - PCT_EPSILON)
+        if self._peak is not None:
+            self._peak = max(self._peak, reading.weekly_pct)
+        self._provider = reading
+        self._admit(reading)
+
+    def finish(self) -> "dict[str, WeeklyHoldBasis]":
+        self._judge(None)
+        return self._stale
+
+    def _classify(self, base, reading) -> str:
+        if base is None:
+            return NO_ACTION
+        action = plan_weekly_credit_debounce(
+            base.weekly_pct, reading.weekly_pct,
+            marker_armed=self._armed is not None,
+            marker_baseline=self._armed, **self._thresholds).action
+        if action == FIRE_IMMEDIATE and not base.provider:
+            # A drop from another source's reading waits for the provider's
+            # next one.
+            action = ARM_MARKER
+        self._armed = base.weekly_pct if action == ARM_MARKER else None
+        return action
+
+    def _start_segment(self) -> None:
+        if (self._high is not None
+                and (self._high_before is None
+                     or self._high.weekly_pct > self._high_before)):
+            self._high_before = self._high.weekly_pct
+        for pair, resets in self._pairs.items():
+            self._pairs_before.setdefault(pair, set()).update(resets)
+        self._high = None
+        self._pairs = {}
+
+    @staticmethod
+    def _pair(reading):
+        return (round(reading.weekly_pct, 6), round(reading.five_hour_pct, 6))
+
+    def _admit(self, reading) -> None:
+        if (self._high is None
+                or reading.weekly_pct > self._high.weekly_pct):
+            self._high = reading
+        if (reading.five_hour_pct is not None
+                and reading.five_hour_reset is not None):
+            self._pairs.setdefault(self._pair(reading), set()).add(
+                reading.five_hour_reset)
+
+    def _judge(self, after) -> None:
+        between, self._between = self._between, []
+        for reading in between:
+            if (self._trusted and reading.holdable
+                    and self._is_stale(self._provider, reading, after)):
+                self._stale.setdefault(
+                    reading.observation_id, WeeklyHoldBasis(
+                        self._high.weekly_pct, self._high.at))
+            else:
+                self._admit(reading)
+
+    def _is_stale(self, low, reading, after) -> bool:
+        climb = reading.weekly_pct - low.weekly_pct
+        if (climb < STALE_CLIMB_MIN_PCT - PCT_EPSILON
+                or reading.weekly_pct > self._high_before + PCT_EPSILON):
+            return False
+        if (after is not None and after.weekly_pct
+                > reading.weekly_pct - STALE_CLIMB_MIN_PCT + PCT_EPSILON):
+            return False  # the provider confirms the climb
+        if self._shows_fresh_use(reading, low if after is None else after):
+            return False
+        return (self._beyond_five_hour_growth(low, reading, after, climb)
+                or climb > STALE_CLIMB_MAX_PCT_PER_MINUTE * (
+                    reading.at - low.at + STALE_CLIMB_LAG_SECONDS) / 60.0
+                + PCT_EPSILON)
+
+    def _shows_fresh_use(self, reading, reference) -> bool:
+        """A five-hour percentage above the provider's for the same window is
+        use the provider's end points no longer show (a five-hour credit
+        hides it), unless this exact pair was already seen before the drop."""
+        if (reading.five_hour_pct is None or reference.five_hour_pct is None
+                or not _same_five_hour_window(
+                    reading.five_hour_reset, reference.five_hour_reset)
+                or reading.five_hour_pct
+                <= reference.five_hour_pct + PCT_EPSILON):
+            return False
+        return not any(
+            _same_five_hour_window(reset, reading.five_hour_reset)
+            for reset in self._pairs_before.get(self._pair(reading), ()))
+
+    @staticmethod
+    def _beyond_five_hour_growth(low, reading, after, climb) -> bool:
+        """Weekly use never outgrows five-hour use inside one window, so a
+        climb above that growth did not happen. Needs all three five-hour
+        percentages; the reading's own window may be an older one, as an idle
+        session's is."""
+        if (after is None or low.five_hour_pct is None
+                or reading.five_hour_pct is None
+                or after.five_hour_pct is None
+                or not _same_five_hour_window(
+                    low.five_hour_reset, after.five_hour_reset)):
+            return False
+        growth = after.five_hour_pct - low.five_hour_pct
+        return (growth >= -PCT_EPSILON
+                and climb >= growth + STALE_CLIMB_MIN_PCT - PCT_EPSILON)
+
+
 # ── Fragment 3: 5h in-place-credit detection guard ─────────────────────────
 def plan_five_hour_credit(
     prior_pct: float, new_pct: float, *, drop_threshold: float,

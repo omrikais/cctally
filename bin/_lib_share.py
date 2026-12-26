@@ -241,6 +241,43 @@ ChartSpec = LineChart | BarChart | HorizontalBarChart
 # scrubber returns a NEW snapshot rather than rewriting in place — see spec
 # §5.3 (anonymization chokepoint) and Codex finding M6.
 
+#: The visible provider name of each share source (#1144 S1 §6.13). An
+#: explicit map: a source missing here raises instead of falling through to
+#: another provider's name.
+PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+
+#: Q2 (*pending*): the label of an Antigravity call with no model string.
+UNRESOLVED_MODEL_LABEL = "(unresolved)"
+
+
+def artifact_model_labels(models, known=None) -> "dict":
+    """Artifact-local model labels for Antigravity share output (#1144 S1
+    §6.13, Q2 *pending*).
+
+    A model in the known label set (the card models plus the verified
+    relation models) keeps its name; ``None`` becomes ``(unresolved)``; any
+    other string becomes ``Model 1``, ``Model 2``, … in first-appearance
+    order, so an unrecognized model string never reaches a shared artifact.
+    Returns ``{original: label}``."""
+    if known is None:
+        import _lib_antigravity_report
+        import _lib_pricing
+        known = (set(_lib_pricing.ANTIGRAVITY_MODEL_PRICING)
+                 | set(_lib_antigravity_report.ANTIGRAVITY_VERIFIED_RELATION_MODELS))
+    out: dict = {}
+    counter = 0
+    for model in models:
+        if model in out:
+            continue
+        if model is None or model == UNRESOLVED_MODEL_LABEL:
+            out[model] = UNRESOLVED_MODEL_LABEL
+        elif model in known:
+            out[model] = model
+        else:
+            counter += 1
+            out[model] = f"Model {counter}"
+    return out
+
 @dataclass(frozen=True)
 class ShareSnapshot:
     cmd: str
@@ -255,14 +292,14 @@ class ShareSnapshot:
     generated_at: datetime
     version: str
     template_id: str | None = None
-    source: Literal["claude", "codex"] = "claude"
+    source: Literal["claude", "codex", "antigravity"] = "claude"
     source_label: str | None = None
     availability: Literal["ok", "empty", "unavailable"] = "ok"
     availability_reason: str | None = None
 
     def __post_init__(self) -> None:
-        if self.source not in {"claude", "codex"}:
-            raise ValueError("share source must be claude or codex")
+        if self.source not in PROVIDER_LABELS:
+            raise ValueError("share source must be claude, codex or antigravity")
         if self.availability not in {"ok", "empty", "unavailable"}:
             raise ValueError("share availability must be ok, empty, or unavailable")
         if self.availability == "unavailable":
@@ -1103,7 +1140,10 @@ def _provider_label(snap: ShareSnapshot) -> str:
     section heading (#503 S2 D6) without a second definition of which
     string names the provider.
     """
-    return snap.source_label or ("Claude" if snap.source == "claude" else "Codex")
+    label = PROVIDER_LABELS.get(snap.source)
+    if label is None:
+        raise ValueError(f"share source {snap.source!r} has no provider label")
+    return snap.source_label or label
 
 
 def _source_chrome(snap: ShareSnapshot) -> tuple[str | None, str | None]:

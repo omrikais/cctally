@@ -7,6 +7,7 @@ import { fmt } from '../lib/fmt';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { formatSpan } from '../lib/projectWindow';
 import { modelChipClass, modelChipStyle } from '../lib/model';
+import { BlockCostNote, blockCostNote } from './BlockCostNote';
 import { ModelCostBars } from './ModelCostBars';
 import { ProjectDetailContent } from './ProjectsDrillPanel';
 import { SessionDetailContent } from './SessionModal';
@@ -99,7 +100,11 @@ export function SourceDetailModal() {
           ? 'This item is no longer available.'
           : detail.error.kind === 'capability'
             ? 'This detail is unavailable for this source.'
-            : "Couldn't load this detail — try again."}
+            : detail.error.kind === 'ingest'
+              ? detail.error.code === 'source_ingest_failed'
+                ? 'Source ingest failed. This detail returns after the next successful sync.'
+                : 'Source ingest is in progress. This detail returns when it finishes.'
+              : "Couldn't load this detail — try again."}
       </p>
     );
   } else if (detail.data) {
@@ -224,7 +229,13 @@ function ClaudeProjectDetailView({ d }: { d: ClaudeProjectDetailBody }) {
 }
 
 function ClaudeBlockDetailView({ d }: { d: ClaudeBlockDetailBody }) {
-  return <div className="sd-claude-block"><p>{fmt.usd2(d.cost_usd)} · {fmt.tokens(d.total_tokens)} tokens · {d.is_active ? 'active' : 'complete'}</p></div>;
+  const { resolvedTz, offsetLabel } = useDisplayTz();
+  return (
+    <div className="sd-claude-block">
+      <p>{fmt.usd2(d.cost_usd)} · {fmt.tokens(d.total_tokens)} tokens · {d.is_active ? 'active' : 'complete'}</p>
+      <BlockCostNote text={blockCostNote(d, { tz: resolvedTz, offsetLabel })} />
+    </div>
+  );
 }
 
 function BoundedCollection<T>({
@@ -544,6 +555,9 @@ function CodexBlockDetailView({ d }: { d: CodexBlockDetailBody }) {
   const milestones = d.milestones ?? [];
   const freshness = d.freshness ?? 'unavailable';
   const forecast = d.forecast ?? null;
+  // #1074 — set only when the whole window is one model's separate limit.
+  const pool = d.model_scoped ? d.model_pool ?? null : null;
+  const modelPools = d.model_pools ?? [];
   return (
     <div className="sd-codex-block modal-content" data-testid="codex-block-detail">
       {/* The same disclosure the project sibling renders on the same
@@ -556,8 +570,13 @@ function CodexBlockDetailView({ d }: { d: CodexBlockDetailBody }) {
         <span className={`m-pill ${d.is_active ? 'accent-green' : 'm-unavailable'}`}>{d.is_active ? 'Active' : 'Complete'}</span>
         <span className="m-pill accent-cyan">{freshness}</span>
       </div>
+      {pool != null ? (
+        <p className="sd-note" data-testid="codex-block-pool-note">
+          This window is the {pool} limit only, not account usage. The cost covers the Codex activity counted in this window.
+        </p>
+      ) : null}
       <div className="m-hero cols-3">
-        <div className="m-kv kv-dur"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg><div><div className="v">{fmt.pct0(d.current_percent)}</div><div className="lbl">Current usage</div></div></div>
+        <div className="m-kv kv-dur"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg><div><div className="v">{fmt.pct0(d.current_percent)}</div><div className="lbl">{pool != null ? `${pool} usage` : 'Current usage'}</div></div></div>
         <div className="m-kv kv-cost"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#dollar" /></svg><div><div className="v">{fmt.usd2(d.cost_usd ?? null)}</div><div className="lbl">Retained cost</div></div></div>
         <div className="m-kv kv-proj"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#trending-up" /></svg><div><div className="v">{fmt.pct1(forecast?.projected_percent ?? null)}</div><div className="lbl">Projected at reset</div><div className="sub">{forecast?.status ?? 'unavailable'}</div></div></div>
       </div>
@@ -566,6 +585,26 @@ function CodexBlockDetailView({ d }: { d: CodexBlockDetailBody }) {
         <div><span className="k">window</span><span className="v">{fmt.datetimeShort(d.start_at ?? null, ctx)} → {fmt.datetimeShort(d.end_at ?? d.resets_at, ctx)}</span></div>
         <div><span className="k">resets</span><span className="v">{fmt.datetimeShort(d.resets_at, ctx)}</span></div>
       </div>
+      {modelPools.length > 0 ? (
+        <>
+          <h3 className="m-sec sec-5h"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#layers" /></svg>Model-specific limits</h3>
+          <p className="sd-progression-summary">Separate limits over the same window. They are not part of the usage above.</p>
+          <BoundedCollection
+            items={modelPools}
+            initial={8}
+            noun="model-specific limits"
+            empty="No model-specific limits."
+            rowTestId="codex-block-model-limit-row"
+            itemKey={(limit) => limit.model_pool}
+            renderItem={(limit) => (
+              <>
+                <span className="sd-collection-primary">{limit.model_pool}</span>
+                <span>{fmt.pct0(limit.current_percent)}</span>
+              </>
+            )}
+          />
+        </>
+      ) : null}
       <h3 className="m-sec sec-costm"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#pie-chart" /></svg>Models</h3>
       <CodexModelCollection rows={models} rowTestId="codex-block-model-row" />
       <h3 className="m-sec sec-prog"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg>Quota progression</h3>

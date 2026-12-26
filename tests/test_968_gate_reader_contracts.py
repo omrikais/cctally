@@ -1582,11 +1582,11 @@ class BudgetHarness:
                 conn, start, end, account_key=account_key)
         finally:
             conn.close()
-        speed = self.ns["_resolve_codex_speed"]("auto")
         return sum(
             self.ns["_calculate_codex_entry_cost"](
                 e.model, e.input_tokens, e.cached_input_tokens,
-                e.output_tokens, e.reasoning_output_tokens, speed=speed)
+                e.output_tokens, e.reasoning_output_tokens,
+                speed="fast" if e.service_tier == "fast" else "standard")
             for e in entries if e.timestamp < end)
 
     # ── hook ───────────────────────────────────────────────────────────

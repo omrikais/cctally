@@ -435,15 +435,21 @@ class MaintenanceStatistic:
 
 def maintenance_statistic(raw_ledger, now_utc: dt.datetime) -> MaintenanceStatistic:
     """Charged bytes over the current partial UTC hour plus the 24 complete
-    hours before it, against 4 MiB x (L + 1) + the largest charge in it."""
+    hours before it, against floor(4 MiB x (elapsed / 1 min + 1)) + the
+    largest charge in it, with ``elapsed`` exact to the microsecond from the
+    window start (#1136 §4.7: a partial minute's seconds count, and the floor
+    is exact for integer charges). ``window_minutes`` stays the floored
+    integer minutes, for display."""
     now = now_utc.astimezone(UTC)
     current = hour_floor(now)
     start = current - dt.timedelta(hours=24)
     minutes = 1440 + int((now - current).total_seconds() // 60)
+    elapsed_us = (now - start) // dt.timedelta(microseconds=1)
     inside = [b for b in parse_ledger(raw_ledger) if start <= b.hour <= current]
     charged = sum(b.charged for b in inside)
     largest = max((b.largest for b in inside), default=0)
-    allowance = MAINTENANCE_RATE_BYTES_PER_MINUTE * (minutes + 1) + largest
+    allowance = (MAINTENANCE_RATE_BYTES_PER_MINUTE * (elapsed_us + 60_000_000)
+                 // 60_000_000 + largest)
     return MaintenanceStatistic(
         charged_bytes=charged, largest_charge_bytes=largest,
         window_start=start, window_end=now, window_minutes=minutes,

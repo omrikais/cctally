@@ -3,7 +3,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { RecentAlertsPanel } from './RecentAlertsPanel';
 import { RecentAlertsModal } from './RecentAlertsModal';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
-import { makeSourceEnvelope } from '../test-utils/sourceEnvelope';
+import { makeClaudeWeek, makeSourceEnvelope } from '../test-utils/sourceEnvelope';
 import type { AccountCard, AlertEntry, Envelope } from '../types/envelope';
 
 const WORK = 'a'.repeat(32);
@@ -131,5 +131,44 @@ describe('Recent alerts account decoration (#345)', () => {
     const { container } = render(<RecentAlertsModal />);
     expect(screen.queryByRole('columnheader', { name: 'Account' })).toBeNull();
     expect(container.querySelector('.alert-account-chip')).toBeNull();
+  });
+});
+
+// #960 — `header.used_pct` is the account that reported last. The list above
+// the gauge is already filtered to the focused account, so printing the other
+// one's percent there states a distance to the threshold that is not theirs.
+describe('Empty alerts gauge under an account focus (#960)', () => {
+  function seedEmpty(weeks: Envelope['claude_current_weeks'], focus: string | null): void {
+    const env = decoratedClaudeEnv();
+    env.alerts = [];
+    (env.sources as unknown as { claude: { data: { alerts: unknown } } })
+      .claude.data.alerts = { rows: [] };
+    env.header = { used_pct: 88 } as Envelope['header'];
+    env.claude_current_weeks = weeks;
+    updateSnapshot(env);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'claude' });
+    if (focus != null) {
+      dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot: 'provider', account: focus });
+    }
+  }
+  const zero = {
+    [WORK]: makeClaudeWeek({ account_key: WORK, account_label: 'work', used_pct: 0 }),
+  };
+
+  it.each([
+    ['the panel', RecentAlertsPanel], ['the modal', RecentAlertsModal],
+  ])('%s reads the focused account, and dashes when it has no reading', (_name, Surface) => {
+    const hero = (weeks: Envelope['claude_current_weeks'], focus: string | null) => {
+      cleanup();
+      _resetForTests();
+      localStorage.clear();
+      seedEmpty(weeks, focus);
+      return render(<Surface />).container.querySelector('.ra-gauge-hero')?.textContent;
+    };
+    expect(hero(zero, WORK)).toBe('0%');
+    expect(hero({
+      [WORK]: { state: 'no_current_reading', account_label: 'work', week_label: null, current_week: null },
+    } as Envelope['claude_current_weeks'], WORK)).toBe('\u2014');
+    expect(hero(zero, null)).toBe('88%');
   });
 });

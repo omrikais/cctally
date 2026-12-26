@@ -361,10 +361,9 @@ _SEMVER_RE = _lib_semver._SEMVER_RE
 
 _lib_pricing = _load_sibling("_lib_pricing")
 TIERED_THRESHOLD = _lib_pricing.TIERED_THRESHOLD
-# #929: the whole-request (prompt-length) tier Claude Haiku 5.5 declares.
+# #929 / #930: the whole-request (prompt-length) tiers a Claude card declares.
 CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY = _lib_pricing.CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY
-CLAUDE_WHOLE_REQUEST_THRESHOLD = _lib_pricing.CLAUDE_WHOLE_REQUEST_THRESHOLD
-CLAUDE_WHOLE_REQUEST_TIER_FIELDS = _lib_pricing.CLAUDE_WHOLE_REQUEST_TIER_FIELDS
+CLAUDE_WHOLE_REQUEST_TIERS = _lib_pricing.CLAUDE_WHOLE_REQUEST_TIERS
 _select_claude_request_card = _lib_pricing._select_claude_request_card
 claude_whole_request_declaration_problems = (
     _lib_pricing.claude_whole_request_declaration_problems)
@@ -390,7 +389,7 @@ _calculate_codex_entry_cost = _lib_pricing._calculate_codex_entry_cost
 _codex_fast_multiplier = _lib_pricing._codex_fast_multiplier
 CODEX_FAST_MULTIPLIER_OVERRIDES = _lib_pricing.CODEX_FAST_MULTIPLIER_OVERRIDES
 CODEX_FAST_MULTIPLIER_FALLBACK = _lib_pricing.CODEX_FAST_MULTIPLIER_FALLBACK
-_codex_config_requests_fast_service_tier = _lib_pricing._codex_config_requests_fast_service_tier
+codex_entry_speed = _lib_pricing.codex_entry_speed
 _short_model_name = _lib_pricing._short_model_name
 
 # Pricing-freshness check (spec 2026-05-29): pure-fn kernel re-exported here
@@ -1072,11 +1071,13 @@ DowngradeDetected = _cctally_db.DowngradeDetected
 ProdMigrationRefused = _cctally_db.ProdMigrationRefused
 StatsDbCorruptError = _cctally_db.StatsDbCorruptError
 StatsDbMaintenanceError = _cctally_db.StatsDbMaintenanceError
+StatsDbBusyError = _cctally_db.StatsDbBusyError
 StatsEpochMismatchError = _cctally_db.StatsEpochMismatchError
 StatsRebuildDeferred = _cctally_db.StatsRebuildDeferred
 StatsEpochRebuildDeferred = _cctally_db.StatsEpochRebuildDeferred
 StatsHealDeferred = _cctally_db.StatsHealDeferred
 _is_sqlite_corruption_error = _cctally_db._is_sqlite_corruption_error
+_is_sqlite_busy_error = _cctally_db._is_sqlite_busy_error
 _stats_corruption_guidance = _cctally_db._stats_corruption_guidance
 _STATS_MIGRATIONS = _cctally_db._STATS_MIGRATIONS
 _CACHE_MIGRATIONS = _cctally_db._CACHE_MIGRATIONS
@@ -1129,6 +1130,7 @@ cmd_db_skip = _cctally_db.cmd_db_skip
 cmd_db_unskip = _cctally_db.cmd_db_unskip
 cmd_db_recover = _cctally_db.cmd_db_recover
 cmd_db_rebuild = _cctally_db.cmd_db_rebuild
+cmd_db_unblock = _cctally_db.cmd_db_unblock
 cmd_db_repair = _cctally_db.cmd_db_repair
 cmd_db_backup = _cctally_db.cmd_db_backup
 cmd_db_checkpoint = _cctally_db.cmd_db_checkpoint
@@ -1182,6 +1184,22 @@ get_codex_entries = _cctally_cache.get_codex_entries
 _sum_codex_cost_for_range = _cctally_cache._sum_codex_cost_for_range
 get_entries = _cctally_cache.get_entries
 CodexHistoryUnavailable = _cctally_cache.CodexHistoryUnavailable
+CodexCacheBusy = _cctally_cache.CodexCacheBusy
+CodexTotalsBusy = _cctally_cache.CodexTotalsBusy
+CodexQuotaBusy = _cctally_cache.CodexQuotaBusy
+# #1195: the Claude twin of the Codex busy refusal and its report scope.
+ClaudeCacheBusy = _cctally_cache.ClaudeCacheBusy
+ClaudeTotalsBusy = _cctally_cache.ClaudeTotalsBusy
+CLAUDE_TOTALS_BUSY_MESSAGE = _cctally_cache.CLAUDE_TOTALS_BUSY_MESSAGE
+CACHE_BUSY_ERRORS = _cctally_cache.CACHE_BUSY_ERRORS
+find_cache_busy_cause = _cctally_cache.find_cache_busy_cause
+REPORT_OWNED = _cctally_cache.REPORT_OWNED
+report_owned_scope = _cctally_cache.report_owned_scope
+is_report_owned = _cctally_cache.is_report_owned
+report_owned_busy = _cctally_cache.report_owned_busy
+codex_busy_boundary = _cctally_cache.codex_busy_boundary
+claude_totals_boundary = _cctally_cache.claude_totals_boundary
+_raise_claude_cache_busy = _cctally_cache._raise_claude_cache_busy
 AccountAttributionUnavailable = _cctally_cache.AccountAttributionUnavailable
 open_cache_db = _cctally_cache.open_cache_db
 open_conversations_db = _cctally_cache.open_conversations_db
@@ -1683,8 +1701,8 @@ _capture_binding = _cctally_statusline._capture_binding
 
 # Eager re-export of bin/_cctally_codex.py — the four cmd_codex_* are the
 # parser's `set_defaults(func=c.cmd_codex_*)` targets; the cost-stats cluster
-# (`_compute_codex_cost_stats`, `_render_codex_cost_report`) + the resolvers
-# (`_resolve_codex_speed`, `_detect_codex_fast_service_tier`) are retrieved by
+# (`_compute_codex_cost_stats`, `_render_codex_cost_report`) + the resolver
+# `_resolve_codex_speed` are retrieved by
 # tests off the cctally namespace. So EVERY moved symbol must live here.
 # (_DEBUG_REPORT_EMITTED is NOT re-exported — it stays defined as a
 # bin/cctally module-global; the codex emitter mutates it via the accessor.)
@@ -1695,12 +1713,27 @@ _compute_codex_cost_stats = _cctally_codex._compute_codex_cost_stats
 _render_codex_cost_report = _cctally_codex._render_codex_cost_report
 _emit_codex_debug_samples_if_set = _cctally_codex._emit_codex_debug_samples_if_set
 _resolve_codex_tz_name = _cctally_codex._resolve_codex_tz_name
-_detect_codex_fast_service_tier = _cctally_codex._detect_codex_fast_service_tier
 _resolve_codex_speed = _cctally_codex._resolve_codex_speed
 cmd_codex_daily = _cctally_codex.cmd_codex_daily
 cmd_codex_monthly = _cctally_codex.cmd_codex_monthly
 cmd_codex_weekly = _cctally_codex.cmd_codex_weekly
 cmd_codex_session = _cctally_codex.cmd_codex_session
+
+# Eager re-export of bin/_cctally_antigravity.py (#1144 S1 §6.10): the four
+# `cctally antigravity <leaf>` parser targets. The module imports only the
+# kernel at load; every Antigravity library is reached at call time.
+_cctally_antigravity = _load_sibling("_cctally_antigravity")
+cmd_antigravity_daily = _cctally_antigravity.cmd_antigravity_daily
+cmd_antigravity_weekly = _cctally_antigravity.cmd_antigravity_weekly
+cmd_antigravity_monthly = _cctally_antigravity.cmd_antigravity_monthly
+cmd_antigravity_session = _cctally_antigravity.cmd_antigravity_session
+
+
+def cmd_antigravity_quota(args):
+    """`cctally antigravity quota <leaf>` (#1145 S2 §6.9), loaded at call
+    time so no other command imports the quota module."""
+    import _cctally_antigravity_quota
+    return _cctally_antigravity_quota.cmd_antigravity_quota(args)
 
 # Eager re-export of bin/_cctally_quota.py — the five canonical nested
 # `cctally codex quota` leaves use the durable S2 projection/interpretation
@@ -1747,6 +1780,12 @@ except Exception:
     cmd_source_cache_report = None
     cmd_source_report = None
     validate_source_project_selectors = None
+
+# #1144 S1 spec §6.1: the provider-aware usage errors, loaded unconditionally
+# (the module is public) so `main` can map a typed refusal to its exit status.
+_lib_source_errors = _load_sibling("_lib_source_analytics")
+SourceUsageError = _lib_source_errors.SourceUsageError
+SourceCapabilityError = _lib_source_errors.SourceCapabilityError
 
 # Eager re-export of bin/_cctally_reporting.py — the five cmd_* are the
 # parser's `set_defaults(func=c.cmd_*)` targets; `cmd_session` + the others
@@ -1861,9 +1900,7 @@ def _codex_home_roots() -> list[pathlib.Path]:
 
     These are the entries upstream calls "CODEX_HOME roots" — the full
     comma-split list, BEFORE the sessions/-subdir rule decides home-vs-direct.
-    The config reader (_detect_codex_fast_service_tier) reads <entry>/config.toml
-    for EVERY entry returned here, including ones that turn out to be direct
-    JSONL dirs; only _codex_session_roots() applies the sessions/-subdir
+    Only _codex_session_roots() applies the sessions/-subdir
     narrowing. Blank/whitespace entries are dropped; each is expanduser'd
     (literal '~'; the shell already expands $VAR before we see the value)
     then made ABSOLUTE via .absolute() — a relative $CODEX_HOME (e.g.
@@ -2328,7 +2365,10 @@ def _emit_debug_samples_if_set(
     # composition doesn't retry (and re-emit) on the same transient.
     if callable(entries_or_loader):
         try:
-            entries = entries_or_loader()
+            # #1195 6.9: a cache.db busy refuses the report (exit 3) before
+            # this catch could degrade it to `report unavailable`.
+            with claude_totals_boundary():
+                entries = entries_or_loader()
         except (sqlite3.DatabaseError, OSError) as exc:
             eprint(f"cctally --debug: report unavailable: {exc}")
             _DEBUG_REPORT_EMITTED = True
@@ -2887,6 +2927,10 @@ _projected_levels_already_latched   = _cctally_milestones._projected_levels_alre
 _reconcile_budget_milestones_on_set = _cctally_milestones._reconcile_budget_milestones_on_set # test_budget_alerts / test_codex_budget_alerts ns[] (vendor-param, #143)
 _reconcile_budget_on_config_write   = _cctally_milestones._reconcile_budget_on_config_write   # forecast/config/dashboard c.; test_forecast_ns_patch mod. patch
 _reconcile_project_budget_milestones_on_write = _cctally_milestones._reconcile_project_budget_milestones_on_write  # forecast/config/dashboard c. (forward-only project-budget reconcile)
+# #1145 S2 §6.11: the budget vendor table and the Antigravity budget.
+_BUDGET_VENDORS                     = _cctally_milestones._BUDGET_VENDORS                     # forecast c. (vendor dispatch)
+budget_vendor                       = _cctally_milestones.budget_vendor                       # forecast c.
+stats_first_budget_vendor           = _cctally_milestones.stats_first_budget_vendor           # forecast c.
 
 
 # === Update-banner predicate (spec §4.2) extracted to
@@ -3294,12 +3338,83 @@ def cmd_report(args):
     return _dispatch_source_aware(args, _cmd_report_claude, cmd_source_report)
 
 
+def _validate_antigravity_source_args(args, command: str) -> None:
+    """#1144 S1 spec §6.1, §6.7, §6.10: the typed refusals of a direct
+    ``--source antigravity`` request, before any store opens. Under
+    ``--source all`` provider-specific flags apply to their own leg, so
+    nothing here runs for it."""
+    if command == "cache-sync":
+        for flag, dest in (("--prune-orphans", "prune_orphans"),
+                           ("--prune-conversations", "prune_conversations")):
+            if getattr(args, dest, False):
+                raise SourceCapabilityError(
+                    "prune_refused", command=command, flag=flag)
+        return
+    if getattr(args, "speed", "auto") != "auto":
+        raise SourceCapabilityError(
+            "unsupported_flag", command=command, flag="--speed")
+    if command == "report":
+        # #1145 S2 §6.10: report's own contract. `--account` resolves an
+        # Antigravity account at command time; `--weeks` is validated as for
+        # Codex.
+        if getattr(args, "detail", False) or getattr(args, "sync_current", False):
+            raise SourceCapabilityError("report_flags", command=command)
+        weeks = getattr(args, "weeks", None)
+        if not isinstance(weeks, int) or isinstance(weeks, bool) or weeks <= 0:
+            raise ValueError("report --weeks must be a positive integer")
+        if getattr(args, "mode", "auto") != "auto":
+            raise SourceCapabilityError(
+                "unsupported_flag", command=command, flag="--mode")
+        return
+    account = getattr(args, "account", None)
+    if account is not None and str(account).strip().lower() != "unattributed":
+        raise SourceCapabilityError(
+            "unsupported_flag", command=command, flag="--account")
+    if getattr(args, "mode", "auto") != "auto":
+        raise SourceCapabilityError(
+            "unsupported_flag", command=command, flag="--mode")
+    if command == "project" and getattr(args, "sort", None) == "used":
+        raise SourceCapabilityError(
+            "unsupported_flag", command=command, flag="--sort used")
+    if command == "range-cost" and getattr(args, "total_only", False):
+        raise SourceCapabilityError("total_only", command=command)
+    # I6: the remaining Codex/Claude-only analytics options, in the wording
+    # the existing source validator uses for them.
+    if command in {"project", "range-cost", "cache-report"}:
+        if validate_source_project_selectors is not None:
+            validate_source_project_selectors(getattr(args, "project", None))
+    if command == "cache-report":
+        sort = getattr(args, "sort", None)
+        if sort == "reuse":
+            raise ValueError("cache-report --sort reuse is only valid for Codex")
+        if sort in {"net", "cache", "anomaly"}:
+            raise ValueError(f"cache-report --sort {sort} is only valid for Claude")
+    if command == "diff":
+        selected = {item.strip() for item in (getattr(args, "only", None) or "").split(",")
+                    if item.strip()}
+        if getattr(args, "only", None) is not None and not selected:
+            raise ValueError("diff --only specified no sections. Supported: "
+                             "cache, models, overall, projects")
+        if "token-reuse" in selected:
+            raise ValueError("diff --only token-reuse is only valid for Codex")
+        unknown = selected - {"overall", "models", "projects", "cache"}
+        if unknown:
+            raise ValueError(
+                "diff --only contains unknown section(s): " + ", ".join(sorted(unknown)))
+
+
 def _validate_source_args(args) -> None:
     """Fail incompatible provider options before cache sync or rendering."""
     command = getattr(args, "command", None)
-    if command not in {"project", "diff", "range-cost", "cache-report", "report"}:
+    if command not in {"project", "diff", "range-cost", "cache-report",
+                       "report", "explain", "cache-sync"}:
         return
     source = getattr(args, "source", "claude")
+    if source == "antigravity":
+        _validate_antigravity_source_args(args, command)
+        return
+    if command in {"explain", "cache-sync"}:
+        return
     speed = getattr(args, "speed", "auto")
     # #341: `--account` on the source-aware analytics commands scopes the CLAUDE
     # analytics only (the account dimension is provider-scoped; source `all` has
@@ -3623,8 +3738,44 @@ _tui_render_once = _cctally_tui._tui_render_once
 # set_defaults(func=c.cmd_repair_symlinks) resolves unchanged.
 
 
+def _is_source_flag_with_value(token: str) -> bool:
+    """``--source=<value>`` or any abbreviation argparse may resolve to it
+    (``--sou=all``, ``--s=antigravity``): a false positive only runs the
+    probe."""
+    name, sep, _value = token.partition("=")
+    return bool(sep) and len(name) >= 3 and "--source".startswith(name)
+
+
+def _antigravity_data_dir_overlap(raw_argv: list[str]) -> bool:
+    """#1144 S1 §6.7: whether ``APP_DIR`` lies inside an Antigravity store
+    root, probed only for an argv that could select Antigravity: a
+    ``cache-sync`` or ``all`` token, ``--source=`` in full or abbreviated,
+    or any token that contains ``antigravity`` (the subgroup and
+    ``--antigravity``, but also ``--vendor=antigravity`` and a
+    ``budget.antigravity.…`` config key; #1145 S2 §6.1). A false positive
+    only runs the probe."""
+    if not any(token in ("cache-sync", "all") or "antigravity" in token
+               or _is_source_flag_with_value(token) for token in raw_argv):
+        return False
+    import _cctally_antigravity_ingest
+    import _lib_antigravity_paths
+    discovery = _cctally_antigravity_ingest.discover_antigravity_stores(
+        env=os.environ, home=pathlib.Path.home())
+    # #1145 S2 §6.1: the same predicate every new writer applies (the
+    # protected roots, the registered CLI root included).
+    return _cctally_antigravity_ingest.antigravity_overlap(
+        _cctally_core.APP_DIR, discovery) or _lib_antigravity_paths.writer_refused(
+        _cctally_core.APP_DIR, os.environ, pathlib.Path.home())
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if os.environ.get("CCTALLY_ACCEPTANCE_PROCESS_LOG"):
+        # #1145 S2 §11.2: acceptance-only process log; unset, one lookup.
+        import _lib_antigravity_paths
+        _lib_antigravity_paths.acceptance_process_log(
+            "worker" if raw_argv[:1] == ["_antigravity-quota-worker"] else "cli",
+            [sys.argv[0]] + raw_argv)
     if raw_argv[:1] == ["_bulk-pass"]:
         # #1157 §3.3: the dashboard's exiting bulk child. Dispatched before
         # the legacy data-dir migration, banners, the update check and
@@ -3632,9 +3783,55 @@ def main(argv: list[str] | None = None) -> int:
         # either is invalid) before any store module is dispatched.
         import _lib_bulk_pass
         return _lib_bulk_pass.child_main(raw_argv[1:])
-    _migrate_legacy_data_dir()
+    if raw_argv[:1] == ["_antigravity-quota-worker"]:
+        # #1145 S2 §6.4: the detached Antigravity quota worker, dispatched like
+        # `_bulk-pass` before the legacy data-dir migration, banners, the
+        # update check and telemetry, under the same bounded store authority.
+        import _cctally_antigravity_quota
+        return _cctally_antigravity_quota.worker_main(raw_argv[1:])
+    if (raw_argv[:1] == ["setup"] and "--antigravity" in raw_argv
+            and ("--status" in raw_argv or "--dry-run" in raw_argv)):
+        # #1145 S2 §6.13: the read-only Antigravity setup previews run before
+        # the legacy data-dir migration, banners, the update check and
+        # telemetry, and write nothing anywhere.
+        preview = build_parser().parse_args(argv)
+        if getattr(preview, "antigravity", False) and (
+                getattr(preview, "status", False) or getattr(preview, "dry_run", False)):
+            import _cctally_setup
+            return _cctally_setup.cmd_setup(preview)
+    # #1144 S1 §6.7: a data directory equal to or inside an Antigravity store
+    # root is refused for an Antigravity selection before anything is written
+    # (the legacy-directory migration included). Only an invocation that can
+    # select Antigravity pays for the probe: realpaths, no file is opened.
+    antigravity_overlap = _antigravity_data_dir_overlap(raw_argv)
+    if not antigravity_overlap:
+        _migrate_legacy_data_dir()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if antigravity_overlap:
+        import _cctally_antigravity_ingest
+        if _cctally_antigravity_ingest.invocation_includes_antigravity(args):
+            # A subgroup leaf names itself in full (`antigravity daily`).
+            prefix = (getattr(args, "antigravity_command", None)
+                      or getattr(args, "command", None) or "cctally")
+            if prefix == "setup":
+                import _lib_antigravity_paths
+                print("setup --antigravity: refusing: "
+                      + _lib_antigravity_paths.PROTECTED_DATA_DIR_MESSAGE,
+                      file=sys.stderr)
+                return 2
+            if prefix in ("budget", "config"):
+                # The Antigravity budget writers: the refusal
+                # `budget --vendor antigravity` itself prints.
+                import _lib_antigravity_paths
+                print(f"cctally {prefix}: "
+                      + _lib_antigravity_paths.PROTECTED_DATA_DIR_MESSAGE,
+                      file=sys.stderr)
+                return 2
+            print(f"{prefix}: {_cctally_antigravity_ingest.OVERLAP_MESSAGE}",
+                  file=sys.stderr)
+            return 2
+        _migrate_legacy_data_dir()
     # `--version` is a top-level flag that reads CHANGELOG.md's latest
     # release header (issue #24); handle BEFORE subcommand dispatch so it
     # works without a subcommand (`cctally --version`).
@@ -3678,6 +3875,9 @@ def main(argv: list[str] | None = None) -> int:
             setattr(args, _share_name, _share_default)
     try:
         _validate_source_args(args)
+    except SourceCapabilityError as exc:
+        eprint(str(exc))
+        return exc.exit_code
     except ValueError as exc:
         eprint(f"cctally: {exc}")
         return 2
@@ -3736,6 +3936,14 @@ def _dispatch_parsed_command(args) -> int:
         sys.stdout.flush()
     except KeyboardInterrupt:
         return 130
+    except SourceCapabilityError as exc:
+        # #1144 S1 spec §6.1: a typed provider refusal that escaped its
+        # handler keeps its own Appendix C line and exit status.
+        eprint(str(exc))
+        return exc.exit_code
+    except SourceUsageError as exc:
+        eprint(f"{getattr(args, 'command', None) or 'cctally'}: {exc}")
+        return 2
     except BrokenPipeError:
         # Reader went away (`cctally daily | head`). Not an error: redirect
         # stdout to /dev/null so the interpreter's shutdown-flush doesn't emit
@@ -3761,7 +3969,7 @@ def _dispatch_parsed_command(args) -> int:
         # of the recorded history.
         eprint(f"cctally: {exc}")
         return 3
-    except StatsDbMaintenanceError as exc:
+    except (StatsDbMaintenanceError, StatsDbBusyError) as exc:
         eprint(f"cctally: {exc}")
         return 3
     except StatsEpochMismatchError as exc:
@@ -3779,6 +3987,12 @@ def _dispatch_parsed_command(args) -> int:
     except CodexHistoryUnavailable as exc:
         eprint(str(exc))
         return 3
+    except (CodexTotalsBusy, CodexQuotaBusy, ClaudeTotalsBusy) as exc:
+        # #1106 6.7 / #1195 6.9: a Codex or Claude report's ingest found
+        # cache.db write-locked past the busy timeout; no totals were
+        # printed.
+        eprint(str(exc))
+        return 3
     except AccountAttributionUnavailable as exc:
         # #341: a `--account`-scoped entry read hit a query-time cache degrade
         # (open failure / concurrent ingest) that would drop the account
@@ -3790,7 +4004,8 @@ def _dispatch_parsed_command(args) -> int:
             eprint(
                 "cctally: a SQLite database is corrupt — run `cctally doctor` "
                 "to identify it. For stats.db run `cctally db repair --db "
-                "stats --yes`; cache.db is re-derivable via `cctally "
+                "stats --yes`; cache.db is re-derivable (except Antigravity "
+                "calls whose source Antigravity has deleted) via `cctally "
                 "cache-sync --rebuild`."
             )
             return 3
@@ -3930,7 +4145,8 @@ def _post_command_update_hooks(command: str | None, args) -> None:
                    "_stats-epoch-rebuild", "_stats-corruption-heal",
                    "_codex-replay-drain", "_codex-prune-drain", "_artifact-retention",
                    "_statusline-continue", "_quota-index-rebuild",
-                   "_codex-inventory-bootstrap", "_bulk-pass"):
+                   "_codex-inventory-bootstrap", "_bulk-pass",
+                   "_antigravity-quota-worker"):
         # All six hidden workers are detached and have already done their one job
         # in their own command handler; none must re-enter this hook.
         # Without the guard the ``_update-check`` worker would fall through to

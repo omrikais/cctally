@@ -130,27 +130,18 @@ function withStaleParentCycle(data: CodexSourceData): CodexSourceData {
 /**
  * Stale evidence for ONE account's own cycle.
  *
- * `focusedHero` derives the focused `cycle_freshness` from the CHILD's quota
- * summary, never from the parent's marker, so a focused-view stale case has to
- * be expressed on the child or the fixture asserts nothing.
+ * `focusedHero` derives the focused `cycle_freshness` from the account's CARD,
+ * never from the parent's marker, so a focused-view stale case has to be
+ * expressed on the card or the fixture asserts nothing.
  */
 function withStaleAccountCycle(
   data: CodexSourceData, accountKey: string,
 ): CodexSourceData {
-  const scopes = data.account_scopes!;
-  const child = scopes[accountKey];
   return {
     ...data,
-    account_scopes: {
-      ...scopes,
-      [accountKey]: {
-        ...child,
-        quota: {
-          ...child.quota,
-          summary: { ...child.quota.summary, freshness: 'stale' as const },
-        },
-      },
-    },
+    accounts: data.accounts!.map((card) => (
+      card.accountKey === accountKey ? { ...card, cycleFreshness: 'stale' as const } : card
+    )),
   };
 }
 

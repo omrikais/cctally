@@ -62,6 +62,16 @@ write_canonical_settings() {
 JSON
 }
 
+# #1145 S2: a stub `claude` on the scrubbed PATH — the executable
+# evidence that makes a scenario Claude-present (spec §6.14).
+write_claude_stub() {
+  cat > "$HARNESS_FAKE_HOME/.local/bin/claude" <<'SH'
+#!/bin/sh
+exit 0
+SH
+  chmod +x "$HARNESS_FAKE_HOME/.local/bin/claude"
+}
+
 write_codex_hooks() {
   local root="$1"
   mkdir -p "$root/sessions"
@@ -69,6 +79,7 @@ write_codex_hooks() {
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"$REPO_ROOT/bin/cctally hook-tick --foreground --source codex","timeout":30}]}],"SubagentStop":[{"hooks":[{"type":"command","command":"$REPO_ROOT/bin/cctally hook-tick --foreground --source codex","timeout":30}]}]}}
 JSON
 }
+write_claude_stub
 for name in cctally cctally-alerts cctally-budget cctally-dashboard cctally-dollar-per-percent cctally-explain cctally-five-hour-blocks cctally-five-hour-breakdown cctally-forecast cctally-project cctally-refresh-usage cctally-statusline cctally-sync-week cctally-transcript cctally-tui cctally-update; do
     ln -sf "$REPO_ROOT/bin/$name" "$HARNESS_FAKE_HOME/.local/bin/$name"
 done

@@ -903,6 +903,117 @@ def test_codex_request_entry_dispositions(isolated, monkeypatch):
         conv_conn.close()
 
 
+
+def test_codex_request_on_a_busy_store_reports_busy_pending(
+        isolated, monkeypatch):
+    """#1106 T5. Detects: a dashboard request writer whose Codex ingest meets
+    cache.db's write lock held by another connection (no flock contention)
+    raises the typed busy out of the request instead of reporting `busy`
+    pending with the owner told of the maintenance debt."""
+    import shutil
+    import sqlite3
+    core_ = sys.modules["_cctally_core"]
+    cache = sys.modules["_cctally_cache"]
+    _ns, tmp = isolated
+    provider_root = tmp / "codex-provider"
+    rollout = provider_root / "sessions" / "2026" / "07" / "20" / "r.jsonl"
+    rollout.parent.mkdir(parents=True)
+    shutil.copyfile(
+        pathlib.Path(__file__).resolve().parent / "fixtures" / "codex-parity"
+        / "v1" / "rollouts" / "modern-full.jsonl", rollout)
+    monkeypatch.setenv("CODEX_HOME", str(provider_root))
+    cache_conn, conv_conn = _owner_conns()
+    writer = sqlite3.connect(str(core_.CACHE_DB_PATH), isolation_level=None,
+                             timeout=0, check_same_thread=False)
+    # A safety release: a tree that waits for the lock finishes instead of
+    # waiting out the store's 15 s busy timeout.
+    safety = threading.Timer(3.0, lambda: held and writer.execute("ROLLBACK"))
+    held = []
+
+    def hold_after_admission():
+        writer.execute("BEGIN IMMEDIATE")
+        held.append(True)
+        safety.start()
+
+    monkeypatch.setattr(cache, "_CODEX_PRE_STORE_LOCK_HOOK",
+                        hold_after_admission)
+    notified = []
+    unregister = core_.register_owner_attention(
+        lambda store, r: notified.append((store, r.obligations)))
+    try:
+        with core_.establish_authority("request_writer"):
+            result = cache.sync_codex_cache_request(cache_conn, [str(rollout)])
+        assert held, "the competing writer never took the lock"
+        assert result.pending == frozenset({"busy"}), result
+        assert result.ingested is False
+        assert notified and notified[0][0] == "cache"
+        assert "codex_maintenance_debt" in notified[0][1]
+        assert cache_conn.execute(
+            "SELECT COUNT(*) FROM codex_session_entries").fetchone()[0] == 0
+    finally:
+        safety.cancel()
+        if held and writer.in_transaction:
+            writer.execute("ROLLBACK")
+        unregister()
+        writer.close()
+        cache_conn.close()
+        conv_conn.close()
+
+
+def test_claude_request_on_a_busy_store_reports_busy_pending(
+        isolated, monkeypatch):
+    """#1195 T5 (§6.8). Detects: a dashboard request writer whose Claude
+    ingest, admitted under the cache flock, meets cache.db's write lock held
+    by another connection and raises the typed busy out of the request (or
+    publishes stats from the stopped walk) instead of reporting `busy`
+    pending to the owner, with no Codex maintenance debt recorded."""
+    import sqlite3
+    from test_901_sync_transactions import (
+        _1195_BUSY_MS, _busy_cache_policy, _claude_line)
+    core_ = sys.modules["_cctally_core"]
+    cache = sys.modules["_cctally_cache"]
+    _ns, tmp = isolated
+    config = tmp / "claude-config"
+    source = config / "projects" / "-synthetic-1195" / "s1.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text(_claude_line("s1", 1, "s1 line 0"), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
+    cache_conn, conv_conn = _owner_conns()
+    writer = sqlite3.connect(str(core_.CACHE_DB_PATH), isolation_level=None,
+                             timeout=0, check_same_thread=False)
+    held = []
+    real_flock = cache._acquire_cache_flock
+
+    def hold_after_admission(*args, **kwargs):
+        admitted = real_flock(*args, **kwargs)
+        if admitted and not held:
+            writer.execute("BEGIN IMMEDIATE")
+            held.append(True)
+        return admitted
+
+    monkeypatch.setattr(cache, "_acquire_cache_flock", hold_after_admission)
+    notified = []
+    unregister = core_.register_owner_attention(
+        lambda store, r: notified.append((store, r.obligations)))
+    try:
+        with core_.establish_authority("request_writer"):
+            result = cache.sync_cache_request(cache_conn, [str(source)])
+        assert held, "the competing writer never took the lock"
+        assert result.pending == frozenset({"busy"}), result
+        assert result.ingested is False
+        assert notified == [("cache", frozenset())], notified
+        assert cache_conn.execute(
+            "SELECT COUNT(*) FROM session_entries").fetchone()[0] == 0
+    finally:
+        if held and writer.in_transaction:
+            writer.execute("ROLLBACK")
+        unregister()
+        writer.close()
+        cache_conn.close()
+        conv_conn.close()
+
+
 def test_request_writer_requires_schema_current(isolated):
     """Detects a request writer admitted on a store it would have to create
     or migrate first (spec 5.10)."""

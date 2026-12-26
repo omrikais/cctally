@@ -128,6 +128,14 @@ def _alert_text_quota(payload: dict, _tz) -> tuple[str, str, str]:
     context = payload.get("context") or {}
     threshold = int(payload["threshold"])
     source = context.get("source") or payload.get("source") or "provider"
+    if source == "antigravity":
+        # #1145 S2 §6.12: the provider's own pool and window words; the
+        # settlement precomputes the title and the breakdown command.
+        title = str(context.get("title") or f"Antigravity quota {threshold}%")
+        bucket = context.get("bucket_id") or context.get("observed_slot") or "quota"
+        subtitle = f"{bucket} · reset {context.get('resets_at_utc')}"
+        body = f"Actual usage {float(context.get('qualifying_percent') or 0):.0f}%"
+        return title, subtitle, _with_next_step(body, payload, _tz)
     slot = context.get("observed_slot") or payload.get("observed_slot") or "quota"
     minutes = context.get("window_minutes") or payload.get("window_minutes")
     title = f"cctally - {source} quota {threshold}% reached"
@@ -140,6 +148,47 @@ def _alert_text_quota(payload: dict, _tz) -> tuple[str, str, str]:
     # Seventh axis, same affordance (#620 S1): quota is absent from the
     # dashboard alert envelope, so the CLI line is the only routing it gets.
     return title, subtitle, _with_next_step(body, payload, _tz)
+
+
+def _build_alert_payload_antigravity_budget(
+    *, threshold: int, crossed_at_utc: str, period_start_at: str, period: str,
+    budget_usd: float, spent_usd: float, consumption_pct: float, coverage: str,
+) -> dict:
+    """#1145 S2 §6.12: the vendor-wide Antigravity budget crossing (axis
+    ``antigravity_budget``). ``spent_usd`` is the priced lower bound that
+    proved the threshold; ``coverage`` says whether it is complete."""
+    context = {
+        "period": str(period), "period_start_at": period_start_at,
+        "budget_usd": float(budget_usd), "spent_usd": float(spent_usd),
+        "consumption_pct": float(consumption_pct), "coverage": str(coverage),
+        "alert_window_key": f"antigravity:budget@{period_start_at}",
+    }
+    return {
+        "id": f"antigravity_budget:{_lib_accounts.VENDOR_WIDE}:{period_start_at}:"
+              f"{int(threshold)}",
+        "axis": "antigravity_budget", "provider": "antigravity",
+        "threshold": int(threshold), "crossed_at": crossed_at_utc,
+        "alerted_at": crossed_at_utc,  # set-then-dispatch
+        "account_key": _lib_accounts.VENDOR_WIDE, "context": context,
+    }
+
+
+def _alert_text_antigravity_budget(payload: dict, tz) -> tuple[str, str, str]:
+    """``Antigravity budget <n>%``; a partial-coverage amount is a lower
+    bound and says so."""
+    threshold = int(payload["threshold"])
+    ctx = payload.get("context") or {}
+    period_label = {"calendar-month": "this month", "calendar-week": "this week"}.get(
+        ctx.get("period"), "this period")
+    title = f"Antigravity budget {threshold}%"
+    subtitle = f"{threshold}% of Antigravity budget ({period_label})"
+    spent = float(ctx.get("spent_usd") or 0.0)
+    budget = float(ctx.get("budget_usd") or 0.0)
+    consumption = float(ctx.get("consumption_pct") or 0.0)
+    bound = "≥ " if ctx.get("coverage") == "partial" else ""
+    body = (f"Antigravity - {bound}${spent:,.2f} of ${budget:,.2f} "
+            f"({consumption:.0f}% of budget)")
+    return title, subtitle, _with_next_step(body, payload, tz)
 
 
 def _alert_text_meter_rate_change(payload: dict, tz) -> tuple[str, str, str]:
@@ -383,6 +432,8 @@ def _dispatch_alert_notification(
         title, subtitle, body = _alert_text_projected(payload, tz)
     elif axis == "quota":
         title, subtitle, body = _alert_text_quota(payload, tz)
+    elif axis == "antigravity_budget":
+        title, subtitle, body = _alert_text_antigravity_budget(payload, tz)
     elif axis == "meter_rate_change":
         title, subtitle, body = _alert_text_meter_rate_change(payload, tz)
     else:
@@ -472,6 +523,10 @@ def _dispatch_alert_notification(
         reason = "unavailable" if selector in ("osascript", "notify-send") else "none"
         status = f"no_notifier:{reason}"
     else:
+        if os.environ.get("CCTALLY_ACCEPTANCE_PROCESS_LOG"):
+            # #1145 S2 §11.2: acceptance-only record of the notifier argv.
+            import _lib_antigravity_paths
+            _lib_antigravity_paths.acceptance_process_log("notifier", args)
         try:
             popen_factory(
                 args,
@@ -490,7 +545,11 @@ def _dispatch_alert_notification(
         log_path = _alerts_log_path()
         ctx = payload.get("context") or {}
         window_key = (
-            ctx.get("week_start_date")
+            # #1145 S2 §6.12: `antigravity:<bucket>@<anchor>` and
+            # `antigravity:budget@<period_start>`; legacy payloads carry no
+            # such key, so their lines stay byte-identical.
+            ctx.get("alert_window_key")
+            or ctx.get("week_start_date")
             or ctx.get("five_hour_window_key")
             or ctx.get("week_start_at")
             or ctx.get("period_start_at")
@@ -618,6 +677,10 @@ def _cmd_alerts_test(args: argparse.Namespace) -> int:
         axis = "quota"
     elif args.axis == "meter-rate-change":
         axis = "meter_rate_change"
+    elif args.axis == "antigravity-quota":
+        axis = "antigravity_quota"
+    elif args.axis == "antigravity-budget":
+        axis = "antigravity_budget"
     else:
         axis = "five_hour"
     # #699: `--threshold` now defaults to None so that "supplied" is
@@ -774,6 +837,32 @@ def _cmd_alerts_test(args: argparse.Namespace) -> int:
             projected_percent=min(100.0, float(threshold) + 5.0),
             account_key=_test_alert_account_key("codex"),
         )
+    elif axis == "antigravity_quota":
+        # #1145 S2 §6.12: the synthetic goes through the settlement's own
+        # payload builder, so the rehearsal carries the real title, provider,
+        # window key and next-command shape. NO DB writes.
+        import _cctally_antigravity_quota as _agq
+        anchor = dt.datetime.now(dt.timezone.utc).replace(
+            minute=0, second=0, microsecond=0) + dt.timedelta(hours=3)
+        payload = _agq.antigravity_quota_alert_payload(
+            profile_key="0" * 16, account_key=_lib_accounts.UNATTRIBUTED,
+            bucket_id="gemini-5h", anchor=anchor, threshold=threshold,
+            used_percent=float(threshold),
+            next_command=("cctally antigravity quota breakdown --bucket gemini-5h "
+                          f"--reset-at {anchor:%Y-%m-%dT%H:%M:%SZ}"),
+            now=dt.datetime.now(dt.timezone.utc))
+        axis = "quota"
+    elif axis == "antigravity_budget":
+        # A $50 calendar-month Antigravity budget, spent scaled to the
+        # threshold; NO DB writes, NO real budget.antigravity required.
+        today = dt.datetime.now(dt.timezone.utc)
+        payload = _build_alert_payload_antigravity_budget(
+            threshold=threshold, crossed_at_utc=now_utc_iso(),
+            period_start_at=today.replace(day=1, hour=0, minute=0, second=0,
+                                          microsecond=0).isoformat(timespec="seconds"),
+            period="calendar-month", budget_usd=50.0,
+            spent_usd=50.0 * threshold / 100.0, consumption_pct=float(threshold),
+            coverage="complete")
     else:
         payload = _build_alert_payload_five_hour(
             threshold=threshold,

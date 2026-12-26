@@ -94,6 +94,21 @@ def _walk_report(args, provider):
         yield report
 
 
+@contextlib.contextmanager
+def codex_applier_planning():
+    """The bulk context (#1187 S2 D8, spec §6.2): inside it the stats-ingest
+    cycle's Codex cache leg plans its batch before `BEGIN IMMEDIATE` and
+    writes only the planned account-only upserts. Set only around this
+    operation's sync; every other writer runs the applier unchanged."""
+    journal = (sys.modules.get("_cctally_journal")
+               or __import__("_cctally_journal"))
+    token = journal.CODEX_APPLIER_PLANNED.set(True)
+    try:
+        yield
+    finally:
+        journal.CODEX_APPLIER_PLANNED.reset(token)
+
+
 def _op_codex_accounting(request, fence):
     cache = _cache()
     args = request.args
@@ -102,7 +117,7 @@ def _op_codex_accounting(request, fence):
     try:
         _apply_accounting_budget(conn)
         fence.opened()
-        with _walk_report(args, "codex") as report:
+        with _walk_report(args, "codex") as report, codex_applier_planning():
             stats = cache.discovery_sync(
                 conn, "codex", "accounting", role=args.get("role", "holder"),
                 sync_fn=lambda c, **kw: cache.sync_codex_cache(c, **kw),

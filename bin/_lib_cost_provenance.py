@@ -36,6 +36,10 @@ def codex_cost_with_provenance(entries, *, end, speed):
             entry.model, entry.input_tokens, entry.cached_input_tokens,
             entry.output_tokens, entry.reasoning_output_tokens,
         ]
+        service_tier = getattr(entry, "service_tier", None)
+        if speed == "auto":
+            # A comparable sentinel keeps otherwise identical rows sortable.
+            item.append(service_tier or "")
         source.append(item)
         used_fallback = (
             entry.input_tokens or entry.output_tokens
@@ -44,7 +48,8 @@ def codex_cost_with_provenance(entries, *, end, speed):
             fallback.add(entry.model)
         cost = _lib_pricing._calculate_codex_entry_cost(
             entry.model, entry.input_tokens, entry.cached_input_tokens,
-            entry.output_tokens, entry.reasoning_output_tokens, speed=speed,
+            entry.output_tokens, entry.reasoning_output_tokens,
+            speed=_lib_pricing.codex_entry_speed(speed, service_tier),
         )
         total += cost
         model_costs[entry.model] = model_costs.get(entry.model, 0.0) + cost
@@ -55,7 +60,7 @@ def codex_cost_with_provenance(entries, *, end, speed):
         ensure_ascii=False,
     ).encode("utf-8")
     evidence = {
-        "version": 1,
+        "version": 2 if speed == "auto" else 1,
         "pricingDate": _lib_pricing.current_pricing_snapshot().snapshot_date,
         "fallbackModels": sorted(fallback),
         "sourceHash": "sha256:" + hashlib.sha256(encoded).hexdigest(),
@@ -91,12 +96,6 @@ _CLAUDE_BASE_RATES = (
     "cache_creation_input_token_cost",
     "cache_read_input_token_cost",
 )
-_CLAUDE_TIER_RATES = (
-    "input_cost_per_token_above_200k_tokens",
-    "output_cost_per_token_above_200k_tokens",
-    "cache_creation_input_token_cost_above_200k_tokens",
-    "cache_read_input_token_cost_above_200k_tokens",
-)
 
 
 def _positive_rate(value) -> bool:
@@ -120,10 +119,10 @@ def claude_card_rate_violations(snapshot) -> list:
     """Every ``(model, rate)`` a zero-cost inference would silently rely on.
 
     A closed amount of exactly $0 proves a missing card only while no Claude
-    card prices a used token class at zero. Base rates, any present long-
-    context tier, the derived 1-hour cache-write rate and any Fast multiplier
-    must all be positive; an empty list is that invariant. A whole-request
-    (prompt-length) declaration must also be complete and well formed (#929).
+    card prices a used token class at zero. Base rates, the derived 1-hour
+    cache-write rate and any Fast multiplier must all be positive; an empty
+    list is that invariant. A whole-request (prompt-length) declaration must
+    also be complete, positive and well formed (#929, #930).
     """
     _lib_pricing = _pricing()
     out = []
@@ -133,21 +132,10 @@ def claude_card_rate_violations(snapshot) -> list:
         for field in _CLAUDE_BASE_RATES:
             if not _positive_rate(card.get(field)):
                 out.append((model, field))
-        for field in _CLAUDE_TIER_RATES:
-            if field in card and not _positive_rate(card[field]):
-                out.append((model, field))
         if not (_positive_rate(multiplier)
                 and _positive_rate(card.get("input_cost_per_token"))):
             out.append((model, "cache_write_1h"))
-        tier_input = card.get("input_cost_per_token_above_200k_tokens")
-        if tier_input is not None and not (
-            _positive_rate(multiplier) and _positive_rate(tier_input)
-        ):
-            out.append((model, "cache_write_1h_above_200k_tokens"))
-        # Not the request hot path, so the unrecognised-field scan runs here
-        # too: a card carrying only such a field half-declares the tier (#929).
-        if (_lib_pricing._is_whole_request_card(card)
-                or _lib_pricing._unrecognised_whole_request_fields(card)):
+        if _lib_pricing._is_whole_request_card(card):
             out.extend(_whole_request_violations(
                 _lib_pricing, model, card, multiplier))
         stripped = _lib_pricing._strip_anthropic_model_prefix(model)
@@ -159,28 +147,27 @@ def claude_card_rate_violations(snapshot) -> list:
 def _whole_request_violations(_lib_pricing, model, card, multiplier) -> list:
     """The whole-request (prompt-length) tier's share of the invariant (#929).
 
-    Every higher rate must be present and positive, the threshold marker must
-    be the integer the `_above_100k_tokens` fields name, the card must not mix
-    in a marginal `_above_200k_tokens` tier, the derived higher 1-hour write
-    rate (higher input x multiplier) must be positive, and the card must carry
-    no `_above_100k_tokens` field other than the four recognised ones (the
-    selector and `check_table_shapes` refuse such a card too).
+    Every premium rate of the declared tier must be present and positive, the
+    marker must name a tier, the card must not mix in another tier's rates, the
+    derived premium 1-hour write rate (premium input x multiplier) must be
+    positive, and the card must carry no unrecognised `_above_` field. The
+    selector and `check_table_shapes` refuse the same cards.
     """
     out = []
-    for _base, tier in _lib_pricing.CLAUDE_WHOLE_REQUEST_TIER_FIELDS:
-        if not _positive_rate(card.get(tier)):
-            out.append((model, tier))
-    key = _lib_pricing.CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY
-    threshold = card.get(key)
-    if (key not in card or isinstance(threshold, bool)
-            or not isinstance(threshold, int)
-            or threshold != _lib_pricing.CLAUDE_WHOLE_REQUEST_THRESHOLD):
-        out.append((model, key))
-    if any(k.endswith("_above_200k_tokens") for k in card):
+    tier = _lib_pricing._declared_whole_request_tier(card)
+    suffix, fields = (_lib_pricing.CLAUDE_WHOLE_REQUEST_TIERS[tier]
+                      if tier is not None else (None, ()))
+    for _base, premium in fields:
+        if not _positive_rate(card.get(premium)):
+            out.append((model, premium))
+    if _lib_pricing._whole_request_marker_tier(card) is None:
+        out.append((model, _lib_pricing.CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY))
+    if _lib_pricing._mixed_whole_request_fields(card, tier):
         out.append((model, "whole_request_mixed_tiers"))
-    if not (_positive_rate(multiplier) and _positive_rate(
-            card.get("input_cost_per_token_above_100k_tokens"))):
-        out.append((model, "cache_write_1h_above_100k_tokens"))
+    if tier is not None and not (
+            _positive_rate(multiplier)
+            and _positive_rate(card.get(f"input_cost_per_token{suffix}"))):
+        out.append((model, f"cache_write_1h{suffix}"))
     for field in _lib_pricing._unrecognised_whole_request_fields(card):
         out.append((model, field))
     return out
@@ -189,82 +176,47 @@ def _whole_request_violations(_lib_pricing, model, card, multiplier) -> list:
 def claude_entry_rates_positive(card, entry, snapshot) -> bool:
     """True iff every rate that prices one of ``entry``'s tokens is positive.
 
-    Mirrors `_lib_pricing._calculate_entry_cost` term by term: each token class
-    is priced below the long-context threshold at its base rate and above it at
-    a present tier rate, and a known 1-hour cache-write split prices its share
-    at the derived input-times-multiplier rate. A whole-request card (#929) is
-    first resolved to the card the entry's prompt selects.
+    Mirrors `_lib_pricing._calculate_entry_cost` term by term: the card is
+    first resolved to the one the entry's prompt selects (#929, #930), then
+    each used token class is priced at that card's rate, and a known 1-hour
+    cache-write split prices its share at the derived input-times-multiplier
+    rate.
     """
     if card is None:
         return False
     _lib_pricing = _pricing()
-    # #929: a whole-request card prices this entry at the card its prompt
-    # selects, so judge THAT card; every check below then runs unchanged on
-    # it. A malformed declaration prices nothing reliably: refuse it.
-    if _lib_pricing._is_whole_request_card(card):
-        try:
-            card = _lib_pricing._select_claude_request_card(
-                card,
-                input_tokens=int(entry.input_tokens or 0),
-                cache_creation_tokens=int(entry.cache_creation_tokens or 0),
-                cache_read_tokens=int(entry.cache_read_tokens or 0),
-            )
-        except ValueError:
-            return False
-    threshold = snapshot.tier_thresholds["claude"]
-
-    def tiered(tokens, base_key, tier_key):
-        if tokens <= 0:
-            return True
-        if not _positive_rate(card.get(base_key)):
-            return False
-        tier = card.get(tier_key)
-        if tokens > threshold and tier is not None:
-            return _positive_rate(tier)
-        return True
-
-    if not (
-        tiered(int(entry.input_tokens or 0), "input_cost_per_token",
-               "input_cost_per_token_above_200k_tokens")
-        and tiered(int(entry.output_tokens or 0), "output_cost_per_token",
-                   "output_cost_per_token_above_200k_tokens")
-        and tiered(int(entry.cache_read_tokens or 0),
-                   "cache_read_input_token_cost",
-                   "cache_read_input_token_cost_above_200k_tokens")
-    ):
-        return False
     flat = int(entry.cache_creation_tokens or 0)
+    # A malformed declaration prices nothing reliably: refuse it, for a short
+    # entry too.
+    try:
+        card = _lib_pricing._select_claude_request_card(
+            card,
+            input_tokens=int(entry.input_tokens or 0),
+            cache_creation_tokens=flat,
+            cache_read_tokens=int(entry.cache_read_tokens or 0),
+        )
+    except ValueError:
+        return False
+
+    used = []
+    if int(entry.input_tokens or 0) > 0:
+        used.append(card.get("input_cost_per_token"))
+    if int(entry.output_tokens or 0) > 0:
+        used.append(card.get("output_cost_per_token"))
+    if int(entry.cache_read_tokens or 0) > 0:
+        used.append(card.get("cache_read_input_token_cost"))
     if flat > 0:
         raw_1h = getattr(entry, "cache_1h_tokens", None)
         hour = 0 if raw_1h is None else max(0, min(int(raw_1h), flat))
-        if hour == 0:
-            if not tiered(flat, "cache_creation_input_token_cost",
-                          "cache_creation_input_token_cost_above_200k_tokens"):
-                return False
-        else:
-            multiplier = snapshot.cache_write_1h_multiplier
-            base = card.get("input_cost_per_token", 0.0)
-            rate_5m = card.get("cache_creation_input_token_cost", 0.0)
-            below = min(flat, threshold)
-            above = max(0, flat - threshold)
-            terms = (
-                (below and hour, _positive_rate(multiplier)
-                 and _positive_rate(base)),
-                (above and hour, _positive_rate(multiplier) and _positive_rate(
-                    card.get("input_cost_per_token_above_200k_tokens", base))),
-                (below and flat - hour, _positive_rate(rate_5m)),
-                (above and flat - hour, _positive_rate(card.get(
-                    "cache_creation_input_token_cost_above_200k_tokens",
-                    rate_5m))),
-            )
-            if any(quantity and not positive for quantity, positive in terms):
-                return False
+        if hour:
+            used += (snapshot.cache_write_1h_multiplier,
+                     card.get("input_cost_per_token"))
+        if flat - hour:
+            used.append(card.get("cache_creation_input_token_cost"))
     if getattr(entry, "speed", None) == "fast":
-        fast = (snapshot.fast_multipliers.get("claude") or {}).get(
-            _lib_pricing._strip_anthropic_model_prefix(entry.model), 1.0)
-        if not _positive_rate(fast):
-            return False
-    return True
+        used.append((snapshot.fast_multipliers.get("claude") or {}).get(
+            _lib_pricing._strip_anthropic_model_prefix(entry.model), 1.0))
+    return all(_positive_rate(rate) for rate in used)
 
 
 def historical_close_marker(close_payload, owned_entries, *, unattributed):

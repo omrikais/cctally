@@ -242,9 +242,10 @@ TRACKED_TABLES: "Mapping[str, TableClassification]" = types.MappingProxyType({
         excluded=(), insert_rule="exempt", scopes=(),
     ),
     # The Claude ownership predicates of `_CLAUDE_STATS_DIGEST_RELATIONS`
-    # (`bin/_lib_dashboard_sources.py`): Codex budget rows are not Claude
-    # content, and every project budget row is (that relation has no
-    # predicate, so neither does its row here).
+    # (`bin/_lib_dashboard_sources.py`): only `vendor = 'claude'` budget rows
+    # are Claude content (#1145 S2: an Antigravity latch is not), and every
+    # project budget row is (that relation has no predicate, so neither does
+    # its row here).
     "budget_milestones": TableClassification(
         compared=(
             "id", "vendor", "period_start_at", "period", "threshold",
@@ -252,7 +253,7 @@ TRACKED_TABLES: "Mapping[str, TableClassification]" = types.MappingProxyType({
             "alerted_at", "account_key", "journal_id",
         ),
         excluded=(), insert_rule="untracked", scopes=(),
-        owner_predicate="{R}.vendor <> 'codex'",
+        owner_predicate="{R}.vendor = 'claude'",
     ),
     "projected_milestones": TableClassification(
         compared=(
