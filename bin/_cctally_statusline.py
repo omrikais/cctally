@@ -2491,7 +2491,7 @@ def _journal_tail_unlocked() -> "tuple[str, int] | None":
         return ("", 0)
     except OSError:
         return None
-    return extents[-1] if extents else ("", 0)
+    return extents[-1][:2] if extents else ("", 0)
 
 
 def _intake_segments(account_key: str) -> "list[tuple[int, pathlib.Path]]":
@@ -3272,7 +3272,11 @@ def _validate_publication(value, *, account_key: str):
     # revision, which must be exactly the integer 2; a plan frozen earlier has
     # none and keeps the historical detector through recovery.
     detector_key = _cctally_journal.PLAN_DETECTOR_POLICY_KEY
-    if set(doc) - {policy_key, detector_key} != keys:
+    # A retreat can move the retry below the original ordering bound.
+    # This optional scan instruction is outside the observation identity.
+    if "scanFromOrigin" in doc and doc["scanFromOrigin"] is not True:
+        raise _candidates.StateValidationError("invalid publication scan floor")
+    if set(doc) - {policy_key, detector_key, "scanFromOrigin"} != keys:
         raise _candidates.StateValidationError("unexpected publication keys")
     if policy_key in doc and (
             type(doc[policy_key]) is not int
@@ -5127,7 +5131,7 @@ class _PublicationScanUnavailable(OSError):
 
 def _publication_appended(plan: dict) -> bool:
     """Whether the plan's usage observation is already durable: a bounded scan
-    of only the journal bytes appended after the plan's recorded high water
+    from the plan's original high water or, after recovery, from origin
     for ONE complete, newline-terminated, decodable observation carrying the
     plan's 64-hex publication identity (the journal recovery identity) and
     its binding.
@@ -5151,7 +5155,7 @@ def _publication_appended(plan: dict) -> bool:
     import _lib_journal
 
     needle = plan["publicationId"].encode("ascii")
-    high_water = plan.get("journalHighWater")
+    high_water = None if plan.get("scanFromOrigin") else plan.get("journalHighWater")
     start_segment = None if high_water is None else high_water["segment"]
     start_key = None if start_segment is None else _lib_journal.segment_sort_key(start_segment)
     try:
@@ -5259,6 +5263,17 @@ def _evidence_retry_at(classified) -> "int | None":
 _SAME_SECOND_SCAN_SLACK_S = 31 * 86400
 
 
+def _ordering_bound_lost(at: int) -> bool:
+    """A recovered journal can regrow *past* an old enrollment point."""
+    import _cctally_store
+
+    try:
+        cutoff = _cctally_store.journal_tail_repaired_at()
+    except OSError:
+        return True
+    return cutoff is not None and at <= cutoff
+
+
 def _same_second_order(account_key: str, axis: str, at: int,
                        bound: "tuple[str, int] | None") -> str:
     """Whether an accepted reading of ``account_key`` on ``axis`` captured in
@@ -5332,6 +5347,8 @@ def _same_second_order(account_key: str, axis: str, at: int,
                        and not _cctally_journal._stats_journal_cutover_pending())
     except (OSError, ValueError):
         return _ORDER_UNKNOWN
+    if _ordering_bound_lost(at):
+        bound = None
     if bound is not None and bound[0]:
         try:
             valid = (bound[0] in segments and os.stat(
@@ -5447,6 +5464,7 @@ def _publication_supersession(plan: dict, *, account_key: str, now_epoch: int,
             if later is not None and later.captured_at == captured:
                 order = _same_second_order(
                     account_key, axis, captured,
+                    None if plan.get("scanFromOrigin") else
                     _journal_point(plan.get("journalHighWater")))
                 if order == _ORDER_LATER:
                     return "superseded"
@@ -5626,6 +5644,19 @@ def _publish_plan(transition, plan: dict, binding, classified: "_Classified", *,
         refreshed_control=refreshed_control, decision=decision)
 
 
+def _ensure_publication_scan_floor(transition: _Transition) -> _Transition:
+    """An interrupted retry must remain findable even after another crash."""
+    plan = transition.publication
+    if not plan.get("scanFromOrigin") and _ordering_bound_lost(plan["capturedAt"]):
+        # Preserve the original order point and publication identity. A
+        # second interruption must find a retry even if it landed far below
+        # that point. Persist the conservative floor BEFORE the next append.
+        plan = dict(plan, scanFromOrigin=True)
+        transition = dataclasses.replace(transition, publication=plan)
+        _write_transition(transition)
+    return transition
+
+
 def _resolve_frozen_publication(transition: _Transition, *, now_epoch: int, nudge_sink,
                                 frontier: "_PublicationFrontier | None") -> _Resolution:
     """Resolve a partition's frozen publication plan under its ORIGINAL
@@ -5643,6 +5674,7 @@ def _resolve_frozen_publication(transition: _Transition, *, now_epoch: int, nudg
     so no other axis's reading is discarded with it."""
     import _lib_account_binding
 
+    transition = _ensure_publication_scan_floor(transition)
     plan = transition.publication
     account_key = transition.account_key
     binding = _lib_account_binding.load(plan["binding"])
@@ -5664,6 +5696,12 @@ def _resolve_frozen_publication(transition: _Transition, *, now_epoch: int, nudg
     except _Unclassifiable as exc:
         return _Resolution(transition, None, "deferred",
                            _blocked(account_key, "deferred", exc))
+    rechecked = _ensure_publication_scan_floor(transition)
+    if rechecked is not transition:
+        # Recovery published between the scan and this classification.
+        # The durable flag bounds this restart to one scan from origin.
+        return _resolve_frozen_publication(
+            rechecked, now_epoch=now_epoch, nudge_sink=nudge_sink, frontier=frontier)
     # #797 spec 4.4 (T4): an unappended plan's dependencies are revalidated
     # before publication. A plan whose selected contributor the current facts
     # refuse is dropped like a superseded plan, earning nothing, and its
@@ -6016,15 +6054,23 @@ _EARLIER_GROWTH_PROBE_BYTES = 64 * 1024
 _UNCOVERED = object()
 
 
+def _journal_extent(name, info):
+    """Keep the coordinate first. Render coverage also binds file identity
+    and both change clocks, so truncation and equal-length regrowth cannot
+    authenticate an old projection by size alone (#1244)."""
+    return (name, info.st_size, info.st_dev, info.st_ino,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _journal_extents() -> tuple:
-    """Every journal segment and its size, in canonical order, read under the
+    """Every journal segment and its stat, in canonical order, read under the
     journal's leaf lock so no append is half-observed."""
     import _cctally_journal
 
     lock_fd = _cctally_journal._acquire_leaf_lock()
     try:
         return tuple(
-            (segment, os.path.getsize(_cctally_core.JOURNAL_DIR / segment))
+            _journal_extent(segment, os.stat(_cctally_core.JOURNAL_DIR / segment))
             for segment in _cctally_journal.list_segments())
     finally:
         _cctally_journal._release_leaf_lock(lock_fd)
@@ -6047,11 +6093,9 @@ class _JournalEnumerationError(OSError):
 
 def _journal_extents_unlocked() -> tuple:
     """`_journal_extents` for the RENDER path (C4): the same canonical
-    segments and sizes from one directory listing and one stat each — no
-    journal file is opened and no lock is taken. An append only grows a
-    segment and a new segment is a new name, so a listing equal to a proven
-    one shows that nothing landed since; a half-written append differs, and
-    so fails closed.
+    segments and identities from one directory listing and one stat each.
+    No journal file is opened and no lock is taken. A half-written append
+    changes the covered extent and therefore fails closed.
 
     Opening the directory raises its own error (`FileNotFoundError` when the
     journal directory does not exist); any failure after that, while
@@ -6068,7 +6112,7 @@ def _journal_extents_unlocked() -> tuple:
                         or name.startswith(_lib_journal.SEGMENT_PREFIX)):
                     continue
                 if entry.is_file():
-                    found.append((name, entry.stat().st_size))
+                    found.append(_journal_extent(name, entry.stat()))
         except OSError as exc:
             raise _JournalEnumerationError(
                 f"journal segment enumeration failed: {exc}") from exc
@@ -6081,7 +6125,7 @@ def _coverage_digest(db_files, extents) -> str:
     files = {name: _fingerprint_document(value)
              for name, value in sorted((db_files or {}).items())}
     return hashlib.sha256(json.dumps(
-        {"dbFiles": files, "extents": [[name, int(size)] for name, size in extents]},
+        {"dbFiles": files, "segmentStats": extents},
         sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode("utf-8")).hexdigest()
 
@@ -6115,15 +6159,15 @@ def _extents_extend(required: tuple, current: tuple) -> bool:
 
     if not required:
         return True
-    have = dict(current)
-    last_segment, last_size = required[-1]
-    for segment, size in required[:-1]:
+    have = dict(item[:2] for item in current)
+    last_segment, last_size = required[-1][:2]
+    for segment, size, *_ in required[:-1]:
         if have.get(segment) != size:
             return False
     if have.get(last_segment, -1) < last_size:
         return False
     floor = _lib_journal.segment_sort_key(last_segment)
-    known = dict(required)
+    known = {item[0] for item in required}
     return all(_lib_journal.segment_sort_key(segment) >= floor
                for segment in have if segment not in known)
 
@@ -6136,7 +6180,7 @@ def _earlier_segment_growth(boundary, current: tuple) -> bool:
     import _lib_journal
 
     floor = _lib_journal.segment_sort_key(boundary.segment)
-    for segment, size in current:
+    for segment, size, *_ in current:
         if _lib_journal.segment_sort_key(segment) >= floor:
             continue
         extent = boundary.frozen_extents.get(segment)
@@ -6200,6 +6244,10 @@ def _coverage_token(conn, extents) -> str:
     cursor = _index_side_covered(
         cursor_row, _cctally_journal._read_admission_summary(conn),
         _cctally_journal.read_derivation_proof(conn), extents)
+    return _coverage_cursor_token(conn, cursor)
+
+
+def _coverage_cursor_token(conn, cursor):
     return _token_digest({
         "index": _index_identity(conn), "covered": cursor is not None,
         "cursor": None if cursor is None else list(cursor)})
@@ -6227,16 +6275,15 @@ def _covered_drop_status(account_key: str, frontier: _PublicationFrontier):
                 "SELECT segment, offset, applied_segment, applied_offset "
                 "FROM journal_cursor WHERE id = 1").fetchone()
             summary = _cctally_journal._read_admission_summary(conn)
-            proof = _cctally_journal.read_derivation_proof(conn)
             status = _cctally_quarantine.account_status(conn, account_key)
-            # Read after the snapshot opened: the journal only grows, so an
-            # end equal to the snapshot's cursor proves nothing landed
-            # between the two reads.
+            # Bind render metadata before validating the corresponding
+            # bytes. A later change cannot inherit this classification.
             extents = _journal_extents()
-            _CLASSIFIED_COVERAGE[account_key] = _coverage_token(conn, extents)
+            proof = _cctally_journal.read_derivation_proof(conn)
+            cursor = _index_side_covered(cursor_row, summary, proof, extents)
+            _CLASSIFIED_COVERAGE[account_key] = _coverage_cursor_token(conn, cursor)
     finally:
         _phase.close()
-    cursor = _index_side_covered(cursor_row, summary, proof, extents)
     if cursor is None or not extents:
         return _UNCOVERED
     # The index covers decoded records, so coverage holds once the cursor
@@ -6245,14 +6292,14 @@ def _covered_drop_status(account_key: str, frontier: _PublicationFrontier):
     # record lies in it, an ingest may scan past it, and the next append's
     # torn-tail repair truncates it. The bound high water stays the RAW
     # extent, which is what the append's precondition compares.
-    last_segment, last_size = extents[-1]
+    last_segment, last_size = extents[-1][:2]
     complete = _cctally_journal._complete_line_offset(
         _cctally_core.JOURNAL_DIR / last_segment, last_size)
     if cursor[0] != last_segment or not complete <= cursor[1] <= last_size:
         return _UNCOVERED
     if not _extents_extend(frontier.extents, extents):
         return _UNCOVERED
-    return status, extents[-1], extents
+    return status, extents[-1][:2], extents
 
 
 class _Unclassifiable(Exception):
@@ -6299,7 +6346,7 @@ class _Classified:
     #: range of instants for which that read is identical (Q2).
     at: int
     valid: tuple
-    #: Every journal segment and its size the snapshot was proven to cover,
+    #: Every journal segment and its stat the snapshot was proven to cover,
     #: and the range of instants a later render may reduce against the
     #: projection (`_coverage_document`, P1-2 cycle 3).
     extents: tuple = ()
@@ -6442,8 +6489,8 @@ def _classify(account_key: str, frontier: "_PublicationFrontier | None", *,
 
 def _rebuild_unclassifiable() -> _Unclassifiable:
     """A rebuild deferral (Q3): an obligation for each detached rebuild worker
-    lock its failed try-lock found held, or — when no worker holds the epoch
-    rebuild that is pending — ``rebuild-unowned``, which the deferring
+    lock its failed try-lock found held, or — when no worker holds a pending
+    epoch or tail rebuild — ``rebuild-unowned``, which the deferring
     process runs itself once it holds no continuation ownership."""
     import _cctally_store
 
@@ -6454,7 +6501,7 @@ def _rebuild_unclassifiable() -> _Unclassifiable:
     unowned = False
     if not any(block.contended for block in blocks):
         try:
-            unowned = bool(_cctally_store.stats_epoch_rebuild_pending())
+            unowned = _rebuild_pending()
         except Exception:
             unowned = False
     return _Unclassifiable("rebuild", blocks, unowned=unowned)
@@ -8741,8 +8788,15 @@ def _after_reducer_pass(results, *, worker: bool) -> "str | None":
     return "inline-rebuild" if "rebuild-unowned" in blockers else None
 
 
+def _rebuild_pending() -> bool:
+    import _cctally_store
+
+    return (_cctally_store.journal_tail_recovery_pending()
+            or _cctally_store.stats_epoch_rebuild_pending())
+
+
 def _run_inline_rebuild() -> None:
-    """The epoch rebuild no worker owns, run by the deferring process while
+    """The epoch or tail rebuild no worker owns, run by the deferring process while
     it holds no continuation ownership. Its finisher
     (`cmd_stats_epoch_rebuild_internal`) posts the durable completion wake
     after releasing its locks; a worker that took the rebuild first gets a
@@ -8750,11 +8804,11 @@ def _run_inline_rebuild() -> None:
     import _cctally_store
 
     try:
-        if not _cctally_store.stats_epoch_rebuild_pending():
+        if not _rebuild_pending():
             return
         if not _cctally_store._stats_epoch_rebuild_worker_active():
             _cctally_store.cmd_stats_epoch_rebuild_internal(None)
-        if _cctally_store.stats_epoch_rebuild_pending():
+        if _rebuild_pending():
             # A worker that took the rebuild first refused this one's
             # try-lock: an obligation for that worker lock's release.
             register_lock_obligations(_cctally_store.stats_rebuild_worker_blocks())
@@ -8767,10 +8821,8 @@ def _resume_after_inline_rebuild() -> None:
     rebuild (#1232 spec 3.6): a rebuild another process finished meanwhile
     posted its wake while the reservation was held. While one is still
     pending nothing is posted, so a failing rebuild cannot loop."""
-    import _cctally_store
-
     try:
-        if _cctally_store.stats_epoch_rebuild_pending():
+        if _rebuild_pending():
             return
     except Exception:
         return
@@ -8947,12 +8999,13 @@ def _render_acknowledge(account_key: str, transition: _Transition, *,
         if ((proof["from"] is not None and evaluation.at < proof["from"])
                 or (proof["through"] is not None and evaluation.at > proof["through"])):
             return False
-        if (evaluation.journal_at is None
-                or evaluation.journal_at != journal_tail) and any(
-                (db_axis := _candidates._projection_axis(
-                    transition.control.db_projection, axis)) is not None
+        if any((db_axis := _candidates._projection_axis(
+                transition.control.db_projection, axis)) is not None
                 and db_axis.captured_at == evaluation.at
-                for axis in _candidates.AXES):
+                for axis in _candidates.AXES) and (
+                    evaluation.journal_at is None
+                    or evaluation.journal_at != journal_tail
+                    or _ordering_bound_lost(evaluation.at)):
             # A reading in the evaluation's own second is ordered against it
             # by the journal (fix round K5). The render never reads the
             # journal (C4); it only knows that nothing was appended since the
@@ -9072,7 +9125,7 @@ def _preliminary_decision() -> "_candidates.ReductionDecision | None":
                     # One directory listing and a stat per segment, no open.
                     extents = _journal_extents_unlocked()
                     coverage = _coverage_digest(fingerprint, extents)
-                    journal_tail = extents[-1] if extents else ("", 0)
+                    journal_tail = extents[-1][:2] if extents else ("", 0)
                 if not _render_acknowledge(account_key, transition,
                                            now_epoch=now_epoch, coverage=coverage,
                                            journal_tail=journal_tail):

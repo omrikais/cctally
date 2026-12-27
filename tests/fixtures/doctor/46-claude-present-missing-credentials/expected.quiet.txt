@@ -18,7 +18,7 @@ Auth
 Database
   ⚠ stats.db                 absent (fresh install)
   ⚠ cache.db                 absent (fresh install)
-  ⚠ Pending migrations       75 pending
+  ⚠ Pending migrations       76 pending
       → Run any cctally command — opens the DB and applies pending migrations
 Journal
 Data

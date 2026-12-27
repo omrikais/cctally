@@ -1177,7 +1177,8 @@ def _build_monthly_share_panel_data(options: dict,
 
 
 def _build_forecast_share_panel_data(options: dict,
-                                      snap: "DataSnapshot | None") -> dict:
+                                      snap: "DataSnapshot | None", *,
+                                      account_week=None) -> dict:
     """Forecast panel_data — projection + per-day budgets + days-to-ceiling.
 
     Reuses ``DataSnapshot.forecast`` (ForecastOutput) and, when populated
@@ -1196,8 +1197,14 @@ def _build_forecast_share_panel_data(options: dict,
     on a week with no observed usage, because each is derived from a meter
     that supplies no point estimate.
     """
-    fc = getattr(snap, "forecast", None) if snap else None
-    fc_view = getattr(snap, "forecast_view", None) if snap else None
+    if account_week is not None:
+        fc_view = account_week.forecast_view
+        if account_week.forecast_failed or fc_view is None or fc_view.output is None:
+            raise ValueError("source capability unavailable")
+        fc = fc_view.output
+    else:
+        fc = getattr(snap, "forecast", None) if snap else None
+        fc_view = getattr(snap, "forecast_view", None) if snap else None
     if fc is None:
         return {
             "projected_end_pct":  None,
@@ -1226,7 +1233,9 @@ def _build_forecast_share_panel_data(options: dict,
     r_avg_raw = getattr(fc, "r_avg", None)
     r_avg = None if r_avg_raw is None else float(r_avg_raw)
     r_recent_raw = getattr(fc, "r_recent", None)
-    r_recent = float(r_recent_raw) if r_recent_raw is not None else r_avg
+    r_recent = _optional_float(r_recent_raw)
+    if r_recent is None and account_week is None:
+        r_recent = r_avg  # legacy unqualified artifact
     # End-of-week projected % — the kernel's selected value, expressed as the
     # fraction this panel's contract carries. `None` when the kernel withheld
     # it, which the templates render as `n/a` rather than as `0.0%`.
@@ -1295,7 +1304,28 @@ def _build_forecast_share_panel_data(options: dict,
     # Projection curve — 7-day forward, using r_avg from the corrected base.
     # Empty when either is withheld: a curve drawn from a censored reading is
     # the same fabrication the scalar above refuses.
-    today = _share_now_utc().date()
+    scoped = {}
+    if account_week is not None:
+        # A seven-day meter extrapolation starts at the build instant. It
+        # need not end at reset, or agree with a calibrated reset estimate.
+        c = sys.modules["cctally"]
+        zone = ZoneInfo(options["display_tz"])
+        today = inputs.now_utc.astimezone(zone).date()
+        scoped["account_forecast"] = {
+            "reading": inputs.p_now, "spent": inputs.spent_usd,
+            "basis": fc.projection_basis, "cause": fc.projection_code,
+            "verdict": fc_view.dashboard_verdict,
+            "recent": fc_view.recent_24h_projection_pct,
+            "missing_prior": inputs.p_24h_ago is None and not fc.right_censored,
+            "missing_elapsed": inputs.elapsed_hours <= 0 and not fc.right_censored,
+            "missing_dollar_rate": dpp is None,
+            "reset": c.format_display_dt(inputs.week_end_at, zone, fmt="%Y-%m-%d %H:%M"),
+            "low_confidence": c._cctally_forecast._forecast_confidence_wording(
+                fc_view.low_confidence_reasons) if fc_view.low_confidence else None,
+            "start": inputs.week_start_at, "end": inputs.week_end_at,
+        }
+    else:
+        today = _share_now_utc().date()
     projection_curve: list[dict] = []
     if p_now is not None and r_avg is not None:
         for i in range(7):
@@ -1306,6 +1336,7 @@ def _build_forecast_share_panel_data(options: dict,
                 "projected_pct_used": pct,
             })
     return {
+        **scoped,
         "projected_end_pct":  projected_end_pct,
         "days_to_100pct":     days_to_100,
         "days_to_90pct":      days_to_90,
@@ -1668,15 +1699,15 @@ def _share_claude_account_selection(req: Mapping, *, panel,
     """Resolve the optional focused Claude account (#960).
 
     ``account`` names the Codex account of a flow; this names its Claude one,
-    so a flow under All can carry both. Only the Current Week panel is scoped
-    by it. An absent or null value is unscoped. Every other value the server
+    so a flow under All can carry both. Current Week and Forecast accept
+    it. An absent or null value is unscoped. Every other value the server
     cannot honor is refused, because ignoring it would answer with the card
     owner's figures under another account's name.
     """
     key = req.get("claude_account")
     if key is None:
         return None
-    if (panel != "current-week" or source not in ("claude", "all")
+    if (panel not in ("current-week", "forecast") or source not in ("claude", "all")
             or not isinstance(key, str)
             or not re.fullmatch(r"[0-9a-f]{32}", key)):
         raise ValueError("source capability unavailable")
@@ -2422,7 +2453,8 @@ _CODEX_ACCOUNT_SCOPED_DOMAINS = (
 )
 
 
-def _share_scope_codex_state(state, account: "str | None"):
+def _share_scope_codex_state(state, account: "str | None", *,
+                             require_forecast_child: bool = False):
     """Restrict a Codex source state to ONE account's child (#416 §5.6, F16).
 
     The share handler has always parsed `account` and stamped it on the digest,
@@ -2439,17 +2471,28 @@ def _share_scope_codex_state(state, account: "str | None"):
     FAILS CLOSED. A decorated source that does not know this account raises
     rather than falling back to the merged body: falling back is precisely the
     leak. An UNDECORATED source (<=1 real account) publishes no children and
-    needs none — its merged body IS that account's body.
+    needs none — its merged body IS that account's body. For a dual-focus
+    Forecast the caller requires the child unconditionally: the published
+    shape alone cannot establish that the account is the only one.
     """
     if account is None:
         return state
     data = state.data if isinstance(state.data, Mapping) else {}
     scopes = data.get("account_scopes")
     if not isinstance(scopes, Mapping):
+        if require_forecast_child:
+            raise ValueError("source capability unavailable")
         return state
     scope = scopes.get(account)
     if not isinstance(scope, Mapping):
         raise ValueError("source capability unavailable")
+    if require_forecast_child:
+        # #1230: a failed registry read also omits account_scopes. A dual
+        # focus needs affirmative evidence for both accounts, and neither
+        # the quota nor an optional budget may come from the merged body.
+        if not isinstance(scope.get("quota"), Mapping):
+            raise ValueError("source capability unavailable")
+        return replace(state, data=scope)
     scoped = {
         key: scope[key] for key in _CODEX_ACCOUNT_SCOPED_DOMAINS if key in scope
     }
@@ -2555,8 +2598,19 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
             _cctally_read_model_serving.refuse_rebuilding(("claude",))
             account_week = _share_claude_account_week(
                 data_snap, claude_account, now_utc=_share_now_utc())
-            panel_data = _build_claude_account_week_share_panel_data(
-                options, account_week, as_of=data_snap.generated_at)
+            if panel == "forecast":
+                # Match canShareForecast on the served generation. An open
+                # preview or basket can outlive the tick that admitted it.
+                claude_state = _source_state_for_share(data_snap, "claude")
+                for warning in claude_state.warnings:
+                    if warning.domain in ("ingest", "read_model"):
+                        raise _cctally_read_model_serving.SourceRebuilding(
+                            ("claude",), warning=warning)
+                panel_data = _build_forecast_share_panel_data(
+                    options, None, account_week=account_week)
+            else:
+                panel_data = _build_claude_account_week_share_panel_data(
+                    options, account_week, as_of=data_snap.generated_at)
         claude_snapshot = replace(
             template.builder(panel_data=panel_data, options=options),
             template_id=template_id,
@@ -2569,7 +2623,8 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         # must remain usable by callers whose synthetic/older DataSnapshot
         # does not carry the additive S4 source bundle.
         if source_explicit or source == "all":
-            claude_state = _source_state_for_share(data_snap, "claude")
+            if claude_state is None:
+                claude_state = _source_state_for_share(data_snap, "claude")
             if account_week is None:
                 claude_snapshot = _share_apply_current_week_freshness(
                     claude_snapshot, claude_state, panel,
@@ -2581,7 +2636,9 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
             # Gated exactly like the freshness stamp above: a source-less
             # request is the shipped legacy Claude contract and stays
             # byte-identical, because it has no source state to read at all.
-            if panel == "forecast":
+            # Claude's published budget is vendor-wide. No scoped artifact
+            # can inherit its figures, even when the owner is selected.
+            if panel == "forecast" and account_week is None:
                 notes = _share_budget_notes(
                     getattr(claude_state, "data", None) or {},
                 )
@@ -2594,10 +2651,24 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         if account_week is not None:
             # Always the positional name: the reveal toggle and the export
             # status line promise project names, never an account's label.
-            claude_snapshot = replace(
-                claude_snapshot, subtitle=_share_account_display_label(
-                    "claude", claude_account, reveal=False))
-            if account_week.current_week.freshness_label == "stale":
+            if panel == "forecast":
+                # Use this generation's roster, even after a registry change.
+                position = data_snap.claude_account_weeks.index(account_week)
+                subtitle = ls.anonymize_account_label(
+                    account_week.account_label, position, reveal=False)
+                from _cctally_dashboard_envelope import current_week_freshness
+                precompute = data_snap.envelope_precompute or {}
+                freshness = current_week_freshness(
+                    account_week.current_week.latest_weekly_reading_at,
+                    now_utc=_share_now_utc(), oauth_usage_cfg=sys.modules[
+                        "cctally"]._get_oauth_usage_config(precompute.get("config") or {}))
+                stale = freshness is not None and freshness["label"] == "stale"
+            else:
+                subtitle = _share_account_display_label(
+                    "claude", claude_account, reveal=False)
+                stale = account_week.current_week.freshness_label == "stale"
+            claude_snapshot = replace(claude_snapshot, subtitle=subtitle)
+            if stale:
                 # The account's own evidence, not the owner's card's.
                 claude_snapshot = _share_note_stale_week(
                     claude_snapshot, "Claude")
@@ -2608,8 +2679,10 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         merged_state = _share_codex_state_for_period(
             data_snap, panel=panel, options=options,
         )
-        codex_state = _share_scope_codex_state(merged_state, account)
-        # An undecorated source publishes no child and serves its merged body.
+        codex_state = _share_scope_codex_state(
+            merged_state, account,
+            require_forecast_child=panel == "forecast" and claude_account is not None)
+        # An undecorated source can still serve its unqualified merged body.
         _share_refuse_failed_reads(
             source_read_failures(
                 merged_state,
@@ -2978,8 +3051,12 @@ def _handle_share_render_post_impl(handler) -> None:
     # with the owner's figures; the client refuses a body without the echo.
     if claude_account is not None:
         account_meta["claude_account"] = claude_account
-        claude_label = _share_account_display_label(
-            "claude", claude_account, reveal=reveal)
+        if panel == "forecast":
+            account_meta["source"] = source
+            claude_label = source_snaps[0].subtitle
+        else:
+            claude_label = _share_account_display_label(
+                "claude", claude_account, reveal=reveal)
         if claude_label is not None:
             account_meta["claude_account_label"] = claude_label
 
@@ -3266,7 +3343,13 @@ def _handle_share_compose_post_impl(handler) -> None:
             ls.ComposedSection(snap=item, drift_detected=drift_detected)
             for item in source_snaps
         )
+        identity = {}
+        if panel == "forecast" and section_claude_account is not None:
+            identity["claude_account"] = section_claude_account
+            if section_account is not None:
+                identity["account"] = section_account
         section_results.append({
+            **identity,
             "snapshot_id": f"{idx:02d}",
             "source": source,
             "drift_detected": drift_detected,

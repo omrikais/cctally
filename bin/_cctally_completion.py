@@ -199,7 +199,12 @@ def complete_and_rebuild(*, context, high_water=None, update_quota_cache=True,
     target = (_journal._safe_pinned_high_water(high_water)
               if high_water is not None
               else _journal.journal_safe_high_water())
+    # An upgrade or another live owner can discover a lost predecessor
+    # before ingest. Preserve its trigger while enforcing the same replay.
+    recovery = bool(_journal._TAIL_RECOVERY.get())
     if boundary is None or target is None:
+        if recovery:
+            raise _journal.JournalError("no complete journal source for tail recovery")
         # No account-bound cutover yet: nothing is fenced and there is no
         # baseline to replay from, so the rebuild stays apply-only and
         # carries whatever frontier the replaced index proves.
@@ -208,7 +213,9 @@ def complete_and_rebuild(*, context, high_water=None, update_quota_cache=True,
                 context=context, high_water=high_water,
                 update_quota_cache=update_quota_cache,
                 before_swap=before_swap)
-    trusted = _journal.read_trusted_derivation_state(dest)
+    # The old index may still name valid lines, including a stranded,
+    # earlier frontier. Only the journal origin is safe after a retreat.
+    trusted = None if recovery else _journal.read_trusted_derivation_state(dest)
     baseline = (boundary.segment, boundary.end_offset)
     if trusted is not None and _order(trusted.frontier) < _order(baseline):
         trusted = None

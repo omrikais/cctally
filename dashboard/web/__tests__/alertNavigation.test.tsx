@@ -12,11 +12,12 @@
 // text is legible at 390px. These tests assert the STRUCTURE that makes native
 // activation work — a real `<button>`, no negative tabIndex, not disabled — and
 // then assert what activation does to the store.
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { fireEvent, render } from '@testing-library/react';
 import { RecentAlertsModal } from '../src/components/RecentAlertsModal';
 import { Toast } from '../src/components/Toast';
 import { BudgetComposition } from '../src/components/BudgetBlock';
+import { ExplainModal } from '../src/modals/ExplainModal';
 import { ForecastModal } from '../src/modals/ForecastModal';
 import {
   _resetForTests,
@@ -26,7 +27,6 @@ import {
 } from '../src/store/store';
 import {
   CLOSED_WINDOW_REASON,
-  LIVE_WEEK_MISMATCH_REASON,
   NO_BLOCK_IDENTITY_REASON,
   OTHER_ACCOUNT_REASON,
   VENDOR_WIDE_PROJECT_REASON,
@@ -421,7 +421,81 @@ describe('#960 — week links under an account focus', () => {
     expect(container.querySelector('.alert-row-withheld')?.textContent).toBe(OTHER_ACCOUNT_REASON);
   });
 
-  it('the budget and forecast links refuse a focused week that ends elsewhere', () => {
+  it('diagnoses exactly the focused All forecast segment after a midweek reset', () => {
+    const e = decorated(baseEnv()) as unknown as Envelope;
+    const child = e.claude_current_weeks![CLAUDE_ACCOUNT_ALT];
+    child.current_week!.week_start_at = '2026-04-23T09:00:00Z';
+    child.forecast = { ...e.forecast!, verdict: 'cap' };
+    updateSnapshot(e);
+    focus('all', CLAUDE_ACCOUNT_ALT);
+    focus('provider', CLAUDE_ACCOUNT_MAIN);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    dispatch({ type: 'OPEN_MODAL', kind: 'forecast' });
+    const { container } = render(<ForecastModal />);
+    fireEvent.click(container.querySelector('.alert-row-explain') as HTMLButtonElement);
+    expect(getState().openModal).toBe('explain');
+    const fetch = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal('fetch', fetch);
+    render(<ExplainModal />);
+    const params = new URLSearchParams({
+      source: 'claude', account: CLAUDE_ACCOUNT_ALT,
+      start_at: '2026-04-23T09:00:00.000Z', end_at: '2026-04-29T00:00:00.000Z',
+    });
+    expect(fetch).toHaveBeenCalledWith(`/api/diagnosis?${params}`, expect.anything());
+  });
+
+  it.each([
+    ['Recent Alerts', '*', CLAUDE_ACCOUNT_MAIN, null],
+    ['Toast', CLAUDE_ACCOUNT_ALT, CLAUDE_ACCOUNT_MAIN, CLAUDE_ACCOUNT_ALT],
+    ['Toast', CLAUDE_ACCOUNT_MAIN, 'all', CLAUDE_ACCOUNT_MAIN],
+    // Same account but its real window starts and ends one day later.
+    ['Toast', CLAUDE_ACCOUNT_ALT, CLAUDE_ACCOUNT_ALT, CLAUDE_ACCOUNT_ALT],
+  ] as const)('%s keeps a projected warning for %s out of a different Forecast', (
+    surface, key, destination, diagnosisKey,
+  ) => {
+    const e = decorated(baseEnv()) as unknown as Envelope;
+    const warning = alert({
+      axis: 'projected', accountKey: key, accountLabel: 'scope',
+      context: { metric: 'weekly_pct', week_start_at: LIVE_WEEK_START },
+    });
+    e.claude_current_weeks![CLAUDE_ACCOUNT_MAIN].forecast = e.forecast;
+    e.claude_current_weeks![CLAUDE_ACCOUNT_ALT].forecast = e.forecast;
+    e.sources!.all.data!.alerts.rows = [{ ...warning, source: 'claude', key: warning.id }];
+    updateSnapshot(e);
+    focus('all', CLAUDE_ACCOUNT_ALT);
+    focus('provider', destination);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    if (surface === 'Toast') dispatch({ type: 'SHOW_ALERT_TOAST', alert: warning });
+    else dispatch({ type: 'OPEN_MODAL', kind: 'alerts' });
+    const { container } = render(surface === 'Toast' ? <Toast /> : <RecentAlertsModal />);
+    expect(container.querySelector('.alert-row-open')).toBeNull();
+    fireEvent.click(container.querySelector('.alert-row-explain') as HTMLButtonElement);
+    expect(getState()).toMatchObject({
+      openModal: 'explain', openModalSource: 'claude', openExplainAccountKey: diagnosisKey,
+      openExplainWindowStartAt: '2026-04-21T00:00:00.000Z',
+      openExplainWindowEndAt: '2026-04-28T00:00:00.000Z',
+      openExplainAlertFiredAt: warning.alerted_at,
+    });
+  });
+
+  it.each([
+    ['*', 'all'], [CLAUDE_ACCOUNT_MAIN, CLAUDE_ACCOUNT_MAIN],
+  ])('opens the matching projected warning for %s on the Claude tab', (accountKey, destination) => {
+    const e = decorated(baseEnv()) as unknown as Envelope;
+    e.claude_current_weeks![CLAUDE_ACCOUNT_MAIN].forecast = e.forecast;
+    updateSnapshot(e);
+    focus('all', CLAUDE_ACCOUNT_ALT);
+    focus('provider', destination);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    dispatch({ type: 'SHOW_ALERT_TOAST', alert: alert({
+      axis: 'projected', accountKey, context: { metric: 'weekly_pct', week_start_at: LIVE_WEEK_START },
+    }) });
+    const { container } = render(<Toast />);
+    fireEvent.click(container.querySelector('.alert-row-open') as HTMLButtonElement);
+    expect(getState()).toMatchObject({ openModal: 'forecast', openModalSource: 'claude' });
+  });
+
+  it('does not borrow a provider budget or owner warning for a child without Forecast', () => {
     const env = decorated(envWithClaudeBudget('over') as unknown as Record<string, unknown>);
     (env.forecast as Record<string, unknown>).verdict = 'cap';
     updateSnapshot(env as unknown as Envelope);
@@ -430,13 +504,14 @@ describe('#960 — week links under an account focus', () => {
       <BudgetComposition env={env as unknown as Envelope} selection="claude" surface="panel" />,
     );
     expect(budget.container.querySelector('.budget-explain')).toBeNull();
-    expect(budget.container.querySelector('.alert-row-withheld')?.textContent)
-      .toBe(LIVE_WEEK_MISMATCH_REASON);
+    expect(budget.container.querySelector('[data-budget-section="claude"]'))
+      .toHaveTextContent(/unavailable/i);
+    expect(budget.container).not.toHaveTextContent('$285');
 
     dispatch({ type: 'OPEN_MODAL', kind: 'forecast' });
     const forecast = render(<ForecastModal />);
     expect(forecast.container.querySelector('.mfc-explain')).toBeNull();
-    expect(forecast.container.querySelector('.alert-row-withheld')?.textContent)
-      .toBe(LIVE_WEEK_MISMATCH_REASON);
+    expect(forecast.container.querySelector('.alert-row-explain')).toBeNull();
+    expect(forecast.container.querySelector('#mfc-wa-pct')).toHaveTextContent('—');
   });
 });

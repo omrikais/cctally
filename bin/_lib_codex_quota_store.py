@@ -2474,6 +2474,187 @@ def any_conflict(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
+def _tail_signature(o: K.Occurrence) -> bytes:
+    """Verify the domain, identity, key, full payload and transition inputs.
+
+    The walk omits a missing account. Rebuild normalizes that same journal
+    observation to the unattributed sentinel. Compare them as the same
+    account (spec 5.12), keeping both original payloads and ids unchanged.
+    """
+    payload = dict(o.payload)
+    if normalize_account(payload.get("account")) is None:
+        payload.pop("account", None)
+    return _digest_blob(K.payload_digest({
+        "domain": o.domain, "kind": o.kind, "payload": payload,
+        "predecessor": o.predecessor and dataclasses.asdict(o.predecessor),
+        "certificate": o.certificate and dataclasses.asdict(o.certificate),
+    }))
+
+
+def retain_tail_evidence(scratch, surviving):
+    """Preserve the first retained coordinate, including a later re-append."""
+    for o in surviving:
+        key = encode_occurrence_id(o.occurrence_id)
+        signature = _tail_signature(o)
+        if not scratch.execute(
+                "INSERT OR IGNORE INTO retained VALUES (?, ?, ?, ?)",
+                (key, signature, *o.coordinate)).rowcount:
+            previous = scratch.execute(
+                "SELECT signature FROM retained WHERE oid = ?", (key,)).fetchone()
+            if previous[0] != signature:
+                raise ValueError("conflicting retained quota occurrence")
+
+
+def journal_tail_changes(conn, scratch, surviving):
+    """Stage the difference on disk outside both writer flocks.
+
+    Legacy and cache-only occurrences have independent provenance. A
+    restart rediscovers only the changes still owed by the current cache.
+    """
+    scratch.execute(
+        "CREATE TABLE retained (oid BLOB PRIMARY KEY, signature BLOB, "
+        "segment TEXT, position INTEGER) WITHOUT ROWID")
+    retain_tail_evidence(scratch, surviving)
+    scratch.execute(
+        "CREATE TABLE candidates (domain TEXT, oid BLOB, signature BLOB, "
+        "segment TEXT, position INTEGER, PRIMARY KEY(domain, oid)) WITHOUT ROWID")
+    d = _Dictionary(conn)
+    for row in conn.execute(_FULL_SELECT + "WHERE kind IN (0, 1, 2)"):
+        o = _full_from_row(row, d)
+        signature = _tail_signature(o)
+        retained = scratch.execute(
+            "SELECT signature, segment, position FROM retained WHERE oid = ?",
+            (row[1],)).fetchone()
+        if retained is not None:
+            if retained[0] != signature:
+                raise ValueError("ambiguous quota occurrence provenance")
+            if o.coordinate == retained[1:]:
+                continue
+        elif o.coordinate is None:
+            raise ValueError("journal quota occurrence has no source coordinate")
+        scratch.execute(
+            "INSERT INTO candidates VALUES (?, ?, ?, ?, ?)",
+            (o.domain, row[1], signature, *(o.coordinate or (None, None))))
+
+
+def journal_tail_units(scratch):
+    """Each correction costs at most one trigger-inclusive row deletion,
+    its placement and occurrence, and a dirty domain. Keep C8 bookkeeping
+    room. Even a single domain can be split across these units.
+    """
+    limit = K.MAX_CHANGED_ROWS_PER_TXN
+    size = max(1, (limit - bookkeeping_reserve(limit))
+               // (_OP_COST[OP_ROW_DELETE] + 3))
+    rows = scratch.execute(
+        "SELECT domain, oid, signature, segment, position FROM candidates "
+        "ORDER BY domain, oid")
+    batch = rows.fetchmany(size)
+    if not batch:
+        yield [], True  # still invalidate stale coverage and resume positions
+    while batch:
+        following = rows.fetchmany(size)
+        yield batch, not following
+        batch = following
+
+
+def reconcile_journal_tail(conn, scratch, batch, *, decisions, anchors):
+    """Recheck a bounded unit against the live domains under both flocks.
+
+    Remove a counted row only while the previous placement still explains
+    its class. Once the last occurrence vanishes, ordinary placement leaves
+    unexplained rows alone. The transaction owes every changed domain to
+    the existing resumable placement sweep before coverage can be minted.
+    """
+    writer = _new_writer(conn, decisions=decisions, anchors=anchors, quiet=True)
+    changes = {}
+    for domain, key, signature, segment, position in batch:
+        retained = scratch.execute(
+            "SELECT signature, segment, position FROM retained WHERE oid = ?",
+            (key,)).fetchone()
+        if retained is not None and retained[0] != signature:
+            raise ValueError("ambiguous later quota occurrence")
+        old = None if segment is None else (segment, position)
+        new = None if retained is None else retained[1:]
+        if old != new:
+            changes.setdefault(domain, {})[decode_occurrence_id(key)] = (
+                signature, old, new)
+    for domain, candidates in changes.items():
+        load = _load_domain(conn, domain, writer.dictionary)
+        corrected = {}
+        for oid, (signature, old, new) in candidates.items():
+            if oid not in load.meta:
+                continue  # another writer already removed this occurrence
+            live = _full_by_rowid(conn, load.meta[oid][0], writer.dictionary)
+            if signature != _tail_signature(live):
+                raise ValueError("quota evidence changed during journal repair")
+            if new is not None and live.coordinate == new:
+                continue
+            if live.coordinate != old:
+                raise ValueError("quota coordinate changed during journal repair")
+            corrected[oid] = new
+        if not corrected:
+            continue
+        dropped = {oid for oid, coord in corrected.items() if coord is None}
+        if dropped:
+            # An earlier unit may have removed an alias's winner without
+            # moving the physical rows yet. Only the persisted counted
+            # measurement explains a row until the final placement sweep.
+            existing = _existing_rows(conn, load.occs)
+            keys = {o.key for o in load.occs if o.occurrence_id in dropped}
+            affected = {o.occurrence_id: o for o in load.occs if o.key in keys}
+            for oid, measurement in affected.items():
+                if load.stored[oid] != "counted":
+                    continue
+                # A transition supplies the class but keeps the established
+                # observation's identity, including its original path.
+                owner = measurement
+                chain = {oid}
+                while owner.predecessor is not None:
+                    pred = owner.predecessor
+                    prior = affected.get(pred.record_id)
+                    if (prior is None or pred.record_id in chain
+                            or prior.key != measurement.key
+                            or prior.cls.digest() != pred.class_digest
+                            or prior.cls.instant_digest() != measurement.cls.instant_digest()
+                            or load.stored[pred.record_id] not in ("superseded", "alias")):
+                        break
+                    owner = prior
+                    chain.add(pred.record_id)
+                if chain.isdisjoint(dropped):
+                    continue
+                row = existing.get((owner.identity, measurement.key))
+                if row is None:
+                    continue
+                actual = K.reading_class({
+                    "captured_at_utc": row[5], "observed_slot": row[6],
+                    "logical_limit_key": row[4], "window_minutes": row[7],
+                    "used_percent": row[8], "resets_at_utc": row[9],
+                    "limit_name": row[10]})
+                if actual.digest() != measurement.cls.digest():
+                    raise ValueError("unexplained quota row at vanished key")
+                writer.delete_row(row)
+        for oid, coord in corrected.items():
+            rowid, instant, digest, _ = load.meta[oid]
+            if coord is None:
+                if load.stored[oid] == "conflict":
+                    writer.conflict_bump = True
+                conn.execute(
+                    "DELETE FROM codex_quota_placements WHERE domain_id = ? "
+                    "AND instant_digest = ? AND class_digest = ? "
+                    "AND occurrence_rowid = ?",
+                    (load.domain_id, _digest_blob(instant), _digest_blob(digest), rowid))
+                conn.execute(
+                    "DELETE FROM codex_quota_occurrences WHERE occurrence_rowid = ?",
+                    (rowid,))
+            else:
+                conn.execute(
+                    "UPDATE codex_quota_occurrences SET segment_id = ?, "
+                    "coord_offset = ? WHERE occurrence_rowid = ?",
+                    (writer.dictionary.segment_id(coord[0]), coord[1], rowid))
+        writer.dictionary.mark_dirty(load.domain_id)
+    return _finish(writer)
+
+
 def delete_path_occurrences(conn: sqlite3.Connection, path: str, *,
                             root=None, match_root: bool = False) -> int:
     """Delete a path's occurrences (every root, or ``root`` alone) and their

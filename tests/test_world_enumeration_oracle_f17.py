@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import collections
 import itertools
+import json
+import sys
 
 import pytest
 
@@ -40,6 +42,7 @@ import _cctally_weekrefs as W
 import _lib_five_hour
 import _lib_outcome_quarantine as Q
 import _outcome_quarantine_trace as T
+import _store_snapshot
 import _world_enumeration as WE
 
 #: Threshold and tolerance constants, read from the repository.
@@ -533,7 +536,11 @@ def test_f17_rejects_a_broken_gate(store, monkeypatch, seed):
 
 def test_f17_trie_execution_matches_fresh_stores(monkeypatch, tmp_path):
     """Prefix sharing is an optimization only: running each sequence in its
-    own fresh store gives the same per-step outcomes."""
+    own fresh store gives the same per-step outcomes, whether a branch point
+    is snapshotted by APFS clone or by a real copy (#1248). One sequence with
+    credits of two accounts, an excluded reading and both replays is also
+    compared with a store that was created natively and never restored, so an
+    error every snapshot shares cannot pass."""
     traces = WE.mixed_traces(FAMILIES["five-hour-credit"], WE.VARIANTS[0])
     picked = {label: steps for label, steps in traces.items()
               if label.endswith(("/00", "/12"))}
@@ -542,7 +549,37 @@ def test_f17_trie_execution_matches_fresh_stores(monkeypatch, tmp_path):
         sequences.append(steps)
         for world in itertools.islice(WE.worlds(steps), 0, 16, 5):
             sequences.append(WE.world_steps(steps, world))
-    shared = WE.Store(monkeypatch, tmp_path / "shared").run_all(sequences)
+    two_accounts = [
+        ("current", dict(r("P", "10:00", 5, five=70)[1], account="A")),
+        ("current", dict(r("P", "10:05", 9, five=70)[1], account="B")),
+        ("current", dict(r("P", "10:10", 5, five=20)[1], account="A")),
+        ("current", dict(r("P", "10:15", 9, five=20)[1], account="B")),
+        ("current", dict(r("P", "10:20", 5, five=20)[1], account="A")),
+        ("current", dict(r("P", "10:25", 9, five=20)[1], account="B")),
+        ("legacy", r("X", "10:30", 5, five=20)[1]),
+        ("current", dict(r("P", "10:35", 6, five=25)[1], account="A")),
+        ("rebuild", {}),
+        ("current", dict(r("P", "10:40", 10, five=25)[1], account="B")),
+        ("rederive", {}),
+        ("current", dict(r("P", "10:45", 6, five=25)[1], account="A")),
+    ]
+    sequences.append(two_accounts)
+    trie = WE.Store(monkeypatch, tmp_path / "shared")
+    shared = trie.run_all(sequences)
+    assert len({json.loads(row)["account_key"]
+                for row in shared[-1][-1]["five_hour"]}) == 2, shared[-1][-1]
+    native = WE.Store(monkeypatch, tmp_path / "native", snapshots=False)
+    assert native.run_all([two_accounts]) == [shared[-1]]
+    assert native.copies == {}
+    # The runners' scratch is APFS, so a Darwin run clones.
+    expected = "clone" if sys.platform == "darwin" else "copy"
+    assert set(trie.copies) == {expected}, trie.copies
+    with monkeypatch.context() as patch:
+        # The portable real copy, as on a filesystem that cannot clone.
+        patch.setattr(_store_snapshot.clone_copy(), "_PLATFORM", "linux")
+        copied = WE.Store(monkeypatch, tmp_path / "copied")
+        assert copied.run_all(sequences) == shared
+        assert set(copied.copies) == {"copy"}, copied.copies
     for index, seq in enumerate(sequences):
         alone = WE.Store(monkeypatch, tmp_path / f"alone{index}").run_all([seq])
         assert alone[0] == shared[index], index

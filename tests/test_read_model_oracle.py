@@ -3606,11 +3606,11 @@ def _db():
 
 
 def _regress_to_058(w):
-    """Turn the world's fresh store into a 058-head store: no 059 marker,
+    """Turn the world's fresh store into a 058-head store: no later markers,
     ``user_version`` 58, no Antigravity table, legacy read models and no
     recorded shape. The cache_meta keys the world wrote are kept."""
     db, conn = _db(), w["conn"]
-    conn.execute("DELETE FROM schema_migrations WHERE name = ?", (_059,))
+    conn.execute("DELETE FROM schema_migrations WHERE name >= ?", (_059,))
     for kind, name in reversed(db.ANTIGRAVITY_ACCOUNTING_OBJECTS):
         if kind == "table":
             conn.execute(f"DROP TABLE {name}")
@@ -3625,13 +3625,33 @@ def _armed_058(w):
     """An armed 058 store with serving Claude and Codex generations and
     nonzero feed positions; returns a cut captured before any upgrade and
     the served projections it covers."""
+    from pathlib import Path
+    from _codex_zstd_fixtures import token_records, write_rollout
+
+    # 060 requires a complete source walk before Codex can serve again.
+    # Keep an actual rollout and its cursor so the post-upgrade walk has
+    # the same retained usage to verify as the pre-upgrade projection.
+    home = Path(w["path"]).parent / "codex"
+    w["mp"].setenv("CODEX_HOME", str(home))
+    write_rollout(home / "sessions" / "rollout-a.jsonl",
+                  token_records(2, session_id="conv"))
+    writer = w["ns"]["open_cache_db"]()
+    try:
+        assert w["ns"]["sync_codex_cache"](writer, maintenance="caller").full_walk_complete
+    finally:
+        writer.close()
     _regress_to_058(w)
+    conn = w["conn"]
+    assert conn.execute("SELECT COUNT(*) FROM codex_session_entries").fetchone() == (2,)
+    # Release the second entry only after arming, to exercise the feed.
+    conn.execute("CREATE TEMP TABLE second_entry AS SELECT * FROM "
+                 "codex_session_entries ORDER BY id DESC LIMIT 1")
+    conn.execute("DELETE FROM codex_session_entries WHERE id IN (SELECT id FROM second_entry)")
     claude_file(w, "/p/a.jsonl", "s1", "/proj")
     claude_entry(w, "/p/a.jsonl", 10, 100)
-    codex_entry(w, "root", "/c/a.jsonl", "conv", 10, 50)
     arm_and_bootstrap(w)
     claude_entry(w, "/p/a.jsonl", 20, 70)
-    codex_entry(w, "root", "/c/a.jsonl", "conv", 20, 30)
+    conn.execute("INSERT INTO codex_session_entries SELECT * FROM second_entry")
     for provider in ("claude", "codex"):
         drive(w, provider)
     heads = dict(w["conn"].execute(
@@ -3675,6 +3695,22 @@ def _assert_claude_codex_rearm(w, before):
     """Claude and Codex re-arm and re-bootstrap to the same projections as
     before the upgrade, and a new event of each applies (the incremental
     projection still equals a fresh one)."""
+    import _cctally_cache as cache
+
+    conn = w["conn"]
+    w["owner"].arm_owner_phase(conn)
+    assert _db().accounting_provider_readiness(conn, "codex")[0] == "rebuilding"
+    assert w["owner"].active_generation(conn, "codex") is None
+    with pytest.raises(cache.CodexHistoryUnavailable, match="historical service tiers"):
+        cache._require_codex_service_tier(conn)
+    writer = w["ns"]["open_cache_db"]()
+    try:
+        walk = cache.sync_codex_cache(writer, maintenance="caller")
+        assert walk.full_walk_complete, walk
+    finally:
+        writer.close()
+    cache._require_codex_service_tier(conn)
+    assert _db().accounting_provider_readiness(conn, "codex")[0] == "ready"
     arm_and_bootstrap(w)
     for provider in ("claude", "codex"):
         assert served(w, provider) == before[provider], provider
@@ -3685,7 +3721,7 @@ def _assert_claude_codex_rearm(w, before):
 
 
 def test_armed_058_upgrade_through_production_opener(world):
-    """F11: an armed 058 store opened by a 059 binary. Detects: a provider
+    """F11: an armed 058 store opened by the current binary. Detects: a provider
     CHECK that refuses the upgrade or the first three-provider row; a read
     model left two-provider or missing the Antigravity triggers; a cut
     captured before the upgrade served after it (projections the reset no

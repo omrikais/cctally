@@ -21,6 +21,7 @@ import json
 import sys
 import time
 
+import _store_snapshot
 from conftest import load_script, redirect_paths
 
 UTC = dt.timezone.utc
@@ -40,7 +41,7 @@ def make_app(monkeypatch, tmp_path):
     monkeypatch.setenv("CCTALLY_TEST_PIN_CAPTURE", "1")
     cctally = sys.modules["cctally"]
     monkeypatch.setattr(cctally, "_nudge_dashboard_repaint", lambda: None)
-    cctally.open_db().close()
+    _store_snapshot.create_empty_stores("stats")
     return cctally
 
 

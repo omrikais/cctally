@@ -228,14 +228,14 @@ def test_pre_mechanism_file_stays_unattributed_across_a_marker_replay(env):
 # --- #1051: an interrupt after the rebuild's clear commits -------------------
 
 
-def _shape_pre_mechanism_history(conn):
+def _shape_pre_mechanism_history(ns, conn):
     """Issue #1051 step 2: the rollout is history ingested before #416.
 
     No journal, no durable decision, no incarnation or ledger evidence: the
     rollout's cursor row is the only witness that the bytes predate the
     mechanism, which is what the D1 snapshot reads before the clear."""
-    import _cctally_core
-    shutil.rmtree(_cctally_core.JOURNAL_DIR, ignore_errors=True)
+    from test_codex_file_attribution import _discard_modern_journal_and_index
+    _discard_modern_journal_and_index(ns)
     conn.execute("DELETE FROM codex_file_accounts")
     conn.execute("DELETE FROM codex_file_incarnations")
     conn.execute(
@@ -257,7 +257,7 @@ def test_1051_probe_interrupt_after_clear_commit(env, monkeypatch, retry):
     try:
         first = ns["sync_codex_cache"](conn)
         assert first.files_processed == 1
-        _shape_pre_mechanism_history(conn)
+        _shape_pre_mechanism_history(ns, conn)
         (provider_root / "auth.json").write_text(
             _auth_json("acct-blue", "blue@x.com"))
 

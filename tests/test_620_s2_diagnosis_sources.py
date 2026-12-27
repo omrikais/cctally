@@ -736,8 +736,12 @@ def test_diagnosis_uses_each_request_tier_for_one_model(tmp_path, monkeypatch):
             bundle.close()
 
 
-def test_pending_tier_enrichment_withholds_only_codex_diagnosis(tmp_path, monkeypatch):
-    """A pre-enrichment cache cannot certify the diagnosis denominator."""
+@pytest.mark.parametrize(("condition", "remedy"), [
+    ("pending", "cache-sync"), ("skipped", "060_codex_service_tier"),
+])
+def test_pending_tier_enrichment_withholds_only_codex_diagnosis(
+        tmp_path, monkeypatch, condition, remedy):
+    """Existing entries with uncertified pricing must retain the repair advice."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     _seed_claude(ns)
@@ -745,7 +749,12 @@ def test_pending_tier_enrichment_withholds_only_codex_diagnosis(tmp_path, monkey
     _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
     cache = ns["open_cache_db"]()
     try:
-        cache.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+        if condition == "pending":
+            cache.execute("INSERT INTO cache_meta VALUES ('codex_service_tier_pending','1')")
+        else:
+            cache.execute("DELETE FROM schema_migrations WHERE name='060_codex_service_tier'")
+            cache.execute("INSERT INTO schema_migrations_skipped(name, skipped_at_utc) "
+                          "VALUES ('060_codex_service_tier', '2026-08-17T00:00:00Z')")
         cache.commit()
     finally:
         cache.close()
@@ -753,6 +762,7 @@ def test_pending_tier_enrichment_withholds_only_codex_diagnosis(tmp_path, monkey
     with sources.command_query_phase():
         report = sources.build_diagnosis(_scope(source="codex"), transcripts_visible=True)
         assert kernel.unreadable_store_is_terminal(report)
+        assert remedy in " ".join(report.results[0].denominator.usd.qualifications)
         report = sources.build_diagnosis(_scope(source="claude"), transcripts_visible=True)
         assert not kernel.unreadable_store_is_terminal(report)
 
@@ -1497,6 +1507,8 @@ def test_an_unreadable_provider_table_is_provider_unavailable(tmp_path,
                                                 transcripts_visible=True)
     assert result.denominator.usd.state == "withheld"
     assert result.denominator.usd.code == "provider_unavailable"
+    assert result.generation is not None and result.denominator.population_digest
+    assert not result.denominator.usd.qualifications
     # Every class the provider could ever measure is withheld under the one
     # cause. Codex prompt-cache churn is `not_applicable` and carries no cause
     # at all (#620 S3): whether the store could be read has no bearing on

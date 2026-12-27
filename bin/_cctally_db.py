@@ -66,6 +66,7 @@ import datetime as dt
 import enum
 import errno
 import fcntl
+import functools
 import json
 import os
 import pathlib
@@ -7924,6 +7925,42 @@ def _apply_codex_quota_anchor_capture_index(conn: sqlite3.Connection) -> None:
     )
 
 
+CODEX_CAPTURE_EXCEPTIONS_INDEX = "idx_qws_codex_capture_exceptions"
+
+
+def _apply_codex_capture_exceptions(conn: sqlite3.Connection) -> None:
+    """Index only Codex captures requiring complete span parsing (#1245).
+
+    Keep the predicate identical to _CODEX_PREFIX_CAPTURE_PROBE_SQL. The
+    closure forces this partial index, so SQLite checks that implication
+    at prepare time. Older stores can still lack the canonical column.
+    """
+    if not any(row[1] == "canonical_resets_at_utc" for row in conn.execute(
+            "PRAGMA table_info(quota_window_snapshots)")):
+        return
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qws_codex_capture_exceptions "
+        "ON quota_window_snapshots("
+        "  source_root_key, logical_limit_key, observed_slot, window_minutes,"
+        "  unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc)))"
+        " WHERE source='codex'"
+        "      AND NOT (substr(captured_at_utc, 1, 19) GLOB"
+        "        '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]'"
+        "        AND (substr(captured_at_utc, 20) IN ('Z', '+00:00')"
+        "          OR (substr(captured_at_utc, 20, 1) = '.'"
+        "            AND ((substr(captured_at_utc, -1) = 'Z'"
+        "                  AND length(captured_at_utc) > 21"
+        "                  AND rtrim(substr(captured_at_utc, 21,"
+        "                                   length(captured_at_utc) - 21),"
+        "                            '0123456789') = '')"
+        "              OR (substr(captured_at_utc, -6) = '+00:00'"
+        "                  AND length(captured_at_utc) > 26"
+        "                  AND rtrim(substr(captured_at_utc, 21,"
+        "                                   length(captured_at_utc) - 26),"
+        "                            '0123456789') = '')))))"
+    )
+
+
 def _apply_codex_metadata_lookup_indexes(conn: sqlite3.Connection) -> None:
     """The W2 correlated lookups' indexes (#901 §5.2, T2).
 
@@ -8647,6 +8684,9 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
         "index", CODEX_QUOTA_ANCHOR_CAPTURE_INDEX,
         "_apply_codex_quota_anchor_capture_index",
         "057_codex_quota_anchor_capture_index"),
+    SchemaDeliveryObject(
+        "index", CODEX_CAPTURE_EXCEPTIONS_INDEX,
+        "_apply_codex_capture_exceptions", "063_codex_capture_exceptions"),
     *(SchemaDeliveryObject(
         "column", name, "_apply_discovery_source_evidence",
         "058_discovery_source_evidence")
@@ -9925,6 +9965,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_quota_recent_read_indexes(conn)
     # #862 I8t: the adoption read's canonical-reset range capture span.
     _apply_codex_quota_anchor_capture_index(conn)
+    _apply_codex_capture_exceptions(conn)
     # #1207: each build above committed on its own; the rest of the schema
     # stays one transaction, ended by the commit on either exit below.
     if not conn.in_transaction:
@@ -10093,7 +10134,7 @@ def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
     plan = []
     quota_indexes = {
         "idx_qws_codex_load_order", *CODEX_QUOTA_RECENT_READ_INDEXES,
-        CODEX_QUOTA_ANCHOR_CAPTURE_INDEX}
+        CODEX_QUOTA_ANCHOR_CAPTURE_INDEX, CODEX_CAPTURE_EXCEPTIONS_INDEX}
     if "quota_window_snapshots" in objects and quota_indexes - set(objects):
         plan.append("SELECT COUNT(*) FROM quota_window_snapshots NOT INDEXED")
     # The three migrations that drop every read model.
@@ -11946,6 +11987,44 @@ def _codex_conversation_fts_full_clear(conn: sqlite3.Connection) -> None:
             pass  # table not yet created (pre-schema conn); nothing to clear
 
 
+def _invalidate_stale_codex_tier_stamp(conn: sqlite3.Connection) -> bool:
+    """#1215: retry 060 through the dispatcher before resuming a stale cursor.
+
+    Both cache owners hold maintenance and writer exclusion here. Inspect
+    BEFORE additive DDL can mask a missing tier column. Versions 050–059
+    cannot be a deferred 050 upgrade, and an older writer may have advanced
+    a previously certified cursor. A normal 050 continuation and the zero
+    version from db unskip keep their intact tier state.
+    """
+    name = "060_codex_service_tier"
+    if (not _table_exists(conn, "schema_migrations") or conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name=?", (name,)).fetchone() is None):
+        return False
+    if _table_exists(conn, "schema_migrations_skipped") and conn.execute(
+            "SELECT 1 FROM schema_migrations_skipped WHERE name=?", (name,)).fetchone():
+        return False
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if not 50 <= version < 60:
+        try:
+            conn.execute(
+                "SELECT f.last_service_tier, f.service_tier_state, e.service_tier "
+                "FROM codex_session_files f CROSS JOIN codex_session_entries e LIMIT 0")
+            return False
+        except sqlite3.OperationalError as exc:
+            if not str(exc).startswith(("no such column:", "no such table:")):
+                raise
+    if _would_block_prod_migration(conn):
+        raise ProdMigrationRefused("cache.db", name)
+    # Commit the withdrawal before any repair. Even an interrupted open
+    # must see 060 pending. As with unskip, rotate in the same transaction.
+    with conn:
+        conn.execute("DELETE FROM schema_migrations WHERE name=?", (name,))
+        if version == len(_CACHE_MIGRATIONS):
+            conn.execute("PRAGMA user_version = 0")
+        _rotate_store_incarnation_id(conn, "cache.db")
+    return True
+
+
 def _run_pending_cache_migrations_under_writer_lock(
     conn: sqlite3.Connection,
 ) -> None:
@@ -12109,6 +12188,7 @@ def _eagerly_apply_cache_migrations_under_writer_lock() -> None:
         # before it.
         _refuse_prod_migration_before_schema_write(
             conn, _CACHE_MIGRATIONS, "cache.db")
+        _invalidate_stale_codex_tier_stamp(conn)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         # Apply the shared cache.db schema (cctally-dev#93, D4). This is the
@@ -14970,6 +15050,12 @@ def _062_codex_quota_occurrences(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+@cache_migration("063_codex_capture_exceptions")
+def _063_codex_capture_exceptions(conn: sqlite3.Connection) -> None:
+    """Deliver the interleave probe without changing quota rows or the ledger."""
+    _apply_codex_capture_exceptions(conn)
+
+
 def _journal_holds_codex_quota() -> bool:
     """#973 C9's probe for a re-created cache (`journal_holds_codex_quota`).
     An unreadable journal arms nothing: the recovery leg could not replay
@@ -16977,6 +17063,62 @@ def _read_repair_owner(marker: pathlib.Path) -> "dict[str, Any] | None":
     return _read_repair_owner_record(marker)[0]
 
 
+@functools.lru_cache(maxsize=1)
+def _darwin_pidinfo():
+    """Load libproc only on the Darwin marker path."""
+    import ctypes
+    try:
+        pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    except (AttributeError, OSError):
+        return None
+    pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                        ctypes.c_void_p, ctypes.c_int]
+    pidinfo.restype = ctypes.c_int
+    return pidinfo
+
+
+def _darwin_process_token(pid: int) -> tuple[int, int] | None:
+    """Fresh kernel start time, used only to reuse a verified ps identity."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    import struct
+    pidinfo = _darwin_pidinfo()
+    if pidinfo is None:
+        return None
+    # <sys/proc_info.h> PROC_PIDTBSDINFO (3), struct proc_bsdinfo:
+    # pbi_pid at byte 12, pbi_start_tvsec/tvusec the final two uint64s.
+    info = ctypes.create_string_buffer(136)
+    if pidinfo(pid, 3, 0, info, len(info)) != len(info):
+        return None
+    if struct.unpack_from("=I", info, 12)[0] != pid:
+        return None
+    seconds, micros = struct.unpack_from("=QQ", info, 120)
+    return (seconds, micros) if seconds and micros < 1_000_000 else None
+
+
+# #1101: only successful comparisons, never a cached liveness verdict.
+# Concurrent probes can cost a redundant ps, but every hit must match the
+# entire claim and a fresh kernel token, even after an unobserved exit.
+_VERIFIED_REPAIR_STARTS: dict[pathlib.Path, tuple] = {}
+
+
+def _repair_owner_start(record, owner, expected_start, pid):
+    token = (_darwin_process_token(pid)
+             if expected_start.startswith("ps:") else None)
+    proof = (pid, owner["claim_id"], expected_start, token)
+    if token is not None and _VERIFIED_REPAIR_STARTS.get(record) == proof:
+        return expected_start
+    actual = _process_start_identity(pid)
+    if (token is not None and actual == expected_start
+            and _darwin_process_token(pid) == token):
+        # Bound retention even in a process opening many distinct stores.
+        if len(_VERIFIED_REPAIR_STARTS) >= 16:
+            _VERIFIED_REPAIR_STARTS.clear()
+        _VERIFIED_REPAIR_STARTS[record] = proof
+    return actual
+
+
 def _repair_marker_is_live(marker: pathlib.Path) -> "tuple[bool, str]":
     owner, record = _read_repair_owner_record(marker)
     if owner is None:
@@ -16986,7 +17128,7 @@ def _repair_marker_is_live(marker: pathlib.Path) -> "tuple[bool, str]":
         return False, f"owner pid {pid} is not running"
     expected_start = owner.get("process_start")
     if expected_start:
-        actual_start = _process_start_identity(pid)
+        actual_start = _repair_owner_start(record, owner, expected_start, pid)
         if actual_start is not None:
             if actual_start == expected_start:
                 return True, f"pid {pid}"

@@ -17,6 +17,7 @@ import sqlite3
 import pytest
 
 import _cctally_core
+import _store_snapshot
 from tests._script_loader import load_script_module
 
 UTC = dt.timezone.utc
@@ -35,10 +36,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     ns = load_script_module()
     _cctally_core._init_paths_from_env()
-    conn = _cctally_core.open_db()
-    conn.close()
-    cache = ns._load_sibling("_cctally_cache").open_cache_db()
-    cache.close()
+    _store_snapshot.create_empty_stores("stats", "cache")
     return ns
 
 

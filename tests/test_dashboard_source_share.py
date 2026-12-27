@@ -16,8 +16,10 @@ from _lib_dashboard_sources import (
     CapabilityRecord,
     SourceDashboardBundle,
     SourceDashboardState,
+    SourceDashboardWarning,
     compose_all_state,
 )
+import _store_snapshot
 from conftest import load_script, redirect_paths
 
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -136,8 +138,7 @@ def _boot(ns, tmp_path, monkeypatch):
     # any route serves; a share request no longer creates one.
     core = ns["_cctally_core"]
     with core.establish_authority("process"):
-        core.open_db().close()
-        ns["_cctally_cache"].open_cache_db().close()
+        _store_snapshot.create_empty_stores("stats", "cache")
     now = dt.datetime(2026, 7, 16, tzinfo=UTC)
     claude = _state("claude", now, total_cost=1.0)
     codex = _state("codex", now, total_cost=2.0)
@@ -2790,7 +2791,7 @@ _960_REFUSED = {
     pytest.param("bob", {}, id="not-a-key"),
     pytest.param(7, {}, id="not-a-string"),
     pytest.param(_960_B, {"source": "codex"}, id="codex-source"),
-    pytest.param(_960_B, {"panel": "forecast", "template": "forecast-recap"},
+    pytest.param(_960_B, {"panel": "trend", "template": "trend-recap"},
                  id="another-panel"),
 ])
 def test_960_a_claude_account_the_server_cannot_serve_is_refused(
@@ -3196,3 +3197,259 @@ def test_1179_a_focused_codex_share_is_judged_by_its_own_reads(share960, own):
             _request(share960.server, "POST", "/api/share/render", recipe),
             share960.compose(recipe)):
         assert ((status, body) == _1179_REFUSED) if own else status == 200
+
+
+def _1230_forecast(share):
+    """#960 plus enough non-held readings for both accounts to project."""
+    from test_five_hour_block_envelope import _960_raw_snapshot
+    conn = share.ns["open_db"]()
+    try:
+        for key, previous in ((_960_A, 17), (_960_B, 11)):
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=2,
+                              captured="2026-04-29T06:30:00Z")
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=previous,
+                              captured="2026-04-29T11:00:30Z")
+    finally:
+        conn.close()
+    snap = share.ns["_tui_build_snapshot"](
+        now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
+        precompute_envelope=True, runtime_bind="127.0.0.1")
+    bundle = share.snap.source_bundle
+    claude = _state("claude", _960_NOW, total_cost=999,
+                    budget={"status": _S5_SHARE_BUDGET_STATUS})
+    share.publish(replace(snap, panel_read_failures=("forecast",),
+                          source_bundle=replace(bundle, sources={
+                              **bundle.sources, "claude": claude})))
+
+
+def test_1230_scoped_forecast_artifacts_and_basket_keep_both_identities(share960):
+    _1230_forecast(share960)
+    histories = []
+    for template in ("forecast-recap", "forecast-visual", "forecast-detail"):
+        options = dict(panel="forecast", template=template,
+                       options={"reveal_projects": True})
+        status, result = share960.render(_960_B, **options)
+        assert status == 200, result
+        body = result["body"]
+        assert "Account B" in body and _960_B not in body and "bob" not in body
+        assert "$41.00" in body and "$38.50" not in body and "$10.50" not in body
+        elapsed = 29 + 30 / 3600
+        left = 114 - elapsed
+        for value in (41, 40.5 * 114 / elapsed, 40.5 + 30 / 24 * left):
+            assert f"{value:.1f}%" in body
+        for target in (90, 100):
+            assert f"${(target - 40.5) * 41 / 40.5 * 24 / left:.2f}" in body
+        assert "meter" in body.lower() and "cap" in body.lower()
+        assert share960.kernel[-1][0].chart.points[0].y_value == pytest.approx(40.5)
+        assert result["snapshot"]["claude_account"] == _960_B
+        assert result["snapshot"]["source"] == "claude"
+    for key, scope in ((_960_A, {}), (_960_B, {"source": "all", "account": _960_CODEX})):
+        recipe = share960.recipe(key, panel="forecast", template="forecast-recap", **scope)
+        histories.append(recipe)
+    status, result = share960.compose(*histories)
+    assert status == 200, result
+    a, b = result["snapshot"]["section_results"]
+    assert a["source"] == "claude" and a["claude_account"] == _960_A and "account" not in a
+    assert (b["source"], b["claude_account"], b["account"]) == ("all", _960_B, _960_CODEX)
+    assert "$10.50" in result["body"] and "$41.00" in result["body"]
+    status, history = _request(share960.server, "POST", "/api/share/history", {
+        "kind": "composed", "composite": {"title": "t"}, "sections": histories})
+    assert status == 200, history
+    assert [s["claude_account"] for s in history["sections"]] == [_960_A, _960_B]
+    assert history["sections"][1]["account"] == _960_CODEX
+
+
+def test_1230_unservable_forecasts_never_reach_the_renderer(share960, monkeypatch):
+    _1230_forecast(share960)
+    built = share960.snap
+    for key, fields in ((_960_C, {}), (_960_B, {"forecast_failed": True}),
+                        (_960_B, {"forecast_view": None}), (_960_B, {})):
+        if fields:
+            share960.publish(replace(built, claude_account_weeks=tuple(
+                replace(c, **fields) if c.account_key == key else c
+                for c in built.claude_account_weeks)))
+        elif key == _960_B:
+            share960.publish(built)
+            share960.set_now(monkeypatch, dt.datetime(2026, 5, 4, tzinfo=UTC))
+        kwargs = dict(panel="forecast", template="forecast-recap")
+        assert share960.render(key, **kwargs) == (400, _960_REFUSED)
+        assert share960.compose(share960.recipe(key, **kwargs)) == (400, _960_REFUSED)
+    assert share960.kernel == []
+
+
+def test_1230_scoped_share_preserves_calibrated_cap_and_missing_recent(share960):
+    """No meter pace can be projected at a censored reading, even with a fit."""
+    _1230_forecast(share960)
+    built = share960.snap
+    bob = next(c for c in built.claude_account_weeks if c.account_key == _960_B)
+    view = bob.forecast_view
+    inputs = replace(view.output.inputs, p_now=100, p_now_corrected=None,
+                     right_censored=True, calibrated_projection_pct=118.75,
+                     calibrated_withheld_code=None, calibrated_consumption_pct=31,
+                     calibrated_headroom_pct=69)
+    fc = share960.ns["_compute_forecast"](inputs, [100, 90])
+    capped = replace(view, output=fc, dashboard_verdict="capped",
+                     week_avg_projection_pct=118.75, recent_24h_projection_pct=None,
+                     budget_100_per_day_usd=None, budget_90_per_day_usd=None)
+    for focused, stale in ((capped, True), (view, False)):
+        if not stale:
+            focused = replace(view, output=replace(view.output, r_recent=None),
+                              recent_24h_projection_pct=None)
+        confirmation = _960_NOW - dt.timedelta(seconds=300 if stale else 1)
+        card = replace(bob.current_week, used_pct=focused.output.inputs.p_now,
+                       latest_weekly_reading_at=confirmation)
+        share960.publish(replace(built, claude_account_weeks=tuple(
+            replace(c, current_week=card, forecast_view=focused) if c is bob else c
+            for c in built.claude_account_weeks)))
+        status, result = share960.render(_960_B, panel="forecast", template="forecast-recap")
+        assert status == 200, result
+        body = result["body"]
+        assert ("stale" in body) == stale
+        assert "| Recent 24h | n/a |" in body
+        if stale:
+            assert "118.8%" in body and "calibrated" in body and "capped" in body
+            assert share960.kernel[-1][0].chart is None
+
+
+def test_1230_dual_focus_requires_the_captured_codex_forecast(share960):
+    """Never put a merged quota or budget under a captured Codex identity."""
+    _1230_forecast(share960)
+    kwargs = dict(panel="forecast", template="forecast-recap",
+                  source="all", account=_960_CODEX)
+    recipe = share960.recipe(_960_B, **kwargs)
+    merged = _state("codex", _960_NOW, total_cost=100,
+                    quota_histories=(_quota_history(status="ok", projected=87),),
+                    budget={"status": _S5_SHARE_BUDGET_STATUS})
+    warning = SourceDashboardWarning(
+        "codex_account_scope_unresolved", "Account registry unavailable", "accounts")
+    _s3_replace_source(share960.ns, "codex", replace(merged, warnings=(warning,)))
+    # A request with no Codex focus may still use that published quota.
+    status, result = share960.render(_960_B, **{**kwargs, "account": None})
+    assert status == 200 and "87.0%" in result["body"]
+    share960.kernel.clear()
+    assert share960.render(_960_B, **kwargs) == (400, _960_REFUSED)
+    assert share960.compose(recipe) == (400, _960_REFUSED)
+    assert not share960.kernel
+
+    scope = {"quota": {"histories": (_quota_history(status="ok", projected=63),)}}
+    _s3_replace_source(share960.ns, "codex", replace(
+        merged, data={**merged.data, "account_scopes": {_960_CODEX: scope}}))
+    for status, result in (share960.render(_960_B, **kwargs), share960.compose(recipe)):
+        assert status == 200, result
+        assert "63.0%" in result["body"] and "87.0%" not in result["body"]
+        assert "$38.50" not in result["body"]
+
+
+def test_1230_focused_export_rechecks_the_served_provider_warning(share960):
+    """An already open report and basket observe a later ingest hold."""
+    _1230_forecast(share960)
+    claude = share960.snap.source_bundle.sources["claude"]
+    kwargs = dict(panel="forecast", template="forecast-recap")
+    recipe = share960.recipe(_960_B, **kwargs)
+    # A failed owner forecast and an unrelated budget warning are harmless.
+    unrelated = SourceDashboardWarning("budget_unavailable", "Budget unavailable", "budget")
+    _s3_replace_source(share960.ns, "claude", replace(claude, warnings=(unrelated,)))
+    assert share960.render(_960_B, **kwargs)[0] == 200
+    share960.kernel.clear()
+    for warning in (SourceDashboardWarning("source_ingest_contended", "Busy", "ingest"),
+                    SourceDashboardWarning("source_build_failed", "Failed", "read_model")):
+        _s3_replace_source(share960.ns, "claude", replace(
+            claude, warnings=(unrelated, warning)))
+        expected = (503, {"code": warning.code, "error": warning.message})
+        assert share960.render(_960_B, **kwargs) == expected
+        assert share960.compose(recipe) == expected
+    assert not share960.kernel
+
+
+def test_1230_clearing_top_n_keeps_the_forecast_detail_rows(share960):
+    _1230_forecast(share960)
+    kwargs = dict(panel="forecast", template="forecast-detail")
+    assert share960.render(_960_B, **kwargs)[0] == 200
+    rows = share960.kernel[-1][0].rows
+    assert rows and rows[-1].cells["metric"].text == "2026-05-06"
+    kwargs["options"] = {"top_n": None}
+    for status, result in (share960.render(_960_B, **kwargs),
+                           share960.compose(share960.recipe(_960_B, **kwargs))):
+        assert status == 200, result
+        assert "2026-05-06" in result["body"]
+    assert all(items[0].rows == rows for items in share960.kernel)
+
+
+def test_1230_thin_single_reading_cannot_be_its_own_prior(share960):
+    """One reading supports a week average, never an observed flat day."""
+    bob = next(c for c in share960.snap.claude_account_weeks if c.account_key == _960_B)
+    view = bob.forecast_view
+    assert view.week_avg_projection_pct == pytest.approx(40.5 * 114 / (29 + 30 / 3600))
+    assert view.dashboard_verdict == "cap" and view.budget_90_per_day_usd > 0
+    assert view.low_confidence and view.output.projection_basis == "corrected-meter"
+    assert view.output.inputs.p_24h_ago is None
+    assert view.output.r_recent is None and view.recent_24h_projection_pct is None
+    for template in ("forecast-recap", "forecast-visual", "forecast-detail"):
+        kwargs = dict(panel="forecast", template=template)
+        for status, result in (share960.render(_960_B, **kwargs),
+                               share960.compose(share960.recipe(_960_B, **kwargs))):
+            assert status == 200, result
+            body = result["body"]
+            assert "Recent 24h n/a" in body and "24 hours" in body
+            if template == "forecast-recap":
+                assert "| Recent 24h | n/a |" in body
+
+
+def test_1230_thin_short_history_cannot_inflate_verdict_or_mask_real_zero(share960):
+    """A held point cannot qualify a short spike. Bob's flat whole day is real."""
+    from test_five_hour_block_envelope import _960_raw_snapshot
+    conn = share960.ns["open_db"]()
+    try:
+        for key, pct, at, held in (
+                (_960_A, 1, "2026-04-29T10:00:00Z", 1),
+                (_960_A, 2, "2026-04-30T09:00:00Z", 0),
+                (_960_A, 9, "2026-04-30T10:00:00Z", 0),
+                (_960_B, 41, "2026-04-29T11:00:30Z", 0)):
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=pct,
+                              captured=at, held=held)
+    finally:
+        conn.close()
+    snap = share960.ns["_tui_build_snapshot"](
+        now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
+        precompute_envelope=True, runtime_bind="127.0.0.1")
+    share960.publish(replace(snap, source_bundle=share960.snap.source_bundle))
+    weeks = share960.ns["snapshot_to_envelope"](
+        share960.snap, now_utc=_960_NOW)["claude_current_weeks"]
+    bob = weeks[_960_B]["forecast"]
+    assert bob["explain"]["rates"]["recent_24h_pct_per_hour"] == 0
+    assert bob["recent_24h_projection_pct"] == 40.5
+    status, result = share960.render(_960_B, panel="forecast", template="forecast-recap")
+    assert status == 200 and "| Recent 24h | $0.00 |" in result["body"]
+    alice = weeks[_960_A]["forecast"]
+    assert alice["verdict"] == "ok"
+    assert alice["recent_24h_projection_pct"] is None
+    assert alice["explain"]["rates"]["recent_24h_pct_per_hour"] is None
+    band = alice["explain"]["forecast"]
+    assert band["final_percent_high"] == band["final_percent_low"] == pytest.approx(
+        20.5 * 168 / (83 + 30 / 3600), abs=.001)
+    assert "no_sample_ge_24h" in band["low_confidence_reasons"]
+
+
+def test_1230_thin_cycle_start_explains_missing_pace_and_dollars(share960):
+    """Neither a zero-length week nor absent dollar evidence supports a rate."""
+    from test_five_hour_block_envelope import _960_raw_snapshot
+    conn = share960.ns["open_db"]()
+    try:
+        _960_raw_snapshot(conn, _960_C, percent=0, captured="2026-04-30T11:00:30Z",
+                          week=(_960_NOW.isoformat(), "2026-05-07T11:00:30+00:00"))
+    finally:
+        conn.close()
+    snap = share960.ns["_tui_build_snapshot"](
+        now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
+        precompute_envelope=True, runtime_bind="127.0.0.1")
+    share960.publish(replace(snap, source_bundle=share960.snap.source_bundle))
+    cleo = next(c for c in snap.claude_account_weeks if c.account_key == _960_C)
+    view = cleo.forecast_view
+    assert view.output.inputs.elapsed_hours == 0
+    assert view.output.inputs.dollars_per_percent is None
+    assert view.output.r_avg is None and view.week_avg_projection_pct is None
+    status, result = share960.render(_960_C, panel="forecast", template="forecast-recap")
+    assert status == 200, result
+    body = result["body"]
+    assert "| Avg to-date | n/a |" in body and "| Budget to 90% | n/a |" in body
+    assert "elapsed" in body and "dollars per percent" in body

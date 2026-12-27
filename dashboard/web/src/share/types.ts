@@ -76,6 +76,20 @@ export interface ShareTemplate {
   default_options: Partial<ShareOptions>;
 }
 
+// A focused Forecast carries both independent keys under All. The server
+// must echo the source explicitly. An omitted key means that axis was unscoped.
+export interface ShareScope {
+  source?: DashboardSelection;
+  account?: string | null;
+  claude_account?: string | null;
+}
+
+export function sameShareScope(request: ShareScope, echo: ShareScope | undefined): boolean {
+  return echo?.source === (request.source ?? 'claude')
+    && (echo.account ?? null) === (request.account ?? null)
+    && (echo.claude_account ?? null) === (request.claude_account ?? null);
+}
+
 export interface ShareSnapshot {
   kernel_version: number;
   panel: SharePanelId;
@@ -87,11 +101,12 @@ export interface ShareSnapshot {
   // Stored beside the digest on a basket item and replayed at compose time;
   // optional because an older server does not send it.
   data_digest_version?: number;
+  source?: DashboardSelection;
   // Additive account metadata. The server omits both for agnostic shares and
   // anonymizes the label unless reveal_projects was explicitly enabled.
   account?: string;
   account_label?: string;
-  // #960 — the same pair for a Current Week report scoped to one Claude
+  // The same pair for a Current Week or Forecast report scoped to one Claude
   // account. `renderShare` refuses a body whose key is not the one it asked for.
   claude_account?: string;
   claude_account_label?: string;

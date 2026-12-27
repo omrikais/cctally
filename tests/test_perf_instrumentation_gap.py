@@ -750,19 +750,35 @@ def test_the_audit_rejects_a_new_unphased_project_call(source, expected):
 
 
 def test_the_alias_map_finds_the_local_module_bindings():
-    """Non-vacuity for the alias form: the two bindings must still exist."""
+    """Keep both the snapshot's and the quota marker's dependencies visible."""
     load_script()
-    aliases = _module_aliases(_audited_function(_tui_source_tree()))
-    # Four since #661 S2: `_mrc` and `_qg` bind the metering-rate kernel and
-    # the quota glue for section 6.6's marker read, inside the
-    # `build.meter_rate_changes` phase. Their presence is what lets the audit
-    # attribute those calls to a module at all. #1015 replaced `_mrc` with
-    # `_qcal`: the marker is assessed over clean regimes by the calibration
-    # glue rather than read from the raw pair.
-    assert aliases == {"_sc": "_lib_snapshot_cache",
-                       "cache_mod": "_cctally_cache",
-                       "_qcal": "_cctally_quota_calibration",
-                       "_qg": "_cctally_quota_model"}, aliases
+    import _cctally_tui
+    tree = _tui_source_tree()
+    builder = _audited_function(tree)
+    assert _module_aliases(builder) == {
+        "_sc": "_lib_snapshot_cache", "cache_mod": "_cctally_cache"}
+
+    # #1230 shares the marker read between the root and account forecasts.
+    # Resolve its local aliases in their own scope and check that the trace
+    # still attributes each entry point to the phase paying for its reads.
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    marker = functions["_tui_quota_rate_change"]
+    accounts = functions["_tui_build_claude_account_weeks"]
+    aliases = _module_aliases(marker)
+    assert aliases == {"qcal": "_cctally_quota_calibration",
+                       "model": "_cctally_quota_model"}
+    bin_dir = pathlib.Path(_cctally_tui.__file__).resolve().parent
+    resolved = {_resolve_project_call(call, _cctally_tui, bin_dir, aliases)
+                for call in ast.walk(marker) if isinstance(call, ast.Call)}
+    assert {"model.read_stored_state_readonly", "model.stored_regimes",
+            "qcal.clean_active_rate_change"} <= resolved
+    phases = {_phase_name(item.context_expr): node for node in ast.walk(builder)
+              if isinstance(node, ast.With) for item in node.items}
+    for region, callee in ((phases["build.meter_rate_changes"], marker),
+                           (phases["build.claude_account_weeks"], accounts),
+                           (accounts, marker)):
+        assert any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                   and call.func.id == callee.name for call in ast.walk(region))
 
 
 def test_a_call_inside_a_manually_bracketed_phase_region_is_accepted():

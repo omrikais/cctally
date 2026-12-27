@@ -5196,10 +5196,10 @@
      ]
     }
    ],
-   "new_bytes": 135400,
-   "new_sha256": "9a59ad181a6974b20c12dae0faba0ff53195148a7526c5646255033f39f8138d",
-   "old_bytes": 135420,
-   "old_sha256": "d3ca1a5937d28ef7227a870f9f8c878379e007fd29e6950aa8fc9aae2665ac30"
+   "new_bytes": 141920,
+   "new_sha256": "00248618e7e025d54cc6f1c92c5e3e530ff68c32910d675a47a381d16dbe3250",
+   "old_bytes": 141940,
+   "old_sha256": "6abdd7d1674abc599d55a1aeaeca7b4eb064fc195d8bb036e7ab56328694960e"
   },
   "tests/fixtures/dashboard/all-combined-decorated/golden-data.json": {
    "moves": [
@@ -5288,10 +5288,10 @@
      ]
     }
    ],
-   "new_bytes": 137064,
-   "new_sha256": "3882336e1824eb81e97f5344cdc77c31f7ac2055360da68b2a7097ec3ca6486a",
-   "old_bytes": 137084,
-   "old_sha256": "fbf7ca73e5c5fe17599181cde91a11ff318fa0232c6d8d3ad3f70c26c3565917"
+   "new_bytes": 143584,
+   "new_sha256": "286d7186241495b4b62756d60638a3db1e72487916331862791106b02f0786f6",
+   "old_bytes": 143604,
+   "old_sha256": "53fa612a692f8633a5683cb06a2be0a7ce080dd8bb2ead87fde6f465bd6a7959"
   },
   "tests/fixtures/dashboard/all-combined/golden-data.json": {
    "moves": [
@@ -5558,10 +5558,10 @@
      ]
     }
    ],
-   "new_bytes": 167764,
-   "new_sha256": "a7befa1d78b0a016527a72ab43de3ac2fc38c7ed662753b54a5fbc9e7b91b87f",
-   "old_bytes": 167704,
-   "old_sha256": "fe4212084a732e785031c109d9b90b5031e068e236110bc345523895a0110c3d"
+   "new_bytes": 174284,
+   "new_sha256": "af436781e685c121343418233629c90e918b722f76869f516ef0462799fe6e9d",
+   "old_bytes": 174224,
+   "old_sha256": "b1c2bf3d91185b54b7b77245cdc6b22c3781866cd9e785446c48e0537bcf164a"
   },
   "tests/fixtures/dashboard/all-decorated-live/golden-data.json": {
    "moves": [
@@ -5872,10 +5872,10 @@
      ]
     }
    ],
-   "new_bytes": 249356,
-   "new_sha256": "6a1c0f09060e088296f0af90bff64e8934db0c930750797259e5ccc1031657d2",
-   "old_bytes": 249280,
-   "old_sha256": "e2d674337381ea5249b25ceb10415bd734b63f7d48f7134c3cc2029b0fe35cb1"
+   "new_bytes": 255876,
+   "new_sha256": "ce5e078fee48c3f4eaf7b2cd36b226d25123e1251e14d7fe880f380018c05a34",
+   "old_bytes": 255800,
+   "old_sha256": "ab4e7835f5b7a8e8084190d6cacf0702f14598bf8ad1dac4b3ce966812666456"
   },
   "tests/fixtures/dashboard/block-week-straddle/golden-data.json": {
    "moves": [

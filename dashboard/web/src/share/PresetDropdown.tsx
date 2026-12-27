@@ -27,10 +27,14 @@ import {
 } from './presetsApi';
 import { useKeymap } from '../hooks/useKeymap';
 import type { SharePanelId, ShareOptions } from './types';
-import { SELECTION_LABEL } from './types';
+import { sameShareScope, SELECTION_LABEL } from './types';
+import type { DashboardSelection } from '../types/envelope';
 
 interface Props {
   panel: SharePanelId;
+  source?: DashboardSelection;
+  account?: string | null;
+  claudeAccount?: string | null;
   onPick: (template_id: string, options: ShareOptions) => void;
   onManage: () => void;
 }
@@ -52,7 +56,9 @@ function formatHistoryTimestamp(isoUtc: string): string {
   return d.toLocaleString();
 }
 
-export function PresetDropdown({ panel, onPick, onManage }: Props) {
+export function PresetDropdown({
+  panel, source = 'claude', account, claudeAccount, onPick, onManage,
+}: Props) {
   const [open, setOpen] = useState(false);
   const [presets, setPresets] = useState<Record<string, PresetRecord>>({});
   const [history, setHistory] = useState<HistoryRecord[]>([]);
@@ -85,7 +91,12 @@ export function PresetDropdown({ panel, onPick, onManage }: Props) {
         // discriminator existed, and reads as "panel".
         setHistory(
           histResp.history
-            .filter((h) => isComposedHistoryRow(h) || h.panel === panel)
+            .filter((h) => {
+              if (isComposedHistoryRow(h)) return true;
+              if (h.panel !== panel) return false;
+              if (panel !== 'forecast' || (claudeAccount == null && h.claude_account == null)) return true;
+              return sameShareScope({ source, account, claude_account: claudeAccount }, h);
+            })
             .slice()
             .reverse(),
         );
@@ -99,7 +110,7 @@ export function PresetDropdown({ panel, onPick, onManage }: Props) {
         setError(msg ?? 'Failed to load presets');
       });
     return () => ac.abort();
-  }, [open, panel]);
+  }, [open, panel, source, account, claudeAccount]);
 
   // Click-outside closes the menu. mousedown so the press registers
   // before the trigger's click handler toggles `open` back to true.

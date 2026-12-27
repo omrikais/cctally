@@ -2625,8 +2625,26 @@ class _PostReleaseUnits:
         self.query = tui._cctally_read_model_query
         self.cctally = cctally
         self.built = _dashboard_sync_closures(vars(cctally), monkeypatch)
-        for _ in range(3):
-            self.tick()
+        # Projection runs in time-bounded slices. An idle ingest tick can
+        # still leave both generations building, with no cut to release.
+        # Complete the fixture's bootstrap using the real projector before
+        # warming the publication. The measured tick keeps its own budgets.
+        self.tick()
+        owner = cctally._load_sibling("_cctally_read_model_owner")
+        conn = cctally.open_cache_db()
+        try:
+            deadline = time.monotonic() + 30
+            for provider in ("claude", "codex"):
+                for _ in range(30):
+                    progress = owner.run_projector(
+                        conn, provider, tick_deadline=deadline)
+                    if progress.state != "working" or time.monotonic() >= deadline:
+                        break
+                assert progress.state == "caught_up", progress
+        finally:
+            conn.close()
+        self.tick()
+        self.tick()
         self.units, self.attempts = [], 0
         self.released = False
         self.at_release = None

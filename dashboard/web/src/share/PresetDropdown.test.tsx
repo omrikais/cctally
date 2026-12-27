@@ -70,6 +70,22 @@ function mockFetchBoth(
 afterEach(() => vi.restoreAllMocks());
 
 describe('<PresetDropdown>', () => {
+  it('recalls a focused Forecast only for its captured source and both accounts', async () => {
+    const row = (id: string, over: object = {}) => ({
+      recipe_id: id, template_id: id, panel: 'forecast', source: 'all',
+      account: 'codex-a', claude_account: 'claude-a', options: defaults(), ...over,
+    });
+    mockFetchBoth({ presets: {} }, { history: [
+      row('matching'), row('merged', { claude_account: undefined }),
+      row('other-account', { account: 'codex-b' }), row('other-source', { source: 'claude' }),
+    ] });
+    render(<PresetDropdown panel="forecast" source="all" account="codex-a"
+      claudeAccount="claude-a" onPick={() => {}} onManage={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: /presets/i }));
+    await screen.findByText('matching');
+    expect(screen.queryByText(/^(merged|other-account|other-source)$/)).toBeNull();
+  });
+
   it('renders the trigger button, menu hidden initially', () => {
     mockFetchBoth({ presets: {} });
     render(

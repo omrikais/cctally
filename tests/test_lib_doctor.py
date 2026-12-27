@@ -128,7 +128,7 @@ def test_doctor_state_has_required_fields():
         "journal_has_bytes",
         "journal_malformed_count", "journal_torn_tail_count",
         "journal_cursor_lag_bytes", "journal_hw_segment",
-        "journal_cursor_segment", "journal_cursor_invalid",
+        "journal_cursor_segment", "journal_cursor_invalid", "journal_prefix_unverified",
         "journal_heal_incidents",
         # #386: the stats sole-writer guard log leg (journal.writer_guard).
         "journal_writer_guard",

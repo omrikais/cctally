@@ -959,6 +959,53 @@ def _build_blocks_recap(*, panel_data, options):
     )
 
 
+def _forecast_summary(panel_data, options, curve):
+    """Facts shared by all three templates, including a chart-only export."""
+    account = panel_data.get("account_forecast")
+    tz = _display_tz(options)
+    if account and not curve:
+        period = _period(account["start"], account["end"], label="Current week",
+                         display_tz=tz)
+    else:
+        start = _parse_iso_utc(curve[0]["date"]) if curve else _civil_now_bucket(options)
+        end_anchor = _parse_iso_utc(curve[-1]["date"]) if curve else start
+        period = _civil_period(start, end_anchor + _dt.timedelta(days=1),
+                               label="Next 7 days", display_tz=tz)
+    projected = _optional_fraction_percent(panel_data.get("projected_end_pct"))
+    totals = _kpi_strip(
+        ("Days→90%", _optional_days(panel_data.get("days_to_90pct"))),
+        ("Days→100%", _optional_days(panel_data.get("days_to_100pct"))),
+        ("Reset %" if account else "End %", projected),
+    )
+    if not account:
+        low = panel_data.get("confidence") == "LOW CONF"
+        return period, ("LOW CONF: insufficient samples",) if low else (), totals
+
+    budgets = panel_data["daily_budgets"]
+    basis = account["basis"]
+    if account["cause"]:
+        basis += f' ({account["cause"]})'
+    notes = [
+        f'Used {account["reading"]:.1f}% · Spent {_optional_money(account["spent"])}'
+        f' · Verdict {account["verdict"]}',
+        f'Reset {account["reset"]} · {projected} ({basis})'
+        f' · Recent 24h {_optional_pct(account["recent"], scale=1)}',
+        f'Daily quota budget · 100% {_optional_money(budgets["until_100pct"])}'
+        f' · 90% {_optional_money(budgets["until_90pct"])}',
+    ]
+    if curve:
+        notes.append("The seven-day curve and days to each ceiling use the meter pace.")
+    if account["missing_prior"]:
+        notes.append("Recent pace needs a prior reading at least 24 hours old in this cycle.")
+    if account["missing_elapsed"]:
+        notes.append("No time has elapsed since reset, so weekly pace is unavailable.")
+    if account["missing_dollar_rate"]:
+        notes.append("No usage observed yet to estimate dollars per percent or daily spending.")
+    if account["low_confidence"]:
+        notes.append(f'LOW CONF — {account["low_confidence"]}')
+    return period, tuple(notes), totals
+
+
 def _build_forecast_recap(*, panel_data, options):
     """Forecast recap — projection chart + budget table + days-to-ceiling KPIs.
 
@@ -983,17 +1030,12 @@ def _build_forecast_recap(*, panel_data, options):
     """
     curve = panel_data.get("projection_curve") or []
     budgets = panel_data.get("daily_budgets") or {}
-    start = _parse_iso_utc(curve[0]["date"]) if curve else _civil_now_bucket(options)
-    end_anchor = _parse_iso_utc(curve[-1]["date"]) if curve else start
-    end = end_anchor + _dt.timedelta(days=1)
-    confidence = panel_data.get("confidence") or "ok"
-    notes = ("LOW CONF: insufficient samples",) if confidence == "LOW CONF" else ()
+    period, notes, totals = _forecast_summary(panel_data, options, curve)
     return _LS.ShareSnapshot(
         cmd="forecast",
         title="Forecast — projection to ceiling",
         subtitle=None,
-        period=_civil_period(start, end, label="Next 7 days",
-                             display_tz=_display_tz(options)),
+        period=period,
         columns=(
             _LS.ColumnSpec(key="metric", label="Metric", align="left"),
             _LS.ColumnSpec(key="value",  label="$/day", align="right", emphasis=True),
@@ -1020,12 +1062,7 @@ def _build_forecast_recap(*, panel_data, options):
                 (100.0, "100%", "alarm"),
             ),
         ) if curve else None,
-        totals=_kpi_strip(
-            ("Days→90%",  _optional_days(panel_data.get('days_to_90pct'))),
-            ("Days→100%", _optional_days(panel_data.get('days_to_100pct'))),
-            ("End %",     _optional_fraction_percent(
-                panel_data.get('projected_end_pct'))),
-        ),
+        totals=totals,
         notes=notes,
         generated_at=_utc_now(),
         version=_release_version(),
@@ -1651,17 +1688,12 @@ def _build_blocks_detail(*, panel_data, options):
 def _build_forecast_visual(*, panel_data, options):
     """Forecast visual — projection chart with 90/100% ceilings, rows=() (spec §9.5)."""
     curve = panel_data.get("projection_curve") or []
-    start = _parse_iso_utc(curve[0]["date"]) if curve else _civil_now_bucket(options)
-    end_anchor = _parse_iso_utc(curve[-1]["date"]) if curve else start
-    end = end_anchor + _dt.timedelta(days=1)
-    confidence = panel_data.get("confidence") or "ok"
-    notes = ("LOW CONF: insufficient samples",) if confidence == "LOW CONF" else ()
+    period, notes, totals = _forecast_summary(panel_data, options, curve)
     return _LS.ShareSnapshot(
         cmd="forecast",
         title="Forecast visual — projection to ceiling",
         subtitle=None,
-        period=_civil_period(start, end, label="Next 7 days",
-                             display_tz=_display_tz(options)),
+        period=period,
         columns=(),
         rows=(),
         chart=_LS.LineChart(
@@ -1676,12 +1708,7 @@ def _build_forecast_visual(*, panel_data, options):
                 (100.0, "100%", "alarm"),
             ),
         ) if curve else None,
-        totals=_kpi_strip(
-            ("Days→90%",  _optional_days(panel_data.get('days_to_90pct'))),
-            ("Days→100%", _optional_days(panel_data.get('days_to_100pct'))),
-            ("End %",     _optional_fraction_percent(
-                panel_data.get('projected_end_pct'))),
-        ),
+        totals=totals,
         notes=notes,
         generated_at=_utc_now(),
         version=_release_version(),
@@ -1697,12 +1724,11 @@ def _build_forecast_detail(*, panel_data, options):
     """
     curve = panel_data.get("projection_curve") or []
     budgets = panel_data.get("daily_budgets") or {}
-    start = _parse_iso_utc(curve[0]["date"]) if curve else _civil_now_bucket(options)
-    end_anchor = _parse_iso_utc(curve[-1]["date"]) if curve else start
-    end = end_anchor + _dt.timedelta(days=1)
-    confidence = panel_data.get("confidence") or "ok"
-    notes = ("LOW CONF: insufficient samples",) if confidence == "LOW CONF" else ()
-    top_n = max(int(options.get("top_n", 50)), 1)
+    period, notes, totals = _forecast_summary(panel_data, options, curve)
+    top_n = options.get("top_n")
+    if top_n is None:  # The Top-N input was cleared or never set.
+        top_n = get_template("forecast-detail").default_options["top_n"]
+    top_n = max(int(top_n), 1)
     # Budget metric rows + per-day projection rows, capped at top_n total.
     budget_rows = (
         _LS.Row(cells={"metric": _LS.TextCell("Avg to-date"),
@@ -1726,8 +1752,7 @@ def _build_forecast_detail(*, panel_data, options):
         cmd="forecast",
         title="Forecast detail — projection to ceiling",
         subtitle=None,
-        period=_civil_period(start, end, label="Next 7 days",
-                             display_tz=_display_tz(options)),
+        period=period,
         columns=(
             _LS.ColumnSpec(key="metric", label="Metric", align="left"),
             _LS.ColumnSpec(key="value",  label="$/day", align="right", emphasis=True),
@@ -1745,12 +1770,7 @@ def _build_forecast_detail(*, panel_data, options):
                 (100.0, "100%", "alarm"),
             ),
         ) if curve else None,
-        totals=_kpi_strip(
-            ("Days→90%",  _optional_days(panel_data.get('days_to_90pct'))),
-            ("Days→100%", _optional_days(panel_data.get('days_to_100pct'))),
-            ("End %",     _optional_fraction_percent(
-                panel_data.get('projected_end_pct'))),
-        ),
+        totals=totals,
         notes=notes,
         generated_at=_utc_now(),
         version=_release_version(),

@@ -77,6 +77,7 @@ def test_doctor_default_human_mode(tmp_path):
     assert "Summary:" in r.stdout
 
 
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_json_mode_valid_schema(tmp_path):
     r = _run(["doctor", "--json"], home=tmp_path)
     def reject_nonfinite(token):
@@ -2220,6 +2221,7 @@ def test_gather_reports_held_cache_maintenance_promptly(
     (False, "stats_unreadable"),
     (True, "stats_maintenance"),
 ])
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_gather_interrupted_inspection_error_is_never_a_fresh_install(
         monkeypatch, tmp_path, maintenance_held, reason):
     """T1c, gather half (failure: a journal listing race fails the whole
@@ -3154,6 +3156,7 @@ def test_freshness_gather_pre_index_store_falls_back_to_snapshots(
     assert state.stats_db_status["_reads"]["freshness"] == "ok"
 
 
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_freshness_gather_fresh_install_still_fails_never(
         monkeypatch, tmp_path):
     """T7.7 (failure: the absent-file classification turns a genuine fresh

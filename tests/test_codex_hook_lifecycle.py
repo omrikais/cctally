@@ -1609,6 +1609,100 @@ def _eligible_reconcile(ns, **kwargs):
         now=dt.datetime.now(dt.timezone.utc), **kwargs)
 
 
+def test_active_stop_commits_spend_and_delivers_both_crossings_once(
+    runtime, monkeypatch,
+):
+    """A bounded Stop must neither lose an armed crossing nor replay it."""
+    import _cctally_core as core
+    import _cctally_journal as journal
+    import _cctally_record as record
+
+    ns, first, _ = runtime
+    _no_spawns(monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(first))
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-20T11:30:00Z")
+    now = dt.datetime(2026, 7, 20, 11, 30, tzinfo=dt.timezone.utc)
+
+    # The hook reads its own UTC clock for quota and the command clock for spend.
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    clock = SimpleNamespace(**vars(dt))
+    clock.datetime = Clock
+    monkeypatch.setattr(record, "dt", clock)
+    core.CONFIG_PATH.write_text(json.dumps({
+        "display": {"tz": "utc"},
+        "alerts": {"enabled": True, "notifier": "none",
+                   "quota": {"enabled": True, "actual_thresholds": [50],
+                             "projected_thresholds": [], "rules": []}},
+        "budget": {"codex": {"amount_usd": 1.0, "period": "calendar-month",
+                             "alerts_enabled": True, "alert_thresholds": [90]}},
+    }))
+    delivered = []
+    monkeypatch.setattr(journal, "ALERT_DISPATCHER", delivered.extend)
+    path = first / "sessions" / "active.jsonl"
+    monkeypatch.setattr(record, "_hook_tick_read_stdin_event", lambda: {
+        "event": "Stop", "session_id": "active", "transcript_path": str(path)})
+    _quota_rollout(path, session="active", used=10, minute=10)
+    _sync_all(ns)
+    root = _root_key(first)
+    prime = ns["reconcile_codex_quota_projection"](
+        source_root_keys=[root], alert_eligible_root_keys=[root],
+        now=now - dt.timedelta(minutes=15))
+    assert prime.status == "published" and not delivered, prime
+    stats = ns["open_db"]()
+    try:
+        assert stats.execute("SELECT 1 FROM quota_alert_arming "
+                             "WHERE source_root_key=?", (root,)).fetchone()
+    finally:
+        stats.close()
+
+    # Priming can leave the journal's natural-key index unpublished. Bring
+    # it current as the off-hook worker would, before appending the new turn.
+    assert journal.rebuild_quota_index() in ("published", "already_valid")
+    # Append both kinds of evidence to the active transcript, then let the
+    # actual hook do all ingestion, accounting and delivery.
+    usage = {"input_tokens": 100000, "output_tokens": 100000,
+             "cached_input_tokens": 0, "total_tokens": 200000}
+    event = {"timestamp": "2026-07-20T11:20:00Z", "type": "event_msg",
+             "payload": {"type": "token_count", "info": {
+                 "last_token_usage": usage,
+                 "total_token_usage": {"total_tokens": 200200},
+                 "rate_limits": {"limit_id": "codex", "limit_name": "codex",
+                                 "primary": {"used_percent": 60,
+                                             "window_minutes": 10080,
+                                             "resets_at": 1785150000}}}}}
+    with path.open("a") as stream:
+        stream.write(json.dumps(event) + "\n")
+    marker = ns["APP_DIR"] / "codex-hook-tick" / f"{root}.last-success"
+    expected_cost = sum(ns["_calculate_codex_entry_cost"](
+        "gpt-5", inputs, 0, outputs, 0, speed="standard")
+        for inputs, outputs in [(60, 40), (60, 40), (100000, 100000)])
+    assert expected_cost > 0.9
+    for attempt in range(2):
+        if attempt:
+            os.utime(marker, (0, 0))
+        assert ns["cmd_hook_tick"](_hook_args()) == 0
+        line = _lifecycle_lines(ns)[-1]
+        assert "event=Stop" in line and "result=success" in line, line
+        assert "backlog=0" in line and marker.stat().st_mtime > 0, line
+        assert sorted((p["axis"], p["threshold"]) for p in delivered) == [
+            ("codex_budget", 90), ("quota", 50)]
+        stats = ns["open_db"]()
+        try:
+            assert [tuple(row) for row in stats.execute(
+                "SELECT threshold, disposition FROM quota_threshold_events "
+                "WHERE source_root_key=?", (root,))] == [(50, "alerted")]
+            [(spent,)] = stats.execute(
+                "SELECT spent_usd FROM budget_milestones WHERE vendor='codex' "
+                "AND threshold=90 AND alerted_at IS NOT NULL")
+            assert spent == pytest.approx(expected_cost, abs=1e-9)
+        finally:
+            stats.close()
+
+
 def _scoped_units(scopes):
     """The units a scoped pass loaded; a whole-history pass fails the caller."""
     assert all(scope is not None for _kwargs, scope in scopes), (

@@ -259,7 +259,7 @@ describe('the focused Claude account through the share flow (#960)', () => {
           snapshot: {
             data_digest: 'sha256:x', data_digest_version: echo ? 4 : 3, kernel_version: 1,
             ...(echo && body.claude_account != null
-              ? { claude_account: body.claude_account } : {}),
+              ? { source: body.source, account: body.account, claude_account: body.claude_account } : {}),
           },
         });
       }
@@ -268,7 +268,10 @@ describe('the focused Claude account through the share flow (#960)', () => {
           body: 'COMPOSED', content_type: 'text/markdown',
           snapshot: {
             kernel_version: 1, composed_at: 't',
-            section_results: body.sections.map(() => ({
+            section_results: body.sections.map(({ snapshot }: { snapshot: Record<string, unknown> }) => ({
+              ...(echo && snapshot.panel === 'forecast' ? {
+                account: snapshot.account, source: snapshot.source, claude_account: snapshot.claude_account,
+              } : {}),
               snapshot_id: 's', drift_detected: false, data_digest_at_add: 'd',
               data_digest_now: 'd', data_digest_version: echo ? 4 : 3,
             })),
@@ -328,14 +331,21 @@ describe('the focused Claude account through the share flow (#960)', () => {
   });
 
   it.each([
-    ['current-week', ALT], ['weekly', undefined],
+    ['current-week', ALT], ['forecast', ALT], ['weekly', undefined],
   ] as const)('the %s share sends claude_account = %s', async (panel, expected) => {
     const server = stubServer({ echo: true });
-    updateSnapshot(decoratedEnv());
+    const snapshot = decoratedEnv();
+    snapshot.claude_current_weeks![ALT].forecast = {
+      verdict: 'ok', week_avg_projection_pct: 64, recent_24h_projection_pct: null,
+      budget_100_per_day_usd: 1, budget_90_per_day_usd: 0,
+      confidence: 'high', confidence_score: 7, explain: {},
+    };
+    updateSnapshot(snapshot);
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'claude' });
     focusClaude('provider', ALT);
     render(<ShareModalRoot />);
     act(() => dispatch(openShareModal(panel, null)));
+    act(() => { focusClaude('provider', CLAUDE_ACCOUNT_MAIN); });
     await waitFor(() => expect(server.bodies('/api/share/render').length).toBeGreaterThan(0));
     for (const body of server.bodies('/api/share/render')) {
       // The server refuses the field on every other panel, so sending it there
@@ -374,11 +384,12 @@ describe('the focused Claude account through the share flow (#960)', () => {
     await expect(renderShare({ ...base, claude_account: null })).resolves.toMatchObject({ body: 'x' });
   });
 
-  it('copy history and the basket keep both accounts of an All share', async () => {
+  it.each(['current-week', 'forecast'] as const)(
+    'copy history and the basket keep both accounts of an All %s share', async (panel) => {
     const server = stubServer({ echo: true });
     render(
       <ActionBar
-        panel="current-week" source="all" account={ACCOUNT_A} claudeAccount={ALT}
+        panel={panel} source="all" account={ACCOUNT_A} claudeAccount={ALT}
         templateId="recap" options={opts()} onOptionsChange={() => {}}
       />,
     );
@@ -391,6 +402,9 @@ describe('the focused Claude account through the share flow (#960)', () => {
     expect(getState().basket.items[0]).toMatchObject({ account: ACCOUNT_A, claude_account: ALT });
     // The basket outlives the page.
     expect(loadBasketFromStorage()[0].claude_account).toBe(ALT);
+    await expect(composeShare(buildComposeRequest(loadBasketFromStorage(), {
+      title: 't', theme: 'light', format: 'md', no_branding: false, reveal_projects: false,
+    }))).resolves.toMatchObject({ body: 'COMPOSED' });
   });
 
   it('a composed report keeps each section\u2019s account through refresh, export and history', async () => {
@@ -416,6 +430,23 @@ describe('the focused Claude account through the share flow (#960)', () => {
     expect(sections.map((it) => it.claude_account)).toEqual([ALT, undefined, ALT, undefined]);
     // The server rejects the key outright on a composed row's own level.
     expect(server.bodies('/api/share/history')[0]).not.toHaveProperty('claude_account');
+  });
+
+  it.each([
+    { source: 'claude' }, { account: undefined }, { claude_account: CLAUDE_ACCOUNT_MAIN },
+  ])('rejects drift in either captured Forecast scope, even on a new server (%o)', async (drift) => {
+    const identity = { source: 'all' as const, account: ACCOUNT_A, claude_account: ALT };
+    const recipe = { panel: 'forecast' as const, ...identity, template_id: 'recap', options: opts() };
+    const req = buildComposeRequest([item(), item(recipe)], {
+      title: 't', theme: 'light', format: 'md', no_branding: false, reveal_projects: false,
+    });
+    const echo = { ...identity, data_digest_version: 4 };
+    const wrong = { ...echo, ...drift };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      body: 'other', snapshot: { ...wrong, section_results: [echo, wrong] },
+    }))));
+    await expect(renderShare(recipe)).rejects.toMatchObject({ code: 'source_capability_unavailable' });
+    await expect(composeShare(req)).rejects.toMatchObject({ code: 'source_capability_unavailable' });
   });
 
   it('refuses a composed body from a server that cannot scope a section', async () => {

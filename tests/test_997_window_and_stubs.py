@@ -162,6 +162,10 @@ def _completion_trace(ns, monkeypatch, tmp_path, *, omit=True):
     import _cctally_completion
     redirect_paths(ns, monkeypatch, tmp_path)
     jr, J, core = _mods()
+    # The published witness also hashes the setup's cutover and revision
+    # records. Give both replay variants the same original journal bytes.
+    monkeypatch.setattr(jr, "_now_iso", lambda: _FIXED_NOW)
+    monkeypatch.setattr(jr, "_utc_now", lambda: dt.datetime(2026, 1, 5, tzinfo=UTC))
     monkeypatch.setattr(_cctally_completion, "_iso_now", lambda: _FIXED_NOW)
     if not omit:
         monkeypatch.setattr(_cctally_completion, "_window_omits",

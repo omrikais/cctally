@@ -1,3 +1,4 @@
+import type { ForecastEnvelope } from '../types/envelope';
 import type { AggregateWithheld } from './dashboardPresentation';
 
 // #556 S2 §3.7 — copy for a withheld aggregate.
@@ -145,4 +146,56 @@ export function dollarsPerPercentReason(code: string | null | undefined): string
       // withheld — and carry the code so a bug report can name it.
       return `The $ / 1% rate is unavailable for this window (${code}).`;
   }
+}
+
+// The focused week can support one estimate without a second pace or a
+// dollar rate. The server omits a duplicate projection even at zero pace.
+export function focusedForecastNotes(fc: ForecastEnvelope) {
+  const detail = fc.explain as {
+    current?: { snapshot_count?: number };
+    forecast?: { low_confidence_reasons?: string[] };
+    rates?: {
+      recent_24h_pct_per_hour?: number | null;
+      dollars_per_percent?: number | null;
+      dollars_per_percent_source?: string | null;
+    };
+    week?: { remaining_hours?: number };
+  } | null;
+  const rates = detail?.rates;
+  const reasons = detail?.forecast?.low_confidence_reasons;
+  const capped = fc.quota?.right_censored;
+  let projectionNote: string | undefined;
+  if (fc.week_avg_projection_pct == null) {
+    // The quota basis row and modal carry the server's specific cause.
+    projectionNote = capped
+      ? 'Projection withheld because the meter is at its cap.'
+      : 'Projection withheld for this cycle.';
+  } else if (fc.recent_24h_projection_pct == null) {
+    if (capped) {
+      projectionNote = 'The meter is at its cap, so recent pace is unavailable.';
+    } else if (rates?.recent_24h_pct_per_hour != null) {
+      projectionNote = 'The 24h estimate matches the reset projection.';
+    } else if (detail?.current?.snapshot_count === 1 || reasons?.includes('no_sample_ge_24h')
+      || reasons?.includes('elapsed_hours<24')) {
+      projectionNote = 'The 24h estimate needs more history.';
+    } else {
+      projectionNote = 'No recent pace is available for this cycle.';
+    }
+  }
+
+  let budgetNote: string | undefined;
+  if (fc.budget_100_per_day_usd == null || fc.budget_90_per_day_usd == null) {
+    if (capped) {
+      budgetNote = 'Daily budgets stop at the quota cap.';
+    } else if (rates?.dollars_per_percent == null) {
+      budgetNote = rates?.dollars_per_percent_source === 'no_usage_observed'
+        ? 'No quota usage yet to calculate a dollar rate.'
+        : dollarsPerPercentReason(rates?.dollars_per_percent_source);
+    } else if (detail?.week?.remaining_hours === 0) {
+      budgetNote = 'No time left in this cycle for a daily budget.';
+    } else if (fc.budget_100_per_day_usd != null) {
+      budgetNote = 'No headroom left under the 90% cap.';
+    }
+  }
+  return { projectionNote, budgetNote };
 }

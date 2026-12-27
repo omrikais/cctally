@@ -48,7 +48,8 @@ def _get(ns, path: str):
         stop(srv, thread)
 
 
-def test_api_doctor_absent_statusline_markers_emit_nullable_strict_json():
+def test_api_doctor_absent_statusline_markers_emit_nullable_strict_json(
+        doctor_claude_present):
     """Missing freshness markers must not leak bare ``Infinity`` to browsers."""
     ns = load_script()
     srv = ns["ThreadingHTTPServer"](

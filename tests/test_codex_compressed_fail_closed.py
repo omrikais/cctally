@@ -1788,7 +1788,7 @@ def _shape_pre_s1(ns) -> None:
     left: no provider-root identity on cursors and entries, no quota, thread
     or root rows, and no durable attribution evidence anywhere (map,
     incarnations, path ledger, journal)."""
-    import shutil
+    from test_codex_file_attribution import _discard_modern_journal_and_index
 
     conn = ns["open_cache_db"]()
     try:
@@ -1805,7 +1805,7 @@ def _shape_pre_s1(ns) -> None:
         conn.commit()
     finally:
         conn.close()
-    shutil.rmtree(ns["_cctally_core"].JOURNAL_DIR, ignore_errors=True)
+    _discard_modern_journal_and_index(ns)
 
 
 def _replay_marker(ns):

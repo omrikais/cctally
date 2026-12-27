@@ -4744,35 +4744,37 @@ def test_973_a_record_the_fold_already_holds_is_no_append_conflict(
     appends its transition and no `appendConflict` debt is ever recorded."""
     ns, jr, jl, rollout, _records = _t4_store(tmp_path, monkeypatch)
     cache = importlib.import_module("_cctally_cache")
-    core = importlib.import_module("_cctally_core")
-    _sync(ns)
-    # The walked reading as the cutover exported it: the same line under a
-    # bootstrap id, and the fold holding that occurrence instead.
-    (segment,) = jr.list_segments()
-    lines = (core.JOURNAL_DIR / segment).read_bytes().splitlines(keepends=True)
-    (index, walked), = [
-        (i, record) for i, record in enumerate(map(jl.decode_line, lines))
-        if record and (record.get("payload") or {}).get("kind")
-        == "quota_window_snapshot"]
-    exported = dict(walked, id=jl.bootstrap_id("quota_window_snapshots", 1))
-    lines[index] = jl.encode_line(exported)
-    (core.JOURNAL_DIR / segment).write_bytes(b"".join(lines))
+    # Model the cutover id before the first append. Rewriting an already
+    # consumed line invalidates the stats index's tail evidence (#1244).
+    bootstrap = jl.bootstrap_id("quota_window_snapshots", 1)
+    make_obs = jl.make_obs
+
+    def exported_obs(*args, **kwargs):
+        record = make_obs(*args, **kwargs)
+        if record["payload"].get("kind") == "quota_window_snapshot":
+            record["id"] = bootstrap
+        return record
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jl, "make_obs", exported_obs)
+        _sync(ns)
+
     conn = _raw_cache()
     try:
-        store = importlib.import_module("_lib_codex_quota_store")
-        (rowid,) = conn.execute(
-            "SELECT occurrence_rowid FROM codex_quota_occurrences "
-            "WHERE occurrence_id = ?",
-            (store.encode_occurrence_id(walked["id"]),)).fetchone()
-        conn.execute("DELETE FROM codex_quota_placements "
-                     "WHERE occurrence_rowid = ?", (rowid,))
-        conn.execute("DELETE FROM codex_quota_occurrences "
-                     "WHERE occurrence_rowid = ?", (rowid,))
-        conn.commit()
+        (held,) = _stored(conn, path=str(rollout), kind="obs")
+        assert held["occurrence_id"].startswith(bootstrap + "#")
     finally:
         conn.close()
-    _apply(ns, jr, [exported], coordinates=[
-        (segment, sum(len(line) for line in lines[:index]))])
+    # The claim must actually see this bootstrap record in its suffix.
+    checked = []
+    occurrence_id = cache._codex_quota_record_occurrence_id
+
+    def observe(record):
+        if record.get("id") == bootstrap:
+            checked.append(record["id"])
+        return occurrence_id(record)
+
+    monkeypatch.setattr(cache, "_codex_quota_record_occurrence_id", observe)
     owed = []
     real_record = cache.record_codex_quota_reread_debt
 
@@ -4783,6 +4785,7 @@ def test_973_a_record_the_fold_already_holds_is_no_append_conflict(
     monkeypatch.setattr(cache, "record_codex_quota_reread_debt", recording)
     _f5_rewrite_in_place(rollout, 14.0, 13.0)
     _sync(ns)
+    assert checked, "the correction did not check the exported observation"
     assert "appendConflict" not in owed, owed
     assert [row[-1] for row in _t4_row(ns, rollout)] == [13.0]
     assert _t4_quota_journal(jr, jl) == [("obs", 14.0), ("transition", 13.0)]

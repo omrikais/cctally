@@ -66,7 +66,7 @@ import {
   type AccountFocusSlot,
   type AccountFocusState,
 } from './accountFocus';
-import { selectClaudeWeek } from './claudeWeek';
+import { canShareForecast, selectClaudeWeek } from './claudeWeek';
 import { scopeEnvelope } from './accountScope';
 import { resolveSourceView } from './sourceView';
 import { deriveVisiblePanelOrder, mapVisibleReorderToFull } from '../lib/visiblePanelOrder';
@@ -2508,6 +2508,9 @@ export function dispatch(action: Action): void {
       // share opened before the roster arrives is refused by the server, never
       // turned into the unqualified report of another account.
       const claudeWeek = selectClaudeWeek(state.snapshot, capturedSource, state.accountFocus);
+      // Shares opened by Shift+S must respect the same availability as the buttons.
+      if (action.type === 'OPEN_SHARE' && action.panel === 'forecast'
+        && !canShareForecast(state.snapshot, claudeWeek)) break;
       const enriched: ShareAction =
         action.type === 'OPEN_SHARE'
           ? {

@@ -14,10 +14,14 @@ import importlib.util
 import os
 import pathlib
 import shutil
+import sqlite3
 import stat
 import sys
 
 import pytest
+
+import _store_snapshot
+from conftest import load_script, redirect_paths
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -447,3 +451,302 @@ def test_the_strict_clone_takes_a_real_apfs_clone(tmp_path):
     assert dst.read_bytes() == src.read_bytes()
     assert os.stat(str(dst)).st_ino != os.stat(str(src)).st_ino
     assert os.stat(str(dst)).st_nlink == 1
+
+
+# -- tests/_store_snapshot.py (#1248) ---------------------------------------
+
+@pytest.mark.parametrize("path", ["clone", "copy"])
+def test_a_store_snapshot_restores_independent_fresh_files(monkeypatch, tmp_path, path):
+    """Accuracy (#1248): a restored world must never share a write with the
+    snapshot or a sibling world, and must never look like the store it
+    replaced to a memo keyed on a file's identity. Holds on both paths: new
+    inodes with one link, new modification times, the source's modes, a
+    symlink's target copied as a file, and the SQLite sidecars kept with their
+    database."""
+    if path == "copy":
+        monkeypatch.setattr(_store_snapshot.clone_copy(), "_PLATFORM", "linux")
+    live = tmp_path / "live"
+    (live / "journal").mkdir(parents=True)
+    live.chmod(0o700)
+    (tmp_path / "outside").write_bytes(b"linked")
+    (live / "link").symlink_to(tmp_path / "outside")
+    (live / "journal" / "observations.jsonl").write_bytes(b"{}\n")
+    writer = sqlite3.connect(live / "cache.db")
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE t(v)")
+    writer.execute("INSERT INTO t VALUES('committed in the WAL')")
+    writer.commit()
+    assert (live / "cache.db-wal").stat().st_size > 0
+    (live / "cache.db").chmod(0o600)
+    for item in live.rglob("*"):
+        os.utime(item, ns=(10**18, 10**18))
+
+    counts = {}
+    snapshot = tmp_path / "snapshot"
+    _store_snapshot.copy_store_tree(live, snapshot, counts=counts)
+    worlds = [tmp_path / "world-1", tmp_path / "world-2"]
+    for world in worlds:
+        _store_snapshot.copy_store_tree(snapshot, world, counts=counts)
+    if sys.platform == "darwin":
+        # Restored again at the SAME path, as the F17 walk does. APFS never
+        # reuses an inode, and that alone tells the restores apart: a clone
+        # keeps its source's birth time. Elsewhere an inode may come back.
+        load_script()
+        import _cctally_journal as journal
+        same_path = tmp_path / "same-path"
+        replaced = None
+        for _restore in range(3):
+            _store_snapshot.copy_store_tree(snapshot, same_path)
+            info, identity = journal._quota_identity(path=str(same_path / "cache.db"))
+            assert journal._quota_same_file(identity, info, identity[3])
+            assert replaced is None or not journal._quota_same_file(
+                replaced, info, identity[3]), "the replaced store's identity"
+            replaced = identity
+            shutil.rmtree(same_path)
+    files = ["cache.db", "cache.db-wal", "cache.db-shm", "link",
+             "journal/observations.jsonl"]
+    expected = "clone" if path == "clone" and EXPECT_CLONE else "copy"
+    assert counts == {expected: 3 * len(files)}
+    seen = {(live / name).stat().st_ino for name in files}
+    for tree in (snapshot, *worlds):
+        assert sorted(str(item.relative_to(tree)) for item in tree.rglob("*")
+                      if not item.is_dir()) == sorted(files)
+        assert stat.S_IMODE(tree.stat().st_mode) == 0o700
+        assert stat.S_IMODE((tree / "cache.db").stat().st_mode) == 0o600
+        for name in files:
+            info = (tree / name).lstat()
+            assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1, name
+            assert info.st_mtime_ns > 10**18, name
+            assert info.st_ino not in seen, name
+            seen.add(info.st_ino)
+
+    writer.close()
+
+    def rows(tree):
+        conn = sqlite3.connect(tree / "cache.db")
+        try:
+            return [row[0] for row in conn.execute("SELECT v FROM t ORDER BY rowid")]
+        finally:
+            conn.close()
+
+    conn = sqlite3.connect(worlds[0] / "cache.db")
+    conn.execute("INSERT INTO t VALUES('world 1 only')")
+    conn.commit()
+    conn.close()
+    (worlds[0] / "link").write_bytes(b"changed")
+    with open(worlds[0] / "journal" / "observations.jsonl", "ab") as fh:
+        fh.write(b"{}\n")
+    assert rows(worlds[0]) == ["committed in the WAL", "world 1 only"]
+    for tree in (worlds[1], snapshot):
+        assert rows(tree) == ["committed in the WAL"]
+        assert (tree / "link").read_bytes() == b"linked"
+        assert (tree / "journal" / "observations.jsonl").read_bytes() == b"{}\n"
+    assert (tmp_path / "outside").read_bytes() == b"linked"
+
+
+STORES = ("stats", "cache", "conversations")
+INCARNATION = "conversations_incarnation_id"
+
+
+def _new_app(monkeypatch, root):
+    """The empty data directory of a freshly loaded product, as the setup
+    helpers of `create_empty_stores` hold it."""
+    redirect_paths(load_script(), monkeypatch, root)
+    return pathlib.Path(sys.modules["_cctally_core"].APP_DIR)
+
+
+def _create(monkeypatch, *stores, native=False):
+    counts = {}
+    if native:
+        monkeypatch.setenv("CCTALLY_TEST_NATIVE_STORES", "1")
+    else:
+        monkeypatch.delenv("CCTALLY_TEST_NATIVE_STORES", raising=False)
+    with sys.modules["_cctally_core"].establish_authority("process"):
+        _store_snapshot.create_empty_stores(*stores, counts=counts)
+    return counts
+
+
+def _closed(path):
+    """A store at rest, read without touching its sidecars."""
+    return sqlite3.connect("%s?mode=ro&immutable=1" % path.as_uri(), uri=True)
+
+
+def _store_contents(path):
+    conn = _closed(path)
+    try:
+        schema = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY 1, 2").fetchall()
+        rows = {name: conn.execute('SELECT * FROM "%s"' % name).fetchall()
+                for kind, name, _table, sql in schema
+                if kind == "table" and not (sql or "").startswith("CREATE VIRTUAL")}
+        # The two cells a reused store must renew.
+        rows["schema_migrations"] = [name for name, _at in rows["schema_migrations"]]
+        rows["cache_meta"] = [row for row in rows.get("cache_meta", ())
+                              if row[0] != INCARNATION]
+        pragmas = {name: conn.execute("PRAGMA " + name).fetchone()
+                   for name in ("user_version", "page_size", "auto_vacuum")}
+    finally:
+        conn.close()
+    # An immutable connection reports no WAL mode; the header's version bytes do.
+    return schema, rows, pragmas, path.read_bytes()[18:20]
+
+
+def _tree_entries(root):
+    return {str(item.relative_to(root)): (
+        stat.S_IMODE(item.stat().st_mode), item.stat().st_size if item.is_file() else None)
+        for item in root.rglob("*")}
+
+
+def _incarnation(app):
+    conn = _closed(app / "conversations.db")
+    try:
+        return conn.execute(
+            "SELECT value FROM cache_meta WHERE key=?", (INCARNATION,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("path", ["clone", "copy"])
+def test_reused_empty_stores_equal_native_ones(monkeypatch, tmp_path, path):
+    """Accuracy (#1248): a helper whose stores come from the shared input must
+    leave exactly what creating them leaves. A missing file, another mode or
+    journal mode, a lost row or a stale schema would make every test behind
+    that helper check a store no user has."""
+    if path == "copy":
+        monkeypatch.setattr(_store_snapshot.clone_copy(), "_PLATFORM", "linux")
+    native = _new_app(monkeypatch, tmp_path / "native")
+    assert _create(monkeypatch, *STORES, native=True) == {"native": len(STORES)}
+    reused = _new_app(monkeypatch, tmp_path / "reused")
+    counts = _create(monkeypatch, *STORES)
+    assert set(counts) == {"clone" if path == "clone" and EXPECT_CLONE else "copy"}
+    assert _tree_entries(reused) == _tree_entries(native)
+    for store in STORES:
+        assert _store_contents(reused / (store + ".db")) == \
+            _store_contents(native / (store + ".db")), store
+
+
+@pytest.mark.parametrize("path", ["clone", "copy"])
+def test_reused_stores_share_nothing(monkeypatch, tmp_path, path):
+    """Accuracy (#1248): a write by one test must reach neither another test's
+    stores nor the input the next test is given, and two stores with one
+    incarnation id would let a memo take one for the other. A store that kept
+    the input's migration times would claim to be older than its test."""
+    if path == "copy":
+        monkeypatch.setattr(_store_snapshot.clone_copy(), "_PLATFORM", "linux")
+    apps = []
+    for name, now in (("one", "2031-01-02T03:04:05Z"), ("two", "2032-01-02T03:04:05Z")):
+        apps.append(_new_app(monkeypatch, tmp_path / name))
+        monkeypatch.setattr(sys.modules["_cctally_core"], "now_utc_iso", lambda now=now: now)
+        source = _store_snapshot.store_input(*STORES)
+        before = {item: item.read_bytes() for item in source.rglob("*") if item.is_file()}
+        assert "native" not in _create(monkeypatch, *STORES)
+        for store in STORES:
+            conn = _closed(apps[-1] / (store + ".db"))
+            assert conn.execute("SELECT DISTINCT applied_at_utc FROM schema_migrations"
+                                ).fetchall() == [(now,)], store
+            conn.close()
+    assert len({_incarnation(tree) for tree in (source, *apps)}) == 3
+    for store in STORES:
+        conn = sqlite3.connect(apps[0] / (store + ".db"))
+        conn.execute("INSERT INTO schema_migrations VALUES('written by one', 'now')")
+        conn.commit()
+        conn.close()
+        for tree, written in ((apps[0], 1), (apps[1], 0), (source, 0)):
+            conn = _closed(tree / (store + ".db"))
+            assert conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE "
+                                "name='written by one'").fetchone() == (written,), store
+            conn.close()
+    assert {item: item.read_bytes()
+            for item in source.rglob("*") if item.is_file()} == before
+
+
+def test_a_directory_with_history_gets_native_stores(monkeypatch, tmp_path):
+    """Accuracy (#1248): a stats.db created beside an existing cache exports
+    that cache's Codex quota history to the journal. An empty store put there
+    instead would skip the import and lose the history for good."""
+    from test_cutover import _seed_quota
+    app = _new_app(monkeypatch, tmp_path)
+    _seed_quota(sys.modules["_cctally_core"])
+    assert _create(monkeypatch, "stats") == {"native": 1}
+    import _lib_journal
+    exported = b"".join(item.read_bytes()
+                        for item in (app / "journal").glob("bootstrap-*.jsonl"))
+    assert _lib_journal.bootstrap_id("quota_window_snapshots", 1).encode() in exported
+
+
+def test_a_changed_migration_registry_gets_native_stores(monkeypatch, tmp_path):
+    """Accuracy (#1248): a test that registers its own migration must get
+    stores that ran it, not the input's, which never did."""
+    app = _new_app(monkeypatch, tmp_path)
+    cache = sys.modules["_cctally_cache"]
+    registry = cache._CONVERSATIONS_MIGRATIONS
+    extra = type(registry[0])(len(registry) + 1, "999_test_only", lambda conn: None)
+    monkeypatch.setattr(cache, "_CONVERSATIONS_MIGRATIONS", [*registry, extra])
+    assert _create(monkeypatch, *STORES) == {"native": len(STORES)}
+    conn = _closed(app / "conversations.db")
+    assert conn.execute("SELECT COUNT(*) FROM schema_migrations "
+                        "WHERE name='999_test_only'").fetchone() == (1,)
+    conn.close()
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("ledger", "cache.db: migration ledger"), ("head", "conversations.db: head"),
+    ("wal", "cache.db-wal"), ("error", "a migration failed")])
+def test_a_damaged_store_input_is_refused(monkeypatch, tmp_path, damage, message):
+    """Accuracy (#1248): a half-built input (a migration that failed or did not
+    run, an older head, commits still in the WAL) would otherwise become the stores of
+    every converted test on the worker."""
+    _new_app(monkeypatch, tmp_path / "app")
+    tree = tmp_path / "input"
+    shutil.copytree(_store_snapshot.store_input(*STORES), tree)
+    _store_snapshot.check_store_input(tree, STORES)
+    if damage == "wal":
+        (tree / "cache.db-wal").write_bytes(b"frames")
+    elif damage == "error":
+        (tree / "logs" / "migration-errors.log").write_text("failed")
+    else:
+        name, statement = {
+            "ledger": ("cache.db", "DELETE FROM schema_migrations WHERE rowid=1"),
+            "head": ("conversations.db", "PRAGMA user_version=1")}[damage]
+        conn = sqlite3.connect(tree / name)
+        conn.execute(statement)
+        conn.commit()
+        conn.close()
+    with pytest.raises(AssertionError, match=message):
+        _store_snapshot.check_store_input(tree, STORES)
+
+
+def test_a_failed_input_build_raises(monkeypatch, tmp_path):
+    """Accuracy (#1248): when the product cannot create its stores in a clean
+    process, the test must fail there. Creating them natively instead would
+    hide the failure from every converted helper."""
+    app = _new_app(monkeypatch, tmp_path)
+    monkeypatch.setattr(_store_snapshot, "_INPUTS", {})
+    monkeypatch.setattr(_store_snapshot, "_BUILD", "raise SystemExit('no stores')")
+    with pytest.raises(RuntimeError, match="no stores"):
+        _create(monkeypatch, *STORES)
+    assert os.listdir(app) == []
+
+
+def test_filling_a_store_directory_refuses_existing_files(tmp_path):
+    """Stored-data safety (#1248): filling a directory that already holds a
+    store would replace or mix it with the input's files. The directory's own
+    mode is the caller's, because a query session refuses one that is not
+    private."""
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    (source / "logs").mkdir(parents=True)
+    source.chmod(0o755)
+    (source / "stats.db").write_bytes(b"input")
+    destination.mkdir()
+    destination.chmod(0o700)
+    (destination / "cache.db").write_bytes(b"history")
+    with pytest.raises(FileExistsError):
+        _store_snapshot.fill_store_tree(source, destination)
+    assert os.listdir(destination) == ["cache.db"]
+    assert (destination / "cache.db").read_bytes() == b"history"
+    (destination / "cache.db").unlink()
+    _store_snapshot.fill_store_tree(source, destination)
+    assert sorted(os.listdir(destination)) == ["logs", "stats.db"]
+    assert (destination / "stats.db").read_bytes() == b"input"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700

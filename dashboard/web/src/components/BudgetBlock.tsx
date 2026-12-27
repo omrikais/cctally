@@ -1,5 +1,5 @@
 import { useDisplayTz } from '../hooks/useDisplayTz';
-import { useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
+import { useClaudeWeek, useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
 import { fmt, type FmtCtx } from '../lib/fmt';
 import {
   presentationBudgetComposition,
@@ -437,13 +437,19 @@ export function BudgetComposition({
 }) {
   const display = useDisplayTz();
   const ctx: FmtCtx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  const { focused } = useClaudeWeek(selection);
   const composition = presentationBudgetComposition(env, selection);
   return (
     <>
       {composition.sections.map((section) => (
         <BudgetProviderSection
           key={section.source}
-          section={section}
+          // Claude's configured status covers the provider. No matching
+          // account budget is published beside its scoped quota allowances.
+          section={focused && section.source === 'claude' ? {
+            ...section, value: null, status: 'unavailable',
+            reason: 'Configured budget status is only available for all Claude accounts.',
+          } : section}
           surface={surface}
           ctx={ctx}
           env={env}

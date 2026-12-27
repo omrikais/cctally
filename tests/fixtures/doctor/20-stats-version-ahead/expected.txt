@@ -27,8 +27,8 @@ Database
   ⚠ Version ahead            stats.db index mismatch (v99 ≠ epoch v1026) — no journal data available
       → Restore the journal/ directory from backup, then run `cctally db rebuild --db stats`
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               0/75 applied
-  ⚠ Pending migrations       75 pending
+  ✓ Migrations               0/76 applied
+  ⚠ Pending migrations       76 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit

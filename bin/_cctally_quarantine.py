@@ -1028,7 +1028,10 @@ def _index_covers_journal(conn) -> bool:
     last = segments[-1]
     path = _cctally_core.JOURNAL_DIR / last
     complete = _cctally_journal._complete_line_offset(path, path.stat().st_size)
-    return str(row[2]) == last and int(row[3]) >= complete
+    # A cursor ahead of the surviving journal, or at a replacement
+    # newline, cannot release an axis or authorize a recovery decision.
+    return ((str(row[2]), int(row[3])) == (last, complete)
+            and _cctally_journal.journal_cursor_verified(conn, require_outputs=True))
 
 
 #: Review finding F10: whether this process already logged an unavailable

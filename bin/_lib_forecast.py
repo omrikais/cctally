@@ -100,7 +100,7 @@ _RIGHT_CENSORED_CODE = "right-censored"
 _UNAVAILABLE_CODE = "unavailable"
 
 
-def select_projection_basis(inputs) -> SelectedProjection:
+def select_projection_basis(inputs, *, require_elapsed: bool = False) -> SelectedProjection:
     """The one projection every S2 consumer publishes, and where it came from.
 
     The calibrated model when the section 1.1 adapters said it was
@@ -113,6 +113,11 @@ def select_projection_basis(inputs) -> SelectedProjection:
     `build_forecast_view`, because the CLI calls `_compute_forecast` directly
     and the view is only one of its consumers.
     """
+    elapsed = getattr(inputs, "elapsed_hours", None)
+    if (require_elapsed and (elapsed is None or elapsed <= 0)
+            and not getattr(inputs, "right_censored", False)):
+        return SelectedProjection(ProjectionBasis.WITHHELD, None,
+                                  _UNAVAILABLE_CODE)
     calibrated = getattr(inputs, "calibrated_projection_pct", None)
     if calibrated is not None:
         try:
@@ -146,7 +151,6 @@ def select_projection_basis(inputs) -> SelectedProjection:
                                   _RIGHT_CENSORED_CODE)
     base = projection_base(inputs)
     remaining = getattr(inputs, "remaining_hours", None)
-    elapsed = getattr(inputs, "elapsed_hours", None)
     if base is None or remaining is None or elapsed is None:
         return SelectedProjection(ProjectionBasis.WITHHELD, None,
                                   _UNAVAILABLE_CODE)
@@ -342,7 +346,8 @@ class ForecastOutput:
     projection_code: "str | None" = None
 
 
-def _compute_forecast(inputs: ForecastInputs, targets: list[int]) -> ForecastOutput:
+def _compute_forecast(inputs: ForecastInputs, targets: list[int], *,
+                      require_elapsed: bool = False) -> ForecastOutput:
     """Implements spec §2. targets are sorted desc for stable output (100, 90, …).
 
     Every quantity below is computed from the CEILING-CORRECTED reading
@@ -360,7 +365,9 @@ def _compute_forecast(inputs: ForecastInputs, targets: list[int]) -> ForecastOut
     # nothing derived from it was published, which was false — it reached the
     # wire as `rates.week_average_pct_per_hour`.
     r_avg: float | None = None
-    if not censored:
+    # A focused dashboard cycle can be captured at the exact reset. Its
+    # budgets are computable then, but the elapsed span supplies no pace.
+    if not censored and (not require_elapsed or inputs.elapsed_hours > 0):
         r_avg = (inputs.p_now_corrected / inputs.elapsed_hours
                  if inputs.elapsed_hours > 0 else 0.0)
     if (not censored and inputs.p_24h_ago_corrected is not None
@@ -375,7 +382,7 @@ def _compute_forecast(inputs: ForecastInputs, targets: list[int]) -> ForecastOut
 
     # The ONE selector both this kernel and the projected-alert twin call
     # (#661 S2 spec section 3.3), so the two cannot drift apart.
-    selection = select_projection_basis(inputs)
+    selection = select_projection_basis(inputs, require_elapsed=require_elapsed)
 
     if censored:
         # No point estimate, no ETA, no headroom, no budget amount is

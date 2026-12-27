@@ -201,7 +201,7 @@ export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
 
   // Render priority (#583 S2 §6.3):
   //   busy > queued > error-floor > success-flash > busy-refusal >
-  //   server-failure > rebuilding > default.
+  //   server-failure > Claude history upgrade > rebuilding > default.
   //
   // The browser gate moved the standing server failure above `rebuilding`. It
   // used to be handled only inside the default branch, so every rebuild painted
@@ -231,8 +231,8 @@ export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
   //
   // Renders a span (not a button) — the parent .topbar-sync wrapper is
   // the click target so the whole sync icon + status pill is one
-  // tappable area, and on mobile the chip text is visually-hidden
-  // (sr-only) while the icon carries the visible signal. triggerSync()
+  // tappable area. On mobile the icon carries the visible signal except
+  // during a history upgrade, which also shows progress. triggerSync()
   // lives on the wrapper.
   //
   // aria-live="polite" surfaces text changes to screen readers without
@@ -242,10 +242,8 @@ export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
   //
   // A branch carries aria-live when its text settles and then holds: busy,
   // queued, the error floor, the success flash, the server failure, and the
-  // default branch when it renders `sync paused` or `disconnected`. Two texts
-  // change on their own for as long as the tab stays open and are therefore
-  // silent — the `rebuilding` branch, which flips on every rebuild period, and
-  // the default branch while it renders the ticking age.
+  // default branch when it renders `sync paused` or `disconnected`. Repeated
+  // changes (upgrade counts, rebuilding and the ticking age) stay silent.
   if (busy) {
     return (
       <span
@@ -349,7 +347,7 @@ export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
   // above. It is not a timed overlay: it persists until a tick succeeds, and the
   // server keeps rebuilding while it is still set. Placed ahead of `rebuilding`
   // so a background rebuild does not replace it.
-  if (!disconnected && env?.last_sync_error) {
+  if (!disconnected && (env?.last_sync_error || env?.sync_failure)) {
     const failure = env.sync_failure ?? null;
     // The raw `last_sync_error` string can carry a filesystem path, so only the
     // typed block is ever rendered.
@@ -366,6 +364,20 @@ export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
         style={{ color: 'var(--accent-red)' }}
       >
         {failure?.label ?? '⚠ server sync error'}
+      </span>
+    );
+  }
+  if (!disconnected && env?.cache_upgrade) {
+    // Background rebuilds continue throughout an upgrade. Keep the more
+    // specific status visible until the server drops it from the snapshot.
+    const { saved, total } = env.cache_upgrade;
+    const percent = Math.min(99, Math.floor(100 * saved / total + 1e-9));
+    const counts = `${saved.toLocaleString()} of ${total.toLocaleString()} entries saved`;
+    return (
+      <span className="sync-chip sync-upgrade" id={id} title={counts}>
+        <span className="sync-upgrade-label">Upgrading Claude history </span>
+        {percent}%
+        <span className="sr-only">, {counts}</span>
       </span>
     );
   }

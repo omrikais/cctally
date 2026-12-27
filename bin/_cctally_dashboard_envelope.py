@@ -2005,6 +2005,36 @@ def _current_week_wire(cw, *, percent_milestones, five_hour_milestones,
     }
 
 
+def _forecast_wire(fc, view, cw, rate_change):
+    """The same view, explanation and quota routing at root and under focus."""
+    if fc is None:
+        return None
+    if view is not None:
+        average, recent = view.week_avg_projection_pct, view.recent_24h_projection_pct
+        verdict, confidence = view.dashboard_verdict, view.confidence
+        budget_100, budget_90 = view.budget_100_per_day_usd, view.budget_90_per_day_usd
+    else:
+        # Legacy fixtures carry the output alone. Use the view's own routing.
+        from _lib_view_models import (
+            _forecast_budgets, _forecast_dashboard_verdict_of, _forecast_projection_pcts)
+        average, recent = _forecast_projection_pcts(fc)
+        verdict = _forecast_dashboard_verdict_of(fc)
+        confidence = getattr(getattr(fc, "inputs", None), "confidence", None)
+        budget_100, budget_90 = _forecast_budgets(fc)
+    return {
+        "verdict":                    verdict,
+        "week_avg_projection_pct":    average,
+        "recent_24h_projection_pct":  recent,
+        "budget_100_per_day_usd":     budget_100,
+        "budget_90_per_day_usd":      budget_90,
+        "confidence":                 confidence or "unknown",
+        "confidence_score":           (7 if confidence == "high"
+                                       else 2 if confidence == "low" else 0),
+        "explain": sys.modules["cctally"]._build_forecast_json_payload(fc),
+        "quota": _forecast_quota_envelope(fc, cw, rate_change),
+    }
+
+
 def _claude_current_weeks_wire(snap, *, tz, now_utc: "dt.datetime",
                                oauth_usage_cfg: "dict | None",
                                delivery_slots: bool) -> "dict | None":
@@ -2022,7 +2052,7 @@ def _claude_current_weeks_wire(snap, *, tz, now_utc: "dt.datetime",
     for child in children:
         cw = child.current_week
         state = child.state
-        if state == "available" and cw.week_end_at <= now_utc:
+        if state == "available" and not (cw.week_start_at <= now_utc < cw.week_end_at):
             state = "no_current_reading"
         entry: dict = {
             "state":         state,
@@ -2042,8 +2072,15 @@ def _claude_current_weeks_wire(snap, *, tz, now_utc: "dt.datetime",
             five_hour_milestones=list(child.five_hour_milestones),
             week_index=list(child.week_index), now_utc=now_utc,
             oauth_usage_cfg=oauth_usage_cfg, delivery_slots=delivery_slots)
+        view = child.forecast_view
+        entry["forecast_failed"] = child.forecast_failed
+        entry["forecast"] = forecast = _forecast_wire(
+            None if child.forecast_failed or view is None else view.output,
+            view, cw, child.quota_rate_change)
         expires_at = cw.five_hour_expires_at
         if expires_at is not None and expires_at <= now_utc:
+            if forecast is not None:
+                forecast["explain"]["current"]["five_hour_percent"] = None
             wire["five_hour_pct"] = None
             wire["five_hour_resets_in_sec"] = None
         wire["account_key"] = cw.account_key
@@ -2260,58 +2297,10 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     five_hr  = getattr(cw, "five_hour_pct", None) if cw is not None else None
     dollar_pp = getattr(cw, "dollars_per_percent", None) if cw is not None else None
 
-    # Forecast field routing (issue #57). ``snap.forecast_view`` is the
-    # single source of truth: ``build_forecast_view`` runs the per-
-    # method projection / verdict / budget routing once and stashes
-    # the surface fields on the View. The legacy inline derivation
-    # remains as a fallback for fixture modules that construct
-    # ``DataSnapshot`` positionally without populating ``forecast_view``
-    # — their goldens predate the View, and the legacy block emits
-    # the same numbers so byte stability is preserved.
-    fcast_pct: "float | None" = None
-    recent_24h_pct: "float | None" = None
-    verdict: "str | None" = None
-    confidence: "str | None" = None
-    budget_100: "float | None" = None
-    budget_90: "float | None" = None
-    if fc_view is not None:
-        fcast_pct = fc_view.week_avg_projection_pct
-        recent_24h_pct = fc_view.recent_24h_projection_pct
-        # ForecastView.dashboard_verdict / .confidence default to
-        # ``"ok"`` / ``"unknown"`` even when ``output is None``; only
-        # surface non-None envelope values when there's an actual
-        # ForecastOutput backing them so the existing
-        # ``verdict / confidence is None when fc is None`` shape stays.
-        verdict = fc_view.dashboard_verdict if fc is not None else None
-        confidence = fc_view.confidence if fc is not None else None
-        budget_100 = fc_view.budget_100_per_day_usd
-        budget_90 = fc_view.budget_90_per_day_usd
-    elif fc is not None:
-        # Legacy inline routing — kept verbatim for positionally-
-        # constructed fixture snapshots that don't carry ``forecast_view``.
-        inputs = getattr(fc, "inputs", None)
-        if inputs is not None:
-            confidence = getattr(inputs, "confidence", None)
-        # The ONE decomposition (#661 S2 spec section 3.3), so this legacy
-        # branch cannot answer the projection question differently from the
-        # View path above it — which is exactly what the `over` golden
-        # recorded before this call replaced the inline arithmetic.
-        from _lib_view_models import _forecast_projection_pcts
-
-        fcast_pct, recent_24h_pct = _forecast_projection_pcts(fc)
-        if getattr(fc, "already_capped", False):
-            verdict = "capped"
-        elif getattr(fc, "projected_cap", False):
-            verdict = "cap"
-        else:
-            verdict = "ok"
-        for b in getattr(fc, "budgets", []) or []:
-            tp = getattr(b, "target_percent", None)
-            dpd = getattr(b, "dollars_per_day", None)
-            if tp == 100:
-                budget_100 = dpd
-            elif tp == 90:
-                budget_90 = dpd
+    forecast = _forecast_wire(fc, fc_view, cw, getattr(snap, "quota_rate_change", None))
+    verdict = forecast["verdict"] if forecast is not None else None
+    fcast_pct = forecast["week_avg_projection_pct"] if forecast is not None else None
+    recent_24h_pct = forecast["recent_24h_projection_pct"] if forecast is not None else None
 
     week_lbl: "str | None" = None if cw is None else _week_label(
         cw, resolved_tz_obj)
@@ -2703,6 +2692,10 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     dollar_pp, header_delta = _header_rate_and_delta(
         dollar_pp, week_start_at_utc, snap.trend)
 
+    # #1215: keep retry and freshness bookkeeping on the snapshot. Only
+    # the wire substitutes verified progress for expected 050 refusals.
+    upgrade = getattr(snap, "cache_upgrade", None)
+    sync_error = None if upgrade is not None else snap.last_sync_error
     envelope = {
         "envelope_version": 2,
         # #278 Theme A: single additive first-paint hydration latch. True only
@@ -2735,12 +2728,14 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         # here, so expose it as None and rely on sync_age_s for the UI.
         "last_sync_at":    None,
         "sync_age_s":      sync_age_s,
-        "last_sync_error": snap.last_sync_error,
+        **({"cache_upgrade": {"saved": upgrade[0], "total": upgrade[1]}}
+           if upgrade is not None else {}),
+        "last_sync_error": sync_error,
         # Privacy-safe classification for user-facing dashboard copy. Keep the
         # raw legacy field for API compatibility and diagnostics, but never
         # place it in visible text/title/aria surfaces.
         "sync_failure":    _sync_failure_envelope(
-            snap.last_sync_error,
+            sync_error,
             getattr(snap, "sync_failures", ()),
         ),
 
@@ -2770,29 +2765,7 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
                 now_utc=now_utc, oauth_usage_cfg=oauth_usage_cfg,
                 delivery_slots=delivery_slots),
 
-        "forecast":
-            None if fc is None else {
-                "verdict":                     verdict,
-                "week_avg_projection_pct":     fcast_pct,
-                "recent_24h_projection_pct":   recent_24h_pct,
-                "budget_100_per_day_usd":      budget_100,
-                "budget_90_per_day_usd":       budget_90,
-                "confidence":                  confidence or "unknown",
-                # Map the binary ForecastOutput.confidence ("high" / "low") to
-                # a 7-dot fill scale for the dashboard footer. ForecastOutput
-                # has no numeric grade, so we pick a visually meaningful floor
-                # for "low" (≈30% filled) and a full bar for "high".
-                "confidence_score":            (7 if confidence == "high"
-                                                else 2 if confidence == "low"
-                                                else 0),
-                "explain":                     sys.modules["cctally"]._build_forecast_json_payload(fc),
-                # #661 S2 §10. Optional, typed, and ADDITIVE: it sits under
-                # `forecast` because `ForecastEnvelope` is its semantic
-                # boundary, and it does not bump `source_schema_version`,
-                # which describes the provider-source bundles.
-                "quota":                       _forecast_quota_envelope(
-                    fc, cw, getattr(snap, "quota_rate_change", None)),
-            },
+        "forecast": forecast,
 
         "trend":
             # #1179: the history is a read of its own, so it is still published

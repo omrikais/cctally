@@ -78,11 +78,11 @@ def _copy_family(path: Path, dest_dir: Path) -> Path:
 # #1207 / #1203: helpers of the upgrade-hold tests
 # --------------------------------------------------------------------------
 
-#: The quota indexes 056 and 057 deliver, in the order the schema apply
+#: The quota indexes 056, 057 and 063 deliver, in the order the schema apply
 #: builds them.
 _QUOTA_INDEXES = (
     "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
-    "idx_qws_codex_anchor_capture",
+    "idx_qws_codex_anchor_capture", "idx_qws_codex_capture_exceptions",
 )
 _PREREAD = re.compile(
     r"SELECT \w+\([*1]\) FROM (\w+) (?:NOT INDEXED|INDEXED BY (\w+))")
@@ -155,7 +155,7 @@ def _schema_and_rows(path: Path) -> dict:
 
 def _older_populated_store(ns, _db) -> dict:
     """Leave a version-55 cache.db with rows in every table the pending steps
-    scan or drop, without the ledger triggers and the three quota indexes, and
+    scan or drop, without the ledger triggers and the quota indexes, and
     return its file family for `_restore`."""
     path = _cctally_core.CACHE_DB_PATH
     conn = ns["open_cache_db"]()
@@ -191,8 +191,8 @@ def _older_populated_store(ns, _db) -> dict:
             conn.execute(f"DROP TRIGGER {name}")
         pending = [migration.name for migration in _db._CACHE_MIGRATIONS
                    if migration.name[:3] in (
-                       "056", "057", "059", "060", "061", "062")]
-        assert len(pending) == 6
+                       "056", "057", "059", "060", "061", "062", "063")]
+        assert len(pending) == 7
         conn.executemany("DELETE FROM schema_migrations WHERE name = ?",
                          [(name,) for name in pending])
         conn.execute("PRAGMA user_version = 55")
@@ -495,6 +495,33 @@ def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
         "CREATE INDEX IF NOT EXISTS idx_codex_entries_root_path_time "))
     assert begin < metadata < after.index(_FTS_PROBE) < end
     assert max(builds) > events.index(_FLOCKS)
+
+
+def test_capture_index_alone_prereads_before_upgrade(tmp_path, monkeypatch):
+    """Opening a 062 cache must warm the large quota table before locking."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    store, db = _fresh_siblings()
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute("DROP INDEX idx_qws_codex_capture_exceptions")
+        conn.execute("DELETE FROM schema_migrations WHERE name = "
+                     "'063_codex_capture_exceptions'")
+        conn.execute("PRAGMA user_version=62")
+        conn.commit()
+    finally:
+        conn.close()
+    events = _record_events(monkeypatch, store)
+    conn = ns["open_cache_db"]()
+    try:
+        assert ("quota_window_snapshots", None) in _prereads(
+            events[:events.index(_FLOCKS)])
+        assert conn.execute("PRAGMA user_version").fetchone() == (
+            len(db._CACHE_MIGRATIONS),)
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE name = "
+                            "'063_codex_capture_exceptions'").fetchone()
+    finally:
+        conn.close()
 
 
 class _FaultyReads:

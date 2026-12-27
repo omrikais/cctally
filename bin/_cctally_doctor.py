@@ -5448,6 +5448,7 @@ def _doctor_gather_state_body(
         journal_hw_segment = None
         journal_cursor_segment = None
         journal_cursor_invalid = False
+        journal_prefix_unverified = False
         journal_conflicts = None
         journal_protocol_violations = None
         journal_protocol_acknowledged = None
@@ -5714,6 +5715,16 @@ def _doctor_gather_state_body(
                                     and crow[3] is not None
                                 ):
                                     cursor = (crow[2], int(crow[3]))
+                                    # A replacement can have the exact old
+                                    # extent and newline. Validate its bytes
+                                    # in the same read-only cursor snapshot.
+                                    try:
+                                        journal_prefix_unverified = (
+                                            not _jr.journal_cursor_verified(
+                                                jc, require_outputs=False))
+                                    except (sqlite3.Error, OSError, ValueError,
+                                            TypeError, _jr.JournalError):
+                                        journal_prefix_unverified = True
                             else:
                                 legacy = jc.execute(
                                     "SELECT segment, offset FROM journal_cursor "
@@ -6041,6 +6052,7 @@ def _doctor_gather_state_body(
         journal_torn_tail_count=journal_torn_tail_count,
         journal_cursor_lag_bytes=journal_cursor_lag_bytes,
         journal_cursor_invalid=journal_cursor_invalid,
+        journal_prefix_unverified=journal_prefix_unverified,
         journal_hw_segment=journal_hw_segment,
         journal_cursor_segment=journal_cursor_segment,
         journal_heal_incidents=journal_heal_incidents,

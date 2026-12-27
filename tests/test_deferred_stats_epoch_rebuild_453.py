@@ -806,9 +806,8 @@ def test_worker_derives_the_observation_whose_ingest_deferred(runtime):
 def test_derivation_frontier_is_trusted_only_from_a_sound_current_index(
     runtime,
 ):
-    """Any doubt about the replaced index's derivation frontier answers None,
-    so completion replays from the cutover rather than from somewhere
-    unproven; the applied cursor is never consulted (Codex fix-round-1 Q1)."""
+    """Completion replays from origin on an unproven frontier. Even a sound
+    line boundary must agree with the witnessed applied cursor (#1244)."""
     _ns, core, _db, _store = runtime
     import _cctally_journal as journal
     import _lib_journal as wire
@@ -834,7 +833,9 @@ def test_derivation_frontier_is_trusted_only_from_a_sound_current_index(
     assert with_frontier(set_frontier, (segment, offset + 1)) is None
     assert with_frontier(
         set_frontier, ("observations-2099-01.jsonl", offset)) is None
-    assert with_frontier(set_frontier, (segment, 0)) == (segment, 0)
+    assert offset > 0
+    assert with_frontier(set_frontier, (segment, 0)) is None
+    assert with_frontier(set_frontier, (segment, offset)) == (segment, offset)
     # A previous-release epoch never certifies derivation, whatever it holds.
     _stamp(core.DB_PATH, journal.DERIVATION_FRONTIER_EPOCH - 1)
     assert journal.read_trusted_derivation_frontier(core.DB_PATH) is None

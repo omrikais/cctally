@@ -5929,11 +5929,29 @@ mark.current {
     background: var(--panel-bg-2);
   }
   .topbar-sync .icon { width: 20px; height: 20px; flex-shrink: 0; }
-  /* Visually hide the chip on mobile but keep it in the accessibility
+  /* Give the upgrade its own tap target below the other actions. When
+     scrolled, keep the compact row and stack the percent under the icon. */
+  .topbar:not(.is-scrolled) .topbar-actions:has(.sync-upgrade) {
+    flex-wrap: wrap;
+  }
+  .topbar:not(.is-scrolled) .topbar-actions:has(.sync-upgrade) .topbar-settings {
+    margin-left: auto;
+  }
+  .topbar:not(.is-scrolled) .topbar-sync:has(.sync-upgrade) {
+    width: 100%;
+    font-size: var(--fs-meta);
+  }
+  .topbar.is-scrolled .topbar-sync:has(.sync-upgrade) {
+    flex-direction: column;
+    gap: 0;
+    font-size: var(--fs-meta);
+  }
+  /* Visually hide routine status on mobile but keep it in the accessibility
      tree so aria-live announcements ("✓ updated", "⚠ sync failed")
      reach screen readers. Sighted mobile users see the icon-only
      feedback (spin / color flash). Standard sr-only pattern. */
-  .topbar-sync .sync-chip {
+  .topbar-sync .sync-chip:not(.sync-upgrade),
+  .topbar.is-scrolled .sync-upgrade-label {
     position: absolute;
     width: 1px; height: 1px;
     padding: 0;

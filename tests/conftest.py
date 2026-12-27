@@ -189,6 +189,7 @@ _iso.install_retention_launch_audit()  # #965: the retention arm judges this wor
 # #963 spec 5.2: every pytest temp allocation is registered with its owner from
 # here on; the guard's hooks are registered in pytest_configure below.
 _hyg.install()
+import _store_snapshot  # noqa: E402  -- tests/ is on sys.path; keeps PATH and Popen as they are here
 
 
 def pytest_configure(config):
@@ -225,6 +226,18 @@ def _isolation_scratch_root(tmp_path_factory):
     """
     _iso.register_scratch_root(tmp_path_factory.getbasetemp())
     yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _empty_store_inputs(_isolation_scratch_root, tmp_path_factory):
+    """Name the directory of this worker's `create_empty_stores` inputs (#1248).
+
+    Session-scoped, so the inputs outlive the test whose setup builds one, and
+    under the worker's own base temp, so no two workers share one.
+    """
+    _store_snapshot.set_input_parent(tmp_path_factory.mktemp("store-inputs"))
+    yield
+    _store_snapshot.set_input_parent(None)
 
 
 @pytest.fixture(autouse=True)
@@ -1492,6 +1505,13 @@ def rollup_fresh_mismatches(conn):
                 or (p[-1] is not None and p[-1] != f[-1])):
             out.append((sid, p, f))
     return out
+
+
+@pytest.fixture
+def doctor_claude_present(monkeypatch, tmp_path):
+    """Exercise Claude checks even on a host without Claude installed."""
+    from tests._doctor_maintenance_helpers import pin_claude_present
+    pin_claude_present(monkeypatch, tmp_path)
 
 
 @pytest.fixture

@@ -1101,6 +1101,24 @@ def _888_published_deadline(source_module, cache, stats, now_utc):
     return state.clock_data["codex_next_decision_at"]
 
 
+def _888_slot_demotion(cache, reset):
+    """First instant at which this connection demotes a whole-second reset.
+
+    SQLite may round up at the half-millisecond. Check the SQL predicate on
+    both sides of the boundary, independently of the loader's calculation.
+    """
+    def active(at):
+        return cache.execute(
+            "SELECT unixepoch(?) > unixepoch(?)",
+            (reset.isoformat(), at.isoformat())).fetchone()[0]
+
+    early = reset - dt.timedelta(microseconds=500)
+    deadline = reset if active(early) else early
+    assert active(deadline - _ONE_MICROSECOND) == 1
+    assert active(deadline) == 0
+    return deadline
+
+
 def _888_assert_first_change(source_module, cache, roots, *, since, deadline):
     """``deadline`` is exactly the first instant at which the capped read
     selects differently from its selection at ``since``."""
@@ -1139,11 +1157,12 @@ def test_888_a_cap_membership_change_is_a_decision_deadline(
 
     try:
         assert members(NOW) == [("/private/active.jsonl", False)]
+        deadline = _888_slot_demotion(cache, switch)
         assert _888_published_deadline(
-            source_module, cache, stats, NOW) == switch
+            source_module, cache, stats, NOW) == deadline
         _888_assert_first_change(
-            source_module, cache, ("root",), since=NOW, deadline=switch)
-        assert members(switch) == [
+            source_module, cache, ("root",), since=NOW, deadline=deadline)
+        assert members(deadline) == [
             ("/private/closed.jsonl", False), ("/private/active.jsonl", True)]
     finally:
         cache.close()
@@ -1246,7 +1265,7 @@ def test_888_a_malformed_row_holding_a_slot_has_a_deadline(
             source_module, cache, ("root",), NOW) == (), (
             "precondition: the malformed row holds the only slot")
         deadline = _888_published_deadline(source_module, cache, stats, NOW)
-        assert deadline == NOW + dt.timedelta(minutes=30)
+        assert deadline == _888_slot_demotion(cache, NOW + dt.timedelta(minutes=30))
         _888_assert_first_change(
             source_module, cache, ("root",), since=NOW, deadline=deadline)
     finally:
@@ -1309,12 +1328,15 @@ def test_888_each_rebuild_publishes_the_successor_selection_deadline(
     source_module, cache, stats = _888_capped_quota_store(
         tmp_path, monkeypatch, rows, cap=2)
     try:
+        first_deadline = _888_slot_demotion(cache, first)
+        second_deadline = _888_slot_demotion(cache, second)
         assert _888_published_deadline(
-            source_module, cache, stats, NOW) == first
+            source_module, cache, stats, NOW) == first_deadline
         assert _888_published_deadline(
-            source_module, cache, stats, first) == second
+            source_module, cache, stats, first_deadline) == second_deadline
         _888_assert_first_change(
-            source_module, cache, ("root",), since=first, deadline=second)
+            source_module, cache, ("root",), since=first_deadline,
+            deadline=second_deadline)
         past_both = second + dt.timedelta(minutes=1)
         assert _888_published_deadline(
             source_module, cache, stats, past_both) == anchor
@@ -1535,7 +1557,8 @@ def test_1222_the_supplement_reads_the_newest_valid_row_of_a_hidden_window(
         # The crowd's reset is a slot's demotion; the supplemented window
         # stops being live a day earlier.
         assert accumulator.at == {
-            "no_summary": NOW + dt.timedelta(days=3),
+            "no_summary": _888_slot_demotion(cache, NOW + dt.timedelta(days=3)),
+            "one_row_inside": _888_slot_demotion(cache, reset),
             "leaving": NOW + dt.timedelta(days=1, microseconds=1),
         }.get(shape, reset)
     finally:
@@ -5269,6 +5292,10 @@ def test_dashboard_current_cycle_uses_complete_durable_quota_breakdown():
         PRAGMA user_version=60;
         CREATE TABLE schema_migrations(name TEXT PRIMARY KEY);
         INSERT INTO schema_migrations VALUES ('060_codex_service_tier');
+        CREATE TABLE schema_migrations_skipped(name TEXT PRIMARY KEY);
+        CREATE TABLE codex_session_files (
+            last_service_tier TEXT, service_tier_state INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE cache_meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE codex_session_entries (
             timestamp_utc TEXT, source_path TEXT, line_offset INTEGER,

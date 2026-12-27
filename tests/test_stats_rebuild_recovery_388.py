@@ -763,6 +763,7 @@ def test_real_doctor_open_recovers_interrupted_rebuild(
     assert not list(db.parent.glob("stats.db.rebuilding-????????T??????_??????*"))
 
 
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_does_not_recover_existing_empty_interrupted_destination(
     tmp_path: pathlib.Path,
 ) -> None:

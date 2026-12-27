@@ -251,7 +251,8 @@ FROZEN_WRITE_SITES = {
         "five_hour_milestones": 7,
         "percent_milestones": 7,
         "projected_milestones": 1,
-        "schema_migrations": 8,
+        # #1215 cache owners withdraw a stale 060 stamp before schema repair.
+        "schema_migrations": 9,
         "schema_migrations_skipped": 4,
         "week_reset_events": 1,
         "weekly_cost_snapshots": 2,

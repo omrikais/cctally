@@ -8889,6 +8889,13 @@ def test_960_a_focused_accounts_boundaries_schedule_and_force_one_build(
 
     snap, env, rebuilt = _836_tick(ns836, _836_T)
     assert rebuilt and _960_bob(env)["current_week"]["five_hour_pct"] == 50.0
+    # A hub clock before the effective start (a rollback or pinned build)
+    # hides Bob. That template cannot also serve a clock inside his cycle.
+    start = _960_bob(snap).current_week.week_start_at
+    before = start - _960_SEC
+    assert _960_bob(ns836["snapshot_to_envelope"](snap, now_utc=before)).get(
+        "forecast") is None
+    assert dash._template_window(snap, before) == (before, start)
     after_alice = dt.datetime(2026, 4, 30, 15, 31, tzinfo=dt.timezone.utc)
     snap, env, rebuilt = _836_tick(ns836, after_alice)
     assert rebuilt, "precondition: Alice's own reset"
@@ -8905,6 +8912,7 @@ def test_960_a_focused_accounts_boundaries_schedule_and_force_one_build(
     snap, env, rebuilt = _836_tick(ns836, _960_END)
     assert rebuilt
     assert _960_bob(env)["state"] == "no_current_reading"
+    assert _960_bob(env).get("forecast") is None
     assert [e["end_at_utc"] for e in _960_bob(env)["week_index"]] == [
         "2026-04-30T18:00:00Z"]
     _snap, _env, rebuilt = _836_tick(ns836, _960_END + _960_SEC)
@@ -9013,8 +9021,10 @@ def test_960_a_template_is_not_used_past_a_childs_boundary(
 
         def poll(at):
             clocks["request"] = at
-            return _960_bob(json.loads(wire._get_api_data(
-                port, visible=True)))["current_week"]["five_hour_pct"]
+            child = _960_bob(json.loads(wire._get_api_data(port, visible=True)))
+            value = child["current_week"]["five_hour_pct"]
+            assert child["forecast"]["explain"]["current"]["five_hour_percent"] == value
+            return value
 
         assert poll(before) == 50.0
         assert eager == [], "non-vacuity: the template served it"
@@ -9022,8 +9032,9 @@ def test_960_a_template_is_not_used_past_a_childs_boundary(
         conn, response, frames = wire._open_events(port, visible=True)
         held += [conn, response]
         frame = frames.update().decode("utf-8")
-        assert _960_bob(json.loads(frame.split("data: ", 1)[1]))[
-            "current_week"]["five_hour_pct"] is None
+        child = _960_bob(json.loads(frame.split("data: ", 1)[1]))
+        assert child["current_week"]["five_hour_pct"] is None
+        assert child["forecast"]["explain"]["current"]["five_hour_percent"] is None
         assert eager == [_960_EXPIRY, _960_EXPIRY]
 
         hub.publish(snap)
@@ -9061,12 +9072,23 @@ def test_960_a_freeze_serves_whole_children_of_one_generation(
         conn.close()
     later, _env, rebuilt = _836_tick(ns836, _836_T + _960_SEC)
     assert rebuilt and _960_bob(later).current_week.used_pct == 77.0
+    assert _960_bob(later).forecast_view.output.inputs.p_now == 77.0
+    assert _960_bob(held).forecast_view.output.inputs.p_now == 41.0
 
     def serve(served):
         return serving._apply(later, {"claude": serving.Freeze(
             "claude", "t960", state, served)})
 
     assert serve(panels).claude_account_weeks == held.claude_account_weeks
+    # An older freeze can contain #960 cards but no #1230 forecast fields.
+    legacy = serving.encode(_960_bob(held))
+    legacy["f"] = [(k, v) for k, v in legacy["f"]
+                   if k not in ("forecast_view", "forecast_failed", "quota_rate_change")]
+    legacy_panels = dict(panels, claude_account_weeks=(serving.decode(legacy),))
+    restored = _960_bob(ns836["snapshot_to_envelope"](
+        serve(legacy_panels), now_utc=_836_T))
+    assert restored["current_week"]["used_pct"] == 41
+    assert restored["forecast"] is None and not restored["forecast_failed"]
     old = {k: v for k, v in panels.items() if k != "claude_account_weeks"}
     assert serve(old).claude_account_weeks == ()
     assert serve(old).current_week == held.current_week

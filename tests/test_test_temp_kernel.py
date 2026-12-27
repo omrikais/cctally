@@ -15,6 +15,7 @@ import sys
 import textwrap
 import time
 import types
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -449,22 +450,78 @@ def test_the_kernel_clears_real_blocking_flags_and_keeps_unrelated_ones(native_s
     assert T.remove(root).removed
 
 
+# The runner rightly refuses to repair a shared inode. The process that sets
+# the flag must therefore survive a SIGKILL of pytest (#1247). Its stdin has
+# one writer (pytest), and the runner's TERM sweep also wakes it, even if the
+# signal arrives between setting the flag and entering select.
+_FLAG_OWNER = """
+import ctypes, os, select, signal, stat, sys
+
+fd = int(sys.argv[1])
+wake, send = os.pipe()
+os.set_blocking(send, False)
+signal.set_wakeup_fd(send, warn_on_full_buffer=False)
+signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+for sig in signals:
+    signal.signal(sig, lambda *_: None)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+
+fchflags = ctypes.CDLL(None, use_errno=True).fchflags
+fchflags.argtypes = (ctypes.c_int, ctypes.c_uint)
+def set_flags(flags):
+    if fchflags(fd, flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    if os.fstat(fd).st_flags != flags:
+        raise RuntimeError("fixture flags did not stick")
+
+st = os.fstat(fd)
+if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 2
+        or st.st_flags & stat.UF_IMMUTABLE
+        or not all(os.path.samestat(st, os.lstat(p)) for p in sys.argv[2:])):
+    raise RuntimeError("unexpected immutable fixture identity")
+if not select.select([0, wake], [], [], 0)[0]:
+    try:
+        set_flags(st.st_flags | stat.UF_IMMUTABLE)
+        os.write(1, b"+")
+        select.select([0, wake], [], [])
+    finally:
+        set_flags(st.st_flags)
+"""
+
+
+@contextmanager
+def _immutable_pair(alias, peer):
+    """Pin our new inode from exclusive creation through verified restoration."""
+    with alias.open("xb", buffering=0) as fixture:
+        fixture.write(b"x")
+        fd = fixture.fileno()
+        before = os.fstat(fd)
+        os.link(alias, peer)
+        with subprocess.Popen([sys.executable, "-B", "-c", _FLAG_OWNER, str(fd), alias, peer],
+                              pass_fds=(fd,), start_new_session=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as owner:
+            if owner.stdout.read(1) != b"+":
+                raise RuntimeError(f"fixture owner exited before arming {alias}")
+            yield
+            after = alias.lstat()
+            assert os.path.samestat(before, after) and os.path.samestat(after, peer.lstat())
+            assert after.st_nlink == 2 and after.st_mode == before.st_mode
+            assert after.st_flags == before.st_flags | stat.UF_IMMUTABLE
+        # Popen.__exit__ closes the writer and waits for the owner.
+        assert owner.returncode == 0 and os.fstat(fd).st_flags == before.st_flags
+
+
 @DARWIN
 def test_the_kernel_refuses_a_real_flagged_hard_link(native_scratch):
     """R1 on the real kernel: flags apply to the inode, so a flagged file with a
     second link is refused and its outside alias keeps the flag."""
     alias = native_scratch / "alias"
-    alias.write_text("x")
     root = native_scratch / "kernel"
     root.mkdir()
-    os.link(alias, root / "linked")
-    os.chflags(alias, stat.UF_IMMUTABLE)
-    try:
+    with _immutable_pair(alias, root / "linked"):
         res = T.remove(root)
         assert [(x.path, x.kind) for x in res.refusals] == [(str(root / "linked"), "nlink")], res.findings
-        assert os.lstat(alias).st_flags & stat.UF_IMMUTABLE
-    finally:
-        os.chflags(alias, 0)
 
 
 @DARWIN
@@ -477,10 +534,10 @@ def test_an_update_test_cleanup_failure_fails_the_harness_and_spares_hard_links(
     tmpdir = native_scratch / "tmpdir"
     tmpdir.mkdir()
     flagged_alias = native_scratch / "flagged-alias"
-    flagged_alias.write_text("x")
     mode_alias = native_scratch / "mode-alias"
     mode_alias.write_text("y")
     os.chmod(mode_alias, 0o444)
+    original = mode_alias.lstat()
     env = dict(os.environ, TMPDIR=str(tmpdir), CCTALLY_TEST_JOBS="4")
     proc = subprocess.Popen([str(repo / "bin" / "cctally-update-test")], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -495,20 +552,23 @@ def test_an_update_test_cleanup_failure_fails_the_harness_and_spares_hard_links(
         assert root is not None and proc.poll() is None, (
             "the harness finished before the obstacles could be planted")
         os.link(mode_alias, root / "mode-obstacle")
-        os.link(flagged_alias, root / "flag-obstacle")
-        os.chflags(flagged_alias, stat.UF_IMMUTABLE)
-        out, err = proc.communicate(timeout=85)
+        obstacle = root / "flag-obstacle"
+        with _immutable_pair(flagged_alias, obstacle):
+            out, err = proc.communicate(timeout=85)
+            mode = mode_alias.lstat()
+            assert os.path.samestat(original, mode) and mode.st_nlink == 1
+            assert stat.S_IMODE(mode.st_mode) == 0o444 and mode.st_flags == original.st_flags
         assert "failed: 0" in out, "the scenarios must pass for this test to mean anything:\n" + out
-        assert stat.S_IMODE(os.lstat(mode_alias).st_mode) == 0o444, (
-            "the cleanup changed a hard-linked file's mode")
-        assert os.lstat(flagged_alias).st_flags & stat.UF_IMMUTABLE
+        assert any("refused" in line and "2 links" in line and str(obstacle) in line
+                   for line in err.splitlines()), err
+        assert any("cctally-update-test:" in line and "scratch" in line and str(root) in line
+                   for line in err.splitlines()), err
         assert proc.returncode == 1, (
             "a cleanup failure did not fail the harness (status %r)\n%s" % (proc.returncode, err))
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
-        os.chflags(flagged_alias, 0)
         os.chmod(mode_alias, 0o644)
 
 

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { useForecastView } from '../hooks/useClaudeWeek';
+import type { FocusedClaudeWeek } from '../store/claudeWeek';
 import { sourceAccounts } from '../store/accountFocus';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
@@ -12,9 +13,7 @@ import { fmt } from '../lib/fmt';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
 import {
-  panelReadState,
   presentationForecast,
-  presentationForecastComposition,
   type ProviderPresentationSection,
   type ForecastPresentation,
   type ProviderReadState,
@@ -34,7 +33,7 @@ import type { Envelope } from '../types/envelope';
  * view must not call this.
  */
 export function forecastBasisLine(
-  env: Envelope | null,
+  env: Pick<Envelope, 'forecast'> | null,
 ): { label: string; value: string } | null {
   const quota = env?.forecast?.quota ?? null;
   if (quota == null || quota.basis == null) return null;
@@ -102,11 +101,13 @@ function ForecastProviderSummary({
   section,
   read,
   perAccount,
+  focused,
   env,
 }: {
   read: ProviderReadState | undefined;
   section: ProviderPresentationSection<ForecastPresentation>;
   perAccount: boolean;
+  focused: FocusedClaudeWeek | null;
   env: Envelope | null;
 }) {
   // #556 S4 — a section with no forecast used to collapse to a bare reason
@@ -116,7 +117,8 @@ function ForecastProviderSummary({
   // dashes come from one place; `presentationForecastComposition` calls the
   // same function over the same envelope.
   const substituted = section.value == null;
-  const value = section.value ?? presentationForecast(env, section.source);
+  const value = section.value ?? presentationForecast(env, section.source, focused);
+  const basis = forecastBasisLine(focused);
   const verdict = perAccount || substituted ? null : resolveVerdict(value.verdict);
   const verdictClass = verdict?.cls ?? 'good';
   const foot = perAccount
@@ -154,7 +156,7 @@ function ForecastProviderSummary({
           <strong className={`provider-summary-value is-${verdictClass}`}>
             {perAccount
               ? <ForecastPerAccountValue />
-              : verdictClass === 'over' && value.projected != null
+              : !focused && verdictClass === 'over' && value.projected != null
                 ? '≥100%'
                 : fmt.pct1(value.projected)}
           </strong>
@@ -168,11 +170,15 @@ function ForecastProviderSummary({
           </strong>
         </div>
       </div>
+      {value.projectionNote && <div className="provider-section-reason">{value.projectionNote}</div>}
       {verdict && (
         <span className={`fc-verdict-chip is-${verdictClass}`}>
           <span className="fc-verdict-glyph" aria-hidden="true">{verdict.glyph}</span>
           {' '}{verdict.label}
         </span>
+      )}
+      {focused?.forecast?.quota?.rate_change?.active && (
+        <span className="fc-rate-chip">Δ rate</span>
       )}
       {!perAccount && <ForecastReason section={section} read={read} />}
       {/* #556 S4 — the panel dropped every foot line although the composition
@@ -183,12 +189,13 @@ function ForecastProviderSummary({
           that is no longer here.) */}
       {foot.length > 0 && (
         <div className="fc-budget-foot">
-          {foot.map((line) => (
+          {(basis ? [...foot, basis] : foot).map((line) => (
             <div className="fc-foot-line" key={line.label}>
               <span className="fc-foot-k">{line.label}</span>
               <span className="fc-foot-v">{line.value}</span>
             </div>
           ))}
+          {value.budgetNote && <div className="provider-section-reason">{value.budgetNote}</div>}
         </div>
       )}
     </div>
@@ -209,11 +216,16 @@ function ForecastProviderSummary({
 // summaries inside one shell. The adapter keeps the legacy top-level Claude
 // forecast from leaking into the Codex section.
 export function ForecastPanel() {
-  const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
-  const scope = useAccountScope(activeSource, scopeProviderFor(activeSource));
-  const composition = presentationForecastComposition(env, activeSource);
-  const reads = panelReadState(env, activeSource, 'forecast', scope.accountKey);
+  const { env, scope, focused, composition, reads, canShare } = useForecastView(activeSource);
+  const share = canShare && (
+    <ShareIcon
+      panel="forecast"
+      placement="panel"
+      triggerId="forecast-panel"
+      onClick={() => dispatch(openShareModal('forecast', 'forecast-panel'))}
+    />
+  );
   // #416 QA P0. On the Codex tab the gate is the scope chokepoint's own answer
   // (decorated AND unfocused), the same predicate the hero uses. On the
   // combined tab there is no Codex chip to focus, so the gate is simply whether
@@ -242,12 +254,7 @@ export function ForecastPanel() {
           </svg>
           <h2>Forecast <span className="sub">by provider</span></h2>
           <div className="panel-header-actions">
-            <ShareIcon
-              panel="forecast"
-              placement="panel"
-              triggerId="forecast-panel"
-              onClick={() => dispatch(openShareModal('forecast', 'forecast-panel'))}
-            />
+            {share}
             <ExpandButton
               label="Forecast"
               onOpen={() => dispatch({ type: 'OPEN_MODAL', kind: 'forecast' })}
@@ -268,6 +275,7 @@ export function ForecastPanel() {
               section={section}
               read={reads.find((read) => read.source === section.source)}
               env={env}
+              focused={section.source === 'claude' ? focused : null}
               perAccount={section.source === 'codex' && codexPerAccount}
             />
           ))}
@@ -276,7 +284,7 @@ export function ForecastPanel() {
       </section>
     );
   }
-  const fc = presentationForecast(env, activeSource);
+  const fc = presentationForecast(env, activeSource, focused);
   // #620 S1 D4 (F9) — the provider section for THIS tab. `compositionSources`
   // returns exactly one source for a single-provider selection, so this is the
   // same section object the All tab renders for that provider, folded by the
@@ -306,15 +314,18 @@ export function ForecastPanel() {
   // A quota cannot report more than 100%, so capped forecasts deliberately
   // retain the backend's physical cap.  Mark it as a lower bound instead of
   // presenting 100% as a suspiciously exact repeated estimate.
-  const projectedLabel = esc === 'over' && fc.projected != null
+  // A focused, calibrated estimate can exceed the physical meter. Its
+  // verdict still states the cap, independently of this selected estimate.
+  const projectedLabel = !focused && esc === 'over' && fc.projected != null
     ? '≥100%'
     : fmt.pct1(fc.projected);
   // #661 S2 sections 9, 10 and 6.6. Both are null on every server predating
   // this session, so the panel keeps its committed shape there rather than
   // growing an empty row and an empty chip. `env.forecast` is Claude's on every
   // source, so the Codex panel must not read it (#1222).
-  const claudeQuota = activeSource === 'claude' ? env?.forecast?.quota : null;
-  const basisLine = claudeQuota == null ? null : forecastBasisLine(env);
+  const claude = activeSource === 'claude' ? focused ?? env : null;
+  const claudeQuota = claude?.forecast?.quota;
+  const basisLine = forecastBasisLine(claude);
   const rateChange = claudeQuota?.rate_change ?? null;
   const rateChangeActive = rateChange?.active === true;
   return (
@@ -333,12 +344,7 @@ export function ForecastPanel() {
         </svg>
         <h2>Forecast</h2>
         <div className="panel-header-actions">
-          <ShareIcon
-            panel="forecast"
-            placement="panel"
-            triggerId="forecast-panel"
-            onClick={() => dispatch(openShareModal('forecast', 'forecast-panel'))}
-          />
+          {share}
           <ExpandButton
             label="Forecast"
             onOpen={() => dispatch({ type: 'OPEN_MODAL', kind: 'forecast' })}
@@ -414,6 +420,7 @@ export function ForecastPanel() {
               {perAccount ? <ForecastPerAccountValue /> : fmt.pct1(fc.recent)}
             </span>
           </div>
+          {fc.projectionNote && <div className="provider-section-reason">{fc.projectionNote}</div>}
           {/* `Confidence` describes one account's sample history, so it blanks
               with the projection it qualifies. */}
           {(perAccount ? fc.foot.filter((l) => l.label !== 'Confidence') : fc.foot).map((line) => (
@@ -431,6 +438,7 @@ export function ForecastPanel() {
               <span className="fc-foot-v">{basisLine.value}</span>
             </div>
           )}
+          {fc.budgetNote && <div className="provider-section-reason">{fc.budgetNote}</div>}
         </div>
         {/* #556 S5 §1.3 / decision 4 — the same block ships on both provider
             tabs, not only under All: once the status is on the wire and the

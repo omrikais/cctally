@@ -1397,6 +1397,11 @@ def _read_codex_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
     try:
         _cctally_cache._require_codex_service_tier(conn, speed=selector)
     except _cctally_cache.CodexHistoryUnavailable as exc:
+        # The tier check also fails on a cache predating Codex accounting.
+        # Resolve the table without reading any entries so its absence reaches
+        # _read_cache_component's normal provider_unavailable digest. If the
+        # table exists, keep the tier refusal and its repair advice.
+        _execute(conn, "SELECT 1 FROM main.codex_session_entries LIMIT 0")
         # Withhold just this provider under --source all, retaining the remedy.
         raise EstablishmentFailure(
             EstablishmentError.STORE_UNAVAILABLE.value, str(exc)) from exc

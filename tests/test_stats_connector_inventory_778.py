@@ -309,7 +309,8 @@ _FROZEN_ROUTES = {
     # #787 / #861 5.12: Doctor's three stats opens (the quick_check and
     # freshness legs and `_stats_ro_guarded`) now read through diagnostic
     # query sessions, which open with `cached_statements=0` themselves.
-    ("_cctally_journal.py", "custom"): 1,
+    # #1244: the recovery owner's read-only recheck also forwards **kw.
+    ("_cctally_journal.py", "custom"): 2,
     # #787 / #861 Task 2: the #825/#832 K13 wait-token read (zero busy
     # timeout, `**kwargs` forwarded) is now a query statement reader, so its
     # statusline route is deleted.

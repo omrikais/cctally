@@ -1,5 +1,6 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
-import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import type { FocusedClaudeWeek } from '../store/claudeWeek';
+import { revalToken } from '../lib/revalToken';
 import { Modal } from './Modal';
 import { ShareIcon } from '../components/ShareIcon';
 import { PanelReadFailure } from '../components/PanelReadFailure';
@@ -15,12 +16,10 @@ import {
   codexForecastWindow,
   presentationCodexAccountForecasts,
   presentationForecast,
-  presentationForecastComposition,
   presentationPeriodRows,
   type CodexAccountForecastRow,
   type ForecastPresentation,
   type ProviderPresentationSection,
-  panelReadState,
   type ProviderReadState,
 } from '../lib/dashboardPresentation';
 import type { Envelope, ForecastEnvelope, SourceName } from '../types/envelope';
@@ -29,8 +28,8 @@ import { providerAccentClass } from '../lib/providerAccent';
 import { dollarsPerPercentQualification, dollarsPerPercentReason } from '../lib/withheldCopy';
 import { basisLong, causeLong, rateChangeSummary } from '../lib/quotaCopy';
 import { useDisplayTz } from '../hooks/useDisplayTz';
-import { useDisplayedClaudeWeek } from '../hooks/useClaudeWeek';
-import { alertNavigation, envelopeNow, parseInstantMs } from '../lib/alertScope';
+import { useDisplayedClaudeWeek, useForecastView } from '../hooks/useClaudeWeek';
+import { forecastNavigation } from '../lib/alertScope';
 import { followAlertTarget } from '../store/followAlertTarget';
 
 
@@ -58,43 +57,21 @@ function ForecastExplain({
   env,
   source,
   verdict,
+  focused,
 }: {
+  focused: FocusedClaudeWeek | null;
   env: Envelope | null;
   source: SourceName;
   verdict: string | null | undefined;
 }) {
   const displayed = useDisplayedClaudeWeek(env);
   if (verdict !== 'cap' && verdict !== 'capped') return null;
-  const liveEndIso = source === 'claude'
-    ? env?.current_week?.reset_at_utc ?? null
-    : env?.sources?.codex?.data?.hero?.cycle?.resets_at ?? null;
-  const liveEndMs = parseInstantMs(liveEndIso);
-  if (liveEndMs == null) return null;
-  const nav = alertNavigation(
-    {
-      id: '',
-      axis: 'weekly',
-      threshold: 0,
-      crossed_at: '',
-      alerted_at: '',
-      context: {
-        week_start_at: new Date(liveEndMs - 7 * 24 * 3600 * 1000).toISOString(),
-      },
-    },
-    // The weekly leg compares against `current_week.reset_at_utc`, which is
-    // Claude's window and not Codex's, so the Codex call is handed the
-    // envelope with that comparison removed rather than being measured
-    // against the other provider's week.
-    source === 'claude' ? env : ({ ...(env ?? {}), current_week: null } as Envelope),
-    envelopeNow(env),
-    source === 'claude' ? displayed : null,
-  );
+  const nav = forecastNavigation(env, source, displayed, focused);
+  if (nav == null) return null;
   if (!nav.available || nav.target == null) {
     // #620 S2 — the sentence stays; the diagnosis of this week's own window is
     // offered beside it. See the same block in `AlertFollow.tsx`.
-    const explain = nav.explainTarget == null
-      ? null
-      : { ...nav.explainTarget, source };
+    const explain = nav.explainTarget;
     return (
       <span className="alert-row-unresolved">
         <span className="alert-row-withheld">{nav.withheldReason}</span>
@@ -110,7 +87,7 @@ function ForecastExplain({
       </span>
     );
   }
-  const target = { ...nav.target, source };
+  const target = nav.target;
   return (
     <button
       type="button"
@@ -258,13 +235,14 @@ function useRangeBar(
   trackRef: React.RefObject<HTMLDivElement>,
   fc: ForecastEnvelope | null,
   nowPct: number | null,
+  generation: string,
 ): void {
   // Whether the last layout collapsed to a single range pill. Read at the
   // NEXT effect's kind-cleanup so the synthetic `.mfc-pill.range` (whose
   // `data-kind="range"` is not a live projection kind) is preserved rather
   // than swept away before applyLayout re-decides.
   const collapsedRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wrapEl = wrapRef.current;
     const trackEl = trackRef.current;
     if (!wrapEl || !trackEl || !fc) return;
@@ -461,7 +439,7 @@ function useRangeBar(
       if (rafHandle != null) cancelAnimationFrame(rafHandle);
       if (ro) ro.disconnect();
     };
-  }, [wrapRef, trackRef, fc, nowPct]);
+  }, [wrapRef, trackRef, fc, nowPct, generation]);
 }
 
 // #416 QA P0 — the per-account Codex forecast table.
@@ -554,7 +532,11 @@ function AllForecastSection({
   section,
   read,
   perAccountRows,
+  env,
+  focused,
 }: {
+  env: Envelope | null;
+  focused: FocusedClaudeWeek | null;
   read: ProviderReadState | undefined;
   section: ProviderPresentationSection<ForecastPresentation>;
   perAccountRows: CodexAccountForecastRow[] | null;
@@ -577,7 +559,7 @@ function AllForecastSection({
           {section.label} forecast detail
         </h3>
         <SourceChip source={section.source} />
-        <strong>{section.label} forecast</strong>
+        <strong>{section.label} forecast{focused ? ` · ${focused.accountLabel}` : ''}</strong>
         {status !== 'available' && perAccountRows == null && (
           <span className="provider-section-status">{status}</span>
         )}
@@ -606,6 +588,8 @@ function AllForecastSection({
             <span className={verdict ? `m-pill ${verdict.accent}` : 'm-pill'}>
               {verdict ? `${verdict.glyph} ${verdict.label}` : '—'}
             </span>
+            {focused && <ForecastExplain env={env} source="claude"
+              verdict={value.verdict} focused={focused} />}
             {section.reason && <span className="m-pill m-unavailable">{section.reason}</span>}
           </div>
           <div className="m-hero cols-2">
@@ -624,6 +608,7 @@ function AllForecastSection({
               </div>
             </div>
           </div>
+          {value.projectionNote && <p className="mfc-rate-note">{value.projectionNote}</p>}
           <h4 className="m-sec sec-range">Range vs. caps</h4>
           <div
             className="mfc-rangewrap provider-range-summary"
@@ -637,16 +622,19 @@ function AllForecastSection({
               <div className="mfc-zone safe" />
               <div className="mfc-zone warn" />
               <div className="mfc-zone over" />
-              <div
-                className="provider-range-marker"
-                style={{ left: `${Math.min(100, Math.max(0, value.projected ?? 0)) / 1.1}%` }}
-              />
+              {value.projected != null && (
+                <div
+                  className="provider-range-marker"
+                  style={{ left: `${Math.min(focused ? 110 : 100, Math.max(0, value.projected)) / 1.1}%` }}
+                />
+              )}
               <div className="mfc-bound b0"><div className="lbl">0%</div></div>
               <div className="mfc-bound b90"><div className="lbl">90%</div></div>
               <div className="mfc-bound b100"><div className="lbl">100%</div></div>
               <div className="mfc-bound b110"><div className="lbl">110%</div></div>
             </div>
           </div>
+          {focused && <QuotaSection env={focused} embedded />}
           <h4 className="m-sec sec-rates">Provider-native projection</h4>
           <div className="mfc-kvgrid">
             <div className="mfc-krow"><span className="l">Projected</span><span className="v v-cyan">{fmt.pct1(value.projected)}</span></div>
@@ -672,6 +660,7 @@ function AllForecastSection({
               </div>
             ))}
           </div>
+          {value.budgetNote && <p className="mfc-rate-note">{value.budgetNote}</p>}
         </>
       )}
     </section>
@@ -679,16 +668,13 @@ function AllForecastSection({
 }
 
 function AllForecastModal() {
-  const env = useScopedSnapshot('all');
-  const composition = presentationForecastComposition(env, 'all');
+  const { env, composition, scope, reads, canShare, focused } = useForecastView('all');
   // #556 S5 §5.8 — All DOES have a Codex account chip now, so the gate is the
   // same one the Codex tab uses: decorated AND unfocused. Under a focus the
   // per-account table gives way to that account's own canonical detail, which
   // is what the row's `filters every panel` qualifier states.
-  const codexScope = useAccountScope('all', scopeProviderFor('all'));
-  const perAccountRows = codexPerAccountRows(env, codexScope.accountKey);
-  const reads = panelReadState(env, 'all', 'forecast', codexScope.accountKey);
-  const headerExtras = (
+  const perAccountRows = codexPerAccountRows(env, scope.accountKey);
+  const headerExtras = canShare && (
     <ShareIcon
       panel="forecast"
       placement="modal"
@@ -707,6 +693,8 @@ function AllForecastModal() {
           <AllForecastSection
             key={section.source}
             section={section}
+            env={env}
+            focused={section.source === 'claude' ? focused : null}
             read={reads.find((read) => read.source === section.source)}
             perAccountRows={section.source === 'codex' ? perAccountRows : null}
           />
@@ -728,7 +716,11 @@ function AllForecastModal() {
 // Renders nothing at all when the server published no quota object — every
 // server predating this session. The object is Claude's on every source, so the
 // Codex modal does not mount this (#1222).
-export function QuotaSection({ env }: { env: Envelope | null }): JSX.Element | null {
+export function QuotaSection({ env, embedded }: {
+  env: Pick<Envelope, 'forecast'> | null;
+  embedded?: boolean;
+}): JSX.Element | null {
+  const Heading = embedded ? 'h4' : 'h3';
   const display = useDisplayTz();
   const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
   const quota = env?.forecast?.quota ?? null;
@@ -741,12 +733,12 @@ export function QuotaSection({ env }: { env: Envelope | null }): JSX.Element | n
   const residual = quota.observed_minus_modelled_pct;
   return (
     <>
-      <h3 className="m-sec sec-quota">
+      <Heading className="m-sec sec-quota">
         <svg className="icon" aria-hidden="true">
           <use href="/static/icons.svg#activity" />
         </svg>
         Quota model
-      </h3>
+      </Heading>
       <div className="mfc-kvgrid" data-testid="mfc-quota">
         <div className="mfc-krow">
           <span className="l">basis</span>
@@ -814,8 +806,7 @@ export function QuotaSection({ env }: { env: Envelope | null }): JSX.Element | n
 
 function CanonicalForecastModal({ source }: { source: SourceName }) {
   // #416 — the expansion of a scoped panel stays scoped (see `useScopedSnapshot`).
-  const env = useScopedSnapshot(source);
-  const scope = useAccountScope();
+  const { env, focused, composition, scope, reads: [read], canShare } = useForecastView(source);
   const isClaude = source === 'claude';
   // #416 QA P0 — "All accounts" on a decorated Codex provider. Resolved BEFORE
   // any of the derivations below, all of which mix a single representative
@@ -823,8 +814,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
   const perAccountRows = isClaude
     ? null
     : codexPerAccountRows(env, scope.accountKey);
-  const presented = presentationForecast(env, source);
-  const [read] = panelReadState(env, source, 'forecast', isClaude ? null : scope.accountKey);
+  const presented = presentationForecast(env, source, focused);
   const codexData = env?.sources?.codex?.data;
   const {
     selection: weeklySelection, history: nativeHistory, live: nativeLive,
@@ -864,7 +854,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
     ? null
     : Math.max(0, 90 - nativeCurrentPercent) * nativeDollarsPerPercent / nativeRemainingDays;
   const fc: ForecastEnvelope | null = isClaude
-    ? env?.forecast ?? null
+    ? (focused ?? env)?.forecast ?? null
     : {
         verdict: presented.verdict ?? 'ok',
         week_avg_projection_pct: presented.projected,
@@ -900,14 +890,18 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
     | null;
   const wrapRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
-  // "now" anchor for the range bar — the current weekly used %. Prefer the
-  // header value, fall back to current_week; null hides the marker.
-  const nowPct = isClaude
-    ? env?.header?.used_pct ?? env?.current_week?.used_pct ?? null
-    : presented.recent;
-  useRangeBar(wrapRef, trackRef, fc, nowPct);
+  // Only the unfocused Claude graph can use the owner's header.
+  const nowPct = focused
+    ? focused.currentWeek?.used_pct ?? null
+    : isClaude ? env?.header?.used_pct ?? env?.current_week?.used_pct ?? null : presented.recent;
+  // A new graph owns its imperative pills, markers and leaders. Replacing
+  // the wrapper also removes them when the next frame has no forecast.
+  const generation = focused
+    ? JSON.stringify([focused.accountKey, revalToken(env), !!fc])
+    : source;
+  useRangeBar(wrapRef, trackRef, fc, nowPct, generation);
 
-  const headerExtras = (
+  const headerExtras = canShare && (
     <ShareIcon
       panel="forecast"
       placement="modal"
@@ -982,8 +976,10 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
           <span className={confCls} id="mfc-confidence" hidden={confHidden}>
             {confText}
           </span>
+          {focused && <span className="m-pill">{focused.accountLabel}</span>}
           <ForecastExplain
             env={env}
+            focused={focused}
             source={source}
             verdict={isClaude ? fc?.verdict : presented.verdict}
           />
@@ -992,7 +988,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
               Codex native quota
             </span>
           )}
-          {absent && read.status === 'ok' && (
+          {absent && !focused && read.status === 'ok' && (
             <span className="m-pill m-unavailable">Forecast unavailable</span>
           )}
         </div>
@@ -1001,6 +997,9 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
             source={source} noun="forecast" retrying={read.retrying}
             hasRows={!absent} className="provider-section-reason"
           />
+        )}
+        {focused && read.status === 'ok' && composition.sections[0]?.reason && (
+          <div className="provider-section-reason">{composition.sections[0].reason}</div>
         )}
         {absent && read.status === 'loading' && <PanelSkeleton lines={1} />}
 
@@ -1011,7 +1010,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
             </svg>
             <div>
               <div className={`v${fc?.week_avg_projection_pct == null && !isClaude ? ' m-unavailable' : ''}`} id="mfc-wa-pct">{fmt.pct1(fc?.week_avg_projection_pct)}</div>
-              <div className="lbl">{isClaude ? 'Week-avg projection' : presented.primaryLabel}</div>
+              <div className="lbl">{isClaude && !focused ? 'Week-avg projection' : presented.primaryLabel}</div>
               <div className="sub" id="mfc-wa-sub">
                 {fmt.ratePctPerHour(rates?.week_average_pct_per_hour)}
               </div>
@@ -1031,7 +1030,8 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
           </div>
         </div>
 
-        {isClaude ? <QuotaSection env={env} /> : null}
+        {presented.projectionNote && <p className="mfc-rate-note">{presented.projectionNote}</p>}
+        {isClaude ? <QuotaSection env={focused ?? env} /> : null}
 
         <h3 className="m-sec sec-range">
           <svg className="icon" aria-hidden="true">
@@ -1044,7 +1044,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
         <div className="mfc-legend" id="mfc-legend">
           <span className="mfc-leg-item">
             <span className="mfc-leg-sw wa" />
-            {isClaude ? 'week-avg' : 'projected'}
+            {isClaude && !focused ? 'week-avg' : 'projected'}
           </span>
           <span className="mfc-leg-item">
             <span className="mfc-leg-sw r24" />
@@ -1055,7 +1055,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
             now
           </span>
         </div>
-        <div className="mfc-rangewrap" id="mfc-rangewrap" ref={wrapRef}>
+        <div className="mfc-rangewrap" id="mfc-rangewrap" key={generation} ref={wrapRef}>
           <div className="mfc-pills" id="mfc-pills" />
           <svg
             className="mfc-leaders"
@@ -1121,7 +1121,7 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
             says why, so the modal states it. Outside the two-column
             `.mfc-kvgrid` deliberately: a note inside it would take a grid cell
             and shift every following row across the columns. */}
-        {rates?.dollars_per_percent == null && (
+        {(!focused || fc) && rates?.dollars_per_percent == null && (
           <p className="mfc-rate-note">
             {dollarsPerPercentReason(rates?.dollars_per_percent_source)}
           </p>
@@ -1158,6 +1158,9 @@ function CanonicalForecastModal({ source }: { source: SourceName }) {
             </span>
           </div>
         </div>
+        {presented.budgetNote && rates?.dollars_per_percent != null && (
+          <p className="mfc-rate-note">{presented.budgetNote}</p>
+        )}
       </section>
       {/* The two rows above are QUOTA-CEILING daily allowances derived from the
           projection; the block below is the CONFIGURED budget the user set.

@@ -9922,6 +9922,51 @@ def build_per_migration_062_codex_quota_occurrences(
         conn.close()
 
 
+def build_per_migration_063_codex_capture_exceptions(
+        scenario_dir: Path) -> None:
+    """A 062 cache with a UTC capture and an offset that needs full parsing."""
+    import shutil
+
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre, post = scenario_dir / "pre.sqlite", scenario_dir / "post.sqlite"
+    migration = "063_codex_capture_exceptions"
+    db = _load_cctally_for_fixture()
+    pre.unlink(missing_ok=True)
+    register_fixture_db(pre)
+    conn = sqlite3.connect(pre)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE schema_migrations "
+                     "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
+        db._apply_cache_schema(conn)
+        for item in db._CACHE_MIGRATIONS:
+            if item.name == migration:
+                break
+            conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                         (item.name, _TS_PUBLIC_5))
+        conn.execute("DROP INDEX idx_qws_codex_capture_exceptions")
+        _seed_public5_quota_rows(conn)
+        conn.execute("UPDATE quota_window_snapshots "
+                     "SET captured_at_utc='2026-07-31T10:05:00-02:00' "
+                     "WHERE line_offset=20")
+        conn.execute("PRAGMA user_version=62")
+        conn.commit()
+    finally:
+        conn.close()
+    post.unlink(missing_ok=True)
+    shutil.copyfile(pre, post)
+    register_fixture_db(post)
+    conn = sqlite3.connect(post)
+    try:
+        _cache_handler(db, migration)(conn)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                     (migration, _TS_PUBLIC_5))
+        conn.execute("PRAGMA user_version=63")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def build_per_migration_conversations_014_discovery_source_evidence(
     scenario_dir: Path,
 ) -> None:
@@ -10822,6 +10867,9 @@ def main() -> int:
     )
     build_per_migration_062_codex_quota_occurrences(
         FIXTURES_ROOT / "per-migration" / "062_codex_quota_occurrences"
+    )
+    build_per_migration_063_codex_capture_exceptions(
+        FIXTURES_ROOT / "per-migration" / "063_codex_capture_exceptions"
     )
     print(f"Wrote fixtures to {FIXTURES_ROOT}")
     return 0

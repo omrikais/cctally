@@ -2363,6 +2363,7 @@ def test_main_all_report_offline_does_not_disable_the_codex_accounting_sync(
     ("cache-report", ["--by-session", "--offline", "--sort", "reuse", "--project", "repo"], "by_session", True),
     ("report", ["--weeks", "2", "--sync-current", "--detail", "--offline", "--mode", "calculate", "--project", "repo"], "detail", True),
 ])
+@pytest.mark.usefixtures("isolated_home")
 def test_matrix_accepted_all_options_reach_the_real_provider_dispatch(
     command, argv, attribute, expected, monkeypatch,
 ):
@@ -2463,6 +2464,7 @@ def test_source_validation_rejects_claude_only_non_default_options_before_io():
 
 @pytest.mark.parametrize("source", ("codex", "all"))
 @pytest.mark.parametrize("weeks", (0, -1))
+@pytest.mark.usefixtures("isolated_home")
 def test_source_report_rejects_nonpositive_weeks_before_provider_io(
     source, weeks, monkeypatch, capsys,
 ):

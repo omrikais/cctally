@@ -782,6 +782,74 @@ _W_CASES = {
 }
 
 
+def test_supported_captures_seek_exceptions(tmp_path, monkeypatch):
+    """A due Stop must not revalidate every reading of an ordinary window."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    _il_seed(ns, (dict(window=0, minute=i / 60, percent=10.0, offset=i)
+                  for i in range(1000, 3000)))
+    conn = ns["open_cache_db"]()
+    try:
+        seed = (IL_ROOT, interleave_key(), IL_SLOT, IL_WEEK,
+                interleave_reset(0).isoformat())
+        statements = []
+        conn.set_trace_callback(statements.append)
+        assert quota.codex_interleave_closure(
+            conn, [seed], historical=None, expandable_roots=None
+        ) == (frozenset([seed]), 1)
+        conn.set_trace_callback(None)
+        # Inspect the actual closure statement for this populated prefix.
+        sql = next(stmt for stmt in statements if "WITH RECURSIVE anchors" in stmt
+                   and f"window_minutes={IL_WEEK}" in stmt)
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any("SEARCH " in step and "idx_qws_codex_capture_exceptions" in step
+                   and step.count("=?") == 5 for step in plan), plan
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("missing", [
+    None, "idx_qws_codex_capture_exceptions", "idx_qws_physical_group",
+])
+def test_exception_follows_its_capture_and_anchor(tmp_path, monkeypatch, missing):
+    """A missed offset loses a separator. Old stores must find it too."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    rows, insert, _ = _W_CASES["non_utc_offset_inside_textual_range"]
+    _il_seed(ns, rows)
+    conn = ns["open_cache_db"]()
+
+    def unit(i):
+        return (IL_ROOT, interleave_key(), IL_SLOT, IL_WEEK,
+                interleave_reset(i).isoformat())
+
+    def closure():
+        selected, _ = quota.codex_interleave_closure(
+            conn, [unit(0)], historical=None, expandable_roots=None)
+        return selected
+
+    try:
+        if missing:
+            conn.execute(f"DROP INDEX {missing}")
+        assert closure() == {unit(0)}
+        insert(conn)
+        conn.commit()
+        assert closure() == {unit(0), unit(1)}
+        conn.execute("UPDATE quota_window_snapshots "
+                     "SET captured_at_utc='2026-09-01T00:05:00.1+00:00' "
+                     "WHERE line_offset=3")
+        assert closure() == {unit(0)}
+        conn.rollback()
+        assert closure() == {unit(0), unit(1)}
+        conn.execute("UPDATE quota_window_snapshots "
+                     "SET canonical_resets_at_utc=? WHERE line_offset=3",
+                     (_z(interleave_reset(2)),))
+        assert closure() == {unit(0)}
+        conn.rollback()
+        _il_delete(IL_PATH_B, 3)(conn)
+        assert closure() == {unit(0)}
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("case", list(_W_CASES))
 def test_a_scoped_pass_over_interleaved_windows_equals_force_full(
     tmp_path, monkeypatch, case,
@@ -800,7 +868,8 @@ def test_a_scoped_pass_over_interleaved_windows_equals_force_full(
         "fixture premise: the mutation moves W's interpreted endpoint")
     _il_mutate(ns, mutate)
 
-    _result, loaded, scopes = _scoped_pass(ns, quota)
+    result, loaded, scopes = _scoped_pass(ns, quota)
+    assert result.status == "published", result
     _assert_scoped(loaded, scopes)
     assert _il_endpoint(ns, 0) == expected, (
         f"{case}: the scoped pass gave W the endpoint {_il_endpoint(ns, 0)}, "
@@ -811,7 +880,10 @@ def test_a_scoped_pass_over_interleaved_windows_equals_force_full(
         "the unrelated window of the family was loaded")
     _assert_counts(scopes[0][1], seeds=1, added=1)
     scoped = _dump_stats(ns)
-    quota.reconcile_codex_quota_projection(now=IL_NOW, force_full=True)
+    with raw_load_recorder(quota) as full:
+        oracle = _force_full_reconcile(quota, now=IL_NOW)
+    assert oracle.status == "published" and full.unbounded_calls, oracle
+    assert _il_endpoint(ns, 0) == expected
     assert scoped == _dump_stats(ns), f"{case}: scoped != force_full"
 
 
@@ -911,8 +983,9 @@ def test_the_interleave_closure_is_transitive_and_leaves_other_components(
     assert scoped == _dump_stats(ns)
 
 
+@pytest.mark.parametrize("accounts", ["ab", "ba"])
 def test_the_interleave_family_spans_pools_accounts_and_minute_spellings(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, accounts,
 ):
     """Detects a family discovered from one stored spelling: B, the window
     that separates W's readings, is stored under the jittered 10081-minute key
@@ -921,7 +994,7 @@ def test_the_interleave_family_spans_pools_accounts_and_minute_spellings(
     identities whose rows the conservative family still loads, and the result
     equals `force_full`."""
     ns, quota = _load(tmp_path, monkeypatch)
-    account_a, account_b = "a" * 32, "b" * 32
+    account_a, account_b = (key * 32 for key in accounts)
     _il_seed(ns, [
         dict(window=0, minute=0, percent=10.0, offset=1, account=account_a),
         dict(window=2, minute=5, percent=30.0, offset=301, account=account_a,
@@ -937,7 +1010,8 @@ def test_the_interleave_family_spans_pools_accounts_and_minute_spellings(
     _il_mutate(ns, _il_insert(window=0, minute=30, percent=10.0, offset=3,
                               path=IL_PATH_B, account=account_a))
 
-    _result, loaded, scopes = _scoped_pass(ns, quota)
+    result, loaded, scopes = _scoped_pass(ns, quota)
+    assert result.status == "published", result
     _assert_scoped(loaded, scopes)
     assert _il_endpoint(ns, 0) == _at(30, IL_PATH_B, 3), (
         f"W ended at {_il_endpoint(ns, 0)}: B, stored under the 10081-minute "
@@ -946,7 +1020,9 @@ def test_the_interleave_family_spans_pools_accounts_and_minute_spellings(
         assert _il_population(ns, window) <= loaded.row_identities, window
     _assert_counts(scopes[0][1], seeds=1, added=3)
     scoped = _dump_stats(ns)
-    quota.reconcile_codex_quota_projection(now=IL_NOW, force_full=True)
+    with raw_load_recorder(quota) as full:
+        oracle = _force_full_reconcile(quota, now=IL_NOW)
+    assert oracle.status == "published" and full.unbounded_calls, oracle
     assert scoped == _dump_stats(ns)
 
 

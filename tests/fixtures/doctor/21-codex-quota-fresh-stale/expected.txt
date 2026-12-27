@@ -22,12 +22,12 @@ Auth
   ✓ OAuth token              present
 Database
   ✓ stats.db                 version 0 / 13 known
-  ✓ cache.db                 version 0 / 62 known
+  ✓ cache.db                 version 0 / 63 known
   ✓ Integrity                quick_check ok
   ✓ Version ahead            none ahead
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               0/75 applied
-  ⚠ Pending migrations       75 pending
+  ✓ Migrations               0/76 applied
+  ⚠ Pending migrations       76 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit

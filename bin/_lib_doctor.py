@@ -433,6 +433,8 @@ class DoctorState:
     #     it is then not a measure of anything consumed, so it is never
     #     reported as caught up.
     journal_cursor_invalid: bool = False
+    # #1244: even an exact newline can belong to replacement content.
+    journal_prefix_unverified: bool = False
     journal_heal_incidents: Optional[list] = None
     journal_heal_detections: Optional[list] = None
     #   * retained_artifacts (#496 S6 §7.3) — the read-only retention scan
@@ -1371,6 +1373,9 @@ def assess_rebuild_worker(worker: str, snapshot, now_utc) -> dict:
     # Read-only: settlements the evidence supports, never written back.
     classified = wl.classify(ledger, state, identities)["ledger"]
     pending = snapshot.get("pending") or {}
+    if worker == "epoch" and (pending.get("journalTail")
+                              or (run or {}).get("journalTail")):
+        noun = "stats.db journal tail recovery"
     warnings: list = []
     rows: list = []
     details: dict = {
@@ -4648,6 +4653,17 @@ def _check_journal_index_freshness(s: DoctorState) -> CheckResult:
     if refused is not None:
         return _refused_dependency_result(
             "journal.index_freshness", "Journal index", refused)
+    if s.journal_prefix_unverified and not s.journal_cursor_invalid:
+        return CheckResult(
+            id="journal.index_freshness", title="Journal index", severity="warn",
+            summary="the indexed journal prefix could not be verified",
+            remediation=("Retry after the next usage recording triggers automatic "
+                         "recovery. If the warning persists, check the journal files."),
+            details={"lag_bytes": s.journal_cursor_lag_bytes,
+                     "hw_segment": s.journal_hw_segment,
+                     "cursor_segment": s.journal_cursor_segment,
+                     "prefix_unverified": True},
+        )
     if not s.journal_present or s.journal_cursor_lag_bytes is None:
         return CheckResult(
             id="journal.index_freshness", title="Journal index", severity="ok",
@@ -4665,7 +4681,9 @@ def _check_journal_index_freshness(s: DoctorState) -> CheckResult:
         return CheckResult(
             id="journal.index_freshness", title="Journal index", severity="warn",
             summary="index cursor is not at a journal line boundary",
-            remediation="Run `cctally db rebuild --db stats`",
+            remediation=("Retry after the next usage recording triggers automatic "
+                         "recovery." if s.journal_prefix_unverified
+                         else "Run `cctally db rebuild --db stats`"),
             details=details,
         )
     if lag == 0:

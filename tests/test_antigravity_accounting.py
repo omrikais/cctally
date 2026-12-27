@@ -3650,10 +3650,12 @@ def _agq_overlap_phase(world: "_AgqWorld", payloads, *, pauses=None,
         procs.append(proc)
         if not sequential:
             try:
-                proc.stdin.write(payloads[index])
-                proc.stdin.close()
+                with proc.stdin:
+                    proc.stdin.write(payloads[index])
             except OSError:
                 pass
+            # communicate() on Python 3.11/3.12 would flush the closed pipe.
+            proc.stdin = None
     if sequential:
         outputs = [p.communicate(payload, timeout=30) for p, payload in zip(procs, payloads)]
     else:

@@ -250,9 +250,8 @@ describe('All providers — an undecorated Codex provider is unchanged (R8)', ()
 // focus was a hero highlight and nothing else; §1.4 corrects that — on the
 // Claude tab `SharedHero` substitutes the account's own numbers and the alert
 // panel filters its rows, and operator decision 7 says All matches the tab on
-// the corrected facts. What a Claude focus CANNOT do is scope the panels,
-// because Claude publishes no `account_scopes`, and that is exactly what the
-// row's `cycle and alerts only` qualifier states.
+// the corrected facts. Forecast uses that same cycle as of #1230.
+// The remaining panels still lack Claude account_scopes.
 describe('All providers — a decorated CLAUDE provider under focus (#556 S5)', () => {
   function decoratedClaudeEnv(
     weeks?: Record<string, ClaudeAccountWeekEnvelope>,

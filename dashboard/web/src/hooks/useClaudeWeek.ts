@@ -1,6 +1,9 @@
 import { useMemo, useSyncExternalStore } from 'react';
+import { panelReadState, presentationForecastComposition } from '../lib/dashboardPresentation';
+import { useAccountScope, useScopedSnapshot } from './useScopedSnapshot';
 import type { DisplayedClaudeWeek } from '../lib/alertScope';
 import {
+  canShareForecast,
   displayedClaudeWeek,
   selectClaudeWeek,
   type ClaudeWeekSelection,
@@ -20,4 +23,19 @@ export function useClaudeWeek(view: DashboardSelection): ClaudeWeekSelection {
 export function useDisplayedClaudeWeek(env: Envelope | null): DisplayedClaudeWeek {
   const focus = useSyncExternalStore(subscribeStore, () => getState().accountFocus);
   return useMemo(() => displayedClaudeWeek(env, focus), [env, focus]);
+}
+
+// Both the tile and its expansion resolve each provider against the bound
+// view. Under All the Claude cycle and Codex subtree have independent keys.
+export function useForecastView(view: DashboardSelection) {
+  const env = useScopedSnapshot(view);
+  const week = useClaudeWeek(view);
+  const focused = week.focused ? week : null;
+  const scope = useAccountScope(view, 'codex');
+  return {
+    env, focused, scope,
+    composition: presentationForecastComposition(env, view, focused),
+    reads: panelReadState(env, view, 'forecast', scope.accountKey, focused?.accountKey ?? null),
+    canShare: canShareForecast(env, week),
+  };
 }

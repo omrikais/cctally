@@ -18,6 +18,7 @@ import urllib.request
 
 import pytest
 
+import _store_snapshot
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
 
@@ -36,8 +37,7 @@ def _start_share_dashboard_server(ns, tmp_path, monkeypatch):
     # any route serves; a share request no longer creates one.
     core = ns["_cctally_core"]
     with core.establish_authority("process"):
-        core.open_db().close()
-        ns["_cctally_cache"].open_cache_db().close()
+        _store_snapshot.create_empty_stores("stats", "cache")
 
     import socketserver
     HandlerCls = ns["DashboardHTTPHandler"]

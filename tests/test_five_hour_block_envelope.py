@@ -1721,7 +1721,10 @@ def test_960_each_account_publishes_its_own_current_week(ctx, order):
     assert weeks["alice"]["week_label"] == envelope["header"]["week_label"]
 
     bob = weeks["zbob"]
-    assert set(bob) == {"state", "account_label", "week_label", "current_week"}
+    assert set(bob) == {"state", "account_label", "week_label", "current_week",
+                        "forecast", "forecast_failed"}
+    assert not bob["forecast_failed"]
+    assert bob["forecast"]["confidence"] == "low"
     assert bob["state"] == "available"
     assert bob["account_label"] == "zbob"
     assert bob["week_label"] == "Apr 27–May 04"
@@ -1996,3 +1999,151 @@ def test_960_a_single_account_publication_keeps_its_bytes(
     digests = tuple(hashlib.sha256(body.encode("utf-8")).hexdigest()
                     for body in bodies)
     assert digests == _960_UNDECORATED_DIGESTS[real_alice]
+
+
+# #1230. Same windows as #960, plus distinct recent slopes on both sides of
+# Bob's reset. Alice owns the root card irrespective of insertion order.
+_A1230, _B1230 = "a" * 32, "b" * 32
+
+
+def _seed_1230(ns, conn, *, order=(_A1230, _B1230), readings=(21, 41)):
+    for key in order:
+        conn.execute("INSERT INTO accounts (account_key, provider, natural_id) "
+                     "VALUES (?, 'claude', ?)", (key, key))
+        bob = key == _B1230
+        if bob:
+            _seed_836_reset(conn, key, detected="2026-04-29T06:00:00Z",
+                            effective="2026-04-29T06:00:00Z")
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=81,
+                              captured="2026-04-29T05:45:00Z")
+        for at, pct in (
+                ("2026-04-29T06:30:00Z", 2),
+                ("2026-04-29T11:30:00Z", 11 if bob else 17),
+                ("2026-04-30T10:45:00Z" if bob else "2026-04-30T11:00:00Z",
+                 readings[int(bob)])):
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=pct, captured=at)
+        if bob:
+            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=readings[1],
+                              captured="2026-04-30T11:15:00Z", held=1, five=52)
+    _seed_836_entries(ns, [
+        ("a", "2026-04-28T12:00:00Z", 10.5, 10, _A1230),
+        ("before", "2026-04-28T12:00:00Z", 99, 99, _B1230),
+        ("b", "2026-04-29T12:00:00Z", 41, 41, _B1230),
+    ])
+
+
+@pytest.mark.parametrize("order", [(_A1230, _B1230), (_B1230, _A1230)])
+def test_1230_projection_and_budgets_use_the_cards_active_segment(ctx, order):
+    ns, conn = ctx
+    _seed_1230(ns, conn, order=order)
+    _, env = _836_build(ns, precompute=True)
+    assert env["current_week"]["account_key"] == _A1230
+    for key, reading, spend, elapsed, delta, verdict, latest in (
+            (_A1230, 21, 10.5, 83.5, 4, "ok", "11:00"),
+            (_B1230, 41, 41, 29.5, 30, "cap", "10:45")):
+        week = env["claude_current_weeks"][key]
+        forecast = week["forecast"]
+        assert not week["forecast_failed"]
+        assert forecast["verdict"] == verdict
+        assert forecast["confidence"] == "high"
+        assert forecast["quota"]["basis"] == "corrected-meter"
+        explain = forecast["explain"]
+        assert explain["week"]["elapsed_hours"] == elapsed
+        current = explain["current"]
+        assert current["snapshot_count"] == 3
+        assert current["latest_snapshot_at"] == f"2026-04-30T{latest}:00Z"
+        assert current["spent_usd"] == spend
+        assert current["weekly_percent"] == reading
+        assert current["five_hour_percent"] == (52 if key == _B1230 else None)
+        point = reading - .5
+        left = 84.5
+        assert forecast["week_avg_projection_pct"] == pytest.approx(
+            point + point / elapsed * left)
+        assert forecast["recent_24h_projection_pct"] == pytest.approx(
+            point + delta / 24 * left)
+        for target in (90, 100):
+            assert forecast[f"budget_{target}_per_day_usd"] == pytest.approx(
+                (target - point) * spend / point * 24 / left)
+
+
+def test_1230_trailing_median_never_reuses_a_merged_weeks_cost(ctx, monkeypatch):
+    ns, conn = ctx
+    _seed_1230(ns, conn, readings=(6, 8))
+    end = dt.datetime.fromisoformat(_960_WEEK[0])
+    for i in range(4):
+        start = end - dt.timedelta(days=7)
+        for key, points, spend in ((_A1230, 20, 40), (_B1230, 40, 120)):
+            at = (start + dt.timedelta(days=1)).strftime("%Y-%m-%dT12:00:00Z")
+            _960_raw_snapshot(conn, key, week=(start.isoformat(), end.isoformat()),
+                              percent=points, captured=at)
+            _seed_836_entries(ns, [(f"{key}-{i}", at, spend, 10, key)])
+        end = start
+    # A hit on every shared week in the unkeyed cache.
+    import _lib_snapshot_cache as sc
+    monkeypatch.setattr(sc, "cached_weekref_cost", lambda **kwargs: 160.0)
+    _, env = _836_build(ns, precompute=True)
+    for key, expected in ((_A1230, 2), (_B1230, 3)):
+        rates = env["claude_current_weeks"][key]["forecast"]["explain"]["rates"]
+        assert rates["dollars_per_percent_source"].startswith("trailing_4wk_median")
+        assert rates["dollars_per_percent"] == expected
+
+
+def test_1230_capped_accounts_have_independent_calibration_and_marker(ctx, monkeypatch):
+    ns, conn = ctx
+    _seed_1230(ns, conn, readings=(100, 100))
+    from types import SimpleNamespace
+    import _cctally_quota_calibration as calibration
+    import _cctally_quota_model as model
+
+    def read(*, account_key, **kwargs):
+        regime = SimpleNamespace(coefficient_era="test") if account_key == _B1230 else None
+        return SimpleNamespace(regime=regime, rejection=None)
+
+    monkeypatch.setattr(calibration, "read_calibration_file", read)
+    forecast = ns["_cctally_forecast"]
+    monkeypatch.setattr(forecast, "_week_population", lambda regime, start, end, **kw:
+                        forecast._week_entry_records(start, end, **kw))
+    monkeypatch.setattr(forecast, "_apply_week_population",
+                        lambda q, r, rows, **kw: SimpleNamespace(
+                            consumed_points=sum(row.output for row in rows)))
+    monkeypatch.setattr(model, "read_stored_state_readonly", lambda: {
+        "accounts": {_B1230: {"regimes": [{"change": 2}]}}})
+    monkeypatch.setattr(calibration, "clean_active_rate_change",
+                        lambda key, *, regimes, stats_conn: regimes[0] if regimes else None)
+    _, env = _836_build(ns, precompute=True)
+    weeks = env["claude_current_weeks"]
+    alice, bob = (weeks[k]["forecast"] for k in (_A1230, _B1230))
+    assert alice["quota"]["basis"] == "withheld"
+    assert alice["quota"]["code"] == "right-censored"
+    cause = alice["quota"]["code_presentation"]
+    assert cause["code"] == "right-censored" and cause["short"] and cause["long"]
+    assert alice["quota"]["rate_change"] is None
+    assert bob["quota"]["rate_change"] == {"change": 2}
+    assert bob["verdict"] == "capped"
+    assert bob["quota"]["basis"] == "calibrated"
+    assert bob["quota"]["observed_minus_modelled_pct"] == 59
+    assert bob["week_avg_projection_pct"] == pytest.approx(41 * 114 / 29.5)
+    assert bob["recent_24h_projection_pct"] is None
+    assert bob["budget_100_per_day_usd"] is None
+
+
+@pytest.mark.parametrize("failed", [None, _B1230])
+def test_1230_forecast_failure_cannot_blank_the_card_or_cross_scopes(
+        ctx, monkeypatch, failed):
+    ns, conn = ctx
+    _seed_1230(ns, conn)
+    load = ns["_load_forecast_inputs"]
+
+    def fail(*args, **kwargs):
+        if kwargs.get("account_key") == failed:
+            raise RuntimeError("private detail")
+        return load(*args, **kwargs)
+
+    monkeypatch.setitem(ns, "_load_forecast_inputs", fail)
+    snap, env = _836_build(ns, precompute=True)
+    assert ("forecast" in snap.panel_read_failures) == (failed is None)
+    for key in (_A1230, _B1230):
+        child = env["claude_current_weeks"][key]
+        assert child["state"] == "available"
+        assert child["forecast_failed"] == (key == failed)
+        assert (child["forecast"] is None) == (key == failed)

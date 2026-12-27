@@ -27,6 +27,10 @@ from _lib_source_analytics import (
 )
 
 
+# The real all-source report handler probes the home for protected roots
+# before it reaches the fixture's synthetic Antigravity read.
+pytestmark = pytest.mark.usefixtures("isolated_home")
+
 UTC = timezone.utc
 
 

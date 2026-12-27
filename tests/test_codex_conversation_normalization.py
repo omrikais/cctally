@@ -7747,25 +7747,32 @@ def test_outline_memo_reuses_revision_and_invalidates_same_shape(tmp_path, monke
         conn.close()
 
 
+def _outline_memo_store(conn, key):
+    """Minimal normalized store whose pricing schema passes the 060 gate."""
+    conn.executescript("""
+        CREATE TABLE codex_conversation_rollups (
+            conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL
+        );
+        PRAGMA user_version=60;
+        CREATE TABLE schema_migrations (name TEXT PRIMARY KEY);
+        CREATE TABLE schema_migrations_skipped (name TEXT PRIMARY KEY);
+        INSERT INTO schema_migrations VALUES ('060_codex_service_tier');
+        CREATE TABLE codex_session_files (
+            last_service_tier TEXT, service_tier_state INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE codex_session_entries (service_tier TEXT);
+    """)
+    conn.execute("INSERT INTO schema_migrations VALUES (?)",
+                 (q.CODEX_NORMALIZATION_MIGRATION,))
+    conn.execute("INSERT INTO codex_conversation_rollups VALUES (?, 7)", (key,))
+
+
 def test_outline_memo_separates_independent_databases(tmp_path, monkeypatch):
     """Equal conversation/revision keys in two stores cannot share an outline."""
     connections = []
     for name in ("first", "second"):
         conn = sqlite3.connect(tmp_path / f"{name}.sqlite")
-        conn.execute(
-            "CREATE TABLE codex_conversation_rollups "
-            "(conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL)"
-        )
-        conn.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
-        conn.execute("PRAGMA user_version=60")
-        conn.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
-        conn.execute(
-            "INSERT INTO schema_migrations VALUES (?)",
-            (q.CODEX_NORMALIZATION_MIGRATION,),
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_rollups VALUES ('v1.shared', 7)"
-        )
+        _outline_memo_store(conn, "v1.shared")
         conn.commit()
         connections.append(conn)
 
@@ -7797,19 +7804,8 @@ def test_outline_memo_misses_on_same_path_database_replacement(tmp_path, monkeyp
 
     def make(path, marker):
         conn = sqlite3.connect(path)
-        conn.execute(
-            "CREATE TABLE codex_conversation_rollups "
-            "(conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL)"
-        )
-        conn.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
-        conn.execute("PRAGMA user_version=60")
-        conn.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
+        _outline_memo_store(conn, "v1.same")
         conn.execute("CREATE TABLE marker (value TEXT NOT NULL)")
-        conn.execute(
-            "INSERT INTO schema_migrations VALUES (?)",
-            (q.CODEX_NORMALIZATION_MIGRATION,),
-        )
-        conn.execute("INSERT INTO codex_conversation_rollups VALUES ('v1.same', 7)")
         conn.execute("INSERT INTO marker VALUES (?)", (marker,))
         conn.commit(); conn.close()
 

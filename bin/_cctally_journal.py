@@ -111,6 +111,26 @@ _QUOTA_INDEX_REBUILD_PHASE_HOOK = None
 _HIGH_WATER_UNSET = object()
 
 
+class _JournalTailLost(Exception):
+    """Unwind the ingest attempt completely before detached admission."""
+
+
+# Only the exclusive repair owner reconciles quota and rejects elision.
+# Every proof writer, including ordinary ingest, needs complete reads.
+_TAIL_RECOVERY = contextvars.ContextVar("journal_tail_recovery", default=False)
+_PROVING_PREFIX = contextvars.ContextVar("journal_proving_prefix", default=False)
+
+
+@contextlib.contextmanager
+def _proof_reads():
+    """Keep #946 conservative read fallbacks outside proof publication."""
+    token = _PROVING_PREFIX.set(True)
+    try:
+        yield
+    finally:
+        _PROVING_PREFIX.reset(token)
+
+
 class JournalError(Exception):
     """A structural journal-append failure (line too long, unrepairable tail)."""
 
@@ -237,6 +257,76 @@ def _fsync_dir(path) -> None:
         os.close(dfd)
 
 
+def _floor_path(name):
+    return _cctally_core.JOURNAL_DIR / f".tail-{name}.json"
+
+
+def _read_floor(name):
+    """A disposable witness to a long prefix, never accounting input."""
+    try:
+        with _floor_path(name).open("rb") as stream:
+            data = stream.read(257)
+            if len(data) > 256:
+                return None
+            doc = json.loads(data)
+    except (FileNotFoundError, ValueError):
+        return None
+    if (isinstance(doc, dict) and _nonnegative_int(doc.get("floor"))
+            and isinstance(doc.get("generation"), str)
+            and re.fullmatch("[a-f0-9]{32}", doc["generation"])):
+        return doc
+    return None
+
+
+def _advance_floor(name, end, generation=None):
+    """Under the leaf lock. No more than one advance per tail window."""
+    generation = generation or os.urandom(16).hex()
+    _atomic_write_json(_floor_path(name), {"generation": generation, "floor": end})
+    return generation
+
+
+def _prepare_journal_append(fd, name):
+    """Rotate before ANY writer can refill a lost witnessed suffix."""
+    _repair_torn_tail(fd)
+    checkpoint = _read_floor(name)
+    if checkpoint is not None:
+        end = os.fstat(fd).st_size
+        if end < checkpoint["floor"]:
+            _advance_floor(name, end)
+
+
+def _tail_identity(name, end, *, capture=False):
+    """Bounded read of exactly the named complete-line prefix (#1244).
+
+    Only the capturing writer can advance a floor, under journal.lock. An
+    older witness remains usable as that floor moves forward, but never
+    across a retreat below it. No historical segment scan on a tick.
+    """
+    path = _cctally_core.JOURNAL_DIR / name
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if end < 0 or end > size:
+            raise OSError(f"journal endpoint is missing: {name}@{end}")
+        length = min(end, _TAIL_WINDOW)
+        stream.seek(end - length)
+        data = stream.read(length)
+    if len(data) != length or (length and not data.endswith(b"\n")):
+        raise OSError(f"journal endpoint is incomplete: {name}@{end}")
+    generation = None
+    if end > _TAIL_WINDOW:
+        checkpoint = _read_floor(name)
+        if checkpoint is not None and checkpoint["floor"] > size:
+            checkpoint = None
+        if checkpoint is None or checkpoint["floor"] < end - _TAIL_WINDOW:
+            if not capture:
+                raise OSError(f"unverified journal generation: {name}@{end}")
+            generation = _advance_floor(
+                name, end, None if checkpoint is None else checkpoint["generation"])
+        else:
+            generation = checkpoint["generation"]
+    return [name, end, length, hashlib.sha256(data).hexdigest(), generation]
+
+
 def _repair_torn_tail(fd: int) -> None:
     """Heal a torn final line under the lock (spec §4.3).
 
@@ -253,11 +343,16 @@ def _repair_torn_tail(fd: int) -> None:
     size = os.fstat(fd).st_size
     if size == 0:
         return
-    if os.pread(fd, 1, size - 1) == b"\n":
+    last = os.pread(fd, 1, size - 1)
+    if not last:
+        raise OSError("short read while checking journal tail")
+    if last == b"\n":
         return
     window = min(size, _TAIL_WINDOW)
     chunk_start = size - window
     chunk = os.pread(fd, window, chunk_start)
+    if len(chunk) != window:
+        raise OSError("short read while checking torn journal tail")
     valid = _lib_journal.valid_tail_offset(chunk, chunk_start)
     if valid <= chunk_start and chunk_start > 0:
         raise JournalError(
@@ -612,7 +707,7 @@ def _quota_index_validation(journal_dir):
     coverage entry records and holds at least its covered extent; and every
     segment absent from coverage sorts after every covered one. Loading costs
     one read of the sidecar and stats (and volume lookups) of the keys file
-    and of each covered segment — never a segment read. ``keys_identity`` is
+    and of each covered segment and one bounded tail read. ``keys_identity`` is
     the identity that one observation of the keys file returned.
     """
     meta = _read_quota_index_meta(journal_dir)
@@ -645,6 +740,12 @@ def _quota_index_validation(journal_dir):
                 return None
             covered.append(entry["segment"])
         if covered:
+            # A v1 identity and length cannot distinguish same-inode
+            # regrowth. Old sidecars are disposable; rebuild before reuse.
+            last = meta["coverage"][-1]
+            if meta.get("tail") != _tail_identity(
+                    last["segment"], last["extent"]):
+                return None
             newest_covered = max(
                 _lib_journal.segment_sort_key(name) for name in covered)
             covered_set = set(covered)
@@ -1018,6 +1119,10 @@ def _quota_index_publish(journal_dir, tmp_path, tmp_fd, coverage, written) -> No
                 key=lambda item: _lib_journal.segment_sort_key(item[0]))
         ],
     }
+    if meta["coverage"]:
+        latest = meta["coverage"][-1]
+        meta["tail"] = _tail_identity(
+            latest["segment"], latest["extent"], capture=True)
     meta_tmp = journal_dir / (
         f"{_QUOTA_INDEX_META_TMP_PREFIX}{os.getpid()}-{time.monotonic_ns()}")
     fd = os.open(str(meta_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1661,7 +1766,7 @@ def _before_quota_append(policy, dedupe=True):
                            producer_locked=policy == "producer_locked")
 
 
-def _quota_progress(coverage, position):
+def _quota_progress(coverage, position, *, capture=False):
     """Three reserved 19-byte lines. The canonical segment ordinal and end
     identify a prefix. Bind it to the keys offset and the entire ordered
     segment vector, including earlier extents, so a replacement, shrink or
@@ -1669,8 +1774,9 @@ def _quota_progress(coverage, position):
     volume to device across remounts."""
     vector = [(name, volume or dev, ino, birth, end)
               for name, (dev, ino, birth, volume, end) in coverage.items()]
-    digest = hashlib.sha256(json.dumps([position, vector]).encode()).hexdigest()
     end = vector[-1][-1]
+    tail = _tail_identity(vector[-1][0], end, capture=capture)
+    digest = hashlib.sha256(json.dumps([position, vector, tail]).encode()).hexdigest()
     body = f"{len(vector):07x}{end:016x}{digest[:22]}"
     return f"o:@{body[:15]}\no:>{body[15:30]}\no:!{body[30:]}\n".encode("ascii")
 
@@ -1799,7 +1905,7 @@ def _quota_commit_keys(journal_dir, keys, coverage):
     def lines():
         for key in keys:
             yield (key + "\n").encode("ascii")
-        yield _quota_progress(coverage, position)
+        yield _quota_progress(coverage, position, capture=True)
 
     fd = os.open(journal_dir / _QUOTA_DEDUP_INDEX_NAME, os.O_WRONLY | os.O_APPEND)
     try:
@@ -1903,7 +2009,7 @@ def append_codex_quota_batch(
             fd = os.open(journal_dir / name, os.O_RDWR | os.O_APPEND | os.O_CREAT,
                          0o600)
             try:
-                _repair_torn_tail(fd)
+                _prepare_journal_append(fd, name)
                 st, identity = _quota_identity(fd=fd)
                 end = st.st_size
 
@@ -2029,6 +2135,9 @@ def append_record(
                     "dedupe_codex_quota requires a complete quota natural key"
                 )
             if natural_key in _QUOTA_DEDUP_KEYS:
+                # A process-local hit can outlive the covered observations.
+                # Prove both the worker's base and any unfooted growth.
+                _quota_batch_ranges(journal_dir, validate_only=True)
                 return None
 
         # ORDER MATTERS (#496 S5b §2.4). The dedupe no-write return above runs
@@ -2048,7 +2157,7 @@ def append_record(
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             _write_all(fd, data)
             os.fsync(fd)
             end_offset = os.fstat(fd).st_size
@@ -2173,7 +2282,7 @@ def append_records(
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             for index, data in enumerate(encoded, start=1):
                 _write_all(fd, data)
                 appended = True
@@ -2362,12 +2471,17 @@ def _complete_line_offset(path, size: int) -> int:
         return 0
     with open(path, "rb") as handle:
         handle.seek(size - 1)
-        if handle.read(1) == b"\n":
+        last = handle.read(1)
+        if last == b"\n":
             return size
         window = min(size, _COMPLETE_LINE_TAIL_WINDOW)
         handle.seek(size - window)
         tail = handle.read(window)
+    if not last or len(tail) != window:
+        raise OSError(f"short journal endpoint read: {path}")
     index = tail.rfind(b"\n")
+    if index < 0 and _PROVING_PREFIX.get() and size >= _TAIL_WINDOW:
+        raise JournalError(f"no complete journal endpoint: {path}")
     if index < 0:
         return 0
     return size - window + index + 1
@@ -3731,7 +3845,9 @@ DERIVATION_FRONTIER_EPOCH = 1020
 #: so every older generation is untrusted and the next rebuild reconstructs
 #: from the journal's origin. Bumped whenever the rule that advances the
 #: frontier changes.
-DERIVATION_PROOF_GENERATION = 2
+# Generation 2 checked only line endings. A lost tail can regrow to the
+# same newline, so it cannot establish continuity for a consumed index.
+DERIVATION_PROOF_GENERATION = 3
 
 
 @dataclass(frozen=True)
@@ -3760,17 +3876,219 @@ def _read_derivation_state(conn) -> "DerivationFrontier | None":
         "SELECT segment, offset, output_segment, output_offset, "
         "proof_generation FROM journal_derivation_frontier WHERE id = 1"
     ).fetchone()
-    if row is None or row[4] != DERIVATION_PROOF_GENERATION:
+    if (row is None or row[4] != DERIVATION_PROOF_GENERATION
+            or not _nonnegative_int(row[1])
+            or (row[2] is None) != (row[3] is None)
+            or (row[3] is not None and not _nonnegative_int(row[3]))):
         return None
     output_end = (None if row[2] is None or row[3] is None
                   else (str(row[2]), int(row[3])))
     return DerivationFrontier((str(row[0]), int(row[1])), output_end)
 
 
+def _tail_witness(cursor, proof, *, capture=False):
+    """The cursor, derivation point and any owed output are distinct claims."""
+    points = [cursor]
+    if proof is not None:
+        points.append(proof.frontier)
+        if proof.output_end is not None:
+            points.append(proof.output_end)
+    names = list_segments()
+    if any(name not in names for name, _ in points):
+        raise OSError("journal segment disappeared")
+    prior = [[name, (_cctally_core.JOURNAL_DIR / name).stat().st_size]
+             for name in names[:names.index(cursor[0])]]
+    # Deduplicate physical reads, but retain the roles. An absent proof
+    # and a proof exactly at the cursor otherwise have identical ends.
+    return {"version": 1, "prior": prior,
+            "proof": [list(point) for point in points[1:]],
+            "ends": [_tail_identity(name, end, capture=capture)
+                     for name, end in dict.fromkeys(points)]}
+
+
+def _requires_admission_summary(cursor) -> bool:
+    """The bootstrap may predate admission. Consumed observations cannot."""
+    return (cursor is not None and cursor[1] > 0
+            and not cursor[0].startswith(_lib_journal.BOOTSTRAP_PREFIX)
+            and account_bound_cutover_enforced())
+
+
+def _bound_tail(conn, cursor, proof, *, summary=None):
+    """Did an established account-bound index lose its retained prefix?
+
+    An apply-only rebuild can carry a frontier behind or ahead of the
+    applied cursor. A bootstrap can leave the first cycle with no proven
+    derivation at all. Trust only the exact combination witnessed at commit.
+    Whether it also suffices for classification is a separate question
+    answered by derivation_complete_through.
+    """
+    if summary is None:
+        summary = _read_admission_summary(conn)
+    if summary is None:
+        return _requires_admission_summary(cursor)
+    if summary.cutover_id is None and summary.boundary is None:
+        return False
+    if (summary.boundary is None
+            or summary.cutover_id != _lib_account_protocol.CUTOVER_OP_ID
+            or cursor is None or summary.scanned_high_water != cursor):
+        return True
+    if proof is None:
+        # _read_derivation_state also answers None for a malformed row
+        # or an obsolete generation. Neither is a witnessed absence.
+        if conn.execute(
+                "SELECT 1 FROM journal_derivation_frontier WHERE id = 1").fetchone():
+            return True
+    elif (proof.output_end is not None
+          and journal_coordinate_key(proof.output_end)
+          <= journal_coordinate_key(proof.frontier)):
+        return True
+    try:
+        return summary.tail != _tail_witness(cursor, proof)
+    except (OSError, ValueError, TypeError):
+        return True
+
+
+def journal_tail_requires_recovery(conn) -> bool:
+    """Inspect an already validated stats snapshot, without scheduling work."""
+    return _bound_tail(conn, _read_cursor(conn), _read_derivation_state(conn))
+
+
+def journal_cursor_verified(conn, *, require_outputs: bool) -> bool:
+    """Whether this snapshot can certify its applied cursor.
+
+    A retained partial derivation can still be replayed, but cannot
+    certify the cursor. Doctor reports normal outstanding output as
+    journal lag. Quarantine needs that output applied as well.
+    """
+    cursor = _read_cursor(conn)
+    summary = _read_admission_summary(conn)
+    if summary is None:
+        return not _requires_admission_summary(cursor)
+    proof = _read_derivation_state(conn)
+    if _bound_tail(conn, cursor, proof, summary=summary):
+        return False
+    if summary.boundary is None:
+        return True  # pre-cutover
+    if require_outputs:
+        return derivation_complete_through(proof, cursor)
+    return proof is not None and proof.frontier == cursor
+
+
+def _accounting_source(record) -> bool:
+    """An accounting input or retained decision, never protocol machinery.
+
+    Admission alone also accepts inventory episodes, account coordination
+    and future unknown operations. None proves that a populated index can
+    safely be replaced with the surviving prefix.
+    """
+    import _cctally_completion
+
+    payload = record.get("payload")
+    if not isinstance(payload, dict) or not antigravity_semantic_ok(record):
+        return False
+    if _is_codex_quota_record(record) or is_antigravity_receipt(record):
+        return True
+    if record.get("t") == "evt":
+        return payload.get("kind") in _EVT_SPECS
+    if record.get("t") == "obs":
+        return ("weekly_percent" in payload and "resets_at" in payload
+                and _cctally_completion.is_deriving_input(record))
+    return (record.get("t") == "op"
+            and payload.get("kind") in ("weekly_credit_floor", "sync_week"))
+
+
+def _require_tail_source(summary):
+    """Check the retained fence, prior extents and at least one real fact.
+
+    A disappearing segment cannot be interpreted as an empty segment. The
+    original cutover, unlike the cursor being repaired, is independent
+    durable evidence of which files were already present.
+    """
+    hw = journal_safe_high_water()
+    boundary = _whole_prefix_admission_boundary()
+    if hw is None or boundary is None or summary is None or summary.boundary is None:
+        raise JournalError("journal tail recovery lacks an admission boundary")
+    retained = _summary_boundary_document(summary.boundary)
+    actual = _summary_boundary_document(boundary)
+    if any(actual.get(k) != v for k, v in retained.items()):
+        raise JournalError("journal tail recovery found a different cutover")
+    names = list_segments()
+    required = []
+    for fence in (boundary, boundary.revision, boundary.revision3):
+        if fence is not None:
+            required.extend(fence.frozen_extents.items())
+            required.append((fence.segment, fence.end_offset))
+    if isinstance(summary.tail, dict):
+        required.extend(summary.tail.get("prior", []))
+    for name, extent in required:
+        if (name not in names or (_cctally_core.JOURNAL_DIR / name)
+                .stat().st_size < extent):
+            raise JournalError("journal tail recovery lacks a retained segment")
+    for name, offset, raw in iter_range(None, hw, names):
+        rec = _lib_journal.decode_line(raw)
+        if (rec is not None and _is_admitted(rec, name, offset, boundary)
+                and _accounting_source(rec)):
+            break
+    else:
+        raise JournalError("no retained accounting history for journal tail recovery")
+    lock = _acquire_leaf_lock()
+    try:
+        return hw, _tail_witness(hw, None, capture=True)
+    finally:
+        _release_leaf_lock(lock)
+
+
+def _check_recovery_prefix():
+    """Only appends beyond the original safe pin are allowed during replay."""
+    hw, witness = _TAIL_RECOVERY.get()
+    if witness != _tail_witness(hw, None):
+        raise JournalError("journal prefix changed during tail recovery")
+
+
+def recover_journal_tail() -> None:
+    """The detached owner's locked recheck. Caller owns maintenance EX
+    and ingest. This never advances a stale proof in place."""
+    import _cctally_db
+    path = pathlib.Path(_cctally_core.DB_PATH)
+    if _cctally_db._would_block_prod_stats(path):
+        raise JournalError("refusing journal tail recovery on production from a checkout")
+    _cctally_db.refuse_active_stats_controls()
+    import _cctally_store
+    conn = _cctally_store.stats_open_guarded(
+        path, connect=lambda db, **kw: sqlite3.connect(
+            pathlib.Path(db).as_uri() + "?mode=ro", uri=True, **kw))
+    try:
+        conn.execute("BEGIN")
+        epoch = conn.execute("PRAGMA user_version").fetchone()[0]
+        if (epoch == _cctally_core.STATS_INDEX_EPOCH
+                and not journal_tail_requires_recovery(conn)):
+            return
+        summary = _read_admission_summary(conn)
+    finally:
+        conn.close()
+    with _tail_source(summary):
+        rebuild_stats_index(context=RebuildContext(trigger="journal-tail-recovery"),
+                            complete_derivation=True)
+
+
+@contextlib.contextmanager
+def _tail_source(summary):
+    """Bind every pass to the same strict, whole-history recovery pin."""
+    with _proof_reads():
+        token = _TAIL_RECOVERY.set(_require_tail_source(summary))
+        try:
+            yield
+        finally:
+            _TAIL_RECOVERY.reset(token)
+
+
 def read_derivation_proof(conn) -> "DerivationFrontier | None":
     """The derivation proof of the index ``conn`` reads, inside the caller's
     validated snapshot (`_read_derivation_state`)."""
-    return _read_derivation_state(conn)
+    proof = _read_derivation_state(conn)
+    if proof is not None and _bound_tail(conn, _read_cursor(conn), proof):
+        return None
+    return proof
 
 
 def derivation_complete_through(proof, cursor) -> bool:
@@ -3875,6 +4193,90 @@ def _sound_line_boundary(coordinate) -> bool:
     return True
 
 
+def _derivation_family_readable(path):
+    """Never open an unproven WAL family before incident preservation."""
+    import _lib_stats_wal
+
+    return (path.exists() and _lib_stats_wal.inspect_wal_index_family(
+        path).get("verdict") in {"coherent", "wal_absent", "wal_empty"})
+
+
+def _lost_live_tail():
+    """Recover a broken *bound* predecessor even when the epoch gate or
+    another maintenance rebuild reached the store before ordinary ingest.
+
+    Missing, structurally corrupt and pre-cutover indexes retain the normal
+    origin replay. An apply-only build can carry a frontier distinct from
+    its cursor (or none at all). A witness covering that exact pair proves
+    retention independently of derivation. Completion can start at the
+    witnessed frontier, or at origin when there is none.
+    """
+    import _cctally_db
+
+    path = pathlib.Path(_cctally_core.DB_PATH)
+    if not _derivation_family_readable(path):
+        return None
+    summary = None
+    try:
+        with contextlib.closing(sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            conn.execute("BEGIN")
+            summary = _read_admission_summary(conn)
+            if (summary is not None and summary.cutover_id is None
+                    and summary.boundary is None):
+                return None
+            cursor = _read_cursor(conn)
+            if summary is not None:
+                proof = _read_derivation_state(conn)
+                if _bound_tail(conn, cursor, proof, summary=summary):
+                    return summary
+    except sqlite3.Error as exc:
+        if _cctally_db._is_sqlite_corruption_error(exc):
+            return None
+        if str(exc).startswith(("no such table:", "no such column:")):
+            # A schema without an admission summary predates the fence.
+            # Once a bound summary was read, even an earlier frontier
+            # schema requires validation against that recorded evidence.
+            return summary
+        raise
+    except (JournalError, TypeError, ValueError):
+        return summary
+    if summary is None:
+        # The table exists, but the row proving which fence the applied
+        # index consumed is gone. A surviving fence alone cannot replace it.
+        if _requires_admission_summary(cursor):
+            raise JournalError("applied journal cursor lacks its admission summary")
+    return None
+
+
+@contextlib.contextmanager
+def _live_completion_guard(*, high_water=None, update_quota_cache=True):
+    """Check before the epoch coordinator or revision writer can append.
+    Callers already serialize live replacement under maintenance and ingest.
+    """
+    import _cctally_store
+
+    if _TAIL_RECOVERY.get():
+        yield  # already checked by the tail owner or epoch coordinator
+        return
+    with _proof_reads():
+        summary = _lost_live_tail()
+        if summary is None:
+            yield
+            return
+        import _cctally_db
+        if _cctally_db._would_block_prod_stats(_cctally_core.DB_PATH):
+            raise JournalError("refusing journal tail recovery on production from a checkout")
+        _cctally_db.refuse_active_stats_controls()
+        with _cctally_store._journal_tail_claim(detected=True), _tail_source(summary):
+            # A pinned correction cannot silently widen its publication,
+            # and a caller holding cache locks cannot run quota recovery.
+            if not update_quota_cache or (high_water is not None and
+                    _safe_pinned_high_water(high_water) != _TAIL_RECOVERY.get()[0]):
+                raise JournalError("journal tail recovery needs a full live rebuild")
+            yield
+
+
 def read_trusted_derivation_state(path) -> "DerivationFrontier | None":
     """The derivation proof of the index at ``path`` when it can be
     trusted, else None (#825/#832 fix round A, Codex fix-round-1 Q1; the
@@ -3885,7 +4287,7 @@ def read_trusted_derivation_state(path) -> "DerivationFrontier | None":
     coordinates (the frontier and any output end beyond it) name segments the
     journal still has, at complete-line boundaries inside them. A
     previous-release index, a corrupt or missing file,
-    or any doubt answers None, and the caller replays from the cutover.
+    or any doubt answers None, and the caller replays from the origin.
 
     The live index is read only when its WAL/SHM family is raw-classified
     safe, exactly as `_observe_selector_desynchronization` reads it (#514):
@@ -3893,13 +4295,8 @@ def read_trusted_derivation_state(path) -> "DerivationFrontier | None":
     before the rebuild's cutover preserves the incident bytes, destroying the
     evidence the publication protocol (#496) exists to keep. An unproven
     family answers None, the conservative start."""
-    import _lib_stats_wal
-
     path = pathlib.Path(path)
-    if not path.exists():
-        return None
-    wal_index = _lib_stats_wal.inspect_wal_index_family(path)
-    if wal_index.get("verdict") not in {"coherent", "wal_absent", "wal_empty"}:
+    if not _derivation_family_readable(path):
         return None
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
@@ -3909,8 +4306,9 @@ def read_trusted_derivation_state(path) -> "DerivationFrontier | None":
         epoch = conn.execute("PRAGMA user_version").fetchone()[0]
         if type(epoch) is not int or epoch < DERIVATION_FRONTIER_EPOCH:
             return None
-        state = _read_derivation_state(conn)
-    except (sqlite3.Error, TypeError, ValueError):
+        conn.execute("BEGIN")
+        state = read_derivation_proof(conn)
+    except (sqlite3.Error, TypeError, ValueError, JournalError, OSError):
         return None
     finally:
         conn.close()
@@ -3984,6 +4382,8 @@ def _iter_segment_lines(seg_path, lo: int, hi: int, *, on_bytes=None):
         while pos < hi:
             data = fh.read(min(_SEGMENT_READ_CHUNK, hi - pos))
             if not data:
+                if _PROVING_PREFIX.get():
+                    raise JournalError(f"short journal replay: {name}@{pos}")
                 break
             pos += len(data)
             if on_bytes is not None:
@@ -4056,6 +4456,8 @@ def _iter_range_with_segments(cursor, hw, segments, *, on_segment=None,
     """
     hw_seg, hw_size = hw
     if hw_seg not in segments:
+        if _PROVING_PREFIX.get():
+            raise JournalError(f"journal segment disappeared: {hw_seg}")
         return
     hw_idx = segments.index(hw_seg)
     start_idx, start_off = 0, 0
@@ -4127,10 +4529,14 @@ def _cursor_line_boundary(cursor, hw):
         limit = (int(hw[1]) if segment == hw[0]
                  else os.path.getsize(path))
     except OSError:
+        if _PROVING_PREFIX.get():
+            raise
         return cursor
     try:
         boundary = _complete_line_offset(path, min(offset, limit))
     except OSError:
+        if _PROVING_PREFIX.get():
+            raise
         # The conservative boundary (re-read the segment from its start),
         # exactly what the swallowed read answered before fix round K11.
         boundary = 0
@@ -4173,6 +4579,8 @@ def _safe_pinned_high_water(high_water, segments=None, sizes=None):
     if segments is None:
         segments = list_segments()
     if segment not in segments:
+        if _PROVING_PREFIX.get():
+            raise JournalError(f"journal segment disappeared: {segment}")
         return (segment, size)
     index = segments.index(segment)
     journal_dir = _cctally_core.JOURNAL_DIR
@@ -4181,12 +4589,19 @@ def _safe_pinned_high_water(high_water, segments=None, sizes=None):
             # A repair may have truncated the segment below a size pinned
             # earlier; the bytes past its current end are gone, and the
             # boundary search must not read past them.
-            size = min(size, os.path.getsize(journal_dir / segment))
+            current = os.path.getsize(journal_dir / segment)
+            if current < size and _PROVING_PREFIX.get():
+                raise JournalError("journal retreated while pinning its prefix")
+            size = min(size, current)
         except OSError:
+            if _PROVING_PREFIX.get():
+                raise
             return (segment, size)
         try:
             return (segment, _complete_line_offset(journal_dir / segment, size))
         except OSError:
+            if _PROVING_PREFIX.get():
+                raise
             # The conservative endpoint: nothing of the segment is consumed.
             return (segment, 0)
     for earlier in range(index - 1, -1, -1):
@@ -4195,12 +4610,16 @@ def _safe_pinned_high_water(high_water, segments=None, sizes=None):
             raw = (int(sizes[earlier]) if sizes is not None
                    else os.path.getsize(journal_dir / name))
         except (OSError, IndexError, TypeError, ValueError):
+            if _PROVING_PREFIX.get():
+                raise
             return (segment, 0)
         if raw <= 0:
             continue
         try:
             complete = _complete_line_offset(journal_dir / name, raw)
         except OSError:
+            if _PROVING_PREFIX.get():
+                raise
             complete = 0
         return (segment, 0) if complete == raw else (name, complete)
     return (segment, 0)
@@ -12391,15 +12810,34 @@ def _defer_derivation_before_owed_outputs(decoded, stop, proof) -> int:
     return stop
 
 
+@_proof_reads()
 def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                codex_apply=None, post_commit=None,
                meter_rate_change=None, prepared_close=None) -> IngestResult:
     import _cctally_store
-    # Step 1: HW snapshot (leaf lock, µs). Lines appended after this — by other
-    # processes OR by this cycle's own evt emission — are past HW and belong to
-    # the next cycle (§5.2.1, closes the skipped-append race). #946: the SAFE
-    # high water, the end of the last complete line under the same hold.
+    # A current epoch says nothing about the journal bytes this index
+    # consumed. Check even an empty directory, before the cache leg and
+    # before the idle fast return. A completed owner may have died before
+    # acknowledging its request; let its successor settle that request.
+    with _cctally_store.current_stats_snapshot(conn):
+        stored_cursor = _read_cursor(conn)
+        stored_proof = _read_derivation_state(conn)
+        if (_cctally_store.journal_tail_recovery_pending()
+                or _bound_tail(conn, stored_cursor, stored_proof)):
+            raise _JournalTailLost()
+    # #797/#823/#840: establish before interpreting the journal, but only
+    # after validating the predecessor. This can append a revision fence.
+    establish_revision_before_decision()
+    # #946: pin the end of the last complete line. Anything appended
+    # afterwards, including the cycle's own decisions, is next cycle's work.
     hw = journal_safe_high_water()
+    if (stored_cursor is not None and stored_cursor[1] > 0
+            and (hw is None or journal_coordinate_key(hw)
+                 < journal_coordinate_key(stored_cursor))):
+        with _cctally_store.current_stats_snapshot(conn):
+            summary = _read_admission_summary(conn)
+            if summary is not None and summary.boundary is not None:
+                raise _JournalTailLost()
     # An empty journal (no segments yet) has nothing to consume. Normally that is
     # a no-op cycle — BUT a LIVE-only entry that appends no journal line of its
     # own must still run even on a still-empty journal: the Design-C budget-config
@@ -12429,18 +12867,8 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
     else:
         hw_seg, hw_size = hw
 
-        # Step 2: read cursor -> HW in canonical order; decode, counting
-        # malformed. Keep each record's (segment, offset) so the cache leg can
-        # truncate the cursor on a prefix-stop. #825/#832 spec 6: the cursor is
-        # read on a snapshot proven current (epoch + protocol marker), so a
-        # supplied or retained connection cannot plan from an index a
-        # previous-release process republished.
-        with _cctally_store.current_stats_snapshot(conn):
-            stored_cursor = _read_cursor(conn)
-            # Fix round J3 (Codex cycle 3 verification P1-1): read in the
-            # same snapshot as the cursor, so the owed-output check below
-            # judges the proof this cursor was published with.
-            stored_proof = _read_derivation_state(conn)
+        # Step 2: read from the applied pair in the validated snapshot
+        # above. Keep each coordinate for the cache leg's prefix stop.
         # #946 endpoint check: a stored cursor off a line boundary resumes
         # from the boundary before it (see `_cursor_line_boundary`).
         cursor = _cursor_line_boundary(stored_cursor, hw)
@@ -12728,8 +13156,6 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
         # segment past the (absent) HW — replayed idempotently next cycle. So do
         # not touch the cursor here.
         if cursor_target is not None:
-            _advance_admission_summary(
-                conn, boundary, excluded, cursor, cursor_target)
             # #825/#832 fix round A: this cycle derived every input it
             # consumed, so the derivation frontier follows the cursor — but
             # only while the two were equal. A frontier behind the cursor
@@ -12751,8 +13177,14 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
             # row reads as absent, so it is never extended or restamped.
             if (cursor_target != cursor and cursor == stored_cursor
                     and _read_derivation_frontier(conn) == cursor):
+                output_end = journal_safe_high_water()
+                if (output_end is None or journal_coordinate_key(output_end)
+                        < journal_coordinate_key(cursor_target)):
+                    raise JournalError("journal retreated during ingest")
                 _write_derivation_frontier(
-                    conn, cursor_target, output_end=journal_safe_high_water())
+                    conn, cursor_target, output_end=output_end)
+            _advance_admission_summary(
+                conn, boundary, excluded, cursor, cursor_target)
             _write_cursor(conn, cursor_target[0], cursor_target[1])
         conn.commit()
     except BaseException:
@@ -13016,7 +13448,7 @@ def _run_stats_ingest_once(
                                   post_commit=post_commit,
                                   meter_rate_change=meter_rate_change,
                                   prepared_close=prepared_close)
-        except CorrectionRebuildRequired:
+        except (CorrectionRebuildRequired, _JournalTailLost):
             # The public boundary must unwind its transaction, internally owned
             # connection, ingest lock, and maintenance-shared lock before it can
             # seek maintenance EXCLUSIVE in total order.
@@ -13347,9 +13779,6 @@ def run_stats_ingest(
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("WRITE", entry="run_stats_ingest")
-    # #797/#823/#840 spec 4.6 B2: ingest is an authoritative decision, so
-    # the revision-2 boundary is in the journal before it interprets it.
-    establish_revision_before_decision()
     kwargs = {
         "mode": mode,
         "timeout_s": timeout_s,
@@ -13364,8 +13793,24 @@ def run_stats_ingest(
             None if locks_held
             else _cctally_five_hour_close.prepare_close_source(conn)),
     }
+
+    def attempt(options):
+        try:
+            return _run_stats_ingest_once(**options)
+        except _JournalTailLost:
+            import _cctally_db
+            import _cctally_store
+            outcome = _cctally_store.defer_journal_tail_recovery()
+            detail = {
+                "spawned": "started in the background",
+                "pending": "is pending",
+                "failed": "could not start",
+            }[outcome]
+            raise _cctally_db.StatsRebuildDeferred(
+                outcome, f"journal tail recovery {detail}; retry shortly") from None
+
     try:
-        return _run_stats_ingest_once(**kwargs)
+        return attempt(kwargs)
     except CorrectionRebuildRequired as signal:
         if not signal.recovery_eligible:
             raise
@@ -13400,7 +13845,7 @@ def run_stats_ingest(
         retry_kwargs = dict(kwargs)
         retry_kwargs["conn"] = None
         try:
-            result = _run_stats_ingest_once(**retry_kwargs)
+            result = attempt(retry_kwargs)
         except Exception as exc:
             wrapped = CorrectionRecoveryError(
                 _correction_recovery_guidance(
@@ -13505,6 +13950,7 @@ REBUILD_TRIGGERS = frozenset({
     "rederive-recovery",
     "correction-recovery-in-band",
     "epoch-transition",
+    "journal-tail-recovery",
     "test-fixture",
 })
 
@@ -15854,7 +16300,7 @@ def _cache_writer(cache_path):
     return cache
 
 
-def _with_admission_flocks(fn, *, timeout=15.0):
+def _with_admission_flocks(fn, *, timeout=15.0, hold_stats=None):
     """``fn(cache)`` inside one `BEGIN IMMEDIATE` under both writer flocks;
     `_LOCKS_BUSY` when the flocks or the database are busy."""
     from _lib_cache_writer_lock import (
@@ -15872,6 +16318,7 @@ def _with_admission_flocks(fn, *, timeout=15.0):
         return _LOCKS_BUSY
     if held is None:
         return _LOCKS_BUSY
+    held_from = time.monotonic() if hold_stats is not None else None
     cache = None
     try:
         cache = _cache_writer(cache_path)
@@ -15887,10 +16334,31 @@ def _with_admission_flocks(fn, *, timeout=15.0):
     finally:
         if cache is not None:
             cache.close()
+        if hold_stats is not None:
+            elapsed = time.monotonic() - held_from
+            hold_stats["totalSeconds"] = hold_stats.get("totalSeconds", 0.0) + elapsed
+            hold_stats["maxSeconds"] = max(hold_stats.get("maxSeconds", 0.0), elapsed)
         release_cache_writer_flocks(held)
 
 
 _LOCKS_BUSY = object()
+
+
+_TAIL_QUOTA_PENDING = "codex_quota_tail_repair"
+
+
+def _tail_quota_in_progress(cache):
+    """Fence independent replays while a domain may be only partly retired.
+
+    The generation is the existing recovery obligation's. Replacing the
+    population with a destructive clear supersedes this fence too.
+    """
+    import _cctally_cache as cc
+    generation = cc.codex_quota_obligation_generation(
+        cc.read_codex_quota_obligation(cache))
+    return generation is not None and cache.execute(
+        "SELECT 1 FROM cache_meta WHERE key = ? AND value = ?",
+        (_TAIL_QUOTA_PENDING, generation)).fetchone() is not None
 
 
 def _adoptable_progress(progress, *, generation, high_water) -> bool:
@@ -15926,7 +16394,7 @@ def _adoptable_progress(progress, *, generation, high_water) -> bool:
 
 
 def _quota_recovery_prologue(*, explicit: bool,
-                             high_water=None) -> _QuotaRecoveryAdmission:
+                             high_water=None, hold_stats=None) -> _QuotaRecoveryAdmission:
     """Admit (or refuse) one recovery pass and adopt compatible progress, in
     one transaction under both flocks, BEFORE the journal is read (A2-2,
     A2-3). Not tracked when the cache is absent, placement is inactive or no
@@ -15949,6 +16417,8 @@ def _quota_recovery_prologue(*, explicit: bool,
         if not (_cc.codex_quota_placement_active(cache)
                 and _qs.obligation_held(cache)):
             return _NOT_TRACKED
+        if _tail_quota_in_progress(cache):
+            return _QuotaRecoveryAdmission(None, "journalTailRecovery", None)
         generation = _cc.codex_quota_obligation_generation(
             _cc.read_codex_quota_obligation(cache))
         state = _cc.load_codex_quota_recovery_admission(cache, generation)
@@ -15980,7 +16450,7 @@ def _quota_recovery_prologue(*, explicit: bool,
                 adopted = candidate
         return _QuotaRecoveryAdmission(generation, None, adopted)
 
-    result = _with_admission_flocks(admit)
+    result = _with_admission_flocks(admit, hold_stats=hold_stats)
     if result is _LOCKS_BUSY:
         return _QuotaRecoveryAdmission(None, "locksBusy", None)
     if result is None:
@@ -15989,7 +16459,7 @@ def _quota_recovery_prologue(*, explicit: bool,
 
 
 def _quota_recovery_settle(admission: _QuotaRecoveryAdmission,
-                           reason) -> None:
+                           reason, *, hold_stats=None) -> None:
     """Settle an admitted pass's attempt (A2-3): a yield is refunded, durable
     forward progress resets the count, a deterministic failure parks, and a
     cleared obligation drops the record. Never raises: a settlement that
@@ -16016,7 +16486,7 @@ def _quota_recovery_settle(admission: _QuotaRecoveryAdmission,
         return None
 
     try:
-        _with_admission_flocks(settle)
+        _with_admission_flocks(settle, hold_stats=hold_stats)
     except (sqlite3.Error, OSError):
         pass
 
@@ -16566,6 +17036,180 @@ def _resolve_quota_cache_coverage(cache_path, high_water, decoded_end=None):
     return vector, covered, _lib_cache_coverage.REASON_OK, snapshot
 
 
+def _legacy_tail_quota_upgrade(cache) -> bool:
+    """Require an empty legacy quota population. Return whether migration
+    062 armed its initial obligation before a downgrade trimmed its stamp.
+
+    The open-block backfill can run that migration after a rebuild's quota
+    pass. Only its original marker can wait for a later active placement
+    pass. A regenerated obligation or any partial work needs reconciliation.
+    """
+    import _cctally_cache as cc
+    import _cctally_db as db
+    import _lib_codex_quota_store as qs
+
+    unavailable = JournalError("quota placement unavailable during journal tail repair")
+    if cache.execute(
+            "SELECT 1 FROM quota_window_snapshots "
+            "WHERE source = 'codex' LIMIT 1").fetchone():
+        raise unavailable
+    markers = cache.execute(
+        "SELECT key, value FROM cache_meta WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
+        (cc.CODEX_QUOTA_OBLIGATION_KEY, qs.INCONSISTENT_KEY,
+         _TAIL_QUOTA_PENDING, _INDEXING_PROGRESS_KEY, _PLACEMENT_PROGRESS_KEY,
+         cc.CODEX_QUOTA_RECOVERY_ADMISSION_KEY, _lib_cache_coverage.PROGRESS_KEY)
+    ).fetchall()
+    if not markers:
+        return False
+    if (len(markers) != 1 or markers[0][0] != cc.CODEX_QUOTA_OBLIGATION_KEY
+            or cache.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?1 "
+                "UNION ALL SELECT 1 FROM schema_migrations_skipped WHERE name = ?1",
+                (db.CODEX_QUOTA_OCCURRENCES_MIGRATION,)).fetchone()):
+        raise unavailable
+    # Match exactly the UTC, seconds-precision marker emitted by
+    # _062_codex_quota_occurrences, including its lack of generation.
+    raw = markers[0][1]
+    try:
+        stamp = dt.datetime.strptime(json.loads(raw)["armedAt"], "%Y-%m-%dT%H:%M:%SZ")
+    except (KeyError, TypeError, ValueError):
+        raise unavailable from None
+    if raw != json.dumps(
+            {"armedAt": stamp.isoformat(timespec="seconds") + "Z",
+             "reason": "upgrade"}, sort_keys=True, separators=(",", ":")):
+        raise unavailable
+    return True
+
+
+def _reconcile_tail_quota(raw, cutover_claude, hw, boundary, counters, hold_stats):
+    """Reconcile journal evidence before the origin quota replay.
+
+    Compare outside the writer flocks. Keep new observations beyond the
+    replay pin as evidence only, without advancing the fold past that pin.
+    Every bounded commit checks the affected domains under both flocks and
+    leaves placement owed to the existing resumable recovery sweep.
+    """
+    import tempfile
+    import _cctally_cache as cc
+    import _lib_codex_quota_store as qs
+
+    path = _cctally_core.CACHE_DB_PATH
+    if not path.exists():
+        if raw:
+            raise JournalError("missing cache for journal tail quota recovery")
+        return
+
+    domains = qs.DomainResolver(None)
+    latest = {}
+
+    def survivors():
+        for start in range(0, len(raw), 512):
+            stop = min(start + 512, len(raw))
+            records, coords = _decode_quota_chunk(
+                raw.lines(start, stop), raw.coordinates(start, stop),
+                cutover_claude, counters)
+            occs = _quota_occurrences_of(records, coords, domains)
+            if len(occs) != stop - start:
+                raise JournalError("unverifiable retained quota record")
+            latest.update(coords)
+            yield from occs
+
+    def later_records(start, end):
+        for segment, offset, line in iter_range(start, end):
+            counters["lines"] += 1
+            counters["bytes"] += len(line) + 1
+            rec = _lib_journal.decode_line(line)
+            if rec is None:
+                continue
+            counters["decodes"] += 1
+            if not (_is_codex_quota_record(rec)
+                    and _is_admitted(rec, segment, offset, boundary)):
+                continue
+            _normalize_legacy_account_stamp(rec, cutover_claude)
+            occs = _quota_occurrences_of([rec], [(segment, offset)], domains)
+            if not occs:
+                raise JournalError("unverifiable later quota record")
+            latest[segment] = offset
+            yield from occs
+
+    original = path.stat()
+    with tempfile.TemporaryDirectory(dir=path.parent) as temporary, contextlib.closing(
+            sqlite3.connect(pathlib.Path(temporary) / "retained.db")) as scratch:
+        with contextlib.closing(sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True)) as probe:
+            placement = cc.codex_quota_placement_active(probe)
+            if placement:
+                qs.journal_tail_changes(probe, scratch, survivors())
+            elif raw:
+                raise JournalError("quota placement unavailable during journal tail repair")
+
+        def repair(cache):
+            if (not os.path.samestat(original, path.stat())
+                    or cc.codex_quota_placement_active(cache) != placement):
+                raise JournalError("quota cache replaced during tail repair")
+            if not placement:
+                # A downgrade can trim the 062 marker before the next stats
+                # rebuild. With no retained quota, check under both flocks
+                # that the old cache has no readings or unfinished placement
+                # to explain. Leave the inactive tables untouched (#973 C12).
+                _legacy_tail_quota_upgrade(cache)
+                cc._invalidate_codex_journal_coverage_certificate(cache)
+                return True
+            budget = qs.TransactionBudget(cache)
+            if first:
+                cc._invalidate_codex_journal_coverage_certificate(cache)
+                cache.execute("DELETE FROM cache_meta WHERE key IN (?, ?)",
+                              (_INDEXING_PROGRESS_KEY, _PLACEMENT_PROGRESS_KEY))
+                if batch:
+                    cc.arm_codex_quota_obligation(
+                        cache, "journalTailRecovery", regenerate=True)
+                if not final:
+                    generation = cc.codex_quota_obligation_generation(
+                        cc.read_codex_quota_obligation(cache))
+                    cache.execute(
+                        "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
+                        (_TAIL_QUOTA_PENDING, generation))
+            elif not _tail_quota_in_progress(cache):
+                raise JournalError("quota repair population changed")
+            if batch:
+                result = qs.reconcile_journal_tail(
+                    cache, scratch, batch, decisions=_CodexAttributionOracle(cache),
+                    anchors=(_codex_anchor_resolver(cache)
+                             if _cache_has_anchor_column(cache) else None))
+                if result.changed_rows:
+                    cc._bump_codex_physical_mutation_seq(cache)
+            if final:
+                cache.execute("DELETE FROM cache_meta WHERE key = ?",
+                              (_TAIL_QUOTA_PENDING,))
+            if budget.over():
+                raise qs.PlacementOverflow("quota repair exceeded transaction budget")
+            return True
+
+        first = True
+        through = hw
+        units = qs.journal_tail_units(scratch) if placement else [((), True)]
+        for batch, final in units:
+            _check_recovery_prefix()
+            end = journal_safe_high_water()
+            if (end is None or journal_coordinate_key(end)
+                    < journal_coordinate_key(through)):
+                raise JournalError("quota journal retreated during tail repair")
+            if through != end:
+                later = later_records(through, end)
+                if placement:
+                    qs.retain_tail_evidence(scratch, later)
+                elif next(later, None) is not None:
+                    raise JournalError("quota placement unavailable during journal tail repair")
+                through = end
+            # A walk may have crashed after writing a complete line. Its
+            # segment must be durable BEFORE even the first cache mutation.
+            _sync_unproven_quota(latest.items())
+            latest.clear()
+            if _with_admission_flocks(repair, hold_stats=hold_stats) is not True:
+                raise JournalError("quota cache unavailable during journal tail repair")
+            first = False
+
+
 def _rebuild_quota_cache_leg_raw(
     quota_raw, decoded, cutover_claude, counters=None, *,
     high_water=None, coverage=None, decoded_end=None, snapshot_out=None,
@@ -16652,6 +17296,20 @@ def _rebuild_quota_cache_leg_raw(
     if not cache_path.exists():
         return 0.0
 
+    if _TAIL_RECOVERY.get() and not quota_raw:
+        # An inactive 062 cannot settle an upgrade or mint coverage. Keep
+        # its obligation intact so _write_quota_projection_state gates the
+        # published projection. Any actual replay duty still blocks repair.
+        import _cctally_cache as cc
+        with contextlib.closing(sqlite3.connect(
+                cache_path.as_uri() + "?mode=ro", uri=True)) as probe:
+            probe.execute("BEGIN")
+            if (not cc.codex_quota_placement_active(probe)
+                    and _legacy_tail_quota_upgrade(probe)):
+                if file_accounts or attributions or elision_gaps:
+                    raise JournalError("quota placement unavailable during journal tail repair")
+                return 0.0
+
     # F11's intact path (spec §4.4). Decided from a read-only WAL snapshot
     # BEFORE any flock is requested, so a covered cache costs this rebuild zero
     # writer-lock hold rather than the measured 23.0 s it costs today. The
@@ -16661,7 +17319,7 @@ def _rebuild_quota_cache_leg_raw(
     vector, covered, verdict, snapshot = _resolve_quota_cache_coverage(
         cache_path, high_water, decoded_end)
     if (verdict == _lib_cache_coverage.REASON_OK
-            and _snapshot_obligation_held(snapshot)):
+            and (_TAIL_RECOVERY.get() or _snapshot_obligation_held(snapshot))):
         # #973 C9: a held obligation owes indexing (an upgrade), or a
         # completion its own certificate cannot see (an overflow), so a
         # certificate reaching the pin does not make the cache intact.
@@ -17695,6 +18353,13 @@ def _run_bounded_recovery(
                 import _cctally_store
                 _cctally_store.apply_writer_temp_store(cache)
                 cache.execute("BEGIN IMMEDIATE")
+                # Another pass can have been admitted before the tail
+                # owner interrupted the old population. Never mint over
+                # an unfinished unit, even on that pass's first chunk.
+                if _tail_quota_in_progress(cache):
+                    cache.rollback()
+                    outcome, stop_reason = "incomplete", "journalTailRecovery"
+                    break
                 txn_start = cache.total_changes
                 chunk_end = replay_end
                 if chunk_index > 0 or adopted is not None:
@@ -18262,18 +18927,20 @@ def rebuild_stats_index(
             raise ValueError(
                 "complete_derivation applies to the live destination only")
         import _cctally_completion
-        if high_water is None:
-            # #797/#823/#840 spec 4.6 B2: recovery and maintenance rebuilds
-            # are authoritative decisions; the revision-2 boundary is in the
-            # journal before completion reads its prefix, so completion's own
-            # append never races the boundary's.
-            establish_revision_before_decision(scan=True)
-        return _cctally_completion.complete_and_rebuild(
-            context=context,
-            high_water=high_water,
-            update_quota_cache=update_quota_cache,
-            before_swap=before_swap,
-        )
+        with _live_completion_guard(
+                high_water=high_water, update_quota_cache=update_quota_cache):
+            if high_water is None:
+                # #797/#823/#840 spec 4.6 B2: recovery and maintenance rebuilds
+                # are authoritative decisions; the revision-2 boundary is in the
+                # journal before completion reads its prefix, so completion's own
+                # append never races the boundary's.
+                establish_revision_before_decision(scan=True)
+            return _cctally_completion.complete_and_rebuild(
+                context=context,
+                high_water=high_water,
+                update_quota_cache=update_quota_cache,
+                before_swap=before_swap,
+            )
     import _cctally_retention
 
     with _cctally_retention.retention_shared(label="stats rebuild"):
@@ -18617,6 +19284,8 @@ def _rebuild_stats_index_locked(
             # WITHOUT admission, so past the frozen extents only a proven
             # Codex-quota-only segment may be elided; anything else is read
             # and admitted line by line.
+            if _TAIL_RECOVERY.get():
+                return False
             if not _lib_segment_summary.admission_permits_elision(
                     admission_boundary, name, hi,
                     elision.summaries.get(name)):
@@ -18946,8 +19615,16 @@ def _rebuild_stats_index_locked(
             # continues the obligation's committed progress rather than
             # replaying it again. Its pin is the obligation's; the records
             # past it reach the cache by the normal fold after it clears.
+            tail_holds = {} if _TAIL_RECOVERY.get() else None
+            if tail_holds is not None:
+                _reconcile_tail_quota(
+                    quota_raw, cutover_claude, hw, admission_boundary,
+                    traversal.setdefault("tail_reconciliation",
+                                         {"lines": 0, "bytes": 0, "decodes": 0}),
+                    tail_holds)
             quota_admission = _quota_recovery_prologue(
-                explicit=context.trigger in ("db-rebuild", "db-unblock"))
+                explicit=context.trigger in ("db-rebuild", "db-unblock"),
+                hold_stats=tail_holds)
             try:
                 if quota_admission.refusal is not None:
                     quota_coverage.update({
@@ -18971,7 +19648,15 @@ def _rebuild_stats_index_locked(
                 raise
             _quota_recovery_settle(
                 quota_admission,
-                (quota_coverage.get("remainder") or {}).get("reason"))
+                (quota_coverage.get("remainder") or {}).get("reason"),
+                hold_stats=tail_holds)
+            if tail_holds is not None:
+                quota_lock_hold += tail_holds.get("totalSeconds", 0.0)
+                quota_hold_stats["maxSeconds"] = max(
+                    quota_hold_stats.get("maxSeconds", 0.0),
+                    tail_holds.get("maxSeconds", 0.0))
+                if not quota_coverage.get("complete"):
+                    raise JournalError("quota recovery incomplete after journal tail loss")
         quota_raw = []
         phase_seconds["quota_cache_leg"] = round(
             time.monotonic() - leg_started, 6)
@@ -19148,10 +19833,10 @@ def _rebuild_stats_index_locked(
                 last_seen.resolve(cutover_claude, _lib_accounts.UNATTRIBUTED),
             )
             if hw is not None:
-                _write_admission_summary(conn, rebuild_admission)
                 rebuild_quarantine.persist(conn)
                 _record_excluded_revisions(conn, excluded_decisions)
                 _write_derivation_frontier(conn, derivation_frontier)
+                _write_admission_summary(conn, rebuild_admission)
                 _write_cursor(conn, hw[0], hw[1])
             conn.commit()
         except BaseException:
@@ -19232,6 +19917,13 @@ def _rebuild_stats_index_locked(
         scratch, phase="fresh pre-publication validation"
     )
 
+    if _TAIL_RECOVERY.get() and target_path is None:
+        _check_recovery_prefix()
+        # Also validate the final extent including decisions emitted by
+        # completion. Never publish the stale predecessor on a short read.
+        proof = read_trusted_derivation_state(scratch)
+        if proof is None or proof.frontier != hw:
+            raise JournalError("journal tail recovery produced an unverified index")
     _lib_rebuild_progress.phase("rebuild:publish")
     publication_started = time.monotonic()
     incident = _publish_rebuilt_stats_index(
@@ -20665,7 +21357,8 @@ def _ensure_account_bound_dir() -> None:
 def _atomic_write_json(path, doc) -> None:
     """temp + fsync + os.replace + directory fsync."""
     path = pathlib.Path(path)
-    _ensure_account_bound_dir()
+    if path.parent != _cctally_core.JOURNAL_DIR:
+        _ensure_account_bound_dir()
     data = (json.dumps(doc, sort_keys=True, separators=(",", ":"))
             + "\n").encode("utf-8")
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -21172,7 +21865,7 @@ def _ensure_original_cutover(*, now_utc=None):
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             start = os.fstat(fd).st_size
             extents = _frozen_extents(journal_dir, seg_name, seg_created,
                                       start)
@@ -21782,7 +22475,7 @@ def _establish_account_bound_revision(cutover_boundary, *, now_utc=None):
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             first = os.fstat(fd).st_size
             head = (b"" if reconciliation is None
                     else _lib_journal.encode_line(reconciliation))
@@ -21908,7 +22601,7 @@ def _establish_account_bound_revision3(boundary, *, now_utc=None):
                     os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             first = os.fstat(fd).st_size
             head = (b"" if reconciliation is None
                     else _lib_journal.encode_line(reconciliation))
@@ -22306,7 +22999,7 @@ def record_legacy_spool_inventory_incomplete(failure, *, now_utc=None):
             seg_name, seg_path, seg_created, fd = _open_append_target(
                 now_utc, explicit_now)
             try:
-                _repair_torn_tail(fd)
+                _prepare_journal_append(fd, seg_name)
                 start = os.fstat(fd).st_size
                 _write_all(fd, data)
                 _account_bound_seam("inventory-after-append")
@@ -22462,7 +23155,7 @@ def append_legacy_spool_activity(*, changed, new_state, reason, now_utc=None) ->
     try:
         seg_name, seg_path, seg_created, fd = _open_append_target(now_utc, explicit_now)
         try:
-            _repair_torn_tail(fd)
+            _prepare_journal_append(fd, seg_name)
             start = os.fstat(fd).st_size
             _write_all(fd, data)
             _account_bound_seam("activity-after-append")
@@ -23120,6 +23813,7 @@ class AdmissionSummary:
     #: #1019/#1014 (spec 4.7 C3): the revision-3 boundary's id, for the same
     #: reason.
     revision3_id: str | None = None
+    tail: dict | None = None
 
     def extend(self, excluded) -> None:
         if not excluded:
@@ -23200,7 +23894,11 @@ def _read_admission_summary(conn):
         counts = json.loads(row[3] or "{}")
     except ValueError:
         counts = {}
+    tail = None
+    if _hw(row[1]) is not None:
+        tail = json.loads(row[1]).get("tail")
     return AdmissionSummary(
+        tail=tail,
         cutover_id=row[0],
         scanned_high_water=_hw(row[1]),
         excluded_total=int(row[2] or 0),
@@ -23221,6 +23919,16 @@ def _write_admission_summary(conn, summary: AdmissionSummary) -> None:
             return None
         return _coordinate_json(_lib_account_protocol.Coordinate(*value))
 
+    scanned = _hw(summary.scanned_high_water)
+    if scanned is not None and summary.boundary is not None:
+        proof = _read_derivation_state(conn)
+        lock = _acquire_leaf_lock()
+        try:
+            witness = _tail_witness(summary.scanned_high_water, proof, capture=True)
+        finally:
+            _release_leaf_lock(lock)
+        scanned = json.dumps(dict(json.loads(scanned), tail=witness),
+                             sort_keys=True, separators=(",", ":"))
     conn.execute(
         "INSERT OR REPLACE INTO journal_admission_summary "
         "(id, cutover_id, scanned_high_water, excluded_total, "
@@ -23230,7 +23938,7 @@ def _write_admission_summary(conn, summary: AdmissionSummary) -> None:
         "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             summary.cutover_id,
-            _hw(summary.scanned_high_water),
+            scanned,
             summary.excluded_total,
             json.dumps(summary.family_counts, sort_keys=True,
                        separators=(",", ":")),
@@ -23415,9 +24123,10 @@ def run_epoch_transition(*, claude_json_path=None) -> str:
     previous-release ingest may have derived current readings unstamped (its
     decisions are excluded). The replaced index's applied cursor proves
     neither, so completion replays from the derivation frontier only a
-    current index can certify, else from the cutover."""
-    claude_key = _resolve_claude_cutover_identity(claude_json_path)
-    recorded = append_accounts_cutover_op(claude_key)
-    rebuild_stats_index(context=RebuildContext(trigger="epoch-transition"),
-                        complete_derivation=True)
+    current index can certify, else from the journal origin."""
+    with _live_completion_guard():
+        claude_key = _resolve_claude_cutover_identity(claude_json_path)
+        recorded = append_accounts_cutover_op(claude_key)
+        rebuild_stats_index(context=RebuildContext(trigger="epoch-transition"),
+                            complete_derivation=True)
     return recorded

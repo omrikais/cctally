@@ -243,12 +243,12 @@
                 {
                     "details": {
                         "path": "$HOME/.local/share/cctally/cache.db",
-                        "registry_size": 62,
+                        "registry_size": 63,
                         "user_version": 0
                     },
                     "id": "db.cache.file",
                     "severity": "ok",
-                    "summary": "version 0 / 62 known",
+                    "summary": "version 0 / 63 known",
                     "title": "cache.db"
                 },
                 {
@@ -266,7 +266,7 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 62,
+                            "registry_size": 63,
                             "user_version": 0
                         },
                         "stats.db": {
@@ -395,7 +395,8 @@
                                     "059_antigravity_accounting",
                                     "060_codex_service_tier",
                                     "061_claude_deferred_incarnation",
-                                    "062_codex_quota_occurrences"
+                                    "062_codex_quota_occurrences",
+                                    "063_codex_capture_exceptions"
                                 ],
                                 "skipped": []
                             },
@@ -423,7 +424,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "0/75 applied",
+                    "summary": "0/76 applied",
                     "title": "Migrations"
                 },
                 {
@@ -728,13 +729,17 @@
                             [
                                 "cache.db",
                                 "062_codex_quota_occurrences"
+                            ],
+                            [
+                                "cache.db",
+                                "063_codex_capture_exceptions"
                             ]
                         ]
                     },
                     "id": "db.migrations.pending",
                     "remediation": "Run any cctally command \u2014 opens the DB and applies pending migrations",
                     "severity": "warn",
-                    "summary": "75 pending",
+                    "summary": "76 pending",
                     "title": "Pending migrations"
                 },
                 {

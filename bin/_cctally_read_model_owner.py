@@ -3423,7 +3423,7 @@ _RMI_PREFIX = "_cctally_rmi_"
 #: The installer's fixed TEMP view.
 _RMI_VIEW = _RMI_PREFIX + "install"
 #: Changes every trigger name when the generated program changes.
-_RMI_GENERATOR_VERSION = 1
+_RMI_GENERATOR_VERSION = 2
 #: The designated trigger aborts (``SQLITE_CONSTRAINT_TRIGGER``, 1811).
 _RMI_ABORT_FENCE = "cctally-read-model-install:fence"
 _RMI_ABORT_POSITION = "cctally-read-model-install:position"
@@ -3534,7 +3534,11 @@ def _trigger_statements(shapes: "dict[str, _TableShape]", plan_shape, *,
         shape = shapes[table]
         stage = "temp." + q(_staging_ddl(shape, table)[0])
         target = q(table)
-        key = ", ".join(q(c) for c in shape.pk)
+        # SQLite 3.45.1 stops the row-value IN seek at generation when
+        # that integer leads a mixed-type key. Put the first text column
+        # first on both sides so deletes and updates seek the entire key.
+        # The staging index and bound rows stay in primary-key order.
+        key = ", ".join(q(c) for c in shape.pk[1:] + shape.pk[:1])
         out.append(f"DELETE FROM {target} WHERE ({key}) IN (SELECT {key}"
                    f" FROM {stage} WHERE \"_op\" = 'd' AND \"_grp\" = 0)")
         for group, changed in enumerate(groups):

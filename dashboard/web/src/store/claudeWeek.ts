@@ -4,6 +4,7 @@ import type {
   CurrentWeekEnvelope,
   DashboardSelection,
   Envelope,
+  ForecastEnvelope,
   SourceEntry,
   WeekIndexEntry,
 } from '../types/envelope';
@@ -28,7 +29,12 @@ export type ClaudeWeekState =
   | 'unattributed'
   | 'missing';
 
-export type FocusedClaudeWeek = {
+interface ClaudeForecastSelection {
+  forecast: ForecastEnvelope | null;
+  forecastFailed: boolean;
+}
+
+export type FocusedClaudeWeek = ClaudeForecastSelection & {
   focused: true;
   accountKey: string;
   accountLabel: string;
@@ -41,7 +47,7 @@ export type FocusedClaudeWeek = {
 };
 
 export type ClaudeWeekSelection =
-  | { focused: false; currentWeek: CurrentWeekEnvelope | null; weekLabel: string | null }
+  | (ClaudeForecastSelection & { focused: false; currentWeek: CurrentWeekEnvelope | null; weekLabel: string | null })
   | FocusedClaudeWeek;
 
 const UNNAMED_ACCOUNT = 'the selected account';
@@ -78,6 +84,8 @@ export function selectClaudeAccountWeek(
       || claudeRoster(env)?.find((card) => card.accountKey === accountKey)?.label
       || UNNAMED_ACCOUNT,
     currentWeek: null,
+    forecast: null,
+    forecastFailed: false,
     weekLabel: null,
     pastIndex: [],
   };
@@ -86,7 +94,11 @@ export function selectClaudeAccountWeek(
     case 'available':
       return card == null || (card.account_key != null && card.account_key !== accountKey)
         ? { ...base, state: 'missing' }
-        : { ...base, state: 'available', currentWeek: card, weekLabel: entry.week_label };
+        : {
+          ...base, state: 'available', currentWeek: card, weekLabel: entry.week_label,
+          forecast: entry.forecast_failed ? null : entry.forecast ?? null,
+          forecastFailed: entry.forecast_failed === true,
+        };
     case 'no_current_reading':
       return { ...base, state: 'no_current_reading', pastIndex: entry.week_index ?? [] };
     case 'build_failed':
@@ -122,8 +134,22 @@ export function selectClaudeWeek(
     : {
       focused: false,
       currentWeek: env?.current_week ?? null,
+      forecast: env?.forecast ?? null,
+      forecastFailed: env?.panel_read_failures?.claude?.legacy?.includes('forecast') ?? false,
       weekLabel: env?.header?.week_label ?? null,
     };
+}
+
+// A held generation is still useful for display. The server cannot build
+// a scoped report from it while ingest has failed or the store is rebuilding.
+export function forecastProviderWarning(env: Envelope | null): string | null {
+  return env?.sources?.claude?.warnings.find(
+    (w) => w.domain === 'ingest' || w.domain === 'read_model',
+  )?.message ?? null;
+}
+
+export function canShareForecast(env: Envelope | null, week: ClaudeWeekSelection): boolean {
+  return !week.focused || (week.forecast != null && forecastProviderWarning(env) == null);
 }
 
 // The week a followed Claude link will show. Such a link always lands on the
@@ -138,6 +164,11 @@ export function displayedClaudeWeek(
     available: sel.currentWeek != null || (!sel.focused && claudeRoster(env) == null),
     endAtUtc: sel.currentWeek?.reset_at_utc ?? null,
     accountKey: sel.focused ? sel.accountKey : sel.currentWeek?.account_key ?? null,
+    focusedForecast: sel.focused ? {
+      accountKey: sel.accountKey,
+      available: sel.forecast != null,
+      startAtUtc: sel.currentWeek?.week_start_at ?? null,
+    } : undefined,
   };
 }
 

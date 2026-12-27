@@ -7886,6 +7886,10 @@ COVERAGE_WRITER_ACTIONS: "dict[str, str]" = {
     "_lib_codex_quota_store._write_placement": "preserve",
     "_lib_codex_quota_store.finish_dirty_domain": "preserve",
     "_lib_codex_quota_store.delete_path_occurrences": "preserve",
+    # Tail repair invalidates the certificate and resume positions in its
+    # first transaction. The recovery obligation fences subsequent units
+    # until the surviving domains are re-placed and coverage is re-minted.
+    "_lib_codex_quota_store.reconcile_journal_tail": "preserve",
     "_lib_codex_quota_store.clear_store": "preserve",
     "_lib_codex_quota_store._Writer.insert_row": "preserve",
     "_lib_codex_quota_store._Writer.delete_row": "preserve",
@@ -21288,34 +21292,108 @@ class CodexHistoryUnavailable(RuntimeError):
         super().__init__(message)
 
 
+def _only_claude_export_pending(conn, schema) -> tuple[int, int] | None:
+    """#1215: 050 commits a chunk and defers while later migrations run.
+
+    The dispatcher advances user_version only once the entire registry is
+    applied or skipped. Verify that exact exception on the caller's snapshot
+    without counting history or running any migration. Only this proof
+    yields the (saved, total) pair a dashboard can safely publish.
+    """
+    names = tuple(m.name for m in _CACHE_MIGRATIONS)
+    placeholders = ",".join("(?)" for _ in names)
+    pending = {row[0] for row in conn.execute(
+        f"WITH registry(name) AS (VALUES {placeholders}) "
+        "SELECT name FROM registry r WHERE NOT EXISTS "
+        f"(SELECT 1 FROM {schema}.schema_migrations WHERE name=r.name) "
+        "AND NOT EXISTS "
+        f"(SELECT 1 FROM {schema}.schema_migrations_skipped WHERE name=r.name)",
+        names)}
+    if pending != {"050_preserve_claude_cost_attribution"}:
+        return None
+    row = conn.execute(
+        f"SELECT value FROM {schema}.cache_meta WHERE key=?",
+        (_claude_attribution().PRESERVATION_KEY,)).fetchone()
+    if row is None:
+        return None
+    try:
+        progress = json.loads(row[0])
+        after, saved, total = (progress[k] for k in ("afterId", "saved", "total"))
+        if (not all(type(n) is int for n in (after, saved, total))
+                or not 0 < after < 2**63 or not 0 < saved < total
+                or progress["lastError"] is not None
+                or progress["lastErrorAt"] is not None
+                or _parse_anchor_iso(progress["lastChunkAt"]) is None):
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    # Seeking past the cursor would hide a row the export already skipped.
+    first = conn.execute(
+        f"SELECT id FROM {schema}.session_entries INDEXED BY idx_entries_attr_unlinked "
+        "WHERE attribution_decision_key IS NULL ORDER BY id LIMIT 1").fetchone()
+    return (saved, total) if first is not None and first[0] > after else None
+
+
 def _require_codex_tier_migration(conn, schema="main"):
     """A skipped or interrupted migration cannot certify a resumed tier."""
     if not schema.isidentifier():
         raise ValueError("Invalid Codex cache schema")
-    if (conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0] < 60
-            or conn.execute(
-                f"SELECT 1 FROM {schema}.schema_migrations "
-                "WHERE name='060_codex_service_tier'"
-            ).fetchone() is None):
-        raise CodexHistoryUnavailable(
-            "Codex history is unavailable until cache migration "
-            "060_codex_service_tier is applied (see `cctally db status`).")
+    markers = (
+        f"SELECT EXISTS(SELECT 1 FROM {schema}.schema_migrations "
+        "WHERE name='060_codex_service_tier'), "
+        f"EXISTS(SELECT 1 FROM {schema}.schema_migrations_skipped "
+        "WHERE name='060_codex_service_tier')")
+    reason = "cannot be verified because the cache schema is incomplete"
+    try:
+        # Resolve the columns in the marker statement without reading any
+        # history. A skipped 060 can itself explain absent columns, so still
+        # check its markers if SQLite cannot prepare the combined statement.
+        try:
+            applied, skipped, _ = conn.execute(
+                markers + ", EXISTS(SELECT f.last_service_tier, f.service_tier_state, "
+                f"e.service_tier FROM {schema}.codex_session_files f "
+                f"CROSS JOIN {schema}.codex_session_entries e LIMIT 0)").fetchone()
+            complete = True
+        except sqlite3.OperationalError as exc:
+            if not str(exc).startswith(("no such table:", "no such column:")):
+                raise
+            applied, skipped = conn.execute(markers).fetchone()
+            complete = False
+        if skipped:
+            reason = "was skipped"
+        elif not applied:
+            reason = "is missing its applied stamp"
+        elif complete:
+            version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
+            if version >= 60:
+                return None
+            if 0 <= version < 50:
+                progress = _only_claude_export_pending(conn, schema)
+                if progress is not None:
+                    return progress
+            reason = f"is stamped but cache version {version} cannot certify the upgrade"
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith(("no such table:", "no such column:", "no such index:")):
+            raise
+    raise CodexHistoryUnavailable(
+        "Codex history is unavailable because cache migration 060_codex_service_tier "
+        f"{reason} (see `cctally db status`).")
 
 
 def _require_codex_service_tier(conn, *, schema="main", speed="auto"):
     """Check automatic pricing on the caller's snapshot without owner work."""
-    _require_codex_tier_migration(conn, schema)
+    progress = _require_codex_tier_migration(conn, schema)
     if speed in ("standard", "fast"):
-        return
+        return progress
     debt = conn.execute(
         f"SELECT value FROM {schema}.cache_meta WHERE key=?",
         (_cctally_db_sib.CODEX_SERVICE_TIER_PENDING_KEY,)).fetchone()
     if debt is None:
-        return
+        return progress
     # #983 retains the last accepted history while a decoder is absent.
     # Its return makes that history derivable again, even on a cache-only read.
     if debt[0] == "decoder-unavailable" and _rc.decoder_capability() == "unavailable":
-        return
+        return progress
     raise CodexHistoryUnavailable(
         "Codex automatic pricing is waiting for historical service tiers. "
         "Run `cctally cache-sync --source codex` and retry.")
@@ -31831,6 +31909,10 @@ def _owner_admission_flock(lock_fh, operation: int,
         raise sqlite3.DatabaseError(sentence(err)) from err
 
 
+class _LiveCacheRepair(sqlite3.DatabaseError):
+    """Cache open refused by a live repair owner, not merely a busy lock."""
+
+
 def _cache_open_guarded() -> sqlite3.Connection:
     """Open cache.db while excluding a destructive recovery handshake.
 
@@ -31867,7 +31949,7 @@ def _cache_open_guarded() -> sqlite3.Connection:
                 )
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
                 if live:
-                    raise sqlite3.DatabaseError(
+                    raise _LiveCacheRepair(
                         f"cache.db maintenance is in progress ({reason})"
                     )
                 # #1157: a bulk child never reclaims or resumes.
@@ -31889,7 +31971,7 @@ def _cache_open_guarded() -> sqlite3.Connection:
                     live, reason = _cctally_db_sib._repair_marker_is_live(marker)
                     if live:
                         fcntl.flock(lock_fh, fcntl.LOCK_UN)
-                        raise sqlite3.DatabaseError(
+                        raise _LiveCacheRepair(
                             f"cache.db maintenance is in progress ({reason})"
                         )
                 if pending.exists():
@@ -32465,6 +32547,9 @@ def open_cache_db() -> sqlite3.Connection:
         try:
             _cctally_db_sib._refuse_prod_migration_before_schema_write(
                 conn, _CACHE_MIGRATIONS, "cache.db")
+            if not schema_current or not compatibility_current:
+                if _cctally_db_sib._invalidate_stale_codex_tier_stamp(conn):
+                    schema_current = False
         except _cctally_db_sib.ProdMigrationRefused:
             conn.close()
             raise

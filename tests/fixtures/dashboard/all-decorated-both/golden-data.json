@@ -285,6 +285,106 @@
         ],
         "week_start_at": "2026-04-13T14:00:00Z"
       },
+      "forecast": {
+        "budget_100_per_day_usd": 1.2164431818181818,
+        "budget_90_per_day_usd": 1.0707613636363638,
+        "confidence": "low",
+        "confidence_score": 2,
+        "explain": {
+          "budget": [
+            {
+              "dollars_per_day": 1.216443,
+              "pct_headroom": 83.5,
+              "percent_per_day": 20.875,
+              "target_percent": 100
+            },
+            {
+              "dollars_per_day": 1.070761,
+              "pct_headroom": 73.5,
+              "percent_per_day": 18.375,
+              "target_percent": 90
+            }
+          ],
+          "current": {
+            "five_hour_percent": null,
+            "latest_snapshot_at": "2026-04-16T13:50:00Z",
+            "snapshot_count": 1,
+            "spent_usd": 0.9615,
+            "weekly_percent": 17.0,
+            "weekly_percent_corrected": 16.5,
+            "weekly_percent_interval": [
+              16.0,
+              17.0
+            ]
+          },
+          "forecast": {
+            "already_capped": false,
+            "calibration_code": "unavailable",
+            "cap_at": null,
+            "confidence": "low",
+            "final_percent_high": 38.5,
+            "final_percent_low": 38.5,
+            "low_confidence_reasons": [
+              "snapshots<3",
+              "no_sample_ge_24h"
+            ],
+            "projected_cap": false,
+            "projection_basis": "corrected-meter",
+            "projection_code": null,
+            "right_censored": false,
+            "week_avg_projection_pct": 38.5
+          },
+          "meta": {
+            "generated_at": "2026-04-16T14:00:00Z",
+            "tool_version": "forecast-v1"
+          },
+          "rates": {
+            "dollars_per_percent": 0.058273,
+            "dollars_per_percent_source": "this_week",
+            "recent_24h_pct_per_hour": null,
+            "week_average_pct_per_hour": 0.229167
+          },
+          "week": {
+            "elapsed_fraction": 0.4286,
+            "elapsed_hours": 72.0,
+            "end_at": "2026-04-20T14:00:00Z",
+            "remaining_days": 4.0,
+            "remaining_hours": 96.0,
+            "start_at": "2026-04-13T14:00:00Z"
+          }
+        },
+        "quota": {
+          "basis": "corrected-meter",
+          "basis_presentation": {
+            "code": "corrected-meter",
+            "long": "corrected meter",
+            "short": "meter"
+          },
+          "calibrated_consumption_interval": null,
+          "calibrated_consumption_pct": null,
+          "calibrated_headroom_pct": null,
+          "calibration_code": "unavailable",
+          "calibration_code_presentation": {
+            "code": "unavailable",
+            "long": "no usable calibration could be read for this account",
+            "short": "unavailable"
+          },
+          "code": null,
+          "code_presentation": null,
+          "corrected_interval": {
+            "hi": 17.0,
+            "lo": 16.0
+          },
+          "observed_minus_modelled_pct": null,
+          "projection_pct": 38.5,
+          "rate_change": null,
+          "right_censored": false
+        },
+        "recent_24h_projection_pct": null,
+        "verdict": "ok",
+        "week_avg_projection_pct": 38.5
+      },
+      "forecast_failed": false,
       "state": "available",
       "week_label": "Apr 13\u2013Apr 20"
     },
@@ -326,6 +426,106 @@
         ],
         "week_start_at": "2026-04-13T14:00:00Z"
       },
+      "forecast": {
+        "budget_100_per_day_usd": 0.8008333333333333,
+        "budget_90_per_day_usd": 0.6975,
+        "confidence": "low",
+        "confidence_score": 2,
+        "explain": {
+          "budget": [
+            {
+              "dollars_per_day": 0.800833,
+              "pct_headroom": 77.5,
+              "percent_per_day": 19.375,
+              "target_percent": 100
+            },
+            {
+              "dollars_per_day": 0.6975,
+              "pct_headroom": 67.5,
+              "percent_per_day": 16.875,
+              "target_percent": 90
+            }
+          ],
+          "current": {
+            "five_hour_percent": null,
+            "latest_snapshot_at": "2026-04-16T13:50:00Z",
+            "snapshot_count": 1,
+            "spent_usd": 0.93,
+            "weekly_percent": 23.0,
+            "weekly_percent_corrected": 22.5,
+            "weekly_percent_interval": [
+              22.0,
+              23.0
+            ]
+          },
+          "forecast": {
+            "already_capped": false,
+            "calibration_code": "unavailable",
+            "cap_at": null,
+            "confidence": "low",
+            "final_percent_high": 52.5,
+            "final_percent_low": 52.5,
+            "low_confidence_reasons": [
+              "snapshots<3",
+              "no_sample_ge_24h"
+            ],
+            "projected_cap": false,
+            "projection_basis": "corrected-meter",
+            "projection_code": null,
+            "right_censored": false,
+            "week_avg_projection_pct": 52.5
+          },
+          "meta": {
+            "generated_at": "2026-04-16T14:00:00Z",
+            "tool_version": "forecast-v1"
+          },
+          "rates": {
+            "dollars_per_percent": 0.041333,
+            "dollars_per_percent_source": "this_week",
+            "recent_24h_pct_per_hour": null,
+            "week_average_pct_per_hour": 0.3125
+          },
+          "week": {
+            "elapsed_fraction": 0.4286,
+            "elapsed_hours": 72.0,
+            "end_at": "2026-04-20T14:00:00Z",
+            "remaining_days": 4.0,
+            "remaining_hours": 96.0,
+            "start_at": "2026-04-13T14:00:00Z"
+          }
+        },
+        "quota": {
+          "basis": "corrected-meter",
+          "basis_presentation": {
+            "code": "corrected-meter",
+            "long": "corrected meter",
+            "short": "meter"
+          },
+          "calibrated_consumption_interval": null,
+          "calibrated_consumption_pct": null,
+          "calibrated_headroom_pct": null,
+          "calibration_code": "unavailable",
+          "calibration_code_presentation": {
+            "code": "unavailable",
+            "long": "no usable calibration could be read for this account",
+            "short": "unavailable"
+          },
+          "code": null,
+          "code_presentation": null,
+          "corrected_interval": {
+            "hi": 23.0,
+            "lo": 22.0
+          },
+          "observed_minus_modelled_pct": null,
+          "projection_pct": 52.5,
+          "rate_change": null,
+          "right_censored": false
+        },
+        "recent_24h_projection_pct": null,
+        "verdict": "ok",
+        "week_avg_projection_pct": 52.5
+      },
+      "forecast_failed": false,
       "state": "available",
       "week_label": "Apr 13\u2013Apr 20"
     },

@@ -1459,6 +1459,9 @@ def quota_projection_incomplete(conn) -> bool:
 class QuerySession:
     """One snapshot over a primary store and its read-only attachments."""
 
+    # Only held_dashboard_cache can admit a deferred 050 and certify its rows.
+    cache_upgrade: tuple[int, int] | None = None
+
     def __init__(self, conn, identity, readiness, scope, roles):
         self.conn = conn
         self.identity = identity
@@ -2874,6 +2877,33 @@ def held_session(primary: str, *, row_factory: Any = None,
     return HeldSessionConnection(session, stack)
 
 
+def held_dashboard_cache() -> HeldSessionConnection:
+    """Read base rows for the dashboard source bundle during a deferred 050.
+
+    #1215: a deferred dispatcher leaves its migration fence in place. The
+    generic schema refusal still applies to cuts, dispatch memoization and
+    rollup reuse. Verify the compatibility table and automatic tier proof
+    on this read unit's own snapshot without changing its readiness.
+    """
+    conn = held_session("cache", tolerate=frozenset({"schema_behind"}))
+    try:
+        if not conn.session.readiness["primary"].readable:
+            version = conn.session.identity.stores["primary"].user_version
+            if not 0 <= version < 50 or conn.execute(
+                    "SELECT 1 FROM main.sqlite_master "
+                    "WHERE name='conversation_messages'").fetchone() is None:
+                raise _unavailable("cache", "schema_behind")
+            cache = _cache_mod()
+            try:
+                conn.session.cache_upgrade = cache._require_codex_service_tier(conn)
+            except cache.CodexHistoryUnavailable as exc:
+                raise _unavailable("cache", "schema_behind") from exc
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
 def reads_through_query() -> bool:
     """Whether this thread reads as a pure query caller (spec 5.11): an
     established authority without WRITE (a request ceiling, a narrowed query
@@ -3079,14 +3109,17 @@ class StatementReader:
             return None
         return self._unit[0].identity.stores["primary"]
 
-    def _session(self, stack: contextlib.ExitStack, reusable: bool = False):
+    def _open_session(self, stack: contextlib.ExitStack):
         keep = self._keep
         if self._borrowed_keep and keep is not DIAGNOSTIC_CACHE_KEEP.get():
             keep = None     # the gather that lent it has ended
-        session = stack.enter_context(command_session(
+        return stack.enter_context(command_session(
             self._primary, attach=self._attach, startup=False,
             row_factory=self.row_factory, policy=self._policy,
             keep=keep))
+
+    def _session(self, stack: contextlib.ExitStack, reusable: bool = False):
+        session = self._open_session(stack)
         if not reusable:
             _discard_unit(session.conn)
         if self.row_factory is None:
@@ -3254,6 +3287,18 @@ class StatementReader:
     def __exit__(self, *exc) -> bool:
         self.close()
         return False
+
+
+class DashboardCycleReader(StatementReader):
+    """#1215: recheck the deferred export on each post-capture cost read."""
+
+    def __init__(self):
+        super().__init__("cache", startup=False)
+
+    def _open_session(self, stack: contextlib.ExitStack):
+        held = stack.enter_context(held_dashboard_cache())
+        held.row_factory = self.row_factory
+        return held.session
 
 
 @contextlib.contextmanager

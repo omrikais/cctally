@@ -15,6 +15,9 @@ import time
 import pytest
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS
 
+# Every cache-sync probes Antigravity, even with Claude and Codex redirected.
+pytestmark = pytest.mark.usefixtures("isolated_home")
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 

@@ -300,6 +300,7 @@ ADDED_CACHE_MIGRATIONS = (
     "060_codex_service_tier",
     "061_claude_deferred_incarnation",
     "062_codex_quota_occurrences",
+    "063_codex_capture_exceptions",
 )
 
 

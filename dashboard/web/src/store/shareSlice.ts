@@ -29,9 +29,8 @@ export interface ShareModalState {
   // SET_ACCOUNT_FOCUS. `null` = All accounts (the whole-source snapshot). The
   // master store stamps it from the resolved focus of the captured source.
   account: string | null;
-  // #960 — the focused Claude account captured beside it. Only the Current Week
-  // share can be scoped to it, so `ShareModalRoot` passes it for that panel
-  // alone. Absent when no Claude account is focused.
+  // The Claude account captured beside it for Current Week and Forecast.
+  // Absent when no Claude account is focused.
   claude_account?: string;
   // Element id captured when the share modal opens; <ShareModalRoot>
   // uses it to re-acquire the trigger element for focus restoration on

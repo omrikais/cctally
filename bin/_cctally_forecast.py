@@ -1788,25 +1788,24 @@ def _week_entry_records(start, end, *, account_key,
     return records
 
 
-def _load_forecast_inputs(
-    conn: sqlite3.Connection,
-    now_utc: dt.datetime,
-    *,
-    skip_sync: bool = False,
-    use_weekref_cost_cache: bool = False,
-    account_key: "str | None" = None,
-) -> ForecastInputs | None:
-    """Gather everything from the DB. Returns None if no current-week snapshot.
+def _forecast_sample_summary(samples, now_utc, *, focused=False):
+    """Bounded weekly evidence for a forecast, after segment and held filtering."""
+    target = now_utc - dt.timedelta(hours=24)
+    has_day = any(s[0] <= target for s in samples)
+    count = len(samples)
+    if focused:
+        # #1230: a short spike must not enter the projection band or verdict.
+        # Keep confidence based on the full cycle, but never compare the
+        # latest reading to itself, even if it is closest to yesterday.
+        if not has_day or count < 2:
+            return count, has_day, None, None
+        latest = samples[-1][0]
+        samples = [s for s in samples if s[0] < latest]
+    return count, has_day, *_pick_p_24h_ago(samples, now_utc)
 
-    When `skip_sync=True`, all JSONL-backed cost lookups skip the ingest pass
-    and serve whatever is already in the cache (honors `forecast --no-sync`).
 
-    ``account_key`` (#341, spec §3): ``None`` = the account-blind merged read
-    (today's byte-identical behavior); a real key / ``unattributed`` scopes the
-    current-week snapshot window, the live spend, and the $/1% derivation to that
-    account (``forecast --account``).
-    """
-    c = _cctally()
+def _forecast_week_observations(conn, now_utc, *, account_key):
+    """The CLI and unqualified dashboard's own selection and reset override."""
     # #769 S11 (#824): ONE read, held-inclusive, split per axis below.
     fetched = _fetch_current_week_snapshots(
         conn, now_utc, account_key=account_key, include_held=True,
@@ -1836,8 +1835,6 @@ def _load_forecast_inputs(
     samples = [s for s in observations if not s[3]]
     if not samples:
         return None
-    latest = samples[-1]
-    p_now = latest[1]
     # The five-hour axis, which is why the read is held-inclusive: a held row
     # exists precisely because its five-hour reading GREW, so the newest
     # READING of either kind is the current five-hour percentage. It is
@@ -1851,19 +1848,56 @@ def _load_forecast_inputs(
         week_start_at=week_start_at,
         week_start_before_override=week_start_before_override)
 
+    return week_start_at, week_end_at, samples, five_hr
+
+
+def _load_forecast_inputs(
+    conn: sqlite3.Connection,
+    now_utc: dt.datetime,
+    *,
+    skip_sync: bool = False,
+    use_weekref_cost_cache: bool = False,
+    account_key: "str | None" = None,
+    account_card=None,
+) -> ForecastInputs | None:
+    """Gather everything from the DB. Returns None if no current-week snapshot.
+
+    When `skip_sync=True`, all JSONL-backed cost lookups skip the ingest pass
+    and serve whatever is already in the cache (honors `forecast --no-sync`).
+
+    ``account_key`` (#341, spec §3): ``None`` = the account-blind merged read
+    (today's byte-identical behavior); a real key / ``unattributed`` scopes the
+    current-week snapshot window, the live spend, and the $/1% derivation to that
+    account (``forecast --account``).
+    """
+    c = _cctally()
+    if account_card is not None:
+        # #1230: The decorated dashboard has already selected the cycle,
+        # including early re-anchors, and priced it. Never re-resolve its
+        # reset on the merged path or mix in a later generation of samples.
+        if account_key is None or account_card.account_key != account_key:
+            raise ValueError("forecast account does not match its card")
+        week_start_at, week_end_at = account_card.week_start_at, account_card.week_end_at
+        p_now, latest_at = account_card.used_pct, account_card.latest_snapshot_at
+        five_hr, spent_usd = account_card.five_hour_pct, account_card.spent_usd
+        summary = account_card.forecast_sample_summary
+        use_weekref_cost_cache = False  # no account axis on this cache
+    else:
+        selected = _forecast_week_observations(conn, now_utc, account_key=account_key)
+        if selected is None:
+            return None
+        week_start_at, week_end_at, samples, five_hr = selected
+        latest_at, p_now = samples[-1][:2]
+        spent_usd = c._sum_cost_for_range(
+            week_start_at, now_utc, mode="auto", skip_sync=skip_sync,
+            account_key=account_key)
+        summary = _forecast_sample_summary(samples, now_utc)
+    snapshot_count, has_sample_ge_24h, p_24h_ago, t_24h = summary
     elapsed_hours = (now_utc - week_start_at).total_seconds() / 3600.0
     total_hours = (week_end_at - week_start_at).total_seconds() / 3600.0
     elapsed_fraction = max(0.01, min(0.99, elapsed_hours / total_hours if total_hours else 0.5))
     remaining_hours = max(0.0, (week_end_at - now_utc).total_seconds() / 3600.0)
     remaining_days = remaining_hours / 24.0
-
-    # Live compute current-week spend via the existing helper (opens cache.db
-    # internally); mirrors `weekly`'s pattern of not trusting weekly_cost_snapshots.
-    spent_usd = c._sum_cost_for_range(
-        week_start_at, now_utc, mode="auto", skip_sync=skip_sync,
-        account_key=account_key,
-    )
-    p_24h_ago, t_24h = _pick_p_24h_ago(samples, now_utc)
 
     # #661 S2 spec section 3.1. The ceiling correction is applied HERE,
     # before `ForecastInputs` is constructed, for two independent reasons:
@@ -1889,10 +1923,8 @@ def _load_forecast_inputs(
         account_key=account_key,
         p_now_corrected=p_now_corrected,
     )
-    target_24h = now_utc - dt.timedelta(hours=24)
-    has_sample_ge_24h = any(s[0] <= target_24h for s in samples)
     confidence, reasons = _assess_forecast_confidence(
-        elapsed_hours, p_now, len(samples),
+        elapsed_hours, p_now, snapshot_count,
         has_sample_ge_24h=has_sample_ge_24h,
     )
 
@@ -1907,8 +1939,8 @@ def _load_forecast_inputs(
         p_now=p_now,
         five_hour_percent=five_hr,
         spent_usd=spent_usd,
-        snapshot_count=len(samples),
-        latest_snapshot_at=latest[0],
+        snapshot_count=snapshot_count,
+        latest_snapshot_at=latest_at,
         p_24h_ago=p_24h_ago,
         t_24h_actual_hours=t_24h,
         dollars_per_percent=dpp,

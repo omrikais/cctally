@@ -1075,6 +1075,9 @@ def active_stats_recovery_deferral() -> "_cctally_db.StatsRebuildDeferred | None
         if _confirmed_stats_heal_active():
             return _cctally_db.StatsHealDeferred("pending")
         if _stats_epoch_rebuild_worker_active():
+            if journal_tail_recovery_pending():
+                return _cctally_db.StatsRebuildDeferred(
+                    "pending", "Journal tail recovery is pending. Retry shortly.")
             return _cctally_db.StatsEpochRebuildDeferred("pending")
     except Exception:  # noqa: BLE001 — unknown recovery state is no recovery
         return None
@@ -4477,6 +4480,11 @@ def rebuild_worker_snapshot(worker: str) -> dict:
             "indexPending": (stats_epoch_rebuild_pending(if_unknown=None)
                              if marker["present"] else False),
         }
+        if journal_tail_recovery_pending():
+            pending.update(
+                present=True, journalTail=True, indexPending=True,
+                since=(pending["since"] or _mtime_iso(_tail_request_path(claimed=True))
+                       or _mtime_iso(_tail_request_path())))
     else:
         request = read_stats_heal_request_snapshot()
         pending = {
@@ -4632,6 +4640,8 @@ class _WorkerRun:
             }
             if worker == "heal":
                 run["finalization"] = None
+            elif journal_tail_recovery_pending():
+                run["journalTail"] = True
             self.state = {
                 "schemaVersion": _WORKER_RECORD_SCHEMA,
                 "run": run,
@@ -4781,6 +4791,136 @@ def _worker_version() -> "str | None":
     return found[0] if found else None
 
 
+def _tail_request_path(*, claimed=False):
+    return _stats_epoch_rebuild_path(
+        "journal-tail-recovery.claimed" if claimed else "journal-tail-recovery.pending")
+
+
+def journal_tail_recovery_pending() -> bool:
+    """A durable request, including one whose worker died after claiming it.
+
+    Probe in rename order. A concurrent claim must not produce two misses.
+    A failed probe withholds trust until the marker is readable again.
+    """
+    for claimed in (False, True):
+        try:
+            _tail_request_path(claimed=claimed).stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def defer_journal_tail_recovery() -> str:
+    """Persist the reason before asking the existing worker for a launch.
+
+    Its own marker only throttles launches. Failed spawns, bulk-pass handoff
+    and a refused child slot all leave this separate obligation retryable.
+    """
+    _cctally_core.require_capability("LAUNCH", entry="defer_journal_tail_recovery")
+    if _cctally_db._would_block_prod_stats(_cctally_core.DB_PATH):
+        return "failed"
+    marker = _tail_request_path()
+    try:
+        if not marker.exists():
+            _cctally_db._atomic_write_private_json(marker, {
+                "schemaVersion": 1, "detectedAt": int(time.time())})
+    except OSError:
+        return "failed"
+    return defer_stats_epoch_rebuild()
+
+
+def journal_tail_repaired_at() -> "int | None":
+    """Through which second journal enrollment coordinates are unproven.
+
+    An unreadable cutoff cannot justify trusting an old ordering bound.
+    """
+    path = _stats_epoch_rebuild_path("journal-tail-recovery.cutoff")
+    try:
+        record = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise OSError("invalid journal recovery cutoff") from exc
+    if (not isinstance(record, dict) or record.get("schemaVersion") != 1
+            or type(record.get("through")) is not int or record["through"] < 0):
+        raise OSError("invalid journal recovery cutoff")
+    return record["through"]
+
+
+def _record_tail_cutoff() -> None:
+    through = max(journal_tail_repaired_at() or 0, int(time.time()))
+    _cctally_db._atomic_write_private_json(
+        _stats_epoch_rebuild_path("journal-tail-recovery.cutoff"),
+        {"schemaVersion": 1, "through": through})
+
+
+@contextlib.contextmanager
+def _journal_tail_claim(*, detected=False):
+    """Serialize under maintenance EX and ingest, including an owner
+    discovering the loss during another live rebuild (e.g. an upgrade).
+
+    The claim survives a crash even after publication, until the cutoff
+    covers captures made while the owner worked. A new detector can fill
+    the pending slot at any time after this claim without losing its wake.
+    """
+    import _cctally_completion
+
+    claimed = _tail_request_path(claimed=True)
+    try:
+        os.replace(_tail_request_path(), claimed)
+    except FileNotFoundError:
+        if detected:
+            _cctally_db._atomic_write_private_json(claimed, {
+                "schemaVersion": 1, "detectedAt": int(time.time())})
+        else:
+            claimed.stat()  # retry of an interrupted owner
+    _cctally_db._fsync_directory(claimed.parent)
+    _record_tail_cutoff()
+    try:
+        yield
+    except _cctally_completion.ResidualObligationNotDurable as exc:
+        # The new index was published. The caller still owes its wake and
+        # must report residual failure separately from a failed rebuild.
+        residual = exc
+    else:
+        residual = None
+    _record_tail_cutoff()
+    claimed.unlink()
+    _cctally_db._fsync_directory(claimed.parent)
+    if residual is not None:
+        raise residual
+
+
+def _recover_requested_journal_tail() -> None:
+    """Run once under the detached worker claim. Only retire the request
+    claimed before the locked recheck. A new detector can still fill the
+    pending slot while the owner works, including after publication.
+    """
+    import _cctally_journal
+
+    _cctally_core.require_capability("MAINTENANCE", entry="_recover_requested_journal_tail")
+    path = _cctally_core.DB_PATH
+    if _cctally_db._would_block_prod_stats(path):
+        raise _cctally_db.ProdMigrationRefused("stats.db", "journal-tail-recovery")
+    if _cctally_core.holds_stats_maintenance() or holds_ingest_lock():
+        raise RuntimeError("journal tail recovery requires a fresh maintenance owner")
+    with stats_open_time_guard():
+        _cctally_db.refuse_active_stats_controls(path)
+        _require_stats_legacy_wal_cold(path)
+        ingest_fd = _cctally_journal._acquire_ingest_lock("authoritative", 10.0)
+        if ingest_fd is None:
+            raise TimeoutError("journal tail recovery could not acquire ingest")
+        try:
+            with _journal_tail_claim(), stats_write_scope(
+                    "maintenance-journal-tail", ingest_lock=True):
+                _cctally_journal.recover_journal_tail()
+        finally:
+            _cctally_journal._release_ingest_lock(ingest_fd)
+
+
 def defer_stats_epoch_rebuild() -> str:
     """Schedule one retryable detached epoch worker without blocking callers."""
     # #787 spec 5.1: owner entry, guarded in its own frame.
@@ -4920,7 +5060,7 @@ def stats_rebuild_worker_blocks() -> tuple:
 
 
 def cmd_stats_epoch_rebuild_internal(args) -> int:
-    """Hidden detached worker: converge a pending stats epoch exactly once,
+    """Hidden detached worker: converge a pending stats epoch or journal tail,
     then — with the worker flock released — post the completion wake that
     resumes deferred statusline work (#825/#832 spec 4.3 revision 2). Only a
     publication wakes: a failed rebuild manufactures no wake."""
@@ -4963,27 +5103,33 @@ def _stats_epoch_rebuild_worker(args) -> str:
 
 
 def _stats_epoch_rebuild_body() -> str:
-    """The epoch worker's work under its flock, after its run is recorded."""
+    """Service an epoch mismatch or a distinct tail request under the worker flock."""
     pending = stats_epoch_rebuild_pending(if_unknown=None)
     if pending is None:
         # #1100: a header it could not read is never "current". The marker
         # stays, so the next deferral retries.
         _log_stats_epoch_rebuild("error", error=_stats_header_unreadable())
         return "error"
-    if not pending:
+    tail = journal_tail_recovery_pending()
+    if not pending and not tail:
         _unlink_stats_epoch_marker()
         _log_stats_epoch_rebuild("current")
         return "current"
     import _cctally_completion
     try:
-        conn = resolve_stats_epoch_mismatch()
-        conn.close()
+        if tail:
+            # A simultaneous epoch mismatch also needs strict source
+            # validation. Tail completion publishes at the current epoch.
+            _recover_requested_journal_tail()
+        else:
+            conn = resolve_stats_epoch_mismatch()
+            conn.close()
     except _cctally_completion.ResidualObligationNotDurable as exc:
         _unlink_stats_epoch_marker()
         _log_stats_epoch_rebuild(STATS_EPOCH_RESIDUAL_NOT_DURABLE,
                                  error=exc)
         return STATS_EPOCH_RESIDUAL_NOT_DURABLE
-    except Exception as exc:
+    except (Exception, _cctally_db.StatsRebuildDeferred) as exc:
         _log_stats_epoch_rebuild("error", error=exc)
         return "error"
     _unlink_stats_epoch_marker()

@@ -229,6 +229,7 @@ export function Header() {
           onClick={() => triggerSync()}
           title="Sync now (r)"
           aria-label="Sync now"
+          aria-describedby={env?.cache_upgrade ? 'sync-chip' : undefined}
         >
           <svg className="icon" aria-hidden="true">
             <use href="/static/icons.svg#refresh" />

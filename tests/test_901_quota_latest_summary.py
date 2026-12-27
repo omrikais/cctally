@@ -942,11 +942,25 @@ def test_1222_the_supplement_seeks_one_partition_at_a_time(
         monkeypatch, tmp_path):
     """Detects: the dashboard's saturated read scanning or sorting retained
     Codex history to find a hidden account's newest reading."""
-    import _cctally_quota as quota
-
     # A future row makes A's newest second unusable, so all three supplement
     # statements run.
     _hidden_window_store(monkeypatch, tmp_path, grow="future", count=1)
+    import _cctally_quota as quota
+
+    # The query plan shows bounds and sorters. Check the actual scan
+    # directions and key widths on the same connection with the same bindings.
+    ranges = {}
+    real = quota._iter_shard_rows
+
+    def explained(conn, shards):
+        for sql, params in shards:
+            if "idx_qws_partition_capture" in sql:
+                ranges[guard.normalize_sql(sql)] = [
+                    (row[1], row[5]) for row in conn.execute("EXPLAIN " + sql, params)
+                    if row[1] in {"SeekLE", "IdxLT", "SeekGE", "IdxGT", "Next", "Prev"}]
+            yield from real(conn, ((sql, params),))
+
+    monkeypatch.setattr(quota, "_iter_shard_rows", explained)
     statements = [
         statement for statement in _loader_statements(
             selection_deadline=quota.QuotaSelectionDeadline(),
@@ -967,6 +981,11 @@ def test_1222_the_supplement_seeks_one_partition_at_a_time(
     assert later.plan == ((
         "SEARCH q USING INDEX idx_qws_partition_capture "
         f"({key}<expr>>?)"),)
+    # Ten members (source + nine expressions) fix the partition. The
+    # eleventh bounds capture on both ends of the backward walk, and at
+    # the start of the forward walk, which stops at the partition's end.
+    assert ranges[older.sql] == [("SeekLE", "11"), ("IdxLT", "11"), ("Prev", None)]
+    assert ranges[later.sql] == [("SeekGE", "11"), ("IdxGT", "10"), ("Next", None)]
 
 
 @pytest.mark.parametrize("grow", sorted(SUPPLEMENT_BOUNDS))

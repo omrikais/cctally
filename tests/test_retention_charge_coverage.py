@@ -1200,8 +1200,11 @@ def test_forced_overwrite_needs_48(tmp_path, monkeypatch):
     retention, wio, db_path = _claude_store(tmp_path, monkeypatch,
                                             [_SPILL_UNITS])
     fx.force_spills(monkeypatch, retention)
+    # This counterexample needs a late spill. SQLite builds that wipe freed
+    # pages by default dirty more pages and spill too early for that shape.
     run = _settle(monkeypatch, retention, wio, db_path,
-                  _group(retention, _SPILL_UNITS), pin=True)
+                  _group(retention, _SPILL_UNITS), pin=True,
+                  hook=lambda conn: fx.set_secure_delete(conn, 0, "late spill"))
     payload, wal = run["payload"], run["t1_wal"]
     page = run["page_size"]
     assert wal["data_overwrite"] >= 1 and wal["header_rewrite"] >= 1, wal

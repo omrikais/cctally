@@ -26,9 +26,12 @@ import type {
   SourceWarning,
   TrendRow,
 } from '../types/envelope';
+import { focusedForecastNotes } from './withheldCopy';
 import { modelChipClass } from './model';
 import { sourceDomainFreshness } from './sourceGating';
-import { selectClaudeAccountWeek } from '../store/claudeWeek';
+import {
+  claudeWeekReason, forecastProviderWarning, selectClaudeAccountWeek, type FocusedClaudeWeek,
+} from '../store/claudeWeek';
 import { accountScopesOf } from '../store/accountScope';
 
 // Provider-neutral presentation adapters.  The dashboard cards consume these
@@ -96,7 +99,7 @@ export interface ProviderReadState {
 const PROVIDER_FAILURE_WARNINGS = ['source_build_failed', 'source_ingest_failed'];
 
 const CLAUDE_CYCLE_READS: readonly PanelReadSurface[] = [
-  'current-week', 'milestones', 'five-hour-milestones', 'week-index',
+  'current-week', 'milestones', 'five-hour-milestones', 'week-index', 'forecast',
 ];
 
 // The IDs that decide a Claude surface, by the input they describe: `legacy` is
@@ -168,6 +171,7 @@ export function panelReadState(
   // The focused account of the provider the view can scope: Claude's on the
   // Claude tab, Codex's elsewhere.
   accountKey: string | null = null,
+  claudeKey: string | null = selection === 'claude' ? accountKey : null,
 ): ProviderReadState[] {
   // One read answers for both providers' rate changes, whatever the view.
   const sources = panel === 'meter-rate-changes'
@@ -198,8 +202,9 @@ export function panelReadState(
       return state(pending ? 'loading' : 'ok');
     }
 
-    if (selection === 'claude' && accountKey != null && CLAUDE_CYCLE_READS.includes(panel)) {
-      if (selectClaudeAccountWeek(env, accountKey).state === 'failed') return state('failed');
+    if (claudeKey != null && CLAUDE_CYCLE_READS.includes(panel)) {
+      const week = selectClaudeAccountWeek(env, claudeKey);
+      if (week.state === 'failed' || (panel === 'forecast' && week.forecastFailed)) return state('failed');
       return state(hydrating ? 'loading' : 'ok');
     }
     const reads = claudeReads(env, selection, panel);
@@ -862,6 +867,8 @@ export function presentationTrend(env: Envelope | null, selection: DashboardSele
 }
 
 export interface ForecastPresentation {
+  projectionNote?: string;
+  budgetNote?: string;
   projected: number | null;
   recent: number | null;
   primaryLabel: string;
@@ -1006,10 +1013,13 @@ export function codexDollarsPerPercent(
     .find((row) => Date.parse(row.end_at ?? '') === reset)?.dollar_per_pct ?? null;
 }
 
-export function presentationForecast(env: Envelope | null, selection: SourceName): ForecastPresentation {
+export function presentationForecast(
+  env: Envelope | null, selection: SourceName, focused: FocusedClaudeWeek | null = null,
+): ForecastPresentation {
   if (selection === 'claude') {
-    const fc = env?.forecast ?? env?.sources?.claude?.data?.hero.forecast ?? null;
+    const fc = focused ? focused.forecast : env?.forecast ?? env?.sources?.claude?.data?.hero.forecast;
     return {
+      ...(focused && fc ? focusedForecastNotes(fc) : {}),
       projected: fc?.week_avg_projection_pct ?? null,
       recent: fc?.recent_24h_projection_pct ?? null,
       primaryLabel: 'Projected @ reset',
@@ -1017,6 +1027,7 @@ export function presentationForecast(env: Envelope | null, selection: SourceName
       foot: [
         { label: 'Budget ≤100%', value: fc?.budget_100_per_day_usd == null ? '—' : `$${fc.budget_100_per_day_usd.toFixed(2)}/day` },
         { label: 'Budget ≤90%', value: fc?.budget_90_per_day_usd == null ? '—' : `$${fc.budget_90_per_day_usd.toFixed(2)}/day` },
+        ...(focused && fc?.confidence === 'low' ? [{ label: 'Confidence', value: 'low' }] : []),
       ],
       verdict: fc?.verdict ?? null,
     };
@@ -1201,11 +1212,27 @@ export function presentationBudgetComposition(
 export function presentationForecastComposition(
   env: Envelope | null,
   selection: DashboardSelection,
+  focused: FocusedClaudeWeek | null = null,
 ): ProviderPresentationComposition<ForecastPresentation> {
   return {
     selection,
     sections: compositionSources(selection).map((source) => {
-      const value = presentationForecast(env, source);
+      const value = presentationForecast(env, source, focused);
+      if (source === 'claude' && focused) {
+        // The provider's hero, quota freshness and budget belong to different
+        // populations. Only an ingest or rebuild warning applies across accounts.
+        const available = focused.forecast != null;
+        const stale = focused.currentWeek?.freshness?.label === 'stale';
+        const reason = available
+          ? [forecastProviderWarning(env), stale ? 'Claude reading is stale.' : null]
+            .filter(Boolean).join(' ') || null
+          : claudeWeekReason(focused) ?? `No forecast data for ${focused.accountLabel}’s current cycle.`;
+        return {
+          source, label: providerLabel(source),
+          status: !available ? 'unavailable' : reason ? 'degraded' : 'available',
+          reason, value: available ? value : null,
+        } satisfies ProviderPresentationSection<ForecastPresentation>;
+      }
       const codex = source === 'codex' ? presentationProviders(env, source).codex : null;
       // #373: the same account-level exclusion `codexForecastWindow` applies,
       // here for the capability probe. A foreign pool's stale forecast must not

@@ -1110,6 +1110,84 @@ def test_a_focused_ladder_survives_a_pre_fold_unattributed_boundary(codex_env):
 
 # -- B3: the per-account cycle index ---------------------------------------
 
+def test_dashboard_cycle_index_survives_deferred_claude_export(tmp_path, monkeypatch):
+    """#1215: a milestone needs its physical boundary again after capture."""
+    from urllib.parse import quote
+    from test_dashboard_source_routes import _boot_snapshot, _close, _get
+
+    monkeypatch.setenv("CCTALLY_AS_OF", NOW.isoformat())
+    monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
+    monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
+    ns, cache, stats = _seeded_context(tmp_path, monkeypatch)
+    import _cctally_core as core
+    import _cctally_db as db
+    import _cctally_store_access as access
+
+    try:
+        root = _cache_root_key(cache)
+        reset = NOW + dt.timedelta(days=1)
+        _seed_weekly_block(
+            stats, root=root, account_key=_ACCT_A,
+            start_at=reset - dt.timedelta(days=7),
+            resets_at=reset, current_percent=41.0)
+        _seed_weekly_breakdown_evidence(
+            cache, stats, root=root, account_key=_ACCT_A, resets_at=reset,
+            threshold=41, tag="weekly")
+        _seed_quota_snapshot(
+            cache, root=root, account_key=_ACCT_A, resets_at=reset,
+            captured_at=NOW - dt.timedelta(minutes=5),
+            source_path="/private/weekly.jsonl", line_offset=9, used_percent=41.0)
+
+        # Reopen just the Claude preservation walk on this synced cache.
+        monkeypatch.setattr(db, "_CLAUDE_PRESERVATION_CHUNK_ROWS", 1)
+        cache.executemany(
+            "INSERT INTO session_entries(source_path, line_offset, timestamp_utc,"
+            " model, msg_id, req_id) VALUES ('archive', ?, ?, 'claude-sonnet-4-5', ?, ?)",
+            [(i, START.isoformat(), f"m{i}", f"r{i}") for i in range(12)])
+        cache.execute("DELETE FROM schema_migrations "
+                      "WHERE name='050_preserve_claude_cost_attribution'")
+        cache.execute("PRAGMA user_version=49")
+        cache.commit()
+        with core.establish_authority("process"), core.operation_boundary("snapshot-build"):
+            snap = ns["_tui_build_snapshot"](
+                now_utc=NOW, skip_sync=True, precompute_envelope=True,
+                runtime_bind="127.0.0.1")
+        assert cache.execute("PRAGMA user_version").fetchone() == (49,)
+        assert snap.source_bundle is not None, snap.last_sync_error
+        source = snap.source_bundle.sources["codex"]
+        quota = source.data["quota"]
+        assert any(row["percent"] == 41 for row in quota["milestones"]), source.warnings
+        assert quota["cycle_index"], source.panel_read_failures
+        current, = (row for row in quota["cycle_index"] if row["is_current"])
+        assert current["key"] and current["detail_stamp"]
+        assert current["milestone_count"] == 1
+
+        path = "/api/milestones/codex/week/" + quote(current["key"], safe="")
+        server, thread = _boot_snapshot(ns, snap)
+        try:
+            status, detail = _get(server, path)
+            assert status == 200, detail
+            assert detail["key"] == current["key"]
+            assert detail["detail_stamp"] == current["detail_stamp"]
+            assert [row["percent"] for row in detail["segments"][0]["milestones"]] == [41]
+
+            # Both the next cost read and the same published key must
+            # refuse a downgrade after the successful request.
+            with access.DashboardCycleReader() as reader:
+                assert reader.execute("PRAGMA user_version").fetchone() == (49,)
+                cache.execute("PRAGMA user_version=59")
+                cache.commit()
+                with pytest.raises(core.StoreUnavailable) as refused:
+                    reader.execute("PRAGMA user_version")
+                assert refused.value.reason == "schema_behind"
+            assert _get(server, path)[0] == 503
+        finally:
+            _close(server, thread)
+    finally:
+        cache.close()
+        stats.close()
+
+
 def test_each_child_carries_its_own_cycle_index(codex_env):
     """B3. The parent sets `quota.cycle_index`; the children set `blocks` only,
     while the client reads `codex.quota.cycle_index`. Falling back to the

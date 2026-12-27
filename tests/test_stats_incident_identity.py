@@ -218,7 +218,7 @@ def test_rebuild_stats_index_requires_a_context():
     assert param.default is inspect.Parameter.empty
 
 
-def test_trigger_set_is_closed_and_complete():
+def test_1244_trigger_set_is_closed_and_complete():
     import _cctally_journal as j
 
     assert j.REBUILD_TRIGGERS == frozenset({
@@ -232,6 +232,7 @@ def test_trigger_set_is_closed_and_complete():
         "rederive-recovery",
         "correction-recovery-in-band",
         "epoch-transition",
+        "journal-tail-recovery",
         "test-fixture",
     })
 

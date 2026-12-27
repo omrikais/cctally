@@ -87,6 +87,8 @@ export interface Envelope {
   // Privacy-safe server classification. Older Python servers omit it; the
   // client then retains the generic legacy server-error label.
   sync_failure?: SyncFailure | null;
+  // Only while the server is successfully preserving Claude history.
+  cache_upgrade?: { saved: number; total: number };
   // #1156 spec §5.7: true when a failed Projects read will be retried by the
   // server's periodic publisher without a data change. Absent otherwise,
   // including every `--no-sync` frame and every older server.
@@ -652,6 +654,9 @@ export interface ClaudeAccountWeekEnvelope {
   account_label: string;
   week_label: string | null;
   current_week: CurrentWeekEnvelope | null;
+  // #1230 — optional on older servers and outside an available cycle.
+  forecast?: ForecastEnvelope | null;
+  forecast_failed?: boolean;
   week_index?: WeekIndexEntry[];
 }
 

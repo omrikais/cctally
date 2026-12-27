@@ -1162,6 +1162,15 @@ def test_completion_equal_with_and_without_engine(
     jr.run_stats_ingest(mode="authoritative")
     for record in readings[5:]:
         jr.append_record(record)
+    # Completion crosses 64 KiB. Preserve one actual generation in the
+    # shared input so the two owners do not mint independent random ones.
+    segment, end = jr.journal_safe_high_water()
+    lock = jr._acquire_leaf_lock()
+    try:
+        if jr._read_floor(segment) is None:
+            jr._advance_floor(segment, end)
+    finally:
+        jr._release_leaf_lock(lock)
     share = _cctally_core.APP_DIR
     saved = tmp_path / "saved-share"
     _snapshot_dir(share, saved)

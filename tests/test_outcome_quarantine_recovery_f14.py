@@ -832,6 +832,12 @@ def test_t5_completion_replay_splits_the_witness_and_its_release(
             "UPDATE journal_derivation_frontier SET segment = ?, offset = ?, "
             "output_segment = NULL, output_offset = NULL WHERE id = 1",
             tuple(trusted.frontier)).rowcount == 1
+        # A changed coordinate alone cannot prove this claim. Pair the
+        # retained earlier checkpoint with the complete later prefix,
+        # as an apply-only rebuild carrying this proof would.
+        assert jr.read_derivation_proof(conn) is None
+        jr._write_admission_summary(conn, jr._read_admission_summary(conn))
+        assert jr.read_derivation_proof(conn) == trusted
         conn.commit()
     finally:
         conn.close()

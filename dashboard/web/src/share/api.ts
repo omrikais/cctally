@@ -8,6 +8,7 @@
 import type {
   SharePanelId, ShareOptions, ShareRenderResponse, ShareTemplatesResponse,
 } from './types';
+import { sameShareScope } from './types';
 import type { DashboardSelection } from '../types/envelope';
 
 export class ShareApiError extends Error {
@@ -72,7 +73,7 @@ export async function renderShare(
     // null/undefined is deliberately omitted from the JSON body so the
     // account-agnostic request remains byte-identical.
     account?: string | null;
-    // #960 — the focused Claude account, for the Current Week report only.
+    // #960 — the focused Claude account, for Current Week or Forecast.
     // Omitted when null for the same reason.
     claude_account?: string | null;
   },
@@ -89,7 +90,9 @@ export async function renderShare(
     }),
     signal: init?.signal,
   }));
-  if (claude_account != null && resp.snapshot?.claude_account !== claude_account) {
+  if (claude_account != null && (args.panel === 'forecast'
+    ? !sameShareScope(args, resp.snapshot)
+    : resp.snapshot?.claude_account !== claude_account)) {
     throw claudeAccountNotHonored();
   }
   return resp;

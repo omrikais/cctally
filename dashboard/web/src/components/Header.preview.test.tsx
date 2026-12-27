@@ -1,8 +1,12 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen } from '@testing-library/react';
 import { Header } from './Header';
 import { _resetForTests, updateSnapshot } from '../store/store';
 import type { Envelope } from '../types/envelope';
+
+vi.mock('../hooks/useConnectionStatus', () => ({
+  useConnectionStatus: () => ({ disconnected: false, state: 'connected' }),
+}));
 
 // Minimal-but-valid envelope carrying only the fields the Header (and its
 // child chips) read. Mirrors the seeding idiom in HeroStrip.test.tsx:
@@ -57,4 +61,28 @@ describe('Header preview badge', () => {
     render(<Header />);
     expect(screen.queryByText('PREVIEW')).toBeNull();
   });
+});
+
+it('shows Claude upgrade progress through rebuilds and clears it on completion', () => {
+  _resetForTests();
+  const pending = {
+    ...baseEnvelope(),
+    sync_activity: {
+      server_epoch: 'a1b2c3d4e5f60718', rebuilding: true,
+      requested_id: 0, started_id: 0, settled_id: 0,
+      settled_status: null, settled_warnings: [],
+    },
+  };
+  updateSnapshot({ ...pending, cache_upgrade: { saved: 50, total: 200 } });
+  render(<Header />);
+  const sync = screen.getByRole('button', { name: 'Sync now' });
+  expect(sync).toHaveTextContent(/Upgrading Claude history\s+25%/);
+  expect(sync).toHaveAccessibleDescription(/50 of 200/);
+  expect(sync.querySelector('.sync-error')).toBeNull();
+
+  act(() => updateSnapshot({ ...pending, cache_upgrade: { saved: 999, total: 1000 } }));
+  expect(sync).toHaveTextContent('99%');
+  act(() => updateSnapshot({ ...baseEnvelope(), sync_age_s: 0 }));
+  expect(sync).toHaveTextContent('synced');
+  expect(sync).not.toHaveAccessibleDescription(/Claude history/);
 });

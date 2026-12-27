@@ -2256,6 +2256,22 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('singleton',),
         inert_rule=MAINT,
     ),
+    # #1244: tail repair binds migration 062 once for both cache.db
+    # ledgers. Either an applied or a skipped stamp rules out an upgrade
+    # obligation left by a downgrade. Neither lookup reads detector input.
+    AccessContract(
+        function='_cctally_journal:_legacy_tail_quota_upgrade',
+        sql_fingerprint=('SELECT 1 FROM schema_migrations WHERE name = ?1 '
+                         'UNION ALL SELECT 1 FROM schema_migrations_skipped WHERE name = ?1'),
+        table='schema_migrations',
+        keys=('name',),
+        predicate='name = ?1',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
     # #1015 T7 contract review: the evidence backfill also fills the
     # nullable `fit_lineage` column (spec 5.6) with COALESCE, so a lineage
     # already folded is never erased. Same table, natural-key predicate and
@@ -4653,10 +4669,40 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # stats read has the same SQL, table, keys, predicates, ordering,
     # columns, parameters and execution conditions. Its read-only effect
     # and MAINT rule still hold.
+    # Reviewed re-pin (#1101, base b0a8946a7). Added: _darwin_pidinfo loads
+    # libproc, _darwin_process_token reads a fresh kernel start time, and
+    # _repair_owner_start reuses a verified ps match in _VERIFIED_REPAIR_STARTS
+    # only for the same record, pid, claim, start and kernel token. Changed:
+    # _repair_marker_is_live uses that lookup for the start comparison.
+    # _cache_open_guarded raises the new _LiveCacheRepair DatabaseError
+    # subclass at the same two live-marker refusals. Nothing was removed.
+    # Neither process identity nor the refusal type supplies SQL. Rebuild
+    # validation still reads COUNT(*) for each _REBUILD_COUNT_TABLES entry
+    # after the fold commits, without keys, predicates, ordering, parameters
+    # or writes. The read remains maintenance-only (MAINT).
+    # Reviewed re-pin (#1215, base 495b115879c2cb36cd3308d4f043f0dc120c36ad).
+    # Only _cctally_cache.open_cache_db changed in this closure. It withdraws
+    # a stale 060 stamp before cache schema repair so the dispatcher retries
+    # tier certification. Stats validation still reads COUNT(*) for each
+    # _REBUILD_COUNT_TABLES entry after the fold commits, without keys,
+    # predicates, ordering, parameters or writes. MAINT remains valid.
+    # Reviewed re-pin (#1215, base bdf22a7a3d3c93886738db64ecd3d4fa5019bc6a).
+    # Only _cctally_store_access.QuerySession changed in this closure. Its
+    # cache_upgrade field holds dashboard progress. Rebuild validation still
+    # reads COUNT(*) for each _REBUILD_COUNT_TABLES entry after the fold
+    # commits, without keys, predicates, ordering, parameters or writes.
+    # The read remains maintenance-only (MAINT).
+    # Reviewed re-pin (#1244, base 7093a1fa44ba44347316bfa2cd1947ee40f61437).
+    # _TAIL_RECOVERY disables segment elision in _rebuild_stats_index_locked,
+    # adds quota reconciliation and its lock timings, and requires a prefix
+    # check before publication. The producer also stores the frontier before
+    # its admission witness. After a committed fold, validation still reads
+    # COUNT(*) for every _REBUILD_COUNT_TABLES entry without keys, predicates,
+    # ordering, parameters or writes. This remains maintenance only (MAINT).
     AccessContract(
         function='_cctally_journal:_rebuild_stats_index_locked',
         sql_fingerprint='dynamic:_cctally_journal:_rebuild_stats_index_locked#1',
-        sql_shape='sha256:ec4687cf824fc17a',
+        sql_shape='sha256:73d62d756a644d84',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',
@@ -4687,6 +4733,21 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         ordering='',
         selected=(),
         effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    # Prefix validation before ingest or rebuild distinguishes an older or
+    # malformed frontier from a witnessed absence. This singleton probe
+    # supplies no reading to a detector (#1244).
+    AccessContract(
+        function='_cctally_journal:_bound_tail',
+        sql_fingerprint='SELECT 1 FROM journal_derivation_frontier WHERE id = 1',
+        table='journal_derivation_frontier',
+        keys=('id',),
+        predicate='id = 1',
+        ordering='',
+        selected=('1',),
+        effects='read',
         classes=('singleton',),
         inert_rule=MAINT,
     ),
@@ -5499,7 +5560,17 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         # site's SQL, table selection, predicate, ordering, selected columns,
         # execution condition and effect are unchanged, so the contract and
         # its inert rule stand.
-        sql_shape='sha256:d59d8f5492ffd312',
+        # Reviewed re-pin (#1244, base 7093a1fa44ba44347316bfa2cd1947ee40f61437).
+        # With _PROVING_PREFIX set, _iter_range_with_segments rejects a
+        # missing pinned segment, _iter_segment_lines rejects early EOF and
+        # _safe_pinned_high_water propagates missing, shortened or unreadable
+        # extents. _complete_line_offset detects short reads and in that mode
+        # uses _TAIL_WINDOW to reject a missing complete line boundary.
+        # These checks concern journal bytes. For each active evt with a
+        # table-backed spec, validation still reads only id from spec.table
+        # where journal_id = ?, binding record["id"] alone, without ordering
+        # or writes. The read remains maintenance only (MAINT).
+        sql_shape='sha256:22b56971f45f7621',
         table='dynamic',
         keys=(),
         predicate='dynamic SQL',

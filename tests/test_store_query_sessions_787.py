@@ -32,6 +32,7 @@ import traceback
 
 import pytest
 
+import _store_snapshot
 from conftest import load_script, redirect_paths
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -49,9 +50,7 @@ def env(monkeypatch, tmp_path):
     app.mkdir(parents=True, exist_ok=True)
     os.chmod(app, 0o700)
     with core.establish_authority("process"):
-        core.open_db().close()
-        cache.open_cache_db().close()
-        cache.open_conversations_db().close()
+        _store_snapshot.create_empty_stores("stats", "cache", "conversations")
     import _cctally_store_access as access
     return {
         "ns": ns, "core": core, "cache": cache, "db": sys.modules["_cctally_db"],
@@ -4954,7 +4953,7 @@ def _assert_coherent(snap):
     assert snap.cache_report is not None
 
 
-def _seed_current_week(env):
+def _seed_current_week(env, *, captured_at="2026-05-31T11:00:00Z"):
     """A Claude usage snapshot whose subscription week holds `_KEEP_NOW`,
     so the dashboard builds its current-week panels (Blocks among them)."""
     import _cctally_journal as journal
@@ -4962,10 +4961,10 @@ def _seed_current_week(env):
     resets_at = int(dt.datetime(2026, 6, 3, tzinfo=dt.timezone.utc)
                     .timestamp())
     journal.append_record(wire.make_obs(
-        at="2026-05-31T11:00:00Z", src="statusline", provider="claude",
+        at=captured_at, src="statusline", provider="claude",
         payload={"weekly_percent": 10.0, "resets_at": resets_at,
                  "source": "statusline",
-                 "captured_at": "2026-05-31T11:00:00Z"}))
+                 "captured_at": captured_at}))
     journal.run_stats_ingest(mode="authoritative")
 
 
@@ -5030,24 +5029,12 @@ def _record_cache_connections(env, monkeypatch):
 
 @pytest.mark.parametrize("skip_sync", [False, True],
                          ids=["ingesting", "settings"])
-def test_live_cache_repair_reads_the_transcripts_like_main(
+def test_live_cache_repair_holds_ingest_and_preserves_settings_fallback(
         env, monkeypatch, skip_sync):
-    """R32-1 (#787 / #861 revision 32, browser finding B1): a live cache
-    repair claimed after the dashboard is up refuses the tick's cache reads
-    as `maintenance`, as `main`'s owner open did, so the facades take their
-    direct-JSONL fallback and the frame shows the transcripts' newer data on
-    the ingesting tick and on the no-ingest rebuild POST /api/settings and
-    `--no-sync` run. Detects the regression the browser pass found: a
-    dashboard started or running during a live repair showed "—" and empty
-    or frozen panels, because the query reported the repair as an
-    owner-resolved state and the kept-frame path was taken.
-
-    R35-1 (revision 35): the projects leg, which only cache.db can answer,
-    carries the previous published frame's Projects envelope forward, with
-    no connection to cache.db. Detects the Projects panel of a running
-    dashboard going to "Projects data unavailable — restart the dashboard."
-    for a repair that finishes by itself, and any read of cache.db while the
-    repair holds its marker (N2)."""
+    """#1101: a repair must not trigger a whole transcript scan each tick
+    or claim retained data is fresh. An explicit settings build still reads
+    the transcripts (#787 R32-1). Neither path may open cache.db, lose the
+    Projects envelope or strand the dashboard after the repair ends."""
     envelope = sys.modules["_cctally_dashboard_envelope"]
     _write_claude_turns(env, "live-a", ("2026-05-31T10:00:00.000Z",))
     tick = _dashboard_publisher(env, monkeypatch)
@@ -5061,15 +5048,37 @@ def test_live_cache_repair_reads_the_transcripts_like_main(
     try:
         with monkeypatch.context() as patched:
             opened = _record_cache_connections(env, patched)
-            held = tick(skip_sync=skip_sync)
+            if not skip_sync:
+                patched.setattr(
+                    env["cache"], "_direct_parse_claude_session_entries",
+                    lambda *a, **kw: pytest.fail("full scan during repair"))
+                tick(skip_sync=False)
+            later = _KEEP_NOW + dt.timedelta(seconds=10)
+            held = tick(skip_sync=skip_sync, now=later)
     finally:
         db._release_repair_marker(cache_path, claim)
     assert "recovery is pending" not in (held.last_sync_error or ""), (
         held.last_sync_error)
-    ids = {getattr(row, "session_id", None) for row in held.sessions}
-    assert held.sessions != first.sessions and "live-b" in str(ids), (
-        "the live repair kept the last frame instead of reading the "
-        "transcripts", ids)
+    if skip_sync:
+        assert "live-b" in {row.session_id for row in held.sessions}
+    else:
+        assert held.generated_at == later
+        assert held.last_sync_at == first.last_sync_at
+        assert held.data_version == first.data_version
+        assert not held.hydrating
+        for field in _CACHE_PANELS:
+            assert getattr(held, field) == getattr(first, field), field
+        for source, state in held.source_bundle.sources.items():
+            prior = first.source_bundle.sources[source]
+            assert state.last_success_at == prior.last_success_at
+            assert state.data == prior.data
+            assert state.freshness == "stale"
+            assert set(state.domain_freshness.values()) == {"stale"}
+        assert all(f.database != "stats" for f in held.sync_failures)
+        released = tick(skip_sync=False, now=later + dt.timedelta(seconds=5))
+        _assert_coherent(released)
+        assert "live-b" in {row.session_id for row in released.sessions}
+        assert released.source_bundle.sources["claude"].freshness == "fresh"
     assert ("cache", False, "recovery_pending") not in heard, heard
     assert held.projects_envelope is not None, (
         "the running dashboard lost its Projects data", held.last_sync_error)
@@ -5082,9 +5091,44 @@ def test_live_cache_repair_reads_the_transcripts_like_main(
         published["sync_failure"])
 
 
+def test_live_cache_repair_ages_retained_claude_observation(env, monkeypatch):
+    """#1101: a long repair must not leave a fresh label in the share
+    payload when the same retained reading ages on the dashboard card."""
+    envelope = sys.modules["_cctally_dashboard_envelope"]
+    config = sys.modules["_cctally_config"]
+    cfg = {"fresh_threshold_seconds": 40, "stale_after_seconds": 180}
+    config.save_config({**config.load_config(), "oauth_usage": cfg})
+    _seed_current_week(env, captured_at="2026-06-01T11:59:50Z")
+    tick = _dashboard_publisher(env, monkeypatch)
+    first = tick(skip_sync=False)
+    original = first.source_bundle.sources["claude"]
+    assert original.data["hero"]["current_week"]["freshness"]["label"] == "fresh"
+    db, cache_path = env["db"], _path(env, "cache")
+    claim, why = db._claim_repair_marker(cache_path)
+    assert claim is not None, why
+    try:
+        for elapsed, label in ((90, "aging"), (190, "stale")):
+            now = _KEEP_NOW + dt.timedelta(seconds=elapsed)
+            held = tick(skip_sync=False, now=now)
+            current = envelope.snapshot_to_envelope(
+                held, now_utc=now, oauth_usage_cfg=cfg)["current_week"]
+            assert current["freshness"]["label"] == label
+            state = held.source_bundle.sources["claude"]
+            for domain in ("hero", "quota"):
+                assert (state.data[domain]["current_week"]["freshness"]
+                        == current["freshness"])
+            assert set(state.domain_freshness.values()) == {"stale"}
+            assert state.last_success_at == original.last_success_at
+            assert held.last_sync_at == first.last_sync_at
+    finally:
+        db._release_repair_marker(cache_path, claim)
+
+
+@pytest.mark.parametrize("skip_sync", [False, True],
+                         ids=["ingesting", "settings"])
 @pytest.mark.parametrize("change", ["week_rollover", "zone"])
 def test_a_live_cache_repair_carries_no_projects_across_a_period_or_zone(
-        env, monkeypatch, change):
+        env, monkeypatch, change, skip_sync):
     """F3 (R35-1's guards): the Projects carry-forward during a live cache
     repair reuses the last frame's envelope only on the idle path's terms,
     so a subscription week that rolled over, or a display zone (config) that
@@ -5114,7 +5158,10 @@ def test_a_live_cache_repair_carries_no_projects_across_a_period_or_zone(
     try:
         with monkeypatch.context() as patched:
             opened = _record_cache_connections(env, patched)
-            held = tick(skip_sync=True, now=now)
+            held = tick(skip_sync=skip_sync, now=now)
+            if not skip_sync:
+                repeated = tick(skip_sync=False, now=now + dt.timedelta(seconds=5))
+                assert repeated.projects_envelope is None, change
     finally:
         db._release_repair_marker(cache_path, claim)
     assert held.projects_envelope is None, change
@@ -5147,6 +5194,13 @@ def test_a_dashboard_started_during_a_live_cache_repair_has_no_projects(
         with monkeypatch.context() as patched:
             opened = _record_cache_connections(env, patched)
             held = tick(skip_sync=skip_sync)
+            if not skip_sync:
+                patched.setattr(
+                    env["cache"], "_direct_parse_claude_session_entries",
+                    lambda *a, **kw: pytest.fail("repeated cold repair scan"))
+                again = tick(skip_sync=False)
+                assert again.sessions == held.sessions
+                assert again.last_sync_at is None
     finally:
         db._release_repair_marker(cache_path, claim)
     assert held.sessions, "non-vacuity: the fallback read the transcript"
@@ -5532,24 +5586,33 @@ def _start_no_sync_owner(env, monkeypatch, *, drain=None, interval=0.05):
                         [dash._dashboard_owner_attention])
     passes: list = []
     marker_passes: list = []
+    drain_gate = threading.Lock()
+    idle = threading.Event()
+
+    def outstanding():
+        pending = dash._obligation_outstanding(dash._obligation_readiness)
+        if not pending:
+            idle.set()
+        return pending
 
     def counted():
-        passes.append(time.monotonic())
-        (drain or dash._dashboard_obligation_drain)()
+        with drain_gate:
+            passes.append(time.monotonic())
+            (drain or dash._dashboard_obligation_drain)()
 
     marker_drain = dash._make_dashboard_marker_drain()
 
     def counted_marker():
-        marker_passes.append(time.monotonic())
-        marker_drain()
+        with drain_gate:
+            marker_passes.append(time.monotonic())
+            marker_drain()
 
     stop = threading.Event()
     thread = threading.Thread(target=dash._owner_thread_target(
         lambda: dash._dashboard_obligation_loop(
             stop=stop, attention=attention, interval=interval,
             drain=counted,
-            outstanding=lambda: dash._obligation_outstanding(
-                dash._obligation_readiness),
+            outstanding=outstanding,
             marker_present=dash._cache_repair_marker_present,
             marker_drain=counted_marker)),
         daemon=True)
@@ -5565,6 +5628,8 @@ def _start_no_sync_owner(env, monkeypatch, *, drain=None, interval=0.05):
         thread.join(5)
 
     halt.marker_passes = marker_passes
+    halt.drain_gate = drain_gate
+    halt.idle = idle
     return passes, attention, halt
 
 
@@ -5591,20 +5656,24 @@ def test_no_sync_owner_recovers_a_stale_cache_marker_naming_a_reused_pid(
     _write_claude_turns(env, "stale-a", ("2026-05-31T10:00:00.000Z",))
     tick = _dashboard_publisher(env, monkeypatch)
     _assert_coherent(tick(skip_sync=False))
-    passes, _attention, halt = _start_no_sync_owner(env, monkeypatch)
+    _passes, _attention, halt = _start_no_sync_owner(env, monkeypatch)
     try:
-        _settle(passes)
+        assert halt.idle.wait(10), "the owner never drained startup work"
         marker = env["db"]._repair_marker_path(_path(env, "cache"))
-        _write_owner_record(marker, "reused")
-        with pytest.raises(env["core"].StoreUnavailable) as refused:
-            with env["access"].QueryService.session("cache"):
-                pass  # pragma: no cover
-        assert refused.value.reason == "maintenance", "premise"
+        # The idle owner polls the marker independently of the query. Keep
+        # it from recovering the marker until the query sees the premise.
+        with halt.drain_gate:
+            _write_owner_record(marker, "reused")
+            with pytest.raises(env["core"].StoreUnavailable) as refused:
+                with env["access"].QueryService.session("cache"):
+                    pass  # pragma: no cover
+            assert refused.value.reason == "maintenance", "premise"
         deadline = time.monotonic() + 5
         while marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not marker.exists(), (
             "the --no-sync owner never recovered a reused PID's marker")
+        assert halt.marker_passes, "the marker-only pass never ran"
         with env["access"].QueryService.session("cache"):
             pass
     finally:

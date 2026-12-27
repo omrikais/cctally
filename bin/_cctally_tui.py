@@ -992,6 +992,9 @@ class TuiCurrentWeek:
     # from here on, while the unfocused card keeps showing it. None on an
     # undecorated card and without a reading.
     five_hour_expires_at: "dt.datetime | None" = None
+    # #1230: Keep only the non-held segment's count, 24h coverage and
+    # recent endpoint (reading and age), never its full observation series.
+    forecast_sample_summary: "tuple | None" = None
 
 
 # ---- View-model row dataclasses moved to bin/_lib_view_models.py ----
@@ -1051,6 +1054,11 @@ class TuiClaudeAccountWeek:
     percent_milestones: "tuple[TuiPercentMilestone, ...]" = ()
     five_hour_milestones: "tuple[dict, ...]" = ()
     week_index: "tuple[dict, ...]" = ()
+    # #1230: A forecast error leaves this account's card readable. Frozen
+    # children predating these fields have no forecast and no recorded error.
+    forecast_view: "Any | None" = None
+    forecast_failed: bool = False
+    quota_rate_change: "dict | None" = None
 
 
 def _tui_build_percent_milestones(
@@ -1236,6 +1244,7 @@ class SyncFailureAttribution:
     # (`spawned`, `pending` or `failed`).
     deferred: bool = False
     deferral_outcome: "str | None" = None
+    # #1101: a live cache repair names maintenance / repair_marker.
     # #1199 §4.4. Why a stats.db open or read was refused: a `StoreUnavailable`
     # reason (`busy`, `maintenance`, ...), `replaced` for a file replaced
     # during the open, or None when it was not refused.
@@ -1243,6 +1252,9 @@ class SyncFailureAttribution:
     # (another process holds the maintenance lock) or `rollback_required`.
     refusal: "str | None" = None
     refusal_source: "str | None" = None
+    # #1215: only a typed schema_behind refusal of a cache whose dashboard
+    # source read certified a healthy, still incomplete 050.
+    cache_upgrade: tuple[int, int] | None = None
 
 
 def _tui_deferral_attribution(exc: BaseException) -> SyncFailureAttribution:
@@ -1565,9 +1577,12 @@ def _tui_last_coherent_frame(prior, pending: _TuiStoreRefusalPending, *,
         refreshed["doctor_payload"] = pending.doctor_payload
     if pending.envelope_precompute is not None:
         refreshed["envelope_precompute"] = pending.envelope_precompute
+    error = "; ".join(pending.errors)
     return dataclasses.replace(
         prior,
-        last_sync_error="; ".join(pending.errors),
+        last_sync_error=error,
+        upgrade_error=(error if len(pending.errors) == len(pending.failures)
+                       else None),
         sync_failures=pending.failures,
         generated_at=now_utc,
         hydrating=hydrating,
@@ -1645,7 +1660,13 @@ def _tui_capture_sync_failure(
     # ingest's projection check fails as `sync-codex-cache`).
     stats_refusal, stats_refusal_source = _tui_stats_refusal_fields(exc)
     refusal = _tui_owner_resolved_refusal(exc)
+    progress = None
     if refusal is not None:
+        build = _TUI_BUILD_QUERY.get()
+        if (build is not None and refusal.store == "cache"
+                and refusal.reason == "schema_behind"
+                and stats_refusal is None):
+            progress = build.cache_upgrade
         _cctally_core.notify_owner(refusal.store, _cctally_core.Readiness(
             refusal.store, False, refusal.reason, frozenset()))
         if _TUI_KEEP_LAST_COHERENT.get():
@@ -1654,7 +1675,7 @@ def _tui_capture_sync_failure(
                 errors=[*errors, f"{leg}: {exc}"],
                 failures=[*failures, SyncFailureAttribution(
                     leg=leg, database=refusal.store, corruption=False,
-                    refusal=stats_refusal,
+                    refusal=stats_refusal, cache_upgrade=progress,
                     refusal_source=stats_refusal_source)],
             )
     if stats_refusal is not None:
@@ -1681,6 +1702,7 @@ def _tui_capture_sync_failure(
         database=attributed_database,
         corruption=corruption,
         sqlite_busy=sqlite_busy,
+        cache_upgrade=progress if not corruption and not sqlite_busy else None,
         refusal=stats_refusal,
         refusal_source=stats_refusal_source,
     )
@@ -1720,6 +1742,20 @@ def _tui_open_cache_read():
     if access.reads_through_query():
         return access.held_session("cache")
     return _cctally().open_cache_db()
+
+
+def _tui_open_source_read():
+    """#1215: only the dashboard's cold source reads can admit a pending
+    Claude export. Leave cut acquisition and the dispatch memo strict."""
+    build = _TUI_BUILD_QUERY.get()
+    if (build is not None and build.precompute_envelope
+            and not _cctally_read_model_query.held_build()):
+        # A failed or current source read revokes any earlier observation.
+        build.cache_upgrade = None
+        conn = _tui_store_access().held_dashboard_cache()
+        build.cache_upgrade = conn.session.cache_upgrade
+        return conn
+    return _tui_open_cache_read()
 
 
 def _tui_projects_cache_views(conn) -> None:
@@ -1931,7 +1967,7 @@ def _tui_resolve_codex_read_scope_evidence(sync_stats=None):
     stats = sync_stats if sync_stats is not None else owner.sync_stats
     now_monotonic = _tui_codex_scope_clock()
     cache_mod = _cctally()._load_sibling("_cctally_cache")
-    conn = _tui_open_cache_read()
+    conn = _tui_open_source_read()
     try:
         # #789 spec 5.8: only a long-lived (dashboard) owner memoizes its
         # discovery; a one-shot computes the scope once per invocation.
@@ -1984,7 +2020,9 @@ class _TuiBuildQueryScope:
     `diagnostic`, leaves it for that gather and comes back (`outside`):
     sequential phases under one enclosing authority, as spec 5.1 permits."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, precompute_envelope: bool) -> None:
+        self.precompute_envelope = precompute_envelope
+        self.cache_upgrade: tuple[int, int] | None = None
         self._cm = None
 
     def enter(self) -> None:
@@ -2425,6 +2463,24 @@ class DataSnapshot:
     #: travels with, so every copy of a frame carries it and a freeze replaces
     #: it for exactly the panels it replaces. Published under `legacy`.
     panel_read_failures: "tuple[str, ...]" = ()
+    # #1215: retain the exact immutable error assembled with the sidecars.
+    # A later ingest can add an untyped error without changing the sidecars.
+    upgrade_error: str | None = field(default=None, repr=False)
+
+    @property
+    def cache_upgrade(self) -> tuple[int, int] | None:
+        """Only the current export's refusals and their own retry qualify."""
+        if not self.upgrade_error or self.last_sync_error is not self.upgrade_error:
+            return None
+        failures = self.sync_failures
+        if self.panel_retry is not None:
+            if (not failures or failures[-1].leg != _TUI_PANEL_RETRY_CARRIED_LEG
+                    or not set(self.panel_retry.legs) <= {f.leg for f in failures[:-1]}):
+                return None
+            failures = failures[:-1]
+        if failures and all(f.cache_upgrade is not None for f in failures):
+            return failures[-1].cache_upgrade
+        return None
 
     @classmethod
     def synthesize_for_marketing(cls, *, as_of_iso: str) -> "DataSnapshot":
@@ -3109,6 +3165,8 @@ def _tui_account_week_evidence(
         "five_hour": five_hour,
         "latest_snapshot_at": latest[0],
         "cycle_scope": scope,
+        "forecast_sample_summary": _cctally()._cctally_forecast._forecast_sample_summary(
+            weekly_samples, now_utc, focused=True),
         "latest_weekly_reading_at": reading_at,
         "weekly_reading_scope": reading_scope,
         "weekly_reading_retry": reading_retry,
@@ -6239,7 +6297,7 @@ def _tui_build_source_bundle(
     # an unobserved file stamps no identity (the next tick rebuilds Codex once).
     cache_file_before_open = _tui_cache_file_before_open()
     with _perf.phase("source.store_open"):
-        cache_conn = _tui_open_cache_read()
+        cache_conn = _tui_open_source_read()
     cache_read_tx = False
     pin_started_ns: "int | None" = None
     codex_scope_cm = None
@@ -6278,6 +6336,12 @@ def _tui_build_source_bundle(
         # (the cache-backed capture is one existing read unit); it ends at
         # the same rollback, so the reads after it observe new commits.
         session_pin = getattr(cache_conn, "query_session_snapshot", False)
+        session = getattr(cache_conn, "session", None)
+        deferred_export = (session is not None
+                           and not session.readiness["primary"].readable)
+        if deferred_export:
+            # A deferred 050 permits a fresh capture only.
+            prior_bundle = None
         if session_pin or not cache_conn.in_transaction:
             if not session_pin:
                 cache_conn.execute("BEGIN")
@@ -6960,11 +7024,12 @@ def _tui_build_source_bundle(
                 # cost inputs, ran after this rollback in autocommit, as base
                 # read it; it now reads per statement, each statement its own
                 # read unit, like the build's stats reads.
+                access = _tui_store_access()
+                cycle_reader = (access.DashboardCycleReader() if deferred_export
+                                else access.statement_reader("cache", startup=False))
                 codex_capture = dataclasses.replace(
                     codex_capture, context=dataclasses.replace(
-                        codex_capture.context,
-                        cache_conn=_tui_store_access().statement_reader(
-                            "cache", startup=False)))
+                        codex_capture.context, cache_conn=cycle_reader))
         claude_constructed = False
         if claude is None:
             claude_constructed = True
@@ -7318,7 +7383,7 @@ def _tui_build_source_bundle(
                 # #787 / #861 AD21: under query, the validation reads cache
                 # in a fresh session, so it observes every commit since the
                 # pin.
-                validation_conn = (_tui_open_cache_read() if session_pin
+                validation_conn = (_tui_open_source_read() if session_pin
                                    else cache_conn)
                 try:
                     post_signature = c.compute_signature(
@@ -8200,6 +8265,18 @@ def _tui_card_five_hour_milestones(conn: sqlite3.Connection, cw) -> list[dict]:
         conn, win_key, acct_key, block_id=block_id)
 
 
+def _tui_quota_rate_change(conn, account_key):
+    """Only a clean, unsuperseded transition in this calibration bucket."""
+    qcal = _cctally()._load_sibling("_cctally_quota_calibration")
+    model = _cctally()._load_sibling("_cctally_quota_model")
+    state = model.read_stored_state_readonly()
+    if state is None:
+        return None
+    return qcal.clean_active_rate_change(
+        account_key, regimes=model.stored_regimes(state, account_key),
+        stats_conn=conn)
+
+
 def _tui_build_claude_account_weeks(
     conn: sqlite3.Connection,
     now_utc: dt.datetime,
@@ -8286,7 +8363,26 @@ def _tui_build_claude_account_weeks(
             for exc in reading_errors:
                 capture_failure("current-week-reading", "stats_or_cache", exc)
 
-    return tuple(child(key, label) for key, label in roster)
+    def with_forecast(week):
+        # Outside child()'s try block so capture_failure can propagate
+        # corruption and control flow without a second attribution.
+        if week.state != "available":
+            return week
+        try:
+            view = _cctally().build_forecast_view(
+                conn, now_utc=now_utc, targets=(100, 90), skip_sync=True,
+                account_key=week.account_key, account_card=week.current_week)
+        except Exception as exc:
+            capture_failure("forecast", "stats_or_cache", exc)
+            return dataclasses.replace(week, forecast_failed=True)
+        marker = None
+        try:
+            marker = _tui_quota_rate_change(conn, week.account_key)
+        except Exception as exc:
+            capture_failure("quota_rate_change", "calibration", exc)
+        return dataclasses.replace(week, forecast_view=view, quota_rate_change=marker)
+
+    return tuple(with_forecast(child(key, label)) for key, label in roster)
 
 
 def _tui_week_index_legs(sig) -> "tuple | None":
@@ -8378,7 +8474,7 @@ def _tui_build_snapshot_once(
             conn = open_db()
     except _cctally()._cctally_db.StatsDbBusyError as exc:
         narrow, conn, busy_open = False, None, exc
-    build_query = _TuiBuildQueryScope()
+    build_query = _TuiBuildQueryScope(precompute_envelope=precompute_envelope)
     build_query_token = None
     build_cut_token = None
     cut_handle = None
@@ -9273,13 +9369,7 @@ def _tui_build_snapshot_once(
                 # #1015 spec 5.6: over the CLEAN regimes, on this tick's own
                 # stats connection; a superseded transition or unverifiable
                 # correction facts show no marker.
-                _qcal = _cctally()._load_sibling("_cctally_quota_calibration")
-                _qg = _cctally()._load_sibling("_cctally_quota_model")
-                _state = _qg.read_stored_state_readonly()
-                if _state is not None:
-                    quota_rate_change = _qcal.clean_active_rate_change(
-                        None, regimes=_qg.stored_regimes(_state, None),
-                        stats_conn=conn)
+                quota_rate_change = _tui_quota_rate_change(conn, None)
             except Exception as exc:
                 capture_failure("quota_rate_change", "calibration", exc)
         # ---- 5h in-place credit (v1.7.x) ----
@@ -9422,13 +9512,10 @@ def _tui_build_snapshot_once(
                 # tick's, and no day/week/5h period may have rolled over since it
                 # was built. Otherwise nothing is carried, and the panel shows its
                 # loading skeleton under `maintenance_active`.
-                if (prior_snap is not None
-                        and _tui_is_query_maintenance(exc, "cache")
-                        and isinstance(prior_key, tuple) and len(prior_key) > 1
-                        and prior_key[1] == _tui_render_key(
-                            display_tz_pref_override, raw_config)
-                        and not _snapshot_period_rolled_over(
-                            prior_snap, now_utc, _build_display_tz)):
+                if (_tui_is_query_maintenance(exc, "cache")
+                        and _tui_can_keep_repair_projects(
+                            prior_key, prior_snap, now_utc, _build_display_tz,
+                            display_tz_pref_override, raw_config)):
                     projects_envelope_block = getattr(
                         prior_snap, "projects_envelope", None)
             finally:
@@ -9816,10 +9903,13 @@ def _tui_build_snapshot_once(
                     panel_retry)
                 frame_errors.append(carried_text)
                 frame_failures.append(carried_failure)
+            error = "; ".join(frame_errors) if frame_errors else None
             snap = dataclasses.replace(
                 snap,
-                last_sync_error=(
-                    "; ".join(frame_errors) if frame_errors else None),
+                last_sync_error=error,
+                upgrade_error=(error if build_query.cache_upgrade is not None
+                               and len(frame_errors) == len(frame_failures)
+                               else None),
                 sync_failures=tuple(frame_failures),
                 source_bundle=source_bundle,
                 codex_root_scope=codex_read_scope,
@@ -10112,7 +10202,7 @@ def _tui_post_release_read():
 
     def open_read():
         if not opened:
-            opened.append(_tui_open_cache_read())
+            opened.append(_tui_open_source_read())
         return opened[0]
 
     try:
@@ -10703,11 +10793,13 @@ def _available_account_weeks(snap) -> tuple:
 
 def _account_week_boundaries(snap, after: dt.datetime) -> tuple:
     """The instants later than ``after`` at which a child of ``snap`` (#960)
-    stops describing its account: its week end and its five-hour expiry. An
-    expiry the build already withheld is not one, or it would never settle."""
+    changes what it can serve. A clock before the child's cycle (rollback,
+    pinned build) also needs its effective start as a template boundary.
+    An expiry the build already withheld is not one, or it would never settle."""
     return tuple(
         instant for child in _available_account_weeks(snap)
-        for instant in (child.current_week.week_end_at,
+        for instant in (child.current_week.week_start_at,
+                        child.current_week.week_end_at,
                         child.current_week.five_hour_expires_at)
         if instant is not None and instant > after)
 
@@ -13853,8 +13945,7 @@ def _tui_walk_outcome(stats, routed=None) -> "tuple[str | None, str | None]":
 
 def _tui_is_cache_maintenance_refusal(exc: BaseException) -> bool:
     """Whether ``exc`` is cache.db's maintenance refusal (a repair holds its
-    marker). No walk ran and nothing of one committed, and the build reads
-    the transcripts directly (#787 / #861 R32-1), so the refused attempt is
+    marker). No walk ran and nothing of one committed, so the attempt is
     neither a failed nor a validated walk (#1196 spec §6.1).
 
     A refusal raised from a corruption is not one: the walk hit the
@@ -13875,6 +13966,59 @@ def _tui_is_cache_maintenance_refusal(exc: BaseException) -> bool:
                 and not _cctally()._is_sqlite_corruption_error(candidate)):
             return True
     return False
+
+
+_TUI_CACHE_REPAIR = SyncFailureAttribution(
+    leg="sync-cache", database="cache", corruption=False,
+    refusal="maintenance", refusal_source="repair_marker")
+
+
+def _tui_can_keep_repair_projects(key, built, now_utc, display_tz,
+                                  display_tz_pref_override, raw_config):
+    """R35-1: the Projects rows must still describe this period and zone."""
+    return (built is not None and isinstance(key, tuple) and len(key) > 1
+            and key[1] == _tui_render_key(display_tz_pref_override, raw_config)
+            and not _snapshot_period_rolled_over(built, now_utc, display_tz))
+
+
+def _tui_repair_bundle(snap, now_utc, raw_config):
+    """Age the retained observation without validating any source domain."""
+    import _cctally_dashboard_envelope
+    bundle = snap.source_bundle
+    if bundle is None:
+        return None
+    sources = dict(bundle.sources)
+    freshness = _cctally_dashboard_envelope.current_week_freshness(
+        getattr(snap.current_week, "latest_weekly_reading_at", None),
+        now_utc=now_utc, oauth_usage_cfg=_tui_oauth_usage_cfg(raw_config))
+    sources["claude"] = _tui_claude_with_current_week_freshness(
+        sources["claude"], freshness)
+    # Codex's cycle_freshness is a resolver verdict (#350). The retained
+    # decision deadline includes unrelated windows and cannot replace it.
+    return dataclasses.replace(bundle, sources={
+        key: dataclasses.replace(state, freshness="stale", domain_freshness=None)
+        for key, state in sources.items()
+    })
+
+
+def _tui_repair_frame(snap, now_utc, display_tz_pref_override):
+    """#1101: advance the delivery clock, never the validation stamps."""
+    raw_config = load_config()
+    projects = snap.projects_envelope
+    if projects is not None:
+        # Compare against the original build, never a previous hold's
+        # delivery clock. A different memo cannot certify these rows.
+        key, built = _cctally()._load_sibling("_lib_snapshot_cache").dispatch_state()
+        display_tz = _resolve_display_tz_obj(
+            _apply_display_tz_override(raw_config, display_tz_pref_override))
+        if (getattr(built, "projects_envelope", None) is not projects
+                or not _tui_can_keep_repair_projects(
+                    key, built, now_utc, display_tz,
+                    display_tz_pref_override, raw_config)):
+            projects = None
+    return dataclasses.replace(
+        snap, generated_at=now_utc, projects_envelope=projects,
+        source_bundle=_tui_repair_bundle(snap, now_utc, raw_config))
 
 
 def _tui_frame_releases(snap, provider: str) -> bool:
@@ -14107,6 +14251,15 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
         error) publishes nothing here: the refresh that follows publishes
         its outcome as it always has."""
         import _cctally_read_model_owner
+        # #1101: a live marker prevents a coherent cache-only publication.
+        # Leave the one cold transcript fallback to the refresh below.
+        db = _cctally()._cctally_db
+        marker = db._repair_marker_path(_cctally_core.CACHE_DB_PATH)
+        try:
+            if marker.exists() and db._repair_marker_is_live(marker)[0]:
+                return
+        except OSError:
+            return  # The refresh owns admission and error reporting.
         _cctally_read_model_owner.owner_phase_step()
         _lib_cpu_pacer.pace()
         tick = _tick_stats.begin_tick()
@@ -14712,6 +14865,18 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             leg="sync-cache", database="stats",
                             corruption=False, refusal=refusal,
                             refusal_source=refusal_source)
+                    elif cache_conn is None and isinstance(
+                            exc, cache_mod._LiveCacheRepair):
+                        # #1101: the owner proved a live marker before any
+                        # walk. Reuse the pre-tick frame, including a cold
+                        # repair's single fallback, without admitting that
+                        # fallback as coherent for any other refusal.
+                        sync_refusal = _TUI_CACHE_REPAIR
+                        publish_prior = (
+                            not prior_snapshot.hydrating
+                            and (_tui_dashboard_frame_is_coherent(prior_snapshot)
+                                 or _TUI_CACHE_REPAIR
+                                 in prior_snapshot.sync_failures))
                     # #1196 spec §6.1 (Codex Q2): the running operation fails:
                     # ``shared`` (cache preparation) fails both providers,
                     # ``finalize`` neither. A maintenance refusal fails none.
@@ -14840,6 +15005,11 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             if _tui_frame_releases(snap, provider):
                                 _cctally_read_model_serving.note_walk_validated(
                                     provider)
+                if sync_refusal is _TUI_CACHE_REPAIR and not snap.hydrating:
+                    kept = True
+                    snap = _tui_repair_frame(
+                        snap, pinned_now or dt.datetime.now(dt.timezone.utc),
+                        display_tz_pref_override)
                 if sync_error is not None:
                     # Thread the standalone sync error into last_sync_error, sync
                     # error FIRST (mirrors the internal path where the `sync`

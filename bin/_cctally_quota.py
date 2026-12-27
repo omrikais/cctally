@@ -442,7 +442,11 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # cache schema's schema_migrations and schema_migrations_skipped, read to
     # decide whether quota placement (062) is active. Neither can target a
     # quota projection either.
-    "_cctally_cache.py": 41,
+    # #1215 adds seven main/attached cache reads. The tier check adds
+    # the skip ledger and both Codex session tables. The 050 exception
+    # checks the two migration ledgers, cache_meta and session_entries.
+    # Only the schema varies, so none can read a quota projection.
+    "_cctally_cache.py": 48,
     # One, not two, since #750 S4: `_get_latest_row_for_week` composed
     # its `WHERE` clauses instead of branching on `as_of_utc`, so its
     # two near-identical `FROM {table_name}` reads became one. The
@@ -3987,11 +3991,13 @@ def _codex_quota_partition_range_sql(select: str, bounds: str) -> str:
 
 
 def _codex_quota_older_sql() -> str:
+    # Keep both inclusive bounds in one BETWEEN. With separate comparisons
+    # SQLite 3.45.1 sorts the whole range before returning its first row,
+    # even though it seeks both ends of the partition's capture index.
     return _codex_quota_partition_range_sql(
         f"{_CODEX_QUOTA_LATEST_SELECT},"
         " unixepoch(q.resets_at_utc) AS _selection_reset_epoch",
-        "unixepoch(q.captured_at_utc) <= ?"
-        " AND unixepoch(q.captured_at_utc) >= ?"
+        "unixepoch(q.captured_at_utc) BETWEEN ? AND ?"
         " ORDER BY unixepoch(q.captured_at_utc) DESC")
 
 
@@ -4077,7 +4083,7 @@ def _codex_quota_witnesses(
             best = None
             rejected = 0
             older = _iter_shard_rows(conn, ((_codex_quota_older_sql(), (
-                *partition, min(latest_epoch - 1, now_epoch), cutoff_epoch)),))
+                *partition, cutoff_epoch, min(latest_epoch - 1, now_epoch))),))
             with contextlib.closing(older):
                 for row in older:
                     if best is not None and (
@@ -6309,12 +6315,11 @@ def codex_unit_loading_closure(
 #: vouches for (the predicate is that pattern, ASCII digits only, so it can
 #: only flag more). The extrema bound only rows spelled that way: an accepted
 #: non-UTC offset strictly between two well-formed extrema (``…T00:05:00-02:00``
-#: is 02:05 UTC) parses outside their span. Every column the probe reads is an
-#: index member, so it walks index entries only and stops at the first such
-#: row, but a window with none walks all of its entries once (measured about
-#: 113 ms per 300,000-row window on the LAN runner; the extrema alone are
-#: seeks).
-_CODEX_PREFIX_ANCHOR_SPANS_SQL = (
+#: is 02:05 UTC) parses outside their span. Cache 063 indexes just the
+#: exceptional rows. Without that index the same EXISTS checks every entry
+#: up to the first exception.
+#: Keep the SQL in literal parts so the detector can resolve both statements.
+_CODEX_PREFIX_ANCHOR_EXTREMA_SQL = (
     "WITH RECURSIVE anchors(epoch) AS ("
     " SELECT (SELECT MIN(unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc)))"
     "           FROM quota_window_snapshots INDEXED BY idx_qws_physical_group"
@@ -6343,8 +6348,9 @@ _CODEX_PREFIX_ANCHOR_SPANS_SQL = (
     "      AND logical_limit_key=?2 AND observed_slot=?3"
     "      AND window_minutes=?4"
     "      AND unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc))=anchors.epoch),"
-    "  EXISTS (SELECT 1"
-    "     FROM quota_window_snapshots INDEXED BY idx_qws_physical_group"
+    "  EXISTS (SELECT 1 FROM quota_window_snapshots INDEXED BY "
+)
+_CODEX_PREFIX_CAPTURE_PROBE_SQL = (
     "    WHERE source='codex' AND source_root_key=?1"
     "      AND logical_limit_key=?2 AND observed_slot=?3"
     "      AND window_minutes=?4"
@@ -6583,9 +6589,11 @@ def codex_interleave_closure(
                                            unit_tuples={})
     if stored_keys is None:
         stored_keys = {}
-    indexed = cache_conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='index'"
-        "   AND name='idx_qws_physical_group'").fetchone() is not None
+    indexes = {row[0] for row in cache_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'"
+        " AND name IN ('idx_qws_physical_group', 'idx_qws_codex_capture_exceptions')")}
+    indexed = "idx_qws_physical_group" in indexes
+    sparse = indexed and "idx_qws_codex_capture_exceptions" in indexes
     for family in sorted(families):
         root, family_key, slot, minutes = family
         if root not in stored_keys:
@@ -6599,9 +6607,16 @@ def codex_interleave_closure(
         for key in sorted(keys):
             for raw_minutes in codex_snap_equivalent_window_minutes(minutes):
                 prefix = (root, key, slot, int(raw_minutes))
-                if indexed:
+                if sparse:
                     rows = cache_conn.execute(
-                        _CODEX_PREFIX_ANCHOR_SPANS_SQL, prefix).fetchall()
+                        _CODEX_PREFIX_ANCHOR_EXTREMA_SQL
+                        + "idx_qws_codex_capture_exceptions"
+                        + _CODEX_PREFIX_CAPTURE_PROBE_SQL, prefix).fetchall()
+                elif indexed:
+                    rows = cache_conn.execute(
+                        _CODEX_PREFIX_ANCHOR_EXTREMA_SQL
+                        + "idx_qws_physical_group"
+                        + _CODEX_PREFIX_CAPTURE_PROBE_SQL, prefix).fetchall()
                 else:
                     rows = cache_conn.execute(
                         _CODEX_PREFIX_ANCHOR_SPANS_FALLBACK_SQL,

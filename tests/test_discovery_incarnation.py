@@ -1944,7 +1944,7 @@ def _miss_store(claude):
     claude.conn.close()
     db = sys.modules["_cctally_db"]
     registry = list(db._CACHE_MIGRATIONS)
-    assert registry[-1].name == "062_codex_quota_occurrences"
+    assert registry[-1].name == "063_codex_capture_exceptions"
     conn = sqlite3.connect(sys.modules["_cctally_core"].CACHE_DB_PATH)
     try:
         before = conn.execute("SELECT value FROM cache_meta WHERE key ="

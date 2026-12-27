@@ -881,7 +881,8 @@ def open_cache_db_owner(*args, **kwargs):
     return _raw_open_cache_db(*args, **kwargs)
 
 
-def open_cache_query_counted(*, policy: str = "interactive"):
+def open_cache_query_counted(*, policy: str = "interactive",
+                             codex_milestones: bool = False):
     """A cache.db query session for one read unit, plus the Group A failure
     count (#583 S1 §1.6; #787 / #861 spec 5.7).
 
@@ -903,6 +904,10 @@ def open_cache_query_counted(*, policy: str = "interactive"):
     except Exception:  # noqa: BLE001 — introspection never blocks the open
         caller = None
     try:
+        if codex_milestones:
+            # #1215: a cycle published during 050 remains navigable only
+            # while this request's own snapshot passes the index's proof.
+            return _store_access().held_dashboard_cache()
         return _store_access().held_session("cache", policy=policy)
     except Exception:
         try:
@@ -16369,7 +16374,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # snapshot (#787 / #861 AD21: one read unit), closed in reverse.
             stats_conn = _query_held("stats")
             try:
-                cache_conn = open_cache_query_counted()
+                cache_conn = open_cache_query_counted(codex_milestones=True)
             except BaseException:
                 stats_conn.close()
                 raise

@@ -344,9 +344,8 @@ function SharedHero({
         resetInSec={perAccount ? null : cw?.reset_in_sec}
         spentUsd={perAccount ? mergedSpendUsd : bucket != null ? bucket.spendUsd : cw?.spent_usd}
         dollarPerPct={perAccount ? null : plain ? h?.dollar_per_pct : cw?.dollar_per_pct}
-        // No per-account forecast or comparison exists, and the merged ones are
-        // another accounting scope that cannot be borrowed while focused.
-        forecastPct={plain ? h?.forecast_pct : null}
+        // The focused slot uses the same selected reset estimate as Forecast.
+        forecastPct={plain ? h?.forecast_pct : perAccount ? null : claudeWeek.forecast?.week_avg_projection_pct}
         // #661 S2 section 10.1 — the shared Claude/All branch brought into
         // line with the Codex branch below, which has always guarded its
         // delta on a non-null rate. Without this the hero could render a
@@ -358,7 +357,7 @@ function SharedHero({
         vsLastWeekDelta={plain && h?.dollar_per_pct != null ? h?.vs_last_week_delta : null}
         freshness={perAccount ? null : cw?.freshness ?? null}
         ctx={ctx}
-        verdict={plain ? verdict : null}
+        verdict={plain ? verdict : perAccount ? null : resolveVerdict(claudeWeek.forecast?.verdict)}
         heroLabel={heroFreshnessLabel(cw?.freshness?.age_seconds)}
         period="cycle"
         // The decorated sum takes each account's latest cost row independently;
@@ -657,9 +656,7 @@ function SharedHero({
   //
   // #556 S5 §5.8/§5.9 — a focus under All un-blanks the focused provider's own
   // slots. Codex reads its scoped child; Claude reads the focused account's own
-  // current cycle, exactly as the Claude tab does (#960), which is what the
-  // row's `cycle and alerts only` qualifier states. The panels stay unscoped
-  // for Claude, because Claude publishes no `account_scopes`.
+  // current cycle, exactly as the Claude tab and the Forecast panel do.
   const codexPerAccount = codexDecorated && codexScope.accountKey == null;
   // #589 — under an All-tab account focus the combined figure stays withheld,
   // so its provider legs are intentionally absent. The support row is a

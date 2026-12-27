@@ -202,12 +202,12 @@
                 {
                     "details": {
                         "path": "$HOME/.local/share/cctally/cache.db",
-                        "registry_size": 62,
-                        "user_version": 62
+                        "registry_size": 63,
+                        "user_version": 63
                     },
                     "id": "db.cache.file",
                     "severity": "ok",
-                    "summary": "version 62 / 62 known",
+                    "summary": "version 63 / 63 known",
                     "title": "cache.db"
                 },
                 {
@@ -225,8 +225,8 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 62,
-                            "user_version": 62
+                            "registry_size": 63,
+                            "user_version": 63
                         },
                         "stats.db": {
                             "epoch": 1026,
@@ -352,7 +352,8 @@
                                     "059_antigravity_accounting",
                                     "060_codex_service_tier",
                                     "061_claude_deferred_incarnation",
-                                    "062_codex_quota_occurrences"
+                                    "062_codex_quota_occurrences",
+                                    "063_codex_capture_exceptions"
                                 ],
                                 "failed": [],
                                 "pending": [],
@@ -382,7 +383,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "75/75 applied",
+                    "summary": "76/76 applied",
                     "title": "Migrations"
                 },
                 {
@@ -429,7 +430,7 @@
                     "details": {
                         "cache_db_free_ratio": 0.0,
                         "cache_db_freelist_count": 0,
-                        "cache_db_page_count": 323,
+                        "cache_db_page_count": 324,
                         "warn_ratio": 0.25
                     },
                     "id": "db.reclaimable",

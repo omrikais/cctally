@@ -531,6 +531,8 @@ export type DisplayedClaudeWeek = {
   available: boolean;
   endAtUtc: string | null;
   accountKey: string | null;
+  // An unfocused Current Week shows the owner. Its Forecast is merged.
+  focusedForecast?: { accountKey: string; available: boolean; startAtUtc: string | null };
 };
 
 function weekTarget(
@@ -611,7 +613,32 @@ export function alertNavigation(
   displayed: DisplayedClaudeWeek | null = null,
 ): AlertNavigation {
   const scope = deriveScope(entry);
-  return withAlertContext(_targetFor(entry, env, now, scope, displayed), entry, scope);
+  return withAlertContext(
+    _targetFor(entry, env, now, scope, displayed), scope, explainProvider(entry, scope), firedAtOf(entry),
+  );
+}
+
+// A cap badge is a live warning, not a retained alert. Its focused cycle
+// supplies BOTH bounds: a credit can shorten it without moving its end.
+// Keep the original nominal week for unscoped Claude and Codex badges.
+export function forecastNavigation(
+  env: Envelope | null,
+  source: SourceName,
+  displayed: DisplayedClaudeWeek,
+  focused: { accountKey: string; currentWeek: Envelope['current_week'] } | null,
+): AlertNavigation | null {
+  const end = parseInstantMs(source === 'claude'
+    ? (focused ? focused.currentWeek : env?.current_week)?.reset_at_utc
+    : env?.sources?.codex?.data?.hero?.cycle?.resets_at);
+  if (end == null) return null;
+  const start = focused ? parseInstantMs(focused.currentWeek?.week_start_at) : end - SUBSCRIPTION_WEEK_MS;
+  if (start == null || start >= end) return null;
+  const scope = resolved(start, end, { provider: source, accountKey: focused?.accountKey ?? null });
+  // Codex's native cycle cannot be compared with the Claude owner's reset.
+  const nav = isWindowLive(scope, envelopeNow(env))
+    ? weekTarget(scope, source === 'claude' ? env : null, source, 'Open this week', displayed)
+    : navWithheld(CLOSED_WINDOW_REASON);
+  return withAlertContext(nav, scope, source, null);
 }
 
 /** Attach the scope-derived fields every target carries (#620 S2).
@@ -622,8 +649,9 @@ export function alertNavigation(
  * identical to one where the alert genuinely recorded none. */
 function withAlertContext(
   nav: AlertNavigation,
-  entry: AlertEntry,
   scope: AlertScope,
+  provider: SourceName,
+  alertFiredAt: string | null,
 ): AlertNavigation {
   const fill = (target: AlertTarget | null): AlertTarget | null => (
     target == null ? null : {
@@ -635,7 +663,7 @@ function withAlertContext(
       accountKey: scope.accountKey === VENDOR_WIDE_KEY ? null : scope.accountKey,
       windowStartAt: msToIso(scope.windowStartMs),
       windowEndAt: msToIso(scope.windowEndMs),
-      alertFiredAt: firedAtOf(entry),
+      alertFiredAt,
     }
   );
   return {
@@ -646,7 +674,7 @@ function withAlertContext(
     // button on every alert row would be clutter rather than an answer.
     explainTarget: nav.available
       ? null
-      : fill(explainTargetFor(scope, explainProvider(entry, scope))),
+      : fill(explainTargetFor(scope, provider)),
   };
 }
 
@@ -656,10 +684,8 @@ function msToIso(ms: number | null): string | null {
 
 /** The firing instant, or null when the row carries none.
  *
- * `BudgetExplain` and the forecast's cap affordance synthesize an entry with an
- * empty `alerted_at`, because neither is a real alert row — nothing fired. An
- * empty string is not an instant, so it is reported as the absence it is rather
- * than rendered as a blank time. */
+ * `BudgetExplain` synthesizes an entry with an empty `alerted_at` because
+ * nothing fired. Report that absence rather than render a blank time. */
 function firedAtOf(entry: AlertEntry): string | null {
   const raw = entry.alerted_at;
   return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
@@ -705,6 +731,25 @@ function _targetFor(
     return budgetTarget(scope, env, entry, 'codex', displayed);
   }
   if (entry.axis === 'projected') {
+    if (scope.provider === 'claude' && displayed) {
+      // A follow shifts to the Claude tab. Its account is independent of
+      // the All slot where the warning might have appeared.
+      const destination = displayed.focusedForecast;
+      const account = scope.accountKey === VENDOR_WIDE_KEY ? null : scope.accountKey;
+      if (account !== (destination?.accountKey ?? null)) {
+        return navWithheld(account == null
+          ? 'Select All accounts on the Claude tab to open the combined forecast.'
+          : OTHER_ACCOUNT_REASON);
+      }
+      if (destination && !destination.available) {
+        return navWithheld('The forecast for this account is unavailable.');
+      }
+      if (destination && entry.context.metric === 'weekly_pct'
+        && (parseInstantMs(destination.startAtUtc) !== scope.windowStartMs
+          || parseInstantMs(displayed.endAtUtc) !== scope.windowEndMs)) {
+        return navWithheld(LIVE_WEEK_MISMATCH_REASON);
+      }
+    }
     return navTo({
       source: scope.provider ?? 'claude',
       modal: 'forecast',

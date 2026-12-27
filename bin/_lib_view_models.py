@@ -1914,6 +1914,7 @@ def build_forecast_view(
     display_tz=None,
     use_weekref_cost_cache: bool = False,
     account_key=None,
+    account_card=None,
 ):
     """Build a ``ForecastView`` (issue #57).
 
@@ -1936,6 +1937,7 @@ def build_forecast_view(
         conn, now_utc, skip_sync=skip_sync,
         use_weekref_cost_cache=use_weekref_cost_cache,
         account_key=account_key,
+        **({"account_card": account_card} if account_card is not None else {}),
     )
     if inputs is None:
         return ForecastView(
@@ -1955,7 +1957,8 @@ def build_forecast_view(
             display_tz_label=_display_tz_label(display_tz),
             targets=tuple(int(t) for t in targets),
         )
-    output = c._compute_forecast(inputs, list(int(t) for t in targets))
+    output = c._compute_forecast(
+        inputs, list(int(t) for t in targets), require_elapsed=account_card is not None)
     verdict = _forecast_verdict_of(output)
     dashboard_verdict = _forecast_dashboard_verdict_of(output)
     week_avg_pct, recent_pct = _forecast_projection_pcts(output)

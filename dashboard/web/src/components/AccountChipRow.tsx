@@ -33,9 +33,9 @@ import type {
 // effect qualifier. The qualifier is on screen and not only in `title` or
 // `aria-label`, because finding B5 in this epic was a state word reachable only
 // by tooltip. The two effects genuinely differ: only Codex publishes
-// `account_scopes`, so only a Codex focus can narrow a panel.
+// `account_scopes`, while Claude scopes its cycle and forecast together.
 const ROW_QUALIFIER: Record<SourceName, string> = {
-  claude: 'cycle and alerts only',
+  claude: 'cycle, forecast and alerts',
   codex: 'filters every panel',
 };
 

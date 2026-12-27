@@ -590,6 +590,7 @@ _SILENT_REMEDIATION = (
     "No snapshot in >1h. Hooks may be broken — check `cctally setup --status`.")
 
 
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_flat_readings_report_fresh_and_silence_still_fails(
         app, monkeypatch):
     """T5 (failure: #1018 — an hour of flat usage leaves one old snapshot row
@@ -615,6 +616,7 @@ def test_doctor_flat_readings_report_fresh_and_silence_still_fails(
         "fail", "3900s ago", _SILENT_REMEDIATION)
 
 
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_freshness_held_row_decides_at_check_level(app):
     """T5 (failure: a kernel that ignores the held-inclusive snapshot source
     reports `never` for a store whose only fresh write is a held row)."""
@@ -702,6 +704,7 @@ def _unrelated_controls(app, monkeypatch, now: dt.datetime, control: str):
     "codex_observation", "claude_cost_ops", "claude_obs_without_weekly",
     "reading_after_now",
 ])
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_freshness_ignores_unrelated_evidence(app, monkeypatch, control):
     """T6 (failure: Codex traffic, cost-attribution ops, a Claude record with
     no weekly reading, or a reading captured after now freshens a Claude
@@ -729,6 +732,7 @@ def _admission_excluded_total(app) -> int:
 
 
 @pytest.mark.parametrize("stamped", [False, True])
+@pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_freshness_ignores_an_admission_excluded_reading(
         app, monkeypatch, stamped):
     """T6 (failure: a Claude observation that journal admission excludes — an

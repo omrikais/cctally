@@ -1506,6 +1506,18 @@ def test_prefix_of_a_partly_decided_file_is_never_inferred(ns, monkeypatch, tmp_
 # with the current account — the exact violation the branch exists to prevent.
 # --------------------------------------------------------------------------
 
+def _discard_modern_journal_and_index(ns):
+    """Keep the fixture's old cache without the HEAD seed's journal or index.
+
+    Keeping the modern stats cursor would simulate loss of a consumed
+    journal, which must defer ingestion for recovery (#1244).
+    """
+    core = ns["_cctally_core"]
+    shutil.rmtree(core.JOURNAL_DIR)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        pathlib.Path(f"{core.DB_PATH}{suffix}").unlink(missing_ok=True)
+
+
 def test_d1_history_guard_survives_a_root_respelling(ns, monkeypatch, tmp_path):
     real_root = tmp_path / "real"
     rollout = real_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl"
@@ -1528,7 +1540,7 @@ def test_d1_history_guard_survives_a_root_respelling(ns, monkeypatch, tmp_path):
         assert stored == {
             str(link_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl")}, (
             "precondition: the cursor is keyed on the configured link spelling")
-        shutil.rmtree(ns["_cctally_core"].JOURNAL_DIR)
+        _discard_modern_journal_and_index(ns)
         cache.execute("DELETE FROM codex_file_accounts")
         cache.execute("UPDATE codex_session_entries SET account_key = NULL")
         cache.execute(

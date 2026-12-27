@@ -260,6 +260,7 @@ def test_rooted_cached_accounting_reader_uses_only_the_supplied_connection(monke
     try:
         cache.execute("PRAGMA user_version=60")
         cache.execute("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)")
+        cache.execute("CREATE TABLE schema_migrations_skipped (name TEXT PRIMARY KEY)")
         cache.execute("INSERT INTO schema_migrations VALUES ('060_codex_service_tier')")
         _seed_metadata_health_entry(
             cache, key=None, root="root-a", at=START + dt.timedelta(hours=1), offset=1,

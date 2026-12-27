@@ -344,23 +344,20 @@ def test_a3_a_byte_identical_first_zero_replay_cannot_confirm_itself(ns):
     origin = armed[0][5]
     assert origin, "the armed state did not record its first-zero observation"
 
-    # Rewind the cursor so the SAME journal line is consumed again, which is
-    # exactly what a crash-replay does.
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            "UPDATE journal_cursor SET offset = 0, applied_offset = 0 "
-            "WHERE id = 1")
-        conn.commit()
-    finally:
-        conn.close()
-
-    jr.run_stats_ingest(mode="authoritative")
+    # Replay the exact observation as a retry would. Rewinding the cursor
+    # alone would contradict its committed journal evidence (#1244).
+    import _lib_journal as jl
+    before = jr.journal_safe_high_water()
+    (raw,) = [line for _, _, line in jr.iter_range(None, before)
+              if jl.decode_line(line)["id"] == origin]
+    replay = jr.append_record(jl.decode_line(raw))
+    assert [line for _, _, line in jr.iter_range(before, replay)] == [raw]
+    result = jr.run_stats_ingest(mode="authoritative")
+    assert result.applied_through == replay
 
     assert _events(ns) == [], (
         "the first-zero observation confirmed itself")
-    rows = _state_rows(ns)
-    assert len(rows) == 1 and rows[0][5] == origin, (
+    assert _state_rows(ns) == armed, (
         "the state must stay armed, unchanged, after a self-replay")
 
 

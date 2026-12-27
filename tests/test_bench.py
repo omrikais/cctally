@@ -2791,6 +2791,32 @@ def _pre_epic_args(tmp_path, src, **overrides):
     return argparse.Namespace(**values)
 
 
+def _fixture_rename(soak, monkeypatch, tmp_path):
+    """Keep Darwin's exclusive rename and exercise its refusal on Linux.
+
+    Only the test fixture uses Linux's equivalent no-replace operation to
+    reach the same post-rename provenance and collision assertions.
+    """
+    if sys.platform == "darwin":
+        return
+    import ctypes
+    import errno
+
+    with pytest.raises(OSError) as refused:
+        soak._rename_exclusive(tmp_path / "from", tmp_path / "to")
+    assert refused.value.errno == errno.ENOTSUP
+
+    def rename(src, dst):
+        at_fdcwd, rename_noreplace = -100, 1
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(at_fdcwd, os.fsencode(src), at_fdcwd,
+                          os.fsencode(dst), rename_noreplace) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(soak, "_rename_exclusive", rename)
+
+
 def test_pre_epic_finalize_refuses_clobber_and_overlap(tmp_path, monkeypatch):
     """#888 S1 §4.1/§4.10 and A7: F44 and its receipt are new paths, disjoint
     from the source, free of dangling links, the receipt outside F44; the
@@ -2799,6 +2825,7 @@ def test_pre_epic_finalize_refuses_clobber_and_overlap(tmp_path, monkeypatch):
     F44's fingerprint and content digest (a clobbered output, or an F44
     whose stores name a live path, would otherwise go unnoticed)."""
     soak = _load_dashboard_soak()
+    _fixture_rename(soak, monkeypatch, tmp_path)
     stub = _pre_epic_stub_checkout(tmp_path)
 
     def materialize(ref, destination, *, env=None):
@@ -3008,6 +3035,14 @@ def test_clone_or_copy2_falls_back_only_on_unsupported_errnos(
 
 # ── #888 S1: the long-job envelope and evidence binding ──────────────────────
 
+def _public_checkout():
+    """A broken private checkout must still fail the real runner tests."""
+    public = not (BIN.parent / ".mirror-allowlist").is_file()
+    for module in ("_lib_runner_host.py", "_lib_runner_process.py"):
+        assert (BIN / module).is_file() == (not public), module
+    return public
+
+
 def _fake_job_host(monkeypatch, soak, tmp_path, *, verdict="healthy",
                    on_release=None):
     """Stand-ins for the runner host lock and the strict host screen (a test
@@ -3030,6 +3065,26 @@ def _fake_job_host(monkeypatch, soak, tmp_path, *, verdict="healthy",
     def screen():
         calls.append("screen")
         return {"schemaVersion": 1, "verdict": verdict, "reasons": []}
+
+    if _public_checkout():
+        # These jobs test record binding and preflight with no managed
+        # processes. Never certify a launch with the empty-host double.
+        class ScreenCutoff(Exception):
+            pass
+
+        def empty_registry(job):
+            assert job.registry.read_bytes() == b"" and not job._launched
+            return [], 0
+
+        def empty_teardown(job, *, popens):
+            assert not popens
+            empty_registry(job)
+            return {"survivors": [], "unknown": []}
+
+        host = types.SimpleNamespace(ScreenCutoff=ScreenCutoff)
+        monkeypatch.setattr(soak, "_runner_host", lambda: host)
+        monkeypatch.setattr(soak._LongJob, "_read_registry", empty_registry)
+        monkeypatch.setattr(soak._LongJob, "_terminate", empty_teardown)
 
     monkeypatch.setattr(soak, "_job_host_lock", take)
     monkeypatch.setattr(soak, "_job_release_lock", release)
@@ -3194,9 +3249,22 @@ def test_long_job_deadline_stops_registered_and_discovered_processes(
     (A job that leaked a worker or signalled a stranger would harm the
     runner host.)"""
     soak = _load_dashboard_soak()
-    rp = soak._runner_process()
     work = tmp_path / "W"
     work.mkdir()
+    if _public_checkout():
+        # No private process supervisor: a real job must refuse before
+        # launching anything or writing even an empty process registry.
+        monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k:
+                            pytest.fail("launched without a supervisor"))
+        deadline = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2)
+        with pytest.raises(soak.JobRefused, match="_lib_runner_host"):
+            with soak._LongJob(step="paired", work_root=work,
+                               deadline=deadline, min_seconds=900):
+                pytest.fail("entered an unsupervised job")
+        assert not list(work.iterdir()) and soak._active_job() is None
+        return
+
+    rp = soak._runner_process()
     worker_file = tmp_path / "worker.pid"
     stub = tmp_path / "dashboard-stub.py"
     stub.write_text(_NESTED_DASHBOARD_STUB)
@@ -3381,7 +3449,16 @@ def test_job_record_and_invalidation_ledger_eligibility(tmp_path, monkeypatch):
     # overlap entry makes the receipt ineligible to every loader.
     work = tmp_path / "W2"
     work.mkdir()
+    _fixture_rename(soak, monkeypatch, tmp_path)
     stub = _pre_epic_stub_checkout(tmp_path)
+    if _public_checkout():
+        # Run only this test's synchronous baseline stub outside the
+        # unavailable supervisor. Keep the real receipt and job record.
+        def run_stub(argv, **kwargs):
+            assert pathlib.Path(argv[0]).read_bytes() == (stub / "bin" / "cctally").read_bytes()
+            return subprocess.run(argv, **kwargs)
+
+        monkeypatch.setattr(soak, "_launch_run", run_stub)
     monkeypatch.setattr(soak, "materialize_checkout_ref",
                         lambda ref, destination, env=None: shutil.copytree(
                             stub, destination))
@@ -3560,6 +3637,18 @@ def test_fixture_env_drops_provider_root_overrides_and_uses_external_tmp(
 
     def body(job):
         seen.update(soak._fixture_env(root, production_shaped=True))
+        seen["gettempdir"] = tempfile.gettempdir()
+        with tempfile.TemporaryDirectory(prefix="probe-") as scratch:
+            seen["scratch"] = str(pathlib.Path(scratch).parent)
+        if _public_checkout():
+            # Even with the host lock and screen supplied, the missing
+            # launcher must never fall back to an unregistered Popen.
+            with monkeypatch.context() as patch:
+                patch.setattr(subprocess, "Popen", lambda *_a, **_k:
+                              pytest.fail("unregistered job child"))
+                with pytest.raises(ModuleNotFoundError, match="_lib_runner_process"):
+                    soak._launch([sys.executable, "-c", "pass"], env=seen)
+            return
         child = soak._launch(
             [sys.executable, "-c",
              "import os; print(os.environ['TMPDIR'], "
@@ -3586,22 +3675,19 @@ def test_fixture_env_drops_provider_root_overrides_and_uses_external_tmp(
                  "NESTED_ROOT": str(root)},
             stdout=subprocess.PIPE, text=True)
         seen["regimeChild"] = child.communicate(timeout=60)[0].split()
-        # The harness's own temporary directories (in-process).
-        seen["gettempdir"] = tempfile.gettempdir()
-        with tempfile.TemporaryDirectory(prefix="probe-") as scratch:
-            seen["scratch"] = str(pathlib.Path(scratch).parent)
 
     before_tempdir = tempfile.gettempdir()
     _clean_job(soak, monkeypatch, tmp_path, work, "paired", body)
     expected = str(work.resolve() / "tmp" / "paired")
     assert seen["TMPDIR"] == seen["SQLITE_TMPDIR"] == expected
-    assert seen["child"] == [expected, "None"]
     assert not set(overrides) & set(seen)
-    for label in ("inherited", "stale"):
-        assert [os.path.normpath(p) for p in seen[label]] == [
-            expected, expected], label
-    assert [os.path.normpath(p) for p in seen["regimeChild"]] == [
-        expected] * 4
+    if not _public_checkout():
+        assert seen["child"] == [expected, "None"]
+        for label in ("inherited", "stale"):
+            assert [os.path.normpath(p) for p in seen[label]] == [
+                expected, expected], label
+        assert [os.path.normpath(p) for p in seen["regimeChild"]] == [
+            expected] * 4
     assert os.path.realpath(seen["gettempdir"]) == os.path.realpath(expected)
     assert os.path.realpath(seen["scratch"]) == os.path.realpath(expected)
     # The job's routes end with it.

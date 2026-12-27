@@ -52,7 +52,7 @@ interface Props {
   source?: DashboardSelection;
   // #346 — frozen with source by OPEN_SHARE; null means account-agnostic.
   account?: string | null;
-  // #960 — the focused Claude account of a Current Week share; null otherwise.
+  // #960 — the focused Claude account of a Current Week or Forecast share; null otherwise.
   claudeAccount?: string | null;
   onClose: () => void;
   // Opaque per-panel params forwarded from the store's `shareModal.params`
@@ -402,6 +402,9 @@ export function ShareModal({ panel, source = 'claude', account = null, claudeAcc
           <div className="share-gallery-header">
             <PresetDropdown
               panel={panel}
+              source={source}
+              account={account}
+              claudeAccount={claudeAccount}
               onPick={(tid, opts) => {
                 setSelectedTemplateId(tid);
                 // Picking a preset is an explicit user choice — stop

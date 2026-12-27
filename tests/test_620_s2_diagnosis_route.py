@@ -1084,7 +1084,10 @@ def test_a_worker_held_after_its_result_is_stopped_and_the_slot_waits(tmp_path, 
 
 _SELF_ENDING_MEMBER = """
 import os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def acknowledge_term(signum, frame):
+    # Release the worker's hold but keep sleeping until the group's KILL.
+    os.close(os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT, 0o600))
+signal.signal(signal.SIGTERM, acknowledge_term)
 path = sys.argv[1]
 with open(path + '.tmp', 'w') as stream:
     stream.write(str(os.getpid()))
@@ -1094,10 +1097,23 @@ time.sleep(float(sys.argv[2]))
 _MEMBER_BOUND_S = 15.0
 
 
-def _self_ending_member_then_return(path, value):
+def _self_ending_member_then_return(path, marker, value):
     """In the worker: leave a TERM-ignoring member in the worker's group and
     session that ends by itself after `_MEMBER_BOUND_S`, then return."""
-    subprocess.Popen([sys.executable, "-c", _SELF_ENDING_MEMBER, path, str(_MEMBER_BOUND_S)])
+    # A KILL while the main thread is still held would also end the group.
+    # Witness the real exit decision in this one-shot worker to rule that out.
+    stop = sys.modules["_cctally_diagnosis_sources"]._DiagnosisStop
+    real_exit = stop.exit
+
+    def observed_exit(self):
+        begun = real_exit(self)
+        if begun:
+            pathlib.Path(marker + ".exiting").touch()
+        return begun
+
+    stop.exit = observed_exit
+    subprocess.Popen([sys.executable, "-c", _SELF_ENDING_MEMBER, path,
+                      str(_MEMBER_BOUND_S), marker])
     limit = time.monotonic() + 60
     while not os.path.exists(path) and time.monotonic() < limit:
         time.sleep(0.02)
@@ -1107,8 +1123,9 @@ def _self_ending_member_then_return(path, value):
 def test_a_stop_begun_after_the_result_runs_its_kill_before_the_worker_exits(
         tmp_path, monkeypatch, start_methods):
     """12(h), #1087 F4: the worker is held after `D` beyond the margin, so the
-    parent sends `E` and then `T`; the hold ends as `T` is sent, so the
-    worker's main thread finishes during the stop's grace. It used to exit
+    parent sends `E` and then `T`. The member releases the hold on TERM,
+    after the watchdog has begun the stop. The worker's main thread then
+    reaches its exit decision during the stop's grace. It used to exit
     there, before the watchdog's KILL, leaving the TERM-ignoring member its
     task left running until it ended by itself (and the admission slot held
     as long). The worker waits for a begun stop, so the group KILL ends the
@@ -1132,14 +1149,13 @@ def test_a_stop_begun_after_the_result_runs_its_kill_before_the_worker_exits(
             frames.append(frame)
             if frame == b"T":
                 t_term.append(time.monotonic())
-                marker.write_text("")   # the worker's main thread goes on, mid-grace
         return out
     monkeypatch.setattr(connection.Connection, "send_bytes", send_bytes)
     admission = dash._DiagnosisAdmission(deadline_seconds=PRESENCE_BACKSTOP_SECONDS)
     assert admission.run(
         ("a", True, False), lambda: pytest.fail("unbounded build path ran"),
         bounded_build=lambda remaining, retirement=None: sources._run_process_with_deadline(
-            _self_ending_member_then_return, (str(member_path), "report"),
+            _self_ending_member_then_return, (str(member_path), str(marker), "report"),
             timeout_seconds=remaining, retirement=retirement)) == "report"
     assert frames == [b"E", b"T"], frames
     member = int(member_path.read_text())
@@ -1149,6 +1165,9 @@ def test_a_stop_begun_after_the_result_runs_its_kill_before_the_worker_exits(
     until = t_term[0] + 5.0 - time.monotonic()
     assert _wait_for(lambda: _pid_gone(member), within=max(until, 0.1)), (
         "the TERM-ignoring member outlived the stop: the worker exited before its KILL")
+    assert marker.exists(), "the member never observed the group's TERM"
+    assert (tmp_path / "after-done.exiting").exists(), (
+        "the main thread never reached exit during the begun stop's grace")
     assert admission._admission.acquire(timeout=PRESENCE_BACKSTOP_SECONDS), "the slot was never released"
     admission._admission.release()
     assert _group_gone(sid) and _live_session_members(sid) == [], "the slot was released before the predicate held"

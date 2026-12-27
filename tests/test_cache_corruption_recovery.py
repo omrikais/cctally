@@ -890,6 +890,59 @@ def test_cache_repair_marker_rejects_reused_pid_identity(
     assert not marker.exists()
 
 
+def test_repair_owner_reuses_only_a_verified_process_start(tmp_path, monkeypatch):
+    """#1101: repeated owner probes must not launch ps each time, or
+    mistake a reused PID or a different claim for the original owner."""
+    db, _path, marker = _owner_store(tmp_path, monkeypatch)
+    pid = os.getpid()
+    start = "ps:original"
+    token = (1, 42)
+    calls = []
+
+    def identity(pid):
+        calls.append(pid)
+        return start
+
+    monkeypatch.setattr(db, "_darwin_process_token", lambda pid: token,
+                        raising=False)
+    monkeypatch.setattr(db, "_process_start_identity", identity)
+    marker.write_text(db._encode_repair_owner(
+        pid=pid, process_start=start, claim_id="one"))
+    assert db._repair_marker_is_live(marker)[0]
+    assert db._repair_marker_is_live(marker)[0]
+    assert calls == [pid]
+    marker.write_text(db._encode_repair_owner(
+        pid=pid, process_start=start, claim_id="two"))
+    assert db._repair_marker_is_live(marker)[0]
+    assert calls == [pid, pid]
+    # No intervening check saw a dead PID.
+    token = (2, 43)
+    start = "ps:replacement"
+    assert not db._repair_marker_is_live(marker)[0]
+
+
+def test_repair_owner_race_does_not_certify_a_replacement(tmp_path, monkeypatch):
+    """#1101: PID reuse across the ps call must not bind the dead owner's
+    answer to the new process for the rest of its lifetime."""
+    db, _path, marker = _owner_store(tmp_path, monkeypatch)
+    token = (1, 42)
+    starts = iter(("ps:original", "ps:replacement"))
+
+    def identity(pid):
+        nonlocal token
+        token = (2, 43)
+        return next(starts)
+
+    monkeypatch.setattr(db, "_darwin_process_token", lambda pid: token,
+                        raising=False)
+    monkeypatch.setattr(db, "_process_start_identity", identity)
+    _write_owner_marker(marker, db._encode_repair_owner(
+        pid=os.getpid(), process_start="ps:original", claim_id="one"),
+        "directory")
+    db._repair_marker_is_live(marker)
+    assert not db._repair_marker_is_live(marker)[0]
+
+
 def test_cache_repair_owner_fallback_identity_is_caller_timezone_independent(
     tmp_path, monkeypatch,
 ):
@@ -988,6 +1041,12 @@ def test_owner_record_claim_read_live_and_release_in_each_form(
         assert record["claim_id"] == claim.claim_id
     assert db_mod._read_repair_owner(marker)["claim_id"] == claim.claim_id
     assert db_mod._repair_marker_is_live(marker)[0] is True
+    if sys.platform == "darwin":
+        # #1101: exercise the real libproc layout on both marker forms.
+        with monkeypatch.context() as patched:
+            patched.setattr(db_mod, "_process_start_identity",
+                            lambda pid: pytest.fail("repeated ps for live owner"))
+            assert db_mod._repair_marker_is_live(marker)[0] is True
     second, refusal = db_mod._claim_repair_marker(path)
     assert second is None
     assert str(marker) in refusal and "another cache.db repair" in refusal
@@ -1784,6 +1843,7 @@ def _write_recovery_sources(
         ("all", 1, 1),
     ],
 )
+@pytest.mark.usefixtures("isolated_home")
 def test_corrupt_cache_rebuild_preserves_requested_source_scope(
     tmp_path, source, claude_rows, codex_rows,
 ):
@@ -1866,6 +1926,7 @@ def test_corrupt_cache_rebuild_preserves_requested_source_scope(
 
 
 @pytest.mark.parametrize("form", ["hard_link", "no_hard_link"])
+@pytest.mark.usefixtures("isolated_home")
 def test_corrupt_cache_with_dead_owner_marker_rebuilds_without_surgery(
     tmp_path, form,
 ):
@@ -1948,6 +2009,7 @@ def test_corrupt_cache_with_dead_owner_marker_rebuilds_without_surgery(
         ("codex_precommit", "all", 1, 1),
     ],
 )
+@pytest.mark.usefixtures("isolated_home")
 def test_killed_cache_repair_converges_on_next_rebuild(
     tmp_path, pause_at, source, claude_rows, codex_rows,
 ):

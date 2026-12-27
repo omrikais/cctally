@@ -6213,3 +6213,596 @@ def test_1228_review_replay_must_sync_an_unproven_segment(
     monkeypatch.setattr(os, "fsync", fail)
     assert jr.recover_quota_cache_from_journal()["complete"]
     assert len(denied) == 2 and len(_quota_rows(ns)) == 1
+
+
+@pytest.mark.parametrize("reader", ["loaded", "fresh"])
+def test_1244_quota_retry_checks_bytes_behind_the_old_keys(
+        tmp_path, monkeypatch, reader):
+    """A same-inode, same-length replacement must not elide a lost reading.
+    A budgeted writer cannot scan the full history to repair its key set."""
+    _, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
+    a = _quota_row(110)
+    cache._append_codex_quota_obs([a])
+    keys, meta = _quota_index_paths()
+    saved = (keys.read_bytes(), meta.read_bytes())
+    segment = keys.parent / jl.segment_name(FIXED)
+    old = segment.stat()
+    record, = _journal_lines(jr, jl)
+    replacement = jl.make_obs(
+        at=record["at"], src=record["src"], provider="codex",
+        payload=dict(record["payload"], line_offset=220))
+    os.truncate(segment, 0)
+    jr.append_record(replacement)
+    assert os.path.samestat(old, segment.stat()) and old.st_size == segment.stat().st_size
+    assert (keys.read_bytes(), meta.read_bytes()) == saved
+    if reader == "fresh":
+        _forget_quota_index(jr)
+    with pytest.raises(jr.QuotaIndexUnavailable):
+        cache._append_codex_quota_obs([a], quota_index_policy="budgeted")
+    assert _journal_lines(jr, jl) == [replacement]
+    assert jr.rebuild_quota_index() == "published"
+    assert cache._append_codex_quota_obs([a])[0][0] == "obs"
+    assert cache._append_codex_quota_obs([a])[0][0] == "dedupe"
+    assert _journal_lines(jr, jl) == [replacement, record]
+
+
+def _request_quota_tail_worker(monkeypatch):
+    """Capture the real dispatch after ingest has released both stats locks."""
+    import _cctally_core as core
+    import _cctally_db as db
+    import _cctally_journal as jr
+    import _cctally_store as store
+
+    launches = []
+
+    def capture(command, launch_id):
+        for path in (core.STATS_LOCK_MAINTENANCE_PATH, core.JOURNAL_INGEST_LOCK_PATH):
+            with open(path, "ab") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        launches.append((command, launch_id))
+        return os.getpid()
+
+    monkeypatch.setattr(store, "_spawn_rebuild_worker", capture)
+    with pytest.raises(db.StatsRebuildDeferred) as deferred:
+        jr.run_stats_ingest(mode="authoritative")
+    assert deferred.value.outcome == "spawned"
+    assert not isinstance(deferred.value, (db.StatsHealDeferred,
+                                           db.StatsEpochRebuildDeferred))
+    assert store.journal_tail_recovery_pending()
+    (launch,) = launches
+    return launch
+
+
+def _run_quota_tail_worker(app, monkeypatch, launch):
+    """Run the captured CLI entry and require durable settlement as well as exit 0."""
+    import _cctally_store as store
+
+    command, launch_id = launch
+    assert command == store.STATS_EPOCH_REBUILD_COMMAND
+    monkeypatch.setenv(store.REBUILD_LAUNCH_ENV, launch_id)
+    args = app.build_parser().parse_args([command])
+    assert args.func(args) == 0
+    assert not store.journal_tail_recovery_pending()
+
+
+@pytest.mark.parametrize("evidence", [
+    "none", "cached", "unfinished", "unsupported", "upgrade", "regenerated",
+    "upgrade-with-progress"])
+def test_1244_inactive_quota_placement_requires_an_empty_population(
+        tmp_path, monkeypatch, evidence):
+    """A downgrade can trim migration 062 before stats replay. Only an
+    empty quota population can retire stale coverage without placement."""
+    ns, quota, jr, jl = _load(tmp_path, monkeypatch)
+    import _cctally_cache as cache
+    import _cctally_core as core
+    import _cctally_db as db
+
+    if evidence == "upgrade":
+        ns["open_db"]().close()
+    ns["open_cache_db"]().close()
+    jr.append_record(_ag_receipt_obs(jl, captured=FIXED_AUG))
+    raw = jr.QuotaLineSource()
+    if evidence == "cached":
+        _seed_quota(ns, root="root-a", observations=[(_iso(9), 110, 17.0)])
+    elif evidence == "unsupported":
+        future = _quota_occurrence(jl)
+        future["payload"]["version"] = 99
+        name, offset = jr.journal_safe_high_water()
+        end = _append_raw(jr, jl.encode_line(future))
+        raw.append(name, offset, end - offset - 1)
+    hw = jr.journal_safe_high_water()
+    _prime_coverage(ns, jr, hw)
+    conn = sqlite3.connect(core.CACHE_DB_PATH)
+    try:
+        if evidence in ("upgrade", "upgrade-with-progress"):
+            # The first re-upgrade opened the cache during 5h backfill,
+            # after the quota leg. A second downgrade trimmed its stamp.
+            db._062_codex_quota_occurrences(conn)
+            marker, = conn.execute(
+                "SELECT value FROM cache_meta WHERE key = ?",
+                (cache.CODEX_QUOTA_OBLIGATION_KEY,)).fetchone()
+            assert json.loads(marker)["reason"] == "upgrade"
+        conn.execute("DELETE FROM schema_migrations WHERE name = ?",
+                     (db.CODEX_QUOTA_OCCURRENCES_MIGRATION,))
+        conn.execute("PRAGMA user_version=61")
+        if evidence == "unfinished":
+            cache.arm_codex_quota_obligation(conn, "journalTailRecovery")
+        elif evidence == "regenerated":
+            cache.arm_codex_quota_obligation(conn, "upgrade", regenerate=True)
+        elif evidence == "upgrade-with-progress":
+            conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, '{}')",
+                         (jr._INDEXING_PROGRESS_KEY,))
+        conn.commit()
+        assert not cache.codex_quota_placement_active(conn)
+        prior = cache.load_codex_journal_coverage_certificate(conn)
+        assert prior is not None
+        token = jr._TAIL_RECOVERY.set((hw, jr._tail_witness(hw, None)))
+        try:
+            if evidence in ("none", "upgrade"):
+                jr._reconcile_tail_quota(raw, None, hw, None, {}, {})
+                assert cache.load_codex_journal_coverage_certificate(conn) is None
+                if evidence == "upgrade":
+                    coverage = {}
+                    jr._rebuild_quota_cache_leg_raw(
+                        raw, [], None, high_water=hw, coverage=coverage)
+                    assert coverage["status"] == "skipped"
+                    assert cache.load_codex_journal_coverage_certificate(conn) is None
+                    assert conn.execute(
+                        "SELECT value FROM cache_meta WHERE key = ?",
+                        (cache.CODEX_QUOTA_OBLIGATION_KEY,)).fetchone() == (marker,)
+                    stats = sqlite3.connect(core.DB_PATH)
+                    try:
+                        assert jr._write_quota_projection_state(
+                            stats, coverage=coverage, high_water=hw,
+                            obligation_held=jr._cache_owes_quota_recovery())
+                        with pytest.raises(quota.QuotaProjectionIncomplete):
+                            quota.assert_projection_readable(stats)
+                    finally:
+                        stats.close()
+            else:
+                with pytest.raises(jr.JournalError):
+                    jr._reconcile_tail_quota(raw, None, hw, None, {}, {})
+                assert cache.load_codex_journal_coverage_certificate(conn) == prior
+        finally:
+            jr._TAIL_RECOVERY.reset(token)
+        assert not cache.codex_quota_placement_active(conn)
+        assert conn.execute(
+            "SELECT line_offset, used_percent FROM quota_window_snapshots "
+            "WHERE source = 'codex'").fetchall() == (
+                [(110, 17.0)] if evidence == "cached" else [])
+    finally:
+        conn.close()
+
+
+def test_1244_tail_recovery_reconciles_only_lost_quota_evidence(
+        tmp_path, monkeypatch):
+    """Recovery must remove A, materialize B and keep independent C. A
+    retained occurrence moved before B must acquire its new coordinate,
+    even when the old key file, cache certificate and fold cursor survive."""
+
+    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER")
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    cache = importlib.import_module("_cctally_cache")
+    store = importlib.import_module("_lib_codex_quota_store")
+    app = sys.modules["cctally"]
+    app.open_db().close()
+    jr.ensure_account_bound_cutover()
+    jr.run_stats_ingest(mode="authoritative")
+    conn = app.open_cache_db()
+    try:
+        domains = store.DomainResolver(conn)
+        c = store.occurrence_from_row(_quota_row(330), kind="cacheOnly", domains=domains)
+        conn.execute("BEGIN IMMEDIATE")
+        store.apply_occurrences(conn, [c], decisions=None)
+        conn.commit()
+    finally:
+        conn.close()
+    # Unexplained cache history also survives, even without an occurrence.
+    _seed_quota(ns, root="root-other", observations=[(_iso(9), 440, 17.0)])
+    a, b = (_quota_obs_at(jl, n) for n in (110, 220))
+    retained = _quota_occurrence(jl)
+    assert jr.append_record(a, dedupe_codex_quota=True)
+    assert jr.append_record(retained, dedupe_codex_quota=True)
+    end = jr.journal_high_water()
+    path = _quota_index_paths()[0].parent / end[0]
+    kept = end[1] - len(jl.encode_line(a)) - len(jl.encode_line(retained))
+    assert path.read_bytes()[kept:] == jl.encode_line(a) + jl.encode_line(retained)
+    jr.run_stats_ingest(mode="authoritative")
+    assert jr.recover_quota_cache_from_journal()["complete"]
+    certificate = _coverage(ns)
+    assert certificate["coveredHighWater"] == list(end)
+    assert _quota_rows(ns) == [
+        ("root-a", 110, 10.0), ("root-a", 180, 13.0),
+        ("root-a", 330, 42.0), ("root-other", 440, 17.0)]
+    keys = [p.read_bytes() for p in _quota_index_paths()]
+    os.truncate(path, kept)
+    jr.append_records([retained, b])
+    assert jr.journal_high_water() == end
+    assert [p.read_bytes() for p in _quota_index_paths()] == keys
+    assert _coverage(ns) == certificate
+
+    launch = _request_quota_tail_worker(monkeypatch)
+    assert _quota_rows(ns)[0] == ("root-a", 110, 10.0)  # no partial cache apply
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    expected = [
+        ("root-a", 180, 13.0), ("root-a", 220, 10.0),
+        ("root-a", 330, 42.0), ("root-other", 440, 17.0)]
+    assert _quota_rows(ns) == expected
+    conn = app.open_cache_db()
+    try:
+        held = [row["occurrence"] for row in store.read_occurrences(conn)]
+        assert sorted((o.kind, o.key[0], o.coordinate) for o in held
+                      if o.identity[0] == "root-a") == [
+            ("cacheOnly", 330, None), ("evidence", 180, (end[0], kept)),
+            ("obs", 220, (end[0], kept + len(jl.encode_line(retained))))]
+        assert cache.load_codex_quota_fold_frontier(conn) == end
+        assert not cache.load_codex_recovery_progress(conn)
+    finally:
+        conn.close()
+    assert _coverage(ns)["coveredHighWater"] == list(end)
+    jr.run_stats_ingest(mode="authoritative")
+    assert _quota_rows(ns) == expected
+    # Only a real new append can return A to the fold.
+    _forget_quota_index(jr)
+    assert jr.append_record(a, dedupe_codex_quota=True)
+    jr.run_stats_ingest(mode="authoritative")
+    assert _quota_rows(ns) == [("root-a", 110, 10.0), *expected]
+
+
+def _walk_quota_1244(offset):
+    """Use the two sides of a walk, including its unstamped live payload."""
+    import _cctally_cache as cache
+    import _cctally_core as core
+    import _cctally_journal as jr
+    import _lib_cache_writer_lock as locks
+    import _lib_codex_quota_store as store
+
+    row = _quota_row(offset)
+    jr.ensure_quota_index(budgeted=False)
+    held = locks.acquire_cache_writer_flocks(
+        core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH, timeout=0)
+    assert held is not None
+    try:
+        conn = sqlite3.connect(core.CACHE_DB_PATH)
+        try:
+            outcomes = cache._append_codex_quota_obs(
+                [row], quota_index_policy="producer_locked")
+            assert outcomes[0][0] == "obs"
+            conn.execute("BEGIN IMMEDIATE")
+            assert cache._place_walk_quota_rows(conn, [row], outcomes, None)
+            cache._bump_codex_physical_mutation_seq(conn)
+            conn.commit()
+            live, = (item["occurrence"] for item in store.read_occurrences(conn)
+                     if item["occurrence"].key[0] == offset)
+            assert live.coordinate == outcomes[0][2] and "account" not in live.payload
+            return live
+        finally:
+            conn.close()
+    finally:
+        locks.release_cache_writer_flocks(held)
+
+
+def _replaced_quota_1244(tmp_path, monkeypatch, *, count=1, walk=False,
+                         alias_collision=False):
+    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER")
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    app = sys.modules["cctally"]
+    app.open_db().close()
+    app.open_cache_db().close()
+    jr.ensure_account_bound_cutover()
+    jr.run_stats_ingest(mode="authoritative")
+    live = _walk_quota_1244(80) if walk else None
+    name, kept = jr.journal_safe_high_water()
+    if alias_collision:
+        # A and B are the same reading at two keys. C is distinct evidence
+        # at B's key, so A and C own the two physical rows before any loss.
+        a, b = (_codex_quota_obs(
+            jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
+            line_offset=offset, captured_at_utc=_iso(10)) for offset in (100, 180))
+        jr.append_records([a, b, _quota_occurrence(jl)])
+        offsets = [100, 180]
+    else:
+        offsets = list(range(100, 100 + count))
+        jr.append_records([_quota_obs_at(jl, offset) for offset in offsets])
+    jr.run_stats_ingest(mode="authoritative")
+    assert jr.recover_quota_cache_from_journal()["complete"]
+    assert [r[1] for r in _quota_rows(ns)] == ([80] if walk else []) + offsets
+    path = _quota_index_paths()[0].parent / name
+    os.truncate(path, kept)
+    jr.append_record(_quota_obs_at(jl, 220))
+    return ns, app, jr, path, live, _request_quota_tail_worker(monkeypatch)
+
+
+@pytest.mark.parametrize("case", ["unstamped", "post-pin", "unrelated"])
+def test_1244_quota_repair_preserves_surviving_walk_evidence(
+        tmp_path, monkeypatch, case):
+    """Neither a legacy account stamp nor a concurrent commit can erase a
+    surviving live reading or strand automatic recovery behind busy writers."""
+
+    ns, app, jr, _, live, launch = _replaced_quota_1244(
+        tmp_path, monkeypatch, walk=case == "unstamped")
+    import _cctally_core as core
+    import _lib_codex_quota_store as store
+
+    pin = jr.journal_safe_high_water()
+    compare = store.journal_tail_changes
+    raced = []
+
+    def compare_with_writer(*args, **kwargs):
+        nonlocal live
+        if not raced and case == "post-pin":
+            live = _walk_quota_1244(80)
+            assert live.coordinate == pin
+            raced.append(case)
+        result = compare(*args, **kwargs)
+        if not raced and case == "unrelated":
+            conn = sqlite3.connect(core.CACHE_DB_PATH)
+            try:
+                conn.execute("INSERT INTO cache_meta VALUES ('unrelated-1244','1')")
+                conn.commit()
+            finally:
+                conn.close()
+            raced.append(case)
+        return result
+
+    monkeypatch.setattr(store, "journal_tail_changes", compare_with_writer)
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    if case != "unstamped":
+        assert raced == [case]
+    expected = [("root-a", 220, 10.0)]
+    if live is not None:
+        expected.insert(0, ("root-a", 80, 42.0))
+        conn = app.open_cache_db()
+        try:
+            held = [r["occurrence"] for r in store.read_occurrences(conn)]
+            assert [o for o in held if o.key == live.key] == [live]
+        finally:
+            conn.close()
+    assert _quota_rows(ns) == expected
+    jr.run_stats_ingest(mode="authoritative")
+    assert _quota_rows(ns) == expected
+    assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
+
+
+def test_1244_quota_repair_resumes_one_domain_with_bounded_transactions(
+        tmp_path, monkeypatch):
+    """A lost suffix larger than a transaction must make durable progress
+    within the row limit, even if interrupted before the next unit."""
+    from test_quota_recovery_973 import _A3TxnChanges
+
+    limit = 32
+    ns, app, jr, _, _, launch = _replaced_quota_1244(
+        tmp_path, monkeypatch, count=limit + 1)
+    import _cctally_cache as cache
+    import _cctally_core as core
+    import _cctally_store as store
+    import _lib_cache_writer_lock as locks
+    import _lib_codex_quota_recovery as kernel
+
+    monkeypatch.setattr(kernel, "MAX_CHANGED_ROWS_PER_TXN", limit)
+    transactions = _A3TxnChanges(monkeypatch, core.CACHE_DB_PATH)
+    release = locks.release_cache_writer_flocks
+
+    class Interrupted(BaseException):
+        pass
+
+    def after_unit(held):
+        release(held)
+        conn = sqlite3.connect(core.CACHE_DB_PATH)
+        try:
+            left = conn.execute(
+                "SELECT COUNT(*) FROM codex_quota_occurrences "
+                "WHERE line_offset BETWEEN 100 AND 132").fetchone()[0]
+            if 0 < left < limit + 1:
+                assert cache.load_codex_journal_coverage_certificate(conn) is None
+                assert cache.load_codex_quota_fold_frontier(conn) is None
+                raise Interrupted()
+        finally:
+            conn.close()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(locks, "release_cache_writer_flocks", after_unit)
+        with pytest.raises(Interrupted):
+            _run_quota_tail_worker(app, monkeypatch, launch)
+    assert store.journal_tail_recovery_pending()
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    assert max(transactions.deltas) <= limit
+    assert _quota_rows(ns) == [("root-a", 220, 10.0)]
+    assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
+
+
+def test_1244_quota_repair_resumes_after_losing_alias_winner(tmp_path, monkeypatch):
+    """After retiring A, promoting B in memory cannot explain C's physical
+    row. A restart between those units must still retire all three safely."""
+
+    ns, app, jr, _, _, launch = _replaced_quota_1244(
+        tmp_path, monkeypatch, alias_collision=True)
+    import _cctally_core as core
+    import _cctally_store as store
+    import _lib_codex_quota_store as qs
+
+    def occurrences():
+        conn = sqlite3.connect(core.CACHE_DB_PATH)
+        try:
+            return qs.read_occurrences(conn)
+        finally:
+            conn.close()
+
+    initial = occurrences()
+    assert sorted((r["occurrence"].key[0], r["occurrence"].kind, r["placement"])
+                  for r in initial) == [
+        (100, "obs", "counted"), (180, "evidence", "counted"), (180, "obs", "alias")]
+    assert _quota_rows(ns) == [("root-a", 100, 10.0), ("root-a", 180, 13.0)]
+    ids = {qs.encode_occurrence_id(o.occurrence_id): (o.key[0], o.kind)
+           for o in (r["occurrence"] for r in initial)}
+    order = [(100, "obs"), (180, "obs"), (180, "evidence")]
+    units = qs.journal_tail_units
+
+    class Interrupted(BaseException):
+        pass
+
+    def split(scratch):
+        # Control only the unit boundaries and order. The real writer
+        # commits and releases both locks before asking for another unit.
+        rows = [row for batch, _ in units(scratch) for row in batch]
+        rows.sort(key=lambda row: order.index(ids[row[1]]))
+        for index, row in enumerate(rows):
+            yield [row], index == len(rows) - 1
+            if ids[row[1]] == order[0]:
+                raise Interrupted()
+
+    monkeypatch.setattr(qs, "journal_tail_units", split)
+    with pytest.raises(Interrupted):
+        _run_quota_tail_worker(app, monkeypatch, launch)
+    assert store.journal_tail_recovery_pending()
+    assert [r["occurrence"].key[0] for r in occurrences()] == [180, 180]
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    for repeat in (False, True):
+        if repeat:
+            jr.run_stats_ingest(mode="authoritative")
+        assert _quota_rows(ns) == [("root-a", 220, 10.0)]
+        assert [(r["occurrence"].key[0], r["placement"]) for r in occurrences()] == [
+            (220, "counted")]
+        assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
+
+
+def test_1244_quota_repair_retires_transition_at_established_owner(
+        tmp_path, monkeypatch):
+    """A lost archive transition supplied the measured percent. Its row
+    belongs to the dated observation and must be retired there before the
+    surviving observation restores its own percent under the same owner."""
+    import test_quota_recovery_973 as recovery
+
+    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER")
+    ns, _, jr, jl = _load(tmp_path, monkeypatch)
+    import _cctally_core as core
+    import _lib_codex_quota_recovery as kernel
+    import _lib_codex_quota_store as qs
+
+    app = sys.modules["cctally"]
+    app.open_db().close()
+    app.open_cache_db().close()
+    jr.ensure_account_bound_cutover()
+    owner = recovery._account_key_for("acct-beta", "beta@example.com")
+    other = recovery._account_key_for("acct-alpha", "alpha@example.com")
+    dated = f"/codex/root-a/sessions/2026/07/20/{recovery.ROLLOUT_NAME}"
+    archive = f"/codex/root-a/archived_sessions/{recovery.ROLLOUT_NAME}"
+    domains = qs.DomainResolver(None)
+    domain = domains("root-a", dated)
+    assert domains("root-a", archive) == domain
+    obs = jl.prepare_record(recovery._codex_quota_obs(
+        jl, source_path=dated, line_offset=50, used_percent=14.0, account=owner))
+    original = kernel.reading_class(obs["payload"])
+    corrected = dict(obs["payload"], source_path=archive, used_percent=13.0)
+    transition = jl.make_codex_quota_occurrence(
+        occurrence="transition", domain=domain, quota=corrected, account=other,
+        certificate={"complete": True, "unique": True, "reason": None,
+                     "fingerprint": "fp"},
+        predecessor={"class_digest": original.digest(), "record_id": obs["id"]})
+    jr.append_record(obs)
+    jr.run_stats_ingest(mode="authoritative")
+    name, kept = jr.journal_safe_high_water()
+    jr.append_record(transition)
+    jr.run_stats_ingest(mode="authoritative")
+
+    def snapshot():
+        conn = sqlite3.connect(core.CACHE_DB_PATH)
+        try:
+            placements = sorted(
+                (r["occurrence"].identity[1], r["placement"])
+                for r in qs.read_occurrences(conn))
+            conn.row_factory = sqlite3.Row
+            rows = [(r["source_path"], r["line_offset"], r["account_key"],
+                     kernel.reading_class(dict(r))) for r in conn.execute(
+                         "SELECT * FROM quota_window_snapshots WHERE source='codex'")]
+            return placements, rows
+        finally:
+            conn.close()
+
+    assert snapshot() == (sorted([(dated, "superseded"), (archive, "counted")]),
+                          [(dated, 50, owner, kernel.reading_class(corrected))])
+    os.truncate(core.JOURNAL_DIR / name, kept)
+    launch = _request_quota_tail_worker(monkeypatch)
+    units = qs.journal_tail_units
+    retired = []
+
+    def before_replay(scratch):
+        yield from units(scratch)
+        # The transaction committed. A later refresh alone could otherwise
+        # hide a lookup at the wrong path that never deleted the stale row.
+        retired.append(snapshot())
+
+    monkeypatch.setattr(qs, "journal_tail_units", before_replay)
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    assert retired == [([(dated, "superseded")], [])]
+    expected = ([(dated, "counted")], [(dated, 50, owner, original)])
+    assert snapshot() == expected
+    jr.run_stats_ingest(mode="authoritative")
+    assert snapshot() == expected
+    assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
+
+
+def test_1244_quota_repair_syncs_before_changing_evidence(tmp_path, monkeypatch):
+    """A failed segment sync must leave previously counted quota untouched."""
+
+    ns, app, _, path, _, launch = _replaced_quota_1244(tmp_path, monkeypatch)
+    import _cctally_store as store
+
+    sync = os.fsync
+    denied = []
+
+    def fail(fd):
+        if os.path.samestat(os.fstat(fd), path.stat()):
+            denied.append(True)
+            raise OSError("segment sync denied")
+        sync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail)
+        scoped.setenv(store.REBUILD_LAUNCH_ENV, launch[1])
+        assert store.cmd_stats_epoch_rebuild_internal(None) == 0
+    assert denied and store.journal_tail_recovery_pending()
+    assert _quota_rows(ns) == [("root-a", 100, 10.0)]
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    assert _quota_rows(ns) == [("root-a", 220, 10.0)]
+
+
+def test_1244_quota_repair_accounts_for_reconciliation_hold(tmp_path, monkeypatch):
+    """Reconciliation holds count toward both lock metrics, even when
+    subsequent replay has almost nothing to write. No real wait is needed."""
+
+    _, app, jr, _, _, launch = _replaced_quota_1244(tmp_path, monkeypatch)
+    import _lib_codex_quota_store as store
+
+    clock = jr.time
+    delay = 0
+    records = []
+    delete = store._Writer.delete_row
+    publish = jr._publish_rebuilt_stats_index
+
+    class Clock:
+        def monotonic(self):
+            return clock.monotonic() + delay
+
+        def __getattr__(self, name):
+            return getattr(clock, name)
+
+    def measured(writer, row):
+        nonlocal delay
+        delay += 1
+        return delete(writer, row)
+
+    def capture(**kwargs):
+        if kwargs["record"]["targetPath"] is None:
+            records.append(kwargs["record"])
+        return publish(**kwargs)
+
+    monkeypatch.setattr(jr, "time", Clock())
+    monkeypatch.setattr(store._Writer, "delete_row", measured)
+    monkeypatch.setattr(jr, "_publish_rebuilt_stats_index", capture)
+    _run_quota_tail_worker(app, monkeypatch, launch)
+    record, = records
+    assert delay and record["quotaLockMaxHoldSeconds"] >= 1
+    assert record["quotaLockHoldSeconds"] >= delay

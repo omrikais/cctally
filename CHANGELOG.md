@@ -5,6 +5,39 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.128.3] - 2026-12-27
+
+### Fixed
+- After a Codex Desktop answer, the `Stop` hook avoids rechecking the timestamps of every past quota reading on large histories.
+- In `cctally dashboard`, the `Forecast` panel, its details and shared reports now use the selected Claude account’s own readings and spend for projections, verdicts and daily budgets.
+- On SQLite 3.45, `cctally dashboard` spends less time holding the cache write lock when updating large Claude or Codex histories.
+- On SQLite 3.45, `cctally dashboard` avoids sorting a Codex quota window’s history when it needs an earlier reading.
+- While upgrading Claude history, `cctally dashboard` shows the percentage saved instead of reporting a sync error. Real sync errors still take priority.
+- During a cache repair, `cctally dashboard` keeps the last snapshot visible and marks it stale. It uses less CPU and refreshes automatically when the repair ends.
+- After an upgrade, `cctally cache-sync --source codex`, Codex reports and `cctally dashboard` can use Codex history while cctally finishes preserving account assignments for a large Claude history.
+- On older caches without Codex accounting tables, `cctally explain` reports `provider_unavailable` for Codex and keeps the report’s generation details in `--json`.
+- If a crash shortens the journal, `cctally` automatically rebuilds usage totals from surviving records so new readings count once and `cctally statusline` can catch up.
+
+## [1.128.2] - 2026-12-27
+
+### Fixed
+- After a Codex Desktop answer, the `Stop` hook avoids rechecking the timestamps of every past quota reading on large histories.
+- In `cctally dashboard`, the `Forecast` panel, its details and shared reports now use the selected Claude account’s own readings and spend for projections, verdicts and daily budgets.
+- On SQLite 3.45, `cctally dashboard` spends less time holding the cache write lock when updating large Claude or Codex histories.
+- On SQLite 3.45, `cctally dashboard` avoids sorting a Codex quota window’s history when it needs an earlier reading.
+- While upgrading Claude history, `cctally dashboard` shows the percentage saved instead of reporting a sync error. Real sync errors still take priority.
+- During a cache repair, `cctally dashboard` keeps the last snapshot visible and marks it stale. It uses less CPU and refreshes automatically when the repair ends.
+- After an upgrade, `cctally cache-sync --source codex`, Codex reports and `cctally dashboard` can use Codex history while cctally finishes preserving account assignments for a large Claude history.
+- On older caches without Codex accounting tables, `cctally explain` reports `provider_unavailable` for Codex and keeps the report’s generation details in `--json`.
+- If a crash shortens the journal, `cctally` automatically rebuilds usage totals from surviving records so new readings count once and `cctally statusline` can catch up.
+
+## [1.128.1] - 2026-12-26
+
+### Fixed
+- While upgrading Claude history, `cctally dashboard` shows the percentage saved instead of reporting a sync error. Real sync errors still take priority.
+- During a cache repair, `cctally dashboard` keeps the last snapshot visible and marks it stale. It uses less CPU and refreshes automatically when the repair ends.
+- After an upgrade, `cctally cache-sync --source codex`, Codex reports and `cctally dashboard` can use Codex history while cctally finishes preserving account assignments for a large Claude history.
+
 ## [1.128.0] - 2026-12-26
 
 ### Added

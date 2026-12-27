@@ -9,6 +9,7 @@ BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
 
 
 def _load_cctally(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CCTALLY_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("CCTALLY_DISABLE_DEV_AUTODETECT", "1")
     monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
@@ -30,6 +31,7 @@ def _reset_logger_state():
 
 def _run_crashing(mod, monkeypatch, capsys, debug: bool):
     _reset_logger_state()
+    previous = mod._lib_log.debug_enabled()
     mod._lib_log.set_debug(debug)
 
     def _boom(args):
@@ -37,11 +39,14 @@ def _run_crashing(mod, monkeypatch, capsys, debug: bool):
 
     # Route a real subcommand's func at the dispatch surface.
     monkeypatch.setattr(mod, "cmd_cache_sync", _boom)
-    rc = mod.main(["cache-sync"])
-    out = capsys.readouterr()
-    _reset_logger_state()
-    mod._lib_log.set_debug(False)
-    return rc, out
+    try:
+        rc = mod.main(["cache-sync"])
+        return rc, capsys.readouterr()
+    finally:
+        # Even a pre-dispatch failure must not send later tests' private
+        # store-refusal details to stderr on this worker.
+        _reset_logger_state()
+        mod._lib_log.set_debug(previous)
 
 
 def test_default_mode_no_traceback(tmp_path, monkeypatch, capsys):

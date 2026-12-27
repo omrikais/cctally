@@ -18,6 +18,7 @@ import sys
 import pytest
 
 import _lib_diagnosis as kernel
+import _store_snapshot
 from conftest import as_process_owner, load_script, redirect_paths
 from _script_loader import load_script_module
 
@@ -93,9 +94,7 @@ def _insert_message(conn, *, session_id, offset, entry_type, text, blocks,
 
 
 def _materialize_accounting_stores(ns):
-    for opener in ("open_db", "open_cache_db"):
-        conn = ns[opener]()
-        conn.close()
+    _store_snapshot.create_empty_stores("stats", "cache")
 
 
 # --- R1: the exception backstop over the conversations read -------------

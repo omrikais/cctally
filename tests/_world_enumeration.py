@@ -56,7 +56,10 @@ import json
 import shutil
 from typing import Iterable
 
+import pytest
+
 import _outcome_quarantine_trace as T
+from _store_snapshot import copy_store_tree
 
 #: The account each world may give an excluded reading. None = absent.
 INTERPRETATIONS = (None, "A", "B", "unattributed")
@@ -165,11 +168,19 @@ class Store:
     """One process-local scratch store, reset by restoring a directory
     snapshot. Built on `_outcome_quarantine_trace.make_app`, with priced
     session input retained for A, B and `unattributed` so a real rederive has
-    its source."""
+    its source.
 
-    def __init__(self, monkeypatch, tmp_path):
+    With ``snapshots=False`` it is the reference the snapshots are judged by:
+    its stores are created natively, and it runs one sequence and is never
+    copied or restored."""
+
+    def __init__(self, monkeypatch, tmp_path, *, snapshots=True):
         self.monkeypatch = monkeypatch
-        self.app = T.make_app(monkeypatch, tmp_path / "store")
+        self._snapshots = snapshots
+        with pytest.MonkeyPatch.context() as creation:
+            if not snapshots:
+                creation.setenv("CCTALLY_TEST_NATIVE_STORES", "1")
+            self.app = T.make_app(monkeypatch, tmp_path / "store")
         # Imported AFTER `make_app`: `load_script` drops every cached
         # `_cctally_*` sibling, so a module object imported before it is not
         # the one the app calls (fix round O4 measured the stub below
@@ -190,20 +201,22 @@ class Store:
         self.snapshots = tmp_path / "snapshots"
         self.snapshots.mkdir()
         self._serial = 0
-        self.template = self.save()
+        #: Files snapshotted or restored, by how (`clone` or `copy`, #1248).
+        self.copies: dict = {}
+        self.template = self.save() if snapshots else None
         self.executed = 0
 
     def save(self):
         self._serial += 1
         target = self.snapshots / str(self._serial)
-        shutil.copytree(self.app_dir, target, copy_function=shutil.copyfile)
+        copy_store_tree(self.app_dir, target, counts=self.copies)
         return target
 
     def restore(self, snapshot) -> None:
         shutil.rmtree(self.app_dir)
         # Fresh inodes and mtimes, so no in-process memo keyed on a file's
         # identity can mistake the restored store for the one it replaced.
-        shutil.copytree(snapshot, self.app_dir, copy_function=shutil.copyfile)
+        copy_store_tree(snapshot, self.app_dir, counts=self.copies)
 
     def apply(self, step) -> None:
         kind, values = step
@@ -245,6 +258,8 @@ class Store:
     def run_all(self, sequences) -> list:
         """Run every step sequence from the empty store; return, per
         sequence, its outcomes after every step. Shared prefixes run once."""
+        if not self._snapshots and (len(sequences) != 1 or self.executed):
+            raise ValueError("a store without snapshots runs one sequence, once")
         root: dict = {"children": {}, "ends": []}
         for index, seq in enumerate(sequences):
             node = root
@@ -253,7 +268,8 @@ class Store:
                     step_key(step), {"step": step, "children": {}, "ends": []})
             node["ends"].append(index)
         results: list = [None] * len(sequences)
-        self.restore(self.template)
+        if self._snapshots:
+            self.restore(self.template)
         self._walk(root, [], results)
         return results
 

@@ -2,7 +2,7 @@
 stats.db (<HOME>/.local/share/cctally/stats.db)  version 0 / 14 known
   (not readable: stats.db could not be read)
 
-cache.db (<HOME>/.local/share/cctally/cache.db)  version 0 / 63 known
+cache.db (<HOME>/.local/share/cctally/cache.db)  version 0 / 64 known
   · 001_dedup_highest_wins                         pending
   · 002_conversation_messages_backfill             pending
   · 003_conversation_reingest_tool_ids             pending
@@ -65,7 +65,8 @@ cache.db (<HOME>/.local/share/cctally/cache.db)  version 0 / 63 known
   · 060_codex_service_tier                         pending
   · 061_claude_deferred_incarnation                pending
   · 062_codex_quota_occurrences                    pending
-  · 063_test_cache_migration                       pending
+  · 063_codex_capture_exceptions                   pending
+  · 064_test_cache_migration                       pending
 
 conversations.db (<HOME>/.local/share/cctally/conversations.db)  version 0 / 14 known
   · 001_adopt_schema_version_marker                pending

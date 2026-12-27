@@ -12,6 +12,7 @@
 // the POST body from its (basket, composite knobs) inputs — keeps the
 // shape contract in one place so a future schema bump only edits one
 // builder, not a half-dozen call sites.
+import { sameShareScope, type ShareScope } from './types';
 import type { BasketItem } from '../store/basketSlice';
 import type { DashboardSelection } from '../types/envelope';
 import { claudeAccountNotHonored, ShareApiError } from './api';
@@ -43,7 +44,7 @@ export interface ComposeRequest {
   }>;
 }
 
-export interface ComposeSectionResult {
+export interface ComposeSectionResult extends ShareScope {
   snapshot_id: string;
   drift_detected: boolean;
   data_digest_at_add: string;
@@ -100,8 +101,8 @@ export function buildComposeRequest(
 }
 
 // #960 — the digest version from which a server scopes a section to a Claude
-// account. A composed body carries no per-section account echo, so this is what
-// tells such a server from an older one that ignored the field.
+// account. Current Week relies on this gate alone. Forecast also verifies
+// the full identity against the result at the requested position.
 const CLAUDE_ACCOUNT_DIGEST_VERSION = 4;
 
 export async function composeShare(
@@ -128,9 +129,12 @@ export async function composeShare(
   }
   const composed = await resp.json() as ComposeResponse;
   const results = composed.snapshot?.section_results ?? [];
-  if (req.sections.some((section, i) => section.snapshot.claude_account != null
-    && !((results[i]?.data_digest_version ?? 0) >= CLAUDE_ACCOUNT_DIGEST_VERSION))) {
-    throw claudeAccountNotHonored();
+  for (const [i, { snapshot }] of req.sections.entries()) {
+    if (snapshot.claude_account == null) continue;
+    if (!((results[i]?.data_digest_version ?? 0) >= CLAUDE_ACCOUNT_DIGEST_VERSION)
+      || (snapshot.panel === 'forecast' && !sameShareScope(snapshot, results[i]))) {
+      throw claudeAccountNotHonored();
+    }
   }
   return composed;
 }

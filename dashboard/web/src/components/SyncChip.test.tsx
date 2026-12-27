@@ -367,6 +367,23 @@ describe('SyncChip refresh contract (#583 S2)', () => {
     expect(span.getAttribute('title')).toContain('cctally db checkpoint');
   });
 
+  it('never lets retained upgrade progress mask a server, connection or request failure', () => {
+    const pending = { cache_upgrade: { saved: 12, total: 20 } };
+    mocked.env = { ...serverFailingEnv(), ...pending };
+    const { container, rerender } = render(<SyncChip />);
+    const span = container.querySelector('#sync-chip')!;
+    expect(span).toHaveTextContent('cache database busy');
+
+    mocked.env = { ...cleanEnv(), ...pending };
+    mocked.disconnected = true;
+    rerender(<SyncChip />);
+    expect(span).toHaveTextContent('disconnected');
+
+    mocked.disconnected = false;
+    act(() => dispatch({ type: 'SET_SYNC_ERROR_FLOOR', untilMs: Date.now() + 3000 }));
+    expect(span).toHaveTextContent('sync request failed');
+  });
+
   it('an older server failure without typed metadata still outranks rebuilding', () => {
     mocked.env = { ...serverFailingEnv(), sync_failure: null };
     expect(chip().textContent).toBe('⚠ server sync error');

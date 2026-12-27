@@ -1253,7 +1253,7 @@ def test_probe_overlap_never_makes_a_starting_worker_busy(rt, monkeypatch,
 
 
 class _FakeStoreTime:
-    """The store's ``time`` for one test: every ``sleep`` advances
+    """While accelerating the claim wait, every ``sleep`` advances
     ``monotonic`` by 60 s (and yields briefly), so any deadline or retry
     bound an implementation hid would fire within the test."""
 
@@ -1261,15 +1261,18 @@ class _FakeStoreTime:
 
     def __init__(self):
         self.offset = 0.0
+        self.accelerate = True
         self._guard = threading.Lock()
 
     def monotonic(self):
         return time.monotonic() + self.offset
 
-    def sleep(self, _seconds):
-        with self._guard:
-            self.offset += self.STEP
-        time.sleep(0.001)
+    def sleep(self, seconds):
+        if self.accelerate:
+            with self._guard:
+                self.offset += self.STEP
+            seconds = 0.001
+        time.sleep(seconds)
 
     def __getattr__(self, name):
         return getattr(time, name)
@@ -1330,6 +1333,17 @@ def test_observer_overlap_has_no_deadline_and_hands_off(rt, monkeypatch,
     st = rt.st
     clock = _FakeStoreTime()
     monkeypatch.setattr(st, "time", clock)
+    # Once B has confirmed ownership, A may still hold admission while
+    # publishing its running state. A single accelerated sleep would spend
+    # B's entire bounded admission wait. Keep the offset and let the real
+    # ledger write contend on ordinary elapsed time.
+    record_busy = st._record_worker_busy
+
+    def record_handoff(worker):
+        clock.accelerate = False
+        return record_busy(worker)
+
+    monkeypatch.setattr(st, "_record_worker_busy", record_handoff)
     ids = _record_launch_ids(rt, monkeypatch)
     body = _parked_body(rt, monkeypatch, worker)
     holder_ids: list = []

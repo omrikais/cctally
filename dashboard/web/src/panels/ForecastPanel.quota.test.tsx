@@ -5,10 +5,18 @@
 // Codex projection. The panel keeps its committed shape there rather than
 // growing an empty row and an empty chip, which is why each test below has a
 // twin asserting the absence.
-import { render } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ForecastPanel, forecastBasisLine } from './ForecastPanel';
-import { _resetForTests, updateSnapshot } from '../store/store';
+import { ForecastModal } from '../modals/ForecastModal';
+import { HeroStrip } from '../components/HeroStrip';
+import { buildShareKeyBinding } from '../share/keyboardShare';
+import {
+  ACCOUNT_A, CLAUDE_ACCOUNT_ALT as ALT, CLAUDE_ACCOUNT_MAIN as MAIN,
+  makeClaudeCurrentWeeks, makeClaudeSourceEntry, makeCodexSourceEntry,
+  makeDecoratedClaudeSourceData, makeDecoratedCodexSourceData, makeSourcesMap,
+} from '../test-utils/sourceEnvelope';
+import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
 import type {
   Envelope,
   ForecastEnvelope,
@@ -253,5 +261,193 @@ describe('#661 S2 remediation — the hero chips share one row', () => {
     expect(
       row?.querySelector('[data-testid="fc-rate-change-chip"]'),
     ).toBeNull();
+  });
+});
+
+// #1230 — a plausible merged projection makes leaks hard to spot. The owner,
+// the merged report and each account all have different readings here.
+describe('Claude forecast follows the displayed cycle', () => {
+  function frame(): Envelope {
+    const e = env(quota());
+    const claude = makeClaudeSourceEntry({ data: makeDecoratedClaudeSourceData() });
+    const codex = makeCodexSourceEntry({ data: makeDecoratedCodexSourceData() });
+    e.sources = makeSourcesMap({ claude, codex });
+    e.claude_current_weeks = makeClaudeCurrentWeeks();
+    e.claude_current_weeks[MAIN].forecast = {
+      ...forecast(null), week_avg_projection_pct: 61, recent_24h_projection_pct: 53,
+    };
+    e.claude_current_weeks[ALT].forecast = {
+      ...forecast(quota({
+        basis: 'calibrated', basis_presentation: null, right_censored: true,
+        calibrated_consumption_pct: 91, calibrated_headroom_pct: 9, projection_pct: 113,
+        rate_change: { active: true, effective_from: null },
+      })),
+      verdict: 'capped', week_avg_projection_pct: 113, recent_24h_projection_pct: null,
+      budget_100_per_day_usd: 8.01, budget_90_per_day_usd: 7.25,
+      explain: { rates: { dollars_per_percent: 2.31 } },
+    };
+    return e;
+  }
+
+  const focus = (account: string, slot: 'provider' | 'all' = 'provider') =>
+    act(() => dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'claude', slot, account }));
+
+  it.each(['claude', 'all'] as const)(
+    'explains a missing 24h history in %s without hiding the account estimate or a real zero', (source) => {
+      const e = frame();
+      const fc = e.claude_current_weeks![MAIN].forecast!;
+      fc.confidence = 'low';
+      fc.recent_24h_projection_pct = null;
+      fc.budget_90_per_day_usd = 0;
+      fc.explain = {
+        rates: { recent_24h_pct_per_hour: null, dollars_per_percent: 2 },
+        current: { snapshot_count: source === 'claude' ? 1 : 3 },
+        forecast: { low_confidence_reasons: [source === 'claude' ? 'snapshots<3' : 'no_sample_ge_24h'] },
+      };
+      updateSnapshot(e);
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+      focus(MAIN, source === 'all' ? 'all' : 'provider');
+      const { container: root } = render(<><ForecastPanel /><ForecastModal /></>);
+      const surfaces = source === 'claude'
+        ? ['#panel-forecast', '.modal-forecast']
+        : ['#panel-forecast [data-provider-section="claude"]', '.modal-forecast[data-provider-section="claude"]'];
+      for (const surface of surfaces) {
+        const card = root.querySelector(surface);
+        expect(card).toHaveTextContent('61.0%');
+        expect(card).toHaveTextContent('$0.00');
+        expect(card).toHaveTextContent(/low/i);
+        expect(card).toHaveTextContent(/24h.*history/i);
+      }
+      if (source === 'claude') {
+        expect(root.querySelector('#mfc-r24-pct')).toHaveTextContent('—');
+        expect(root.querySelector('#mfc-r24-sub')).toHaveTextContent('—');
+        expect(root.querySelector('.mfc-chev.r24, .mfc-pill.r24')).toBeNull();
+      }
+    },
+  );
+
+  it('distinguishes an equal projection at zero pace from a missing USD rate and a capped meter', () => {
+    const e = frame();
+    const fc = e.claude_current_weeks![MAIN].forecast!;
+    fc.week_avg_projection_pct = 0;
+    fc.recent_24h_projection_pct = null;
+    fc.budget_100_per_day_usd = null;
+    fc.budget_90_per_day_usd = null;
+    fc.explain = {
+      rates: { recent_24h_pct_per_hour: 0, dollars_per_percent: null, dollars_per_percent_source: 'no_usage_observed' },
+      forecast: { low_confidence_reasons: ['percent<2', 'snapshots<3'] },
+      current: { snapshot_count: 2 },
+    };
+    updateSnapshot(e);
+    focus(MAIN);
+    const { container: root } = render(<><ForecastPanel /><ForecastModal /></>);
+    expect(root.querySelector('#mfc-wa-pct')).toHaveTextContent('0.0%');
+    expect(root.querySelector('#mfc-r24-sub')).toHaveTextContent('0.0000');
+    expect(root.querySelector('#mfc-bud100')).toHaveTextContent('—');
+    for (const card of root.querySelectorAll('#panel-forecast, .modal-forecast')) {
+      expect(card).toHaveTextContent(/24h.*matches/i);
+      expect(card).toHaveTextContent(/no quota usage/i);
+      expect(card).not.toHaveTextContent(/more history/i);
+    }
+    focus(ALT);
+    for (const card of root.querySelectorAll('#panel-forecast, .modal-forecast')) {
+      expect(card).toHaveTextContent(/meter.*cap/i);
+      expect(card).not.toHaveTextContent(/matches|more history/i);
+    }
+  });
+
+  it('shows the calibrated reset estimate separately from the cap and uses child freshness', () => {
+    const e = frame();
+    e.panel_read_failures = { claude: { retrying: true, legacy: ['forecast'] } };
+    updateSnapshot(e);
+    focus(ALT);
+    const { container: root } = render(<><HeroStrip /><ForecastPanel /><ForecastModal /></>);
+    const panel = root.querySelector('#panel-forecast')!;
+    expect(panel.querySelector('.fc-num')).toHaveTextContent('113.0%');
+    expect(panel).toHaveTextContent('OVER');
+    expect(panel).toHaveTextContent('calibrated');
+    expect(panel).toHaveTextContent('$8.01/day');
+    expect(panel).toHaveTextContent(/stale/i);
+    expect(root.querySelector('.hero-support')).toHaveTextContent('Forecast @ reset113%');
+    expect(root.querySelector('[data-read-failure]')).toBeNull();
+    expect(root.querySelector('#mfc-dpp')).toHaveTextContent('$2.310');
+    expect(root.querySelector('#mfc-r24-pct')).toHaveTextContent('—');
+    expect(root.querySelector('#mfc-quota-basis')).toHaveTextContent('calibrated');
+    expect(parseFloat(root.querySelector<HTMLElement>('.mfc-now')!.style.left)).toBeCloseTo(23 / 1.1);
+    expect(root.querySelector('.mfc-pill.wa')).toHaveTextContent('113.0%');
+    expect(root.querySelector('.fc-rate-chip')).not.toBeNull();
+    focus(MAIN);
+    expect(root.querySelector('#mfc-wa-pct')).toHaveTextContent('61.0%');
+    expect(root.querySelector('.mfc-pill.r24')).toHaveTextContent('53.0%');
+    expect(root.querySelector('.fc-rate-chip')).toBeNull();
+    expect(panel).not.toHaveTextContent(/stale/i);
+    expect(root.querySelector('#mfc-quota-basis')).toBeNull();
+    expect(root.querySelector('#forecast-modal')).not.toBeNull();
+    const next = frame();
+    next.sources!.claude.warnings = [
+      { code: 'source_ingest_failed', domain: 'ingest', message: 'Source ingest failed.' },
+    ];
+    act(() => updateSnapshot(next));
+    expect(panel).toHaveTextContent('Source ingest failed.');
+    expect(root.querySelector('[data-share-panel]')).toBeNull();
+  });
+
+  it.each(['no_current_reading', 'build_failed', 'forecast_failed', 'legacy', 'missing'] as const)(
+    'clears a mounted graph and refuses export on %s', (state) => {
+      updateSnapshot(frame());
+      focus(ALT);
+      const { container: root } = render(<><ForecastPanel /><ForecastModal /></>);
+      expect(root.querySelector('.mfc-chev')).not.toBeNull();
+      const next = frame();
+      const child = next.claude_current_weeks![ALT];
+      if (state === 'forecast_failed') child.forecast_failed = true;
+      else if (state === 'legacy') {
+        delete child.forecast;
+        next.sources!.claude.data!.hero.forecast = next.forecast;
+        next.forecast = null;
+      }
+      else if (state === 'missing') delete next.claude_current_weeks![ALT];
+      else child.state = state;
+      act(() => updateSnapshot(next));
+      expect(root.querySelector('.mfc-chev, .mfc-now, .mfc-pill, .fc-rate-chip')).toBeNull();
+      expect(root.querySelector('[data-share-panel]')).toBeNull();
+      expect(root.querySelector('#mfc-wa-pct')).toHaveTextContent('—');
+      expect(root.querySelector('#panel-forecast')).not.toHaveTextContent('88.0%');
+      expect(!!root.querySelector('[data-read-failure]')).toBe(state.endsWith('failed'));
+      if (state === 'no_current_reading') expect(root).toHaveTextContent(/no current reading/i);
+      if (state === 'legacy') expect(root).toHaveTextContent(/no forecast data/i);
+      root.querySelector<HTMLElement>('#panel-forecast button')!.focus();
+      act(() => buildShareKeyBinding().action());
+      expect(getState().shareModal).toBeNull();
+    },
+  );
+
+  it('keeps separate All slots, ignores owner warnings and omits a withheld marker', () => {
+    const e = frame();
+    Object.assign(e.sources!.claude, {
+      domain_freshness: { hero: 'stale', quota: 'stale' },
+      warnings: [{ domain: 'budget', message: 'owner budget error' }],
+    });
+    updateSnapshot(e);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'all', account: ACCOUNT_A });
+    focus(ALT);
+    focus(MAIN, 'all');
+    const { container: root } = render(<><ForecastPanel /><ForecastModal /></>);
+    const sections = (source: string) => [...root.querySelectorAll('[data-provider-section="' + source + '"]')];
+    const codex = sections('codex').map((el) => el.textContent);
+    for (const el of sections('claude')) {
+      expect(el).toHaveTextContent('61.0%');
+      expect(el).not.toHaveTextContent(/stale|owner budget error/i);
+    }
+    focus(ALT, 'all');
+    for (const el of sections('claude')) expect(el).toHaveTextContent('113.0%');
+    const fc = e.claude_current_weeks![ALT].forecast!;
+    fc.week_avg_projection_pct = null;
+    fc.quota = quota({ basis: 'withheld', projection_pct: null, code: 'no-rate' });
+    act(() => updateSnapshot({ ...e, data_version: 'next' }));
+    expect(root.querySelector('[data-provider-section="claude"] .provider-range-marker')).toBeNull();
+    for (const el of sections('claude')) expect(el).toHaveTextContent(/projection.*withheld/i);
+    expect(sections('codex').map((el) => el.textContent)).toEqual(codex);
   });
 });
