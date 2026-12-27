@@ -30,11 +30,15 @@ Your Claude Code plan meters you with a percentage that creeps up all week. ccta
 </p>
 
 <!-- cctally:latest-stable:begin -->
-**Latest stable: v1.125.1** (2026-12-06)
+**Latest stable: v1.128.3** (2026-12-27)
 
-Highlights from the `v1.122.0` to `v1.125.1` stable upgrade:
+Highlights from the `v1.125.1` to `v1.128.3` stable upgrade:
 
-[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.125.1)
+- After a Codex Desktop answer, the `Stop` hook avoids rechecking the timestamps of every past quota reading on large histories.
+- In `cctally dashboard`, the `Forecast` panel, its details and shared reports now use the selected Claude account’s own readings and spend for projections, verdicts and daily budgets.
+- On SQLite 3.45, `cctally dashboard` spends less time holding the cache write lock when updating large Claude or Codex histories.
+
+[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.128.3)
 <!-- cctally:latest-stable:end -->
 
 ## Quick start
